@@ -79,6 +79,7 @@ NSPoint scriptedContent;  // in the window's content, from its top left
 void postMouse(NSEventType type, CGPoint topLeft) {
     NSWindow *w = inputWindow();
     if (!w) return;
+    NSPoint delta = scripted ? NSMakePoint(topLeft.x - scriptedContent.x, topLeft.y - scriptedContent.y) : NSZeroPoint;
     NSRect content = [w contentRectForFrameRect:w.frame];
     NSPoint at = NSMakePoint(topLeft.x, content.size.height - topLeft.y);
     scripted = true;
@@ -88,6 +89,19 @@ void postMouse(NSEventType type, CGPoint topLeft) {
     if (type == NSEventTypeLeftMouseUp) scriptedDown = false;
     NSEvent *e = [NSEvent mouseEventWithType:type location:at modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
                                 windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1 pressure:type == NSEventTypeLeftMouseUp ? 0 : 1];
+    // The movement goes in the event itself, where -deltaX and -deltaY read it.
+    if (CGEventRef cg = e.CGEvent ? CGEventCreateCopy(e.CGEvent) : nullptr) {
+        CGEventSetIntegerValueField(cg, kCGMouseEventDeltaX, int64_t(delta.x));
+        CGEventSetIntegerValueField(cg, kCGMouseEventDeltaY, int64_t(delta.y));
+        if (NSEvent *withDelta = [NSEvent eventWithCGEvent:cg]) {
+            static bool once = false;
+            if (!once && (once = true))
+                log("scripted events carry their movement (window %ld, given %ld; delta %g,%g)", (long)withDelta.windowNumber,
+                    (long)w.windowNumber, withDelta.deltaX, withDelta.deltaY);
+            if (withDelta.windowNumber == w.windowNumber) e = withDelta;
+        }
+        CFRelease(cg);
+    }
     [NSApp postEvent:e atStart:NO];
 }
 void postKey(NSEventType type, uint16_t code) {
@@ -169,6 +183,14 @@ bool b32::appkit::scriptedPointer(double &x, double &y, bool &down) {
 namespace {
 // Scheduled when the shell starts; the main queue runs once the guest's event loop does.
 __attribute__((constructor)) void scheduleAtStart() { scheduleScriptedInput(); }
+// B32_ASSUME_ACTIVE=1: a click on a window of the application, which is in the background during a test run, is
+// a click for the view under it too, not only the one that would bring the application forward (SDL 2.0.3's view
+// doesn't take that first click: Tales from the Borderlands never heard a scripted click).
+__attribute__((constructor)) void firstMouseWhenAssumedActive() {
+    if (!getenv("B32_ASSUME_ACTIVE")) return;
+    Method m = class_getInstanceMethod([NSView class], @selector(acceptsFirstMouse:));
+    method_setImplementation(m, imp_implementationWithBlock(^BOOL(NSView *, NSEvent *) { return YES; }));
+}
 // B32_AUTO_OK=1 (as for Carbon dialogs, core/appkit/carbon_ui.mm): -[NSAlert runModal] logs the alert and answers
 // its first button without showing it, for a test run with no one at the screen, where scripted input doesn't
 // reach a modal alert of an inactive application. Replaced in AppKit itself, since a guest may run it through
@@ -378,7 +400,8 @@ bool isEventInEmulatedDisplay(id r) {
     return window && !object_isClass(r) && [r isKindOfClass:[NSEvent class]] && ((NSEvent *)r).window == window;
 }
 }  // namespace
-B32_OVERRIDE_WHEN(isWindow, "setContentSize:") {
+// Each of these also takes a guest subclass's send to super, and calls the host method from there.
+B32_OVERRIDE_WHEN_SUPER(isWindow, "setContentSize:") {
     NSWindow *window = (NSWindow *)o.receiver;
     NSSize size;
     size.width = o.args.f32();
@@ -392,18 +415,22 @@ B32_OVERRIDE_WHEN(isWindow, "setContentSize:") {
         return;
     }
     if (window == b32::appkit::emulatedDisplayWindow()) b32::appkit::setEmulatedDisplayWindow(nil);
-    [window setContentSize:size];
+    if (o.superClass)
+        ((void (*)(id, SEL, NSSize))class_getMethodImplementation(o.superClass, o.sel))(window, o.sel, size);
+    else
+        [window setContentSize:size];
 }
-B32_OVERRIDE_WHEN(isEmulatedDisplayWindow, "setFrameOrigin:", "setFrameTopLeftPoint:", "center") {}
-B32_OVERRIDE_WHEN(isEmulatedDisplayWindow, "frame") {
+B32_OVERRIDE_WHEN_SUPER(isEmulatedDisplayWindow, "setFrameOrigin:", "setFrameTopLeftPoint:", "center") {}
+B32_OVERRIDE_WHEN_SUPER(isEmulatedDisplayWindow, "frame") {
     int width, height;
     b32::appkit::emulatedDisplaySize(width, height);
     float rect[4] = {0, 0, float(width), float(height)};
     for (int i = 0; i < 4; i++) o.c.mem.write<float>(o.retPtr + 4 * i, rect[i]);
 }
-B32_OVERRIDE_WHEN(isEmulatedDisplayWindow, "mouseLocationOutsideOfEventStream") {
+B32_OVERRIDE_WHEN_SUPER(isEmulatedDisplayWindow, "mouseLocationOutsideOfEventStream") {
     NSWindow *window = (NSWindow *)o.receiver;
-    NSPoint point = window.mouseLocationOutsideOfEventStream;
+    NSPoint point = o.superClass ? ((NSPoint(*)(id, SEL))class_getMethodImplementation(o.superClass, o.sel))(window, o.sel)
+                                 : window.mouseLocationOutsideOfEventStream;
     if (scriptedOn(window)) {  // a B32_CLICKS run's pointer, as for any other window
         NSPoint screen = scriptedScreenPoint();
         point = NSMakePoint(screen.x - window.frame.origin.x, screen.y - window.frame.origin.y);
@@ -412,6 +439,26 @@ B32_OVERRIDE_WHEN(isEmulatedDisplayWindow, "mouseLocationOutsideOfEventStream") 
 }
 B32_OVERRIDE_WHEN(isEventInEmulatedDisplay, "locationInWindow") {
     retPoint(o, b32::appkit::toEmulatedWindowPoint(((NSEvent *)o.receiver).locationInWindow));
+}
+// A mouse event's movement in the emulated display's window is scaled to the mode, as its positions are.
+namespace {
+bool isEventWithOwnDelta(id r) {
+    if (object_isClass(r) || ![r isKindOfClass:[NSEvent class]]) return false;
+    NSWindow *window = b32::appkit::emulatedDisplayWindow();
+    return window && ((NSEvent *)r).type != NSEventTypeKeyDown && ((NSEvent *)r).type != NSEventTypeKeyUp &&
+           ((NSEvent *)r).window == window;
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isEventWithOwnDelta, "deltaX", "deltaY") {
+    NSEvent *event = (NSEvent *)o.receiver;
+    bool x = std::strcmp(o.name, "deltaX") == 0;
+    double delta = x ? event.deltaX : event.deltaY;
+    NSWindow *window = b32::appkit::emulatedDisplayWindow();
+    if (window && event.window == window) {
+        CGPoint scaled = b32::appkit::toEmulatedWindowPoint(CGPointMake(delta, delta));
+        delta = x ? scaled.x : scaled.y;
+    }
+    o.c.retF32(float(delta));
 }
 B32_OVERRIDE_WHEN(isWindow, "windowRef") { o.c.ret(b32::appkit::windowRefForCocoaWindow(o.c.rt, (NSWindow *)o.receiver)); }
 

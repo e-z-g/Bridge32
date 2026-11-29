@@ -561,6 +561,14 @@ B32_THUNK(_frexp) {
     c.mem.write<int32_t>(exp, e);
     c.retF64(m);
 }
+B32_THUNK(_frexpf) {
+    float x = c.args.f32();
+    GuestAddr exp = c.args.ptr();
+    int e;
+    float m = std::frexp(x, &e);
+    c.mem.write<int32_t>(exp, e);
+    c.retF32(m);
+}
 B32_THUNK(_ldexp) {
     double x = c.args.f64();
     c.retF64(std::ldexp(x, c.args.i32()));

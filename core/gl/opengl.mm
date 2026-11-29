@@ -523,9 +523,13 @@ B32_OVERRIDE_WHEN(isOpenGLContext, "setFullScreen") {
 }
 // A context drawing in the window that stands for an emulated display mode (appkit::setEmulatedDisplayMode) draws
 // at the mode's size, scaled to the window; any other gets its view's own size back.
-B32_OVERRIDE_WHEN(isOpenGLContext, "update") {
+B32_OVERRIDE_WHEN_SUPER(isOpenGLContext, "update") {
     NSOpenGLContext *context = (NSOpenGLContext *)o.receiver;
-    [context update];
+    // A guest subclass's -update that sends it to super (SDL 2.0.3's SDLOpenGLContext) gets NSOpenGLContext's.
+    if (o.superClass)
+        ((void (*)(id, SEL))class_getMethodImplementation(o.superClass, o.sel))(context, o.sel);
+    else
+        [context update];
     int width, height;
     bool emulated = context.view && context.view.window == b32::appkit::emulatedDisplayWindow() &&
                     b32::appkit::emulatedDisplaySize(width, height);
