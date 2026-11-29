@@ -721,6 +721,24 @@ NSView *carbonViewForPort(GuestAddr port) {
     CWindow *w = portWindow(port);
     return w ? w->content : nil;
 }
+GuestAddr windowRefForCocoaWindow(Runtime &rt, NSWindow *ns) {
+    for (auto &[handle, w] : windows)
+        if (w->window == ns) return handle;
+    auto *window = new CWindow{};
+    // A port like registerWindow's, without taking over the content view or the delegate.
+    window->handle = rt.heap().calloc(1, 128);
+    rt.mem().write<uint32_t>(window->handle + 4, b32::appkit::screenPixMap(rt));
+    CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
+    NSRect content = [ns contentRectForFrameRect:ns.frame];
+    rt.mem().write<int16_t>(window->handle + 18, int16_t(screen - NSMaxY(content)));
+    rt.mem().write<int16_t>(window->handle + 20, int16_t(content.origin.x));
+    rt.mem().write<int16_t>(window->handle + 22, int16_t(screen - content.origin.y));
+    rt.mem().write<int16_t>(window->handle + 24, int16_t(NSMaxX(content)));
+    window->window = ns;
+    window->content = ns.contentView;
+    windows[window->handle] = window;
+    return window->handle;
+}
 namespace {
 int requestedWidth = 0, requestedHeight = 0;
 }
@@ -1414,6 +1432,24 @@ B32_THUNK(_GetEventKind) {
     c.ret(it != events.end() ? it->second->kind : 0);
 }
 // OSStatus GetEventParameter(event, name, desired, actualType *, size, actualSize *, void *data)
+// OSStatus SetEventParameter(EventRef, EventParamName, EventParamType, UInt32 size, const void *data): kept
+// as the guest wrote it, for GetEventParameter to give back.
+B32_THUNK(_SetEventParameter) {
+    GuestAddr handle = c.args.ptr();
+    uint32_t name = c.args.u32();
+    c.args.u32();
+    uint32_t size = c.args.u32();
+    GuestAddr data = c.args.ptr();
+    if (!events.count(handle)) {
+        c.ret(uint32_t(-9874));  // eventNotHandledErr
+        return;
+    }
+    std::vector<uint8_t> bytes = c.mem.readArray<uint8_t>(data, size);
+    setParamBytes(handle, name, bytes.data(), bytes.size());
+    c.ret(0);
+}
+// EventRef GetCurrentEvent(void): events reach the guest through its handlers, so none is current outside them.
+B32_THUNK(_GetCurrentEvent) { c.ret(0); }
 B32_THUNK(_GetEventParameter) {
     GuestAddr handle = c.args.ptr();
     uint32_t name = c.args.u32();

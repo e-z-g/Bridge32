@@ -486,6 +486,7 @@ B32_THUNK(_arc4random_buf) {
     arc4random_buf(c.mem.ptr<void>(buf), c.args.u32());
 }
 B32_THUNK(_isdigit) { c.ret(uint32_t(std::isdigit(c.args.i32()))); }
+B32_THUNK(_isalnum) { c.ret(uint32_t(std::isalnum(c.args.i32()))); }
 B32_THUNK(_isspace) { c.ret(uint32_t(std::isspace(c.args.i32()))); }
 B32_THUNK(_iswspace) { c.ret(uint32_t(std::iswspace(wint_t(c.args.u32())))); }
 

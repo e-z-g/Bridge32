@@ -91,7 +91,9 @@ if [ -d "$input/Contents" ]; then
     for dir in "$guest/Contents"/*/; do
         case "$(basename "$dir")" in
         MacOS | Resources | Frameworks | _CodeSignature) ;;
-        *) clone "${dir%/}" "$out/Contents/B32Guest/$(basename "$dir")" ;;
+        *) clone "${dir%/}" "$out/Contents/B32Guest/$(basename "$dir")"
+           # and is found through the bundle too: Unity players look for [NSBundle mainBundle]'s Contents/Data.
+           [ -e "$out/Contents/$(basename "$dir")" ] || ln -s "B32Guest/$(basename "$dir")" "$out/Contents/$(basename "$dir")" ;;
         esac
     done
     python3 -I "$here/merge-mac-plist.py" "$guest/Contents/Info.plist" "$root/app/mac/Info.plist" "$out/Contents/Info.plist" "$executable"

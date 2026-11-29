@@ -138,6 +138,7 @@ B32_THUNK(_exit) {
 B32_THUNK(__exit) {
     int status = c.args.i32();
     if (ForkChild *child = forkChild) return child->exited(c, status);
+    log("guest called _exit(%d) from 0x%08x", status, c.cpu.returnAddress());
     c.rt.exit(status);
 }
 B32_THUNK(_abort) { fatal("guest called abort() from 0x%08x", c.cpu.returnAddress()); }
@@ -644,6 +645,23 @@ B32_THUNK(_fseek) {
 }
 
 B32_THUNK(_ftell) { c.ret(uint32_t(std::ftell(hostFile(c, c.args.ptr())))); }
+// int fgetpos(FILE *, fpos_t *) and fsetpos: an i386 fpos_t is the 64-bit offset itself.
+B32_THUNK(_fgetpos) {
+    FILE *f = hostFile(c, c.args.ptr());
+    GuestAddr pos = c.args.ptr();
+    off_t at = ftello(f);
+    if (at < 0) {
+        c.ret(uint32_t(-1));
+        return;
+    }
+    c.mem.write<int64_t>(pos, at);
+    c.ret(0);
+}
+B32_THUNK(_fsetpos) {
+    FILE *f = hostFile(c, c.args.ptr());
+    GuestAddr pos = c.args.ptr();
+    c.ret(uint32_t(fseeko(f, c.mem.read<int64_t>(pos), SEEK_SET)));
+}
 
 // int fseeko(FILE *, off_t, int) and off_t ftello(FILE *): off_t is 64-bit,
 // for files past 2 GB (and engines that read big data packs with them).

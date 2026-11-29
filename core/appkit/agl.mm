@@ -261,6 +261,20 @@ B32_THUNK(_aglSwapBuffers) {
     [contextOf(c.args.u32()) flushBuffer];
     b32::appkit::pumpForPresent();
 }
+// GLboolean aglEnable(ctx, pname) and aglDisable: the AGL_BUFFER_RECT and AGL_SWAP_RECT switches, which a
+// context in its own view has no use for; aglIsEnabled says off.
+B32_THUNK(_aglEnable) { c.ret(1); }
+B32_THUNK(_aglDisable) { c.ret(1); }
+B32_THUNK(_aglIsEnabled) { c.ret(0); }
+// const GLubyte *aglErrorString(GLenum)
+B32_THUNK(_aglErrorString) { c.ret(c.rt.internString(c.args.u32() ? "AGL error" : "no error")); }
+// GLboolean aglGetCGLContext(AGLContext, void **): the host context behind it, as the CGL calls take it.
+B32_THUNK(_aglGetCGLContext) {
+    NSOpenGLContext *context = contextOf(c.args.u32());
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, context ? hostHandle([context CGLContextObj]) : 0);
+    c.ret(context ? 1 : 0);
+}
 // GLboolean aglSetInteger(ctx, pname, const GLint *params)
 B32_THUNK(_aglSetInteger) {
     NSOpenGLContext *context = contextOf(c.args.u32());

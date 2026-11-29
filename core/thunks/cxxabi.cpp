@@ -21,6 +21,8 @@ B32_THUNK(__Znwm) { c.ret(c.heap.alloc(c.args.u32())); }
 B32_THUNK(__Znam) { c.ret(c.heap.alloc(c.args.u32())); }
 B32_THUNK(__ZnwmRKSt9nothrow_t) { c.ret(c.heap.alloc(c.args.u32())); }
 B32_THUNK(__ZnamRKSt9nothrow_t) { c.ret(c.heap.alloc(c.args.u32())); }
+B32_THUNK(__ZdlPvRKSt9nothrow_t) { c.heap.free(c.args.ptr()); }
+B32_THUNK(__ZdaPvRKSt9nothrow_t) { c.heap.free(c.args.ptr()); }
 B32_THUNK(__ZdlPv) { c.heap.free(c.args.ptr()); }
 B32_THUNK(__ZdaPv) { c.heap.free(c.args.ptr()); }
 

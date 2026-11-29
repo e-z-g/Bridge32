@@ -18,6 +18,7 @@
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <thread>
 #include <vector>
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -43,6 +44,15 @@ const CFunction kCoreFoundation[] = {
     {"CFBundleLoadExecutable", "B:o"},
     {"CFBundleCopyLocalizedString", "o:oooo"},
     {"CFURLCopyLastPathComponent", "o:o"},
+    // Unity 3 players' start-up (Kids vs Goblins). The wrapped app's Info.plist carries the guest's own
+    // identifier, so the host's main bundle answers for the guest's.
+    {"CFBundleGetIdentifier", "o:o"},
+    {"CFBundleCopyPrivateFrameworksURL", "o:o"},
+    {"CFBundleUnloadExecutable", "v:o"},
+    {"CFRunLoopContainsSource", "B:ooo"},
+    {"CGColorSpaceCreateWithName", "o:o"},
+    {"LSOpenCFURLRef", "i:op"},
+    {"IORegistryEntrySearchCFProperty", "o:upoou"},
 };
 }  // namespace
 
@@ -500,6 +510,39 @@ B32_THUNK(_AddDurationToAbsolute) {
 }
 B32_THUNK(_DurationToAbsolute) { c.ret64(ticksFromNanos(durationNanos(c.args.i32()))); }
 B32_THUNK(_AbsoluteToNanoseconds) { c.ret64(nanosFromTicks(c.args.u64())); }
+B32_THUNK(_NanosecondsToAbsolute) { c.ret64(ticksFromNanos(c.args.u64())); }
+// AbsoluteTime AddAbsoluteToAbsolute(AbsoluteTime, AbsoluteTime), and Sub: both by value, as 64-bit counts.
+B32_THUNK(_AddAbsoluteToAbsolute) {
+    uint64_t a = c.args.u64(), b = c.args.u64();
+    c.ret64(a + b);
+}
+B32_THUNK(_SubAbsoluteFromAbsolute) {
+    uint64_t a = c.args.u64(), b = c.args.u64();
+    c.ret64(a > b ? a - b : 0);
+}
+// UInt32 MPProcessors(void): the processors a Multiprocessing Services task could use.
+B32_THUNK(_MPProcessors) {
+    unsigned n = std::thread::hardware_concurrency();
+    c.ret(uint32_t(n ? std::min(n, 4u) : 1));
+}
+// The Text Services Manager's documents (inline input of composed text, Unity players make one): there is no
+// input method to talk to, so each call succeeds and a document is only a nonzero handle.
+// OSErr NewTSMDocument(short, InterfaceTypeList, TSMDocumentID *, long)
+B32_THUNK(_NewTSMDocument) {
+    c.args.i32();
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    static uint32_t next = 0x7d000001;
+    if (out) c.mem.write<uint32_t>(out, next++);
+    c.ret(0);
+}
+B32_THUNK(_ActivateTSMDocument) { c.ret(0); }
+B32_THUNK(_DeactivateTSMDocument) { c.ret(0); }
+B32_THUNK(_DeleteTSMDocument) { c.ret(0); }
+B32_THUNK(_FixTSMDocument) { c.ret(0); }
+B32_THUNK(_UseInputWindow) { c.ret(0); }
+// UInt32 GetCaretTime(void): the insertion point's blink, in ticks (half a second).
+B32_THUNK(_GetCaretTime) { c.ret(30); }
 // OSStatus MPDelayUntil(AbsoluteTime *)
 B32_THUNK(_MPDelayUntil) {
     mach_wait_until(c.mem.read<uint64_t>(c.args.ptr()));

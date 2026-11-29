@@ -7,6 +7,7 @@
 // pointer, which StructResult sorts out.
 
 #include "core/Log.h"
+#include "core/appkit/Carbon.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
 #include "core/objc/Dispatch.h"
@@ -60,6 +61,24 @@ B32_OVERRIDE_WHEN(isApplicationClass, "sharedApplication") {
     updateNSApp(o.bridge);
     o.c.ret(o.bridge.toGuest(application));
 }
+
+// B32_ASSUME_ACTIVE=1: the application says it is active though another one is in front. A program started
+// for a test without taking the screen stays inactive, and a Unity player then pauses itself (it asks
+// isActive on every tick and draws nothing).
+namespace {
+bool assumeActive(id receiver) {
+    static const bool on = getenv("B32_ASSUME_ACTIVE") != nullptr;
+    return on && !object_isClass(receiver) && [receiver isKindOfClass:[NSApplication class]];
+}
+}  // namespace
+B32_OVERRIDE_WHEN(assumeActive, "isActive") { o.c.ret(1u); }
+
+// WindowRef -[NSWindow windowRef]: there is no Carbon window behind a host window, so it is a handle the Carbon
+// layer knows (Unity 3 players attach their AGL context to it with aglSetDrawable).
+namespace {
+bool isWindow(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSWindow class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isWindow, "windowRef") { o.c.ret(b32::appkit::windowRefForCocoaWindow(o.c.rt, (NSWindow *)o.receiver)); }
 
 // B32_DUMP_WINDOW=1: every 5 seconds the app's frontmost visible window is drawn into
 // $TMPDIR/b32-window.png, so a Mac app can be checked without a screen (or a window the system won't

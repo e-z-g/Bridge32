@@ -69,6 +69,7 @@ const CFunction kCGL[] = {
     {"CGLClearDrawable", "i:h"},
     {"CGLErrorString", "s:i"},
     {"gluCheckExtension", "B:pp"},
+    {"gluErrorString", "s:u"},
     {"gluLookAt", "v:ddddddddd"},
 };
 }  // namespace

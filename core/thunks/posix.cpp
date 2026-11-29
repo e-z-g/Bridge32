@@ -20,6 +20,8 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/times.h>
+#include <libgen.h>
 #include <sys/file.h>
 #include <sys/uio.h>
 #include <sys/statvfs.h>
@@ -544,6 +546,32 @@ B32_THUNK(_getenv) {
     c.ret(value ? c.rt.internString(value) : 0);
 }
 B32_THUNK(_strerror) { c.ret(c.rt.internString(std::strerror(c.args.i32()))); }
+// char *basename(char *): the last part of a path, in a buffer of its own that the next call reuses.
+B32_THUNK(_basename) {
+    GuestAddr path = c.args.ptr();
+    char buffer[PATH_MAX];
+    strlcpy(buffer, path ? c.mem.cstr(path) : "", sizeof buffer);
+    const char *base = ::basename(buffer);
+    static GuestAddr out = 0;
+    if (!out) out = c.heap.alloc(PATH_MAX);
+    size_t length = std::min(std::strlen(base), size_t(PATH_MAX - 1));
+    c.mem.writeArray<uint8_t>(out, reinterpret_cast<const uint8_t *>(base), length);
+    c.mem.write<uint8_t>(out + length, 0);
+    c.ret(out);
+}
+// clock_t times(struct tms *): four clock_t, 32-bit on i386, in CLK_TCK units.
+B32_THUNK(_times) {
+    GuestAddr out = c.args.ptr();
+    struct tms t;
+    clock_t now = ::times(&t);
+    if (out) {
+        c.mem.write<uint32_t>(out, uint32_t(t.tms_utime));
+        c.mem.write<uint32_t>(out + 4, uint32_t(t.tms_stime));
+        c.mem.write<uint32_t>(out + 8, uint32_t(t.tms_cutime));
+        c.mem.write<uint32_t>(out + 12, uint32_t(t.tms_cstime));
+    }
+    c.ret(uint32_t(now));
+}
 B32_THUNK(_gethostname) {
     GuestAddr buf = c.args.ptr();
     uint32_t size = c.args.u32();

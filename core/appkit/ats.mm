@@ -279,6 +279,73 @@ std::string quickDrawFamilyName(int16_t family) {
 // --- ATS: finding fonts and reading them -------------------------------------------------------------------
 
 // ATSFontRef ATSFontFindFromName(CFStringRef name, ATSOptionFlags), ATSFontFindFromPostScriptName
+// Iterating the system's fonts (Unity players list them at start-up): the first iterator registers every
+// installed face once; an iterator is a position in the face numbers, which stay fixed once given.
+std::unordered_map<uint32_t, size_t> fontIterators;
+uint32_t nextIterator = 0x62000001;
+constexpr int32_t kATSIterationCompleted = -980;
+void addAllFonts() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    CTFontCollectionRef all = CTFontCollectionCreateFromAvailableFonts(nullptr);
+    NSArray *descriptors = [(NSArray *)CTFontCollectionCreateMatchingFontDescriptors(all) autorelease];
+    CFRelease(all);
+    for (id descriptor in descriptors) addFont((CTFontDescriptorRef)descriptor);
+}
+// OSStatus ATSFontIteratorCreate(context, const ATSFontFilter *, void *refCon, options, ATSFontIterator *)
+B32_THUNK(_ATSFontIteratorCreate) {
+    c.args.u32();
+    c.args.ptr();
+    c.args.ptr();
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    std::lock_guard guard(fontsLock);
+    addAllFonts();
+    uint32_t handle = nextIterator++;
+    fontIterators[handle] = 0;
+    if (out) c.mem.write<uint32_t>(out, handle);
+    c.ret(0);
+}
+// OSStatus ATSFontIteratorNext(ATSFontIterator, ATSFontRef *)
+B32_THUNK(_ATSFontIteratorNext) {
+    uint32_t handle = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    std::lock_guard guard(fontsLock);
+    auto it = fontIterators.find(handle);
+    if (it == fontIterators.end()) {
+        c.ret(uint32_t(kParamErr));
+        return;
+    }
+    if (it->second >= fonts.size()) {
+        c.ret(uint32_t(kATSIterationCompleted));
+        return;
+    }
+    if (out) c.mem.write<uint32_t>(out, kFirstFont + uint32_t(it->second));
+    it->second++;
+    c.ret(0);
+}
+// OSStatus ATSFontIteratorRelease(ATSFontIterator *)
+B32_THUNK(_ATSFontIteratorRelease) {
+    GuestAddr in = c.args.ptr();
+    std::lock_guard guard(fontsLock);
+    if (in) fontIterators.erase(c.mem.read<uint32_t>(in));
+    c.ret(0);
+}
+// OSStatus ATSFontGetName(ATSFontRef, options, CFStringRef *): the face's full name, retained: the caller releases it.
+B32_THUNK(_ATSFontGetName) {
+    uint32_t id = c.args.u32();
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    std::lock_guard guard(fontsLock);
+    const Font *font = fontOf(id);
+    if (!font) {
+        c.ret(uint32_t(kInvalidFontStatus));
+        return;
+    }
+    if (out) c.mem.write<uint32_t>(out, c.rt.bridge().toGuest([[NSString alloc] initWithUTF8String:font->full.c_str()]));
+    c.ret(0);
+}
 B32_THUNK(_ATSFontFindFromName) {
     NSString *name = (NSString *)c.rt.bridge().toHost(c.args.ptr());
     c.args.u32();

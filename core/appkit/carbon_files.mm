@@ -459,6 +459,19 @@ B32_THUNK(_FSpMakeFSRef) {
     std::string path = specPath(c, c.args.ptr());
     c.ret(uint32_t(int32_t(FSPathMakeRef(reinterpret_cast<const UInt8 *>(path.c_str()), fsRef(c, c.args.ptr()), nullptr))));
 }
+// OSErr PBMakeFSRefSync(FSRefParam *): FSMakeFSRef in a parameter block (68k-aligned): ioResult at 16,
+// ioNamePtr 18, ioVRefNum 22, ioDirID 48, newRef 60.
+B32_THUNK(_PBMakeFSRefSync) {
+    GuestAddr pb = c.args.ptr();
+    GuestAddr namePtr = c.mem.read<uint32_t>(pb + 18);
+    int32_t dir = directoryOn(c.mem.read<int16_t>(pb + 22), c.mem.read<int32_t>(pb + 48));
+    std::string path = namePtr ? resolve(dir, pascalString(c, namePtr)) : pathForId(dir);
+    GuestAddr out = c.mem.read<uint32_t>(pb + 60);
+    int32_t result = !exists(path) ? kFnfErr
+                     : int32_t(FSPathMakeRef(reinterpret_cast<const UInt8 *>(path.c_str()), out ? fsRef(c, out) : nullptr, nullptr));
+    c.mem.write<int16_t>(pb + 16, int16_t(result));
+    c.ret(uint32_t(result));
+}
 B32_THUNK(_FSRead) { fileRead(c, false); }
 B32_THUNK(_FSWrite) { fileRead(c, true); }
 B32_THUNK(_FSClose) { c.ret(uint32_t(::close(int16_t(c.args.u32())) == 0 ? kNoErr : kParamErr)); }
