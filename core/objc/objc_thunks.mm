@@ -7,6 +7,8 @@
 #include "core/thunks/Format.h"
 
 #import <Foundation/Foundation.h>
+#include <unordered_map>
+#include <mutex>
 #include <objc/objc-sync.h>
 #include <objc/runtime.h>
 
@@ -307,8 +309,27 @@ B32_THUNK(_NSSearchPathForDirectoriesInDomains) {
 
 // --- @synchronized ------------------------------------------------------------------
 
-B32_THUNK(_objc_sync_enter) { c.ret(uint32_t(objc_sync_enter(bridge(c).toHost(c.args.ptr())))); }
-B32_THUNK(_objc_sync_exit) { c.ret(uint32_t(objc_sync_exit(bridge(c).toHost(c.args.ptr())))); }
+// @synchronized: the runtime keys its locks by the object's address alone, so a block whose object is freed
+// inside it (Fly Fu Pro's onExit) still leaves cleanly. The guest's address keys a host token of its own here,
+// and the object is never looked at.
+namespace {
+id syncToken(GuestAddr object) {
+    static std::mutex lock;
+    static std::unordered_map<GuestAddr, id> tokens;
+    std::lock_guard guard(lock);
+    id &token = tokens[object];
+    if (!token) token = [[NSObject alloc] init];
+    return token;
+}
+}  // namespace
+B32_THUNK(_objc_sync_enter) {
+    GuestAddr object = c.args.ptr();
+    c.ret(object ? uint32_t(objc_sync_enter(syncToken(object))) : 0u);
+}
+B32_THUNK(_objc_sync_exit) {
+    GuestAddr object = c.args.ptr();
+    c.ret(object ? uint32_t(objc_sync_exit(syncToken(object))) : 0u);
+}
 
 // --- @try/@catch support: only reached once something throws -----------------------
 
