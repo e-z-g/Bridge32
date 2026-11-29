@@ -356,9 +356,22 @@ B32_THUNK(_LSFindApplicationForInfo) {
 // --- keyboard layout: none, so SDL keeps its US key map --------------------------------
 
 B32_THUNK(_TISCopyCurrentKeyboardLayoutInputSource) { c.ret(0); }
-B32_THUNK(_TISGetInputSourceProperty) { c.ret(0); }
-B32_THUNK(_TISCopyCurrentKeyboardInputSource) { c.ret(0); }
-B32_THUNK(_TISCopyCurrentASCIICapableKeyboardLayoutInputSource) { c.ret(0); }
+// The current input source itself is the host's (Unity 4 players read its type and compare it with
+// kTISTypeKeyboardLayout, and stopped on the NULL it was before): its properties are the host's, bridged.
+B32_THUNK(_TISGetInputSourceProperty) {
+    auto source = (TISInputSourceRef)c.rt.bridge().toHost(c.args.ptr());
+    auto key = (CFStringRef)c.rt.bridge().toHost(c.args.ptr());
+    void *value = source && key ? TISGetInputSourceProperty(source, key) : nullptr;
+    c.ret(value ? c.rt.bridge().toGuest((id)value) : 0);
+}
+B32_THUNK(_TISCopyCurrentKeyboardInputSource) {
+    TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
+    c.ret(source ? c.rt.bridge().toGuest((id)source) : 0);  // +1: the guest releases it
+}
+B32_THUNK(_TISCopyCurrentASCIICapableKeyboardLayoutInputSource) {
+    TISInputSourceRef source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+    c.ret(source ? c.rt.bridge().toGuest((id)source) : 0);  // +1: the guest releases it
+}
 B32_THUNK(_KBGetLayoutType) { c.ret(0); }
 B32_THUNK(_LMGetKbdType) { c.ret(0); }
 // The Keyboard Layout Services of 10.2 to 10.4 hand out the current layout's 'uchr' data, which
@@ -759,7 +772,9 @@ B32_THUNK(_IORegistryEntryCreateCFProperty) {
         return;
     }
     CFTypeRef value = IORegistryEntryCreateCFProperty(entry, (__bridge CFStringRef)key, allocator ?: kCFAllocatorDefault, options);
-    c.ret(value ? bridge(c).toGuest((id)CFBridgingRelease(value)) : 0);
+    // +1, as the fake entries' values above: a Create call's result is the guest's to release (Unity 4 releases
+    // the serial number it reads, which an autoreleased copy then over-released).
+    c.ret(value ? bridge(c).toGuest((id)value) : 0);
 }
 B32_NOTHING(_IODisplayCreateInfoDictionary)
 B32_NOTHING(_IOPSCopyPowerSourcesInfo)

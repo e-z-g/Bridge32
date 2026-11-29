@@ -85,7 +85,17 @@ void postMouse(NSEventType type, CGPoint topLeft) {
 }
 void postKey(NSEventType type, uint16_t code) {
     NSWindow *w = inputWindow();
-    NSString *chars = code == 36 ? @"\r" : code == 49 ? @" " : code == 53 ? @"\x1b" : @"";
+    // The characters a US keyboard gives for the key: programs reading -characters (Unity) see the key.
+    static NSDictionary<NSNumber *, NSString *> *byCode = [@{
+        @36 : @"\r", @49 : @" ", @53 : @"\x1b", @48 : @"\t", @51 : @"\x7f",
+        @123 : [NSString stringWithFormat:@"%C", (unichar)NSLeftArrowFunctionKey],
+        @124 : [NSString stringWithFormat:@"%C", (unichar)NSRightArrowFunctionKey],
+        @125 : [NSString stringWithFormat:@"%C", (unichar)NSDownArrowFunctionKey],
+        @126 : [NSString stringWithFormat:@"%C", (unichar)NSUpArrowFunctionKey],
+        @0 : @"a", @1 : @"s", @2 : @"d", @3 : @"f", @4 : @"h", @5 : @"g", @6 : @"z", @7 : @"x", @8 : @"c", @9 : @"v",
+        @11 : @"b", @12 : @"q", @13 : @"w", @14 : @"e", @15 : @"r", @16 : @"y", @17 : @"t", @31 : @"o", @32 : @"u",
+        @34 : @"i", @35 : @"p", @37 : @"l", @38 : @"j", @40 : @"k", @45 : @"n", @46 : @"m"} retain];
+    NSString *chars = byCode[@(code)] ?: @"";
     NSEvent *e = [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
                               windowNumber:w.windowNumber context:nil characters:chars charactersIgnoringModifiers:chars isARepeat:NO keyCode:code];
     [NSApp postEvent:e atStart:NO];
@@ -121,14 +131,17 @@ void scheduleScriptedInput() {
         CGPoint from = CGPointMake(xy[0].doubleValue, xy[1].doubleValue), to = CGPointMake(xy2[0].doubleValue, xy2[1].doubleValue);
         after(when, ^{
             log("scripted %s at %.0f,%.0f", ends.count > 1 ? "drag" : "click", from.x, from.y);
+            // The pointer rests on the spot for a moment first: UIs that pick their control from the pointer's
+            // place each frame (Unity's) see it there before the press.
             postMouse(NSEventTypeMouseMoved, from);
-            after(0.05, ^{ postMouse(NSEventTypeLeftMouseDown, from); });
+            after(0.15, ^{ postMouse(NSEventTypeMouseMoved, from); });
+            after(0.3, ^{ postMouse(NSEventTypeLeftMouseDown, from); });
             const int steps = 10;
             for (int i = 1; i <= steps; i++) {
                 CGPoint p = CGPointMake(from.x + (to.x - from.x) * i / steps, from.y + (to.y - from.y) * i / steps);
-                after(0.05 + 0.025 * i, ^{ postMouse(ends.count > 1 ? NSEventTypeLeftMouseDragged : NSEventTypeMouseMoved, p); });
+                after(0.3 + 0.025 * i, ^{ postMouse(ends.count > 1 ? NSEventTypeLeftMouseDragged : NSEventTypeMouseMoved, p); });
             }
-            after(0.35, ^{ postMouse(NSEventTypeLeftMouseUp, to); });
+            after(0.6, ^{ postMouse(NSEventTypeLeftMouseUp, to); });
         });
     }
 }

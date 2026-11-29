@@ -4,6 +4,7 @@
 // 64-bit host to forward to and aren't here.
 
 #include "core/Log.h"
+#include "core/appkit/Carbon.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
 #include "core/thunks/CTable.h"
@@ -571,10 +572,22 @@ B32_THUNK(_PasteboardCopyItemFlavors) { c.ret(uint32_t(-25133)); }
 B32_THUNK(_PasteboardCopyItemFlavorData) { c.ret(uint32_t(-25133)); }
 B32_THUNK(_PasteboardPutItemFlavor) { c.ret(uint32_t(-25130)); }
 // CGEventRef CGEventCreate(CGEventSourceRef) and CGPoint CGEventGetLocation(CGEventRef): where the pointer is.
+// CGPoint CGEventGetLocation(CGEventRef): the event's place on the screen, from the top left; during a scripted
+// test run (B32_CLICKS) the scripted pointer's, which is where Unity 4 players read the pointer.
+B32_THUNK(_CGEventGetLocation) {
+    StructResult out(c, 8);
+    auto event = (CGEventRef)c.rt.bridge().toHost(c.args.ptr());
+    CGPoint at = event ? CGEventGetLocation(event) : CGPointZero;
+    double x, y;
+    bool down;
+    if (b32::appkit::scriptedPointer(x, y, down)) at = CGPointMake(x, y);
+    c.mem.write<float>(out, float(at.x));
+    c.mem.write<float>(out + 4, float(at.y));
+}
 B32_THUNK(_CGEventCreate) {
     c.args.ptr();
     CGEventRef e = CGEventCreate(nullptr);
-    c.ret(c.rt.bridge().toGuest((id)CFBridgingRelease(e)));
+    c.ret(e ? c.rt.bridge().toGuest((id)e) : 0);  // +1: the guest releases it
 }
 // TextEncoding CreateTextEncoding(base, variant, format): the base encoding, with the variant and format in
 // their bits as the Text Encoding Converter packs them.
