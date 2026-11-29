@@ -128,6 +128,16 @@ GuestAddr processArgs(Call &c) {
 }  // namespace
 B32_THUNK(__NSGetArgc) { c.ret(processArgs(c)); }
 B32_THUNK(__NSGetArgv) { c.ret(processArgs(c) + 4); }
+// const char **_NSGetProgname(void): the executable's name, as crt1 sets it from argv[0].
+B32_THUNK(__NSGetProgname) {
+    static GuestAddr holder = [&] {
+        const std::string &path = c.rt.image().path;
+        GuestAddr word = c.heap.calloc(1, 4);
+        c.mem.write<uint32_t>(word, c.rt.internString(path.substr(path.rfind('/') + 1)));
+        return word;
+    }();
+    c.ret(holder);
+}
 
 B32_THUNK(_exit) {
     int status = c.args.i32();
@@ -198,6 +208,15 @@ B32_THUNK(_strlen) {
         fatal("strlen(0x%08x): unmapped (from 0x%08x; frames%s)", s, c.cpu.returnAddress(), frames.c_str());
     }
     c.ret(uint32_t(std::strlen(c.mem.cstr(s))));
+}
+
+// size_t strnlen(const char *s, size_t maxlen)
+B32_THUNK(_strnlen) {
+    GuestAddr s = c.args.ptr();
+    uint32_t most = c.args.u32();
+    uint32_t n = 0;
+    while (n < most && c.mem.read<uint8_t>(s + n)) n++;
+    c.ret(n);
 }
 
 B32_THUNK(_strcpy) {
@@ -524,20 +543,21 @@ B32_THUNK(_dlclose) { c.ret(0); }
 B32_THUNK(_objc_unsafeClaimAutoreleasedReturnValue) { c.ret(c.args.ptr()); }
 
 // int dladdr(const void *addr, Dl_info *info): answers for the app's own
-// image, which is what games ask about (to find their bundle). Guest
-// Dl_info is { dli_fname, dli_fbase, dli_sname, dli_saddr }.
+// image, which is what games ask about (to find their bundle), and the guest
+// libraries. Guest Dl_info is { dli_fname, dli_fbase, dli_sname, dli_saddr }.
 B32_THUNK(_dladdr) {
     GuestAddr addr = c.args.ptr(), info = c.args.ptr();
-    const Image &image = c.rt.image();
-    if (!info || addr < image.base || addr >= image.end) {
-        c.ret(0);
+    for (size_t i = 0; info && i < c.rt.imageCount(); i++) {
+        const Image &image = c.rt.imageAt(i);
+        if (addr < image.base || addr >= image.end) continue;
+        c.mem.write<uint32_t>(info, c.rt.internString(image.path));
+        c.mem.write<uint32_t>(info + 4, image.base);
+        c.mem.write<uint32_t>(info + 8, 0);
+        c.mem.write<uint32_t>(info + 12, 0);
+        c.ret(1);
         return;
     }
-    c.mem.write<uint32_t>(info, c.rt.internString(image.path));
-    c.mem.write<uint32_t>(info + 4, image.base);
-    c.mem.write<uint32_t>(info + 8, 0);
-    c.mem.write<uint32_t>(info + 12, 0);
-    c.ret(1);
+    c.ret(0);
 }
 B32_THUNK(_dlerror) {
     c.ret(dlErrorMessage);
@@ -882,6 +902,18 @@ B32_THUNK(_atan2f) {
 }
 
 // int gettimeofday(struct timeval *tp, void *tzp): 32-bit time_t and suseconds_t.
+// int clock_gettime(clockid_t clock, struct timespec *tp): the guest's timespec is two 32-bit words.
+B32_THUNK(_clock_gettime) {
+    clockid_t clock = clockid_t(c.args.i32());
+    GuestAddr tp = c.args.ptr();
+    struct timespec now{};
+    int result = ::clock_gettime(clock, &now);
+    if (result == 0 && tp) {
+        c.mem.write<int32_t>(tp, int32_t(now.tv_sec));
+        c.mem.write<int32_t>(tp + 4, int32_t(now.tv_nsec));
+    }
+    c.ret(uint32_t(result));
+}
 B32_THUNK(_gettimeofday) {
     GuestAddr tv = c.args.ptr();
     struct timeval now;

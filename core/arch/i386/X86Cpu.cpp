@@ -94,10 +94,17 @@ void X86Cpu::deliverFault(uint32_t addr, bool write) {
         std::snprintf(text, sizeof text, " %08x", ret);
         frames += text;
     }
+    // The code that faulted, as bytes: code decrypted or generated at run time has no copy on disk to read.
+    std::string code;
+    for (uint32_t i = 0; i < 16 && mem().isMapped(reg(EIP) + i); i++) {
+        char text[4];
+        std::snprintf(text, sizeof text, "%02x", mem().read<uint8_t>(reg(EIP) + i));
+        code += text;
+    }
     // A game's own crash handler often quits without a word (DEFCON's), so the fault is logged first.
     if (action.handler > 1)
-        log("guest %s of unmapped 0x%08x (eip=0x%08x; frames%s), to the guest's handler at 0x%08x", write ? "write" : "read",
-            addr, reg(EIP), frames.c_str(), action.handler);
+        log("guest %s of unmapped 0x%08x (eip=0x%08x, code %s; frames%s), to the guest's handler at 0x%08x",
+            write ? "write" : "read", addr, reg(EIP), code.c_str(), frames.c_str(), action.handler);
     if (action.handler <= 1) {
         fatal("guest %s of unmapped 0x%08x (eip=0x%08x esp=0x%08x, word there 0x%08x; frames%s)", write ? "write" : "read",
               addr, reg(EIP), reg(ESP), mem().isMapped(reg(ESP)) ? mem().read<uint32_t>(reg(ESP)) : 0, frames.c_str());

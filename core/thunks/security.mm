@@ -225,6 +225,45 @@ B32_THUNK(_SecTrustCreateWithCertificates) {
 
 // OSStatus SecKeychainAddCallback(SecKeychainCallback, SecKeychainEventMask, void *context): no keychain
 // events come, so the callback is never called.
+// --- code signing ---------------------------------------------------------------------------------
+// Answered by the host's Security framework, so a guest checking its own signature (StarCraft 1.18's
+// libClientSdk) learns about the process it runs in: the wrapper, ad hoc signed. Code objects go to the guest
+// at +1, as Copy and Create results.
+
+// OSStatus SecCodeCopySelf(SecCSFlags flags, SecCodeRef *self)
+B32_THUNK(_SecCodeCopySelf) {
+    SecCSFlags flags = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    SecCodeRef code = nullptr;
+    OSStatus status = SecCodeCopySelf(flags, &code);
+    if (out) c.mem.write<uint32_t>(out, code ? c.rt.bridge().toGuest((id)code) : 0);
+    c.ret(uint32_t(status));
+}
+// OSStatus SecCodeCheckValidity(SecCodeRef code, SecCSFlags flags, SecRequirementRef requirement)
+B32_THUNK(_SecCodeCheckValidity) {
+    SecCodeRef code = (SecCodeRef)c.rt.bridge().toHost(c.args.ptr());
+    SecCSFlags flags = c.args.u32();
+    SecRequirementRef requirement = (SecRequirementRef)c.rt.bridge().toHost(c.args.ptr());
+    c.ret(uint32_t(code ? SecCodeCheckValidity(code, flags, requirement) : errSecCSInvalidObjectRef));
+}
+// OSStatus SecStaticCodeCreateWithPath(CFURLRef path, SecCSFlags flags, SecStaticCodeRef *staticCode)
+B32_THUNK(_SecStaticCodeCreateWithPath) {
+    CFURLRef url = (CFURLRef)c.rt.bridge().toHost(c.args.ptr());
+    SecCSFlags flags = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    SecStaticCodeRef code = nullptr;
+    OSStatus status = url ? SecStaticCodeCreateWithPath(url, flags, &code) : errSecCSInvalidObjectRef;
+    if (out) c.mem.write<uint32_t>(out, code ? c.rt.bridge().toGuest((id)code) : 0);
+    c.ret(uint32_t(status));
+}
+// OSStatus SecStaticCodeCheckValidity(SecStaticCodeRef code, SecCSFlags flags, SecRequirementRef requirement)
+B32_THUNK(_SecStaticCodeCheckValidity) {
+    SecStaticCodeRef code = (SecStaticCodeRef)c.rt.bridge().toHost(c.args.ptr());
+    SecCSFlags flags = c.args.u32();
+    SecRequirementRef requirement = (SecRequirementRef)c.rt.bridge().toHost(c.args.ptr());
+    c.ret(uint32_t(code ? SecStaticCodeCheckValidity(code, flags, requirement) : errSecCSInvalidObjectRef));
+}
+
 B32_THUNK(_SecKeychainAddCallback) { c.ret(errSecSuccess); }
 B32_THUNK(_SecKeychainRemoveCallback) { c.ret(errSecSuccess); }
 

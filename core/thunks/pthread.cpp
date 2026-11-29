@@ -249,6 +249,24 @@ B32_THUNK(_pthread_self) {
 // mach_port_t pthread_mach_thread_np(pthread_t thread): the thread's host port,
 // which is what mach_thread_self returns on that thread and what
 // thread_suspend takes; 0 once the thread has ended.
+// pthread_t pthread_from_mach_thread_np(mach_port_t port): the guest thread with that host port, or 0.
+B32_THUNK(_pthread_from_mach_thread_np) {
+    uint32_t port = c.args.u32();
+    std::lock_guard guard(threadsLock);
+    for (const auto &[handle, threadPort] : ports)
+        if (threadPort == port) {
+            c.ret(handle);
+            return;
+        }
+    c.ret(0);
+}
+// int pthread_getname_np(pthread_t thread, char *name, size_t len): guest threads have no names here, "".
+B32_THUNK(_pthread_getname_np) {
+    c.args.ptr();
+    GuestAddr name = c.args.ptr();
+    if (name && c.args.u32()) c.mem.write<uint8_t>(name, 0);
+    c.ret(0);
+}
 B32_THUNK(_pthread_mach_thread_np) {
     GuestAddr handle = c.args.ptr();
     std::lock_guard guard(threadsLock);

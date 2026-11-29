@@ -14,6 +14,7 @@
 #include <mach/clock.h>
 #include <mach/mach.h>
 #include <mach/mach_error.h>
+#include <mach/mach_vm.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/xattr.h>
@@ -141,6 +142,26 @@ B32_THUNK(_getsectiondata) {
     c.ret(0);
 }
 B32_THUNK(__dyld_register_func_for_remove_image) {}
+// bool _dyld_find_unwind_sections(void *addr, struct dyld_unwind_sections *info): the image holding the address,
+// with its __TEXT,__eh_frame and __TEXT,__unwind_info (five words: mh, dwarf_section, its length,
+// compact_unwind_section, its length), for a guest build of libunwind throwing C++ exceptions.
+B32_THUNK(__dyld_find_unwind_sections) {
+    GuestAddr addr = c.args.ptr(), info = c.args.ptr();
+    for (size_t i = 0; i < c.rt.imageCount(); i++) {
+        const Image &image = c.rt.imageAt(i);
+        if (addr < image.base || addr >= image.end) continue;
+        const Section *dwarf = image.section("__TEXT", "__eh_frame");
+        const Section *compact = image.section("__TEXT", "__unwind_info");
+        c.mem.write<uint32_t>(info, image.base);
+        c.mem.write<uint32_t>(info + 4, dwarf ? dwarf->addr : 0);
+        c.mem.write<uint32_t>(info + 8, dwarf ? dwarf->size : 0);
+        c.mem.write<uint32_t>(info + 12, compact ? compact->addr : 0);
+        c.mem.write<uint32_t>(info + 16, compact ? compact->size : 0);
+        c.ret(1);
+        return;
+    }
+    c.ret(0);
+}
 B32_THUNK(_getsectdatafromheader_64) { c.ret(0); }  // the guest has no 64-bit images
 
 // int _NSGetExecutablePath(char *buf, uint32_t *bufsize)
@@ -365,6 +386,103 @@ B32_THUNK(_vm_deallocate) {
     c.ret(KERN_SUCCESS);
 }
 B32_THUNK(_vm_protect) { c.ret(KERN_SUCCESS); }
+// kern_return_t mach_vm_region(vm_map_t task, mach_vm_address_t *address, mach_vm_size_t *size,
+//     vm_region_flavor_t flavor, vm_region_info_t info, mach_msg_type_number_t *count, mach_port_t *object_name)
+// The first run of mapped guest pages at or after *address, split where an image's __TEXT starts and ends
+// (read and execute there, read and write elsewhere). StarCraft 1.18 walks its address space with it.
+B32_THUNK(_mach_vm_region) {
+    c.args.u32();
+    GuestAddr addressInOut = c.args.ptr(), sizeOut = c.args.ptr();
+    int32_t flavor = c.args.i32();
+    GuestAddr info = c.args.ptr(), countInOut = c.args.ptr(), objectOut = c.args.ptr();
+    constexpr int32_t kBasicInfo64 = 9, kBasicInfo = 10;
+    if (flavor != kBasicInfo64 && flavor != kBasicInfo) {
+        c.ret(KERN_INVALID_ARGUMENT);
+        return;
+    }
+    constexpr uint64_t kPage = GuestMemory::kPageSize, kEnd = GuestMemory::kSize;
+    uint64_t start = c.mem.read<uint64_t>(addressInOut) & ~(kPage - 1);
+    while (start < kEnd && !c.mem.isMapped(GuestAddr(start))) start += kPage;
+    if (start >= kEnd) {
+        c.ret(KERN_INVALID_ADDRESS);
+        return;
+    }
+    // Where images' __TEXT runs are: from the header to the first section outside __TEXT.
+    bool inText = false;
+    uint64_t cut = kEnd;
+    for (size_t i = 0; i < c.rt.imageCount(); i++) {
+        const Image &image = c.rt.imageAt(i);
+        uint64_t textEnd = image.end;
+        for (const Section &s : image.sections)
+            if (s.segment != "__TEXT") textEnd = std::min<uint64_t>(textEnd, s.addr & ~(kPage - 1));
+        if (start >= image.base && start < textEnd) inText = true, cut = std::min(cut, textEnd);
+        else if (image.base > start) cut = std::min<uint64_t>(cut, image.base);
+        else if (start >= textEnd && start < image.end) cut = std::min<uint64_t>(cut, image.end);
+    }
+    uint64_t end = start;
+    while (end < cut && c.mem.isMapped(GuestAddr(end))) end += kPage;
+    c.mem.write<uint64_t>(addressInOut, start);
+    c.mem.write<uint64_t>(sizeOut, end - start);
+    uint32_t words = flavor == kBasicInfo64 ? 9 : 8;
+    for (uint32_t i = 0; i < words; i++) c.mem.write<uint32_t>(info + i * 4, 0);
+    c.mem.write<int32_t>(info, inText ? 5 : 3);  // protection
+    c.mem.write<int32_t>(info + 4, 7);           // max_protection
+    c.mem.write<int32_t>(info + 8, 1);           // inheritance: VM_INHERIT_COPY
+    if (countInOut) c.mem.write<uint32_t>(countInOut, words);
+    if (objectOut) c.mem.write<uint32_t>(objectOut, 0);
+    c.ret(KERN_SUCCESS);
+}
+// kern_return_t mach_vm_remap(vm_map_t target, mach_vm_address_t *address, mach_vm_size_t size,
+//     mach_vm_offset_t mask, int flags, vm_map_t src_task, mach_vm_address_t src_address, boolean_t copy,
+//     vm_prot_t *cur_protection, vm_prot_t *max_protection, vm_inherit_t inheritance)
+// StarCraft 1.18's start-up decryptor maps its image a second time (copy false) and writes the decrypted code
+// through that view. Guest memory is one host reservation, so a shared view is the host's own mach_vm_remap of
+// the host pages: these are 16 KB, so a new block (VM_FLAGS_ANYWHERE) is placed at the source's offset within
+// one, and the whole host pages round the range are mapped (the block never goes back to the heap). A copy, or
+// a fixed address at another offset, gets the bytes copied instead.
+B32_THUNK(_mach_vm_remap) {
+    c.args.u32();
+    GuestAddr addressInOut = c.args.ptr();
+    uint32_t size = uint32_t(c.args.u64());
+    c.args.u64();  // mask
+    int32_t flags = c.args.i32();
+    c.args.u32();
+    GuestAddr from = uint32_t(c.args.u64());
+    int32_t copy = c.args.i32();
+    GuestAddr curOut = c.args.ptr(), maxOut = c.args.ptr();
+    constexpr int32_t kAnywhere = 1;
+    const uint32_t hostPage = uint32_t(vm_page_size);
+    uint32_t offset = from & (hostPage - 1);
+    uint32_t span = (offset + size + hostPage - 1) & ~(hostPage - 1);
+    GuestAddr to;
+    if (flags & kAnywhere) {
+        GuestAddr raw = copy ? 0 : c.heap.calloc(1, span + hostPage);
+        to = copy ? vmAllocate(c, size) : ((raw + hostPage - 1) & ~(hostPage - 1)) + offset;
+    } else {
+        to = c.mem.read<uint32_t>(addressInOut);
+    }
+    if (!size || !c.mem.isMapped(from) || !c.mem.isMapped(from + size - 1) || !c.mem.isMapped(to) ||
+        !c.mem.isMapped(to + size - 1)) {
+        c.ret(KERN_INVALID_ADDRESS);
+        return;
+    }
+    bool shared = false;
+    if (!copy && (to & (hostPage - 1)) == offset && to != from) {
+        mach_vm_address_t hostTo = mach_vm_address_t(c.mem.base() + to - offset);
+        vm_prot_t cur = 0, max = 0;
+        kern_return_t kr = mach_vm_remap(mach_task_self(), &hostTo, span, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                                         mach_task_self(), mach_vm_address_t(c.mem.base() + from - offset), FALSE,
+                                         &cur, &max, VM_INHERIT_NONE);
+        shared = kr == KERN_SUCCESS;
+        if (!shared) log("mach_vm_remap: the host's remap failed (%d); copying", kr);
+    }
+    if (!shared && to != from) std::memmove(c.mem.ptr<void>(to), c.mem.ptr<void>(from), size);
+    log("mach_vm_remap 0x%08x+0x%x to 0x%08x (%s)", from, size, to, shared ? "shared" : "copied");
+    c.mem.write<uint64_t>(addressInOut, to);
+    if (curOut) c.mem.write<int32_t>(curOut, 7);
+    if (maxOut) c.mem.write<int32_t>(maxOut, 7);
+    c.ret(KERN_SUCCESS);
+}
 
 // void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset)
 // Guest memory is one fixed region, so mappings come from the guest heap:
@@ -436,6 +554,8 @@ B32_THUNK(_mmap) {
     mappings[aligned] = {raw, length};
     c.ret(aligned);
 }
+// int msync(void *addr, size_t len, int flags): mappings are private copies, never written back.
+B32_THUNK(_msync) { c.ret(0); }
 // int munmap(void *addr, size_t len): whole mappings are freed; trimming or
 // decommitting part of one leaves the memory in place.
 B32_THUNK(_munmap) {

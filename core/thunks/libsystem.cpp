@@ -155,6 +155,19 @@ bool sysctlAnswer(Call &c, const std::string &name, GuestAddr out, GuestAddr len
 #else
         replyInt(0);
 #endif
+#if defined(B32_GUEST_I386)
+    } else if (name.rfind("hw.optional.", 0) == 0) {
+        // The vector extensions the emulated CPU has, as a 2006-era Core 2 would answer (StarCraft 1.18 asks).
+        static const char *const kHave[] = {"mmx", "sse", "sse2", "sse3", "supplementalsse3"};
+        std::string feature = name.substr(std::strlen("hw.optional."));
+        if (feature != "floatingpoint" &&
+            std::find(std::begin(kHave), std::end(kHave), feature) == std::end(kHave) && feature.rfind("sse", 0) != 0)
+            return false;
+        replyInt(feature == "floatingpoint" || std::find(std::begin(kHave), std::end(kHave), feature) != std::end(kHave));
+    } else if (name == "machdep.cpu.vendor" || name == "machdep.cpu.brand_string") {
+        const char *value = name == "machdep.cpu.vendor" ? "GenuineIntel" : "Intel(R) Core(TM)2 Duo CPU";
+        reply(value, uint32_t(std::strlen(value) + 1));
+#endif
 #endif
     } else if (name == "kern.boottime") {
         // struct timeval: two 32-bit words in the guest.
@@ -226,6 +239,7 @@ B32_THUNK(_sysctl) {
 B32_THUNK(_getgid) { c.ret(getgid()); }
 B32_THUNK(_getuid) { c.ret(getuid()); }
 B32_THUNK(_getpid) { c.ret(uint32_t(getpid())); }
+B32_THUNK(_getpgrp) { c.ret(uint32_t(getpgrp())); }
 B32_THUNK(_getppid) { c.ret(uint32_t(getppid())); }
 // Games call ptrace(PT_DENY_ATTACH) to keep debuggers off (Sonic & All-Stars
 // Racing Transformed, through dlsym); it succeeds and does nothing.

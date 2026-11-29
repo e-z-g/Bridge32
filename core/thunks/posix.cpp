@@ -717,6 +717,7 @@ B32_DATA(_tzname, 8) {
 
 B32_DATA(_mach_task_self_, 4) { rt.mem().write<uint32_t>(addr, mach_task_self()); }
 B32_THUNK(_mach_absolute_time) { c.ret64(mach_absolute_time()); }
+B32_THUNK(_mach_approximate_time) { c.ret64(mach_approximate_time()); }
 // struct mach_timebase_info is { uint32_t numer, denom }.
 B32_THUNK(_mach_timebase_info) {
     GuestAddr out = c.args.ptr();
@@ -1411,6 +1412,7 @@ B32_THUNK(_os_log_pack_send) { c.ret(0); }
 // --- UUIDs (uuid_t is 16 bytes in both) -------------------------------------------------------------
 
 B32_THUNK(_uuid_generate) { ::uuid_generate(c.mem.ptr<unsigned char>(c.args.ptr())); }
+B32_THUNK(_uuid_generate_time) { ::uuid_generate_time(c.mem.ptr<unsigned char>(c.args.ptr())); }
 B32_THUNK(_uuid_generate_random) { ::uuid_generate_random(c.mem.ptr<unsigned char>(c.args.ptr())); }
 B32_THUNK(_uuid_unparse) {
     const unsigned char *uu = c.mem.ptr<unsigned char>(c.args.ptr());

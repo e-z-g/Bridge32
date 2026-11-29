@@ -238,6 +238,7 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
     dysymtab_command dysymtab{};
     dyld_info_command dyldInfo{};
     bool haveDyldInfo = false;
+    uint32_t routine = 0;  // LC_ROUTINES' init_address, unslid
 
     // Pass 1: map segments and collect the other load commands.
     const uint8_t *cmd = slice + sizeof header;
@@ -276,6 +277,14 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
             ep = fetch<decltype(ep)>(cmd);
             image.hasMain = true;
             image.entry = uint32_t(ep.entryoff);  // made absolute below
+            break;
+        }
+        // An image's own initialization routine, which dyld runs before its __mod_init_func entries: StarCraft
+        // 1.18's decrypts its code (in __TEXT,__INIT0).
+        case LC_ROUTINES: {
+            routines_command rc;
+            rc = fetch<decltype(rc)>(cmd);
+            routine = rc.init_address;
             break;
         }
         case LC_UNIXTHREAD: {
@@ -566,6 +575,7 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
         runBindOpcodes(dyldInfo.lazy_bind_off, dyldInfo.lazy_bind_size);
     }
 
+    if (routine) image.initializers.push_back(routine + slide);
     for (const auto &s : image.sections) {
         if (s.name == "__mod_init_func")
             for (uint32_t k = 0; k < s.size / 4; k++) image.initializers.push_back(mem_.read<uint32_t>(s.addr + k * 4));

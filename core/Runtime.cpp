@@ -12,6 +12,9 @@
 #include <algorithm>
 #include <climits>
 #include <cstring>
+#include <mach/mach_time.h>
+#include <chrono>
+#include <thread>
 
 extern "C" void *objc_autoreleasePoolPush(void);
 extern "C" void objc_autoreleasePoolPop(void *);
@@ -309,6 +312,13 @@ void Runtime::loadLinkedLibraries(const std::vector<std::string> &dylibs, const 
             loadHostLibrary(d);
             continue;
         }
+        // libSystem is the host's, but a guest build of its unwinder, where one is in the guest library
+        // folders, stands in for that part of it, so a guest libc++abi throws C++ exceptions through it.
+        if (d == "/usr/lib/libSystem.B.dylib" && !librariesSeen_.count("/usr/lib/system/libunwind.dylib")) {
+            librariesSeen_["/usr/lib/system/libunwind.dylib"] = true;
+            std::string unwinder = findGuestLibrary("/usr/lib/system/libunwind.dylib", loader);
+            if (!unwinder.empty() && !librariesByPath_.count(unwinder)) loadGuestLibrary(unwinder);
+        }
         if (librariesSeen_.count(d)) continue;
         librariesSeen_[d] = true;
         std::string path = findGuestLibrary(d, loader);
@@ -443,6 +453,31 @@ int Runtime::run(const std::vector<std::string> &argv, const std::vector<std::st
     // goes below the first stack slot, which is the main thread's.
     constexpr uint32_t kMainStackExtra = 7 * 1024 * 1024;
     mem_->map(stackBottom - kMainStackExtra, kMainStackExtra);
+#endif
+#if defined(B32_GUEST_I386)
+    // The i386 commpage, which code built against libSystem's inlined time and CPU calls reads directly
+    // (StarCraft 1.18's mach_approximate_time, which spins while the time data is unset). The signature,
+    // version and CPU description are filled in, and the approximate time (mach_absolute_time's units, which
+    // the guest's mach_timebase_info gives) is kept current by a host thread, every millisecond; the
+    // nanotime fields stay 0.
+    {
+        constexpr GuestAddr kCommPage = 0xffff0000;
+        mem_->map(kCommPage, 0x1000);
+        std::memcpy(mem_->ptr<char>(kCommPage), "commpage 32-bit", 16);
+        mem_->write<uint16_t>(kCommPage + 0x1e, 13);                         // _COMM_PAGE_VERSION
+        mem_->write<uint32_t>(kCommPage + 0x20, 0x1 | 0x2 | 0x4 | 0x8 | 0x100 | 2u << 16);  // MMX-SSSE3, 2 CPUs
+        mem_->write<uint16_t>(kCommPage + 0x26, 64);                         // _COMM_PAGE_CACHE_LINESIZE
+        for (uint32_t at : {0x34u, 0x35u, 0x36u}) mem_->write<uint8_t>(kCommPage + at, 2);  // active, physical, logical
+        mem_->write<uint64_t>(kCommPage + 0x38, uint64_t(512) << 20);       // _COMM_PAGE_MEMORY_SIZE
+        mem_->write<uint64_t>(kCommPage + 0x80, mach_absolute_time());      // _COMM_PAGE_APPROX_TIME
+        mem_->write<uint8_t>(kCommPage + 0x88, 1);                           // ..._SUPPORTED
+        std::thread([mem = mem_.get()] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                mem->atomicStore<uint64_t>(kCommPage + 0x80, mach_absolute_time());
+            }
+        }).detach();
+    }
 #endif
     GuestAddr argvAddr, envpAddr, appleAddr;
     GuestAddr sp = buildProcessStack(stackBottom + layout::kStackSize, argv, envp, &argvAddr, &envpAddr, &appleAddr);

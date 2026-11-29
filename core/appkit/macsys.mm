@@ -826,7 +826,13 @@ B32_THUNK(_IORegistryEntryCreateCFProperty) {
     // the serial number it reads, which an autoreleased copy then over-released).
     c.ret(value ? bridge(c).toGuest((id)value) : 0);
 }
-B32_NOTHING(_IODisplayCreateInfoDictionary)
+// CFDictionaryRef IODisplayCreateInfoDictionary(io_service_t framebuffer, IOOptionBits options): only the
+// product name, {"DisplayProductName": {"en_US": the main screen's name}}, at +1; SDL2 reads it for the display's
+// name and releases it unchecked (Super Time Force Ultra).
+B32_THUNK(_IODisplayCreateInfoDictionary) {
+    NSString *name = NSScreen.mainScreen.localizedName ?: @"Display";
+    c.ret(bridge(c).toGuest([[NSDictionary alloc] initWithObjectsAndKeys:@{@"en_US" : name}, @"DisplayProductName", nil]));
+}
 B32_NOTHING(_IOPSCopyPowerSourcesInfo)
 B32_NOTHING(_IOPSCopyPowerSourcesList)
 B32_NOTHING(_IOPSGetPowerSourceDescription)

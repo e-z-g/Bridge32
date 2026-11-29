@@ -9,6 +9,9 @@
 #include "core/Log.h"
 #include "core/Runtime.h"
 
+#include <libproc.h>
+#include <unistd.h>
+
 #include <cmath>
 #include <string>
 #include <array>
@@ -188,6 +191,26 @@ B32_THUNK(_sigsetmask) { c.ret(0); }
 // Nothing delivers SIGALRM or the profiling signals to a guest.
 B32_THUNK(_setitimer) { c.ret(0); }
 B32_THUNK(_proc_name) { c.ret(0); }
+// int proc_pidpath(int pid, void *buffer, uint32_t size): for this process the guest's executable, for
+// another the host's answer; the path's length, or 0.
+B32_THUNK(_proc_pidpath) {
+    int pid = c.args.i32();
+    GuestAddr buffer = c.args.ptr();
+    uint32_t size = c.args.u32();
+    std::string path;
+    if (pid == getpid()) {
+        path = c.rt.image().path;
+    } else {
+        char host[PROC_PIDPATHINFO_MAXSIZE];
+        if (::proc_pidpath(pid, host, sizeof host) > 0) path = host;
+    }
+    if (path.empty() || !buffer || path.size() + 1 > size) {
+        c.ret(0);
+        return;
+    }
+    c.mem.copyIn(buffer, path.c_str(), uint32_t(path.size() + 1));
+    c.ret(uint32_t(path.size()));
+}
 
 // Environment: the host's, as guest strings, built once.
 B32_THUNK(__NSGetEnviron) {
