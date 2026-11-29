@@ -472,8 +472,11 @@ B32_THUNK(_iconv) {
     if (outLeftPtr) c.mem.write<uint32_t>(outLeftPtr, uint32_t(outLeft));
     c.ret(uint32_t(result));
 }
+// GNU libiconv's own names for the same calls (programs linked against /usr/lib/libiconv.2 call these).
+B32_THUNK(_libiconv_open) { thunk__iconv_open(c); }
+B32_THUNK(_libiconv_close) { thunk__iconv_close(c); }
+B32_THUNK(_libiconv) { thunk__iconv(c); }
 B32_THUNK(_locale_charset) { c.ret(c.rt.internString("UTF-8")); }
-B32_THUNK(_libiconv) { c.ret(0); }
 
 // --- kqueue: struct kevent has a 32-bit ident and udata in the guest -------------------
 

@@ -392,6 +392,11 @@ sem_t *semaphoreAt(uint32_t handle) {
 }
 }  // namespace
 
+// int sem_init(sem_t *, int, unsigned): unnamed semaphores were never implemented on the Mac; -1 and ENOSYS, as there.
+B32_THUNK(_sem_init) {
+    errno = ENOSYS;
+    retErrno(c, -1);
+}
 // int sem_unlink(const char *name)
 B32_THUNK(_sem_unlink) { c.ret(uint32_t(::sem_unlink(c.mem.cstr(c.args.ptr())))); }
 // sem_t *sem_open(const char *name, int oflag, ...): mode and value follow with O_CREAT.

@@ -55,6 +55,9 @@ const CFunction kCoreFoundation[] = {
     {"LSOpenCFURLRef", "i:op"},
     {"IORegistryEntrySearchCFProperty", "o:upoou"},
     {"CFStringAppendPascalString", "v:opu"},
+    {"CFLocaleCreateCanonicalLocaleIdentifierFromString", "o:oo"},
+    {"CGDisplayUsesOpenGLAcceleration", "u:u"},
+    {"NSBitsPerPixelFromDepth", "i:u"},
     // Unity 4 players' start-up (Get To The Chopper).
     {"CFURLCreateWithBytes", "o:opiuo"},
     {"CFNetworkCopyProxiesForURL", "o:oo"},
@@ -558,6 +561,14 @@ B32_THUNK(_FixTSMDocument) { c.ret(0); }
 B32_THUNK(_UseInputWindow) { c.ret(0); }
 // UInt32 GetCaretTime(void): the insertion point's blink, in ticks (half a second).
 B32_THUNK(_GetCaretTime) { c.ret(30); }
+// void CopyCStringToPascal(const char *, Str255): at most 255 characters, length first.
+B32_THUNK(_CopyCStringToPascal) {
+    GuestAddr src = c.args.ptr(), dst = c.args.ptr();
+    std::string s = src ? c.mem.cstr(src) : "";
+    if (s.size() > 255) s.resize(255);
+    c.mem.write<uint8_t>(dst, uint8_t(s.size()));
+    for (size_t i = 0; i < s.size(); i++) c.mem.write<uint8_t>(dst + 1 + uint32_t(i), uint8_t(s[i]));
+}
 // The Pasteboard Manager: no pasteboard is opened, so copy and paste do nothing and a program reading one finds
 // it empty. OSStatus PasteboardCreate(CFStringRef, PasteboardRef *)
 B32_THUNK(_PasteboardCreate) {

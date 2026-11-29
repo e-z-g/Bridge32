@@ -61,6 +61,8 @@ B32_THUNK(___cxa_guard_release) {
 B32_THUNK(___cxa_guard_abort) { guardLock.unlock(); }
 
 B32_THUNK(___cxa_atexit) { c.ret(0); }  // the process never runs static destructors
+// bool __cxa_uncaught_exception(void): no exception is ever in flight (throwing isn't supported).
+B32_THUNK(___cxa_uncaught_exception) { c.ret(0); }
 // char *__cxa_demangle(const char *mangled, char *buf, size_t *length, int *status): the host's demangler (the
 // Itanium names are the same), the result in the guest's buffer, grown with the guest heap, or a new block.
 B32_THUNK(___cxa_demangle) {

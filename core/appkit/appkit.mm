@@ -180,6 +180,38 @@ B32_OVERRIDE_WHEN(assumeActive, "isActive") { o.c.ret(1u); }
 namespace {
 bool isWindow(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSWindow class]]; }
 }  // namespace
+// +[NSEvent mouseLocation] and -[NSWindow mouseLocationOutsideOfEventStream] follow the scripted pointer during a
+// B32_CLICKS run (SDL 1.2 places a click where these say, not where its event does). An NSPoint of two floats
+// comes back in eax and edx.
+namespace {
+bool isEventClass(id receiver) { return receiver == [NSEvent class]; }
+bool scriptedOn(id) {
+    double x, y;
+    bool down;
+    return b32::appkit::scriptedPointer(x, y, down);
+}
+void retPoint(OverrideCall &o, NSPoint p) {
+    float x = float(p.x), y = float(p.y);
+    uint32_t xb, yb;
+    std::memcpy(&xb, &x, 4);
+    std::memcpy(&yb, &y, 4);
+    o.c.ret64(uint64_t(yb) << 32 | xb);
+}
+NSPoint scriptedScreenPoint() {  // bottom-left origin, as AppKit's
+    double x, y;
+    bool down;
+    b32::appkit::scriptedPointer(x, y, down);
+    return NSMakePoint(x, NSScreen.screens.firstObject.frame.size.height - y);
+}
+bool scriptedEventClass(id r) { return isEventClass(r) && scriptedOn(r); }
+bool scriptedWindow(id r) { return isWindow(r) && scriptedOn(r); }
+}  // namespace
+B32_OVERRIDE_WHEN(scriptedEventClass, "mouseLocation") { retPoint(o, scriptedScreenPoint()); }
+B32_OVERRIDE_WHEN(scriptedWindow, "mouseLocationOutsideOfEventStream") {
+    NSPoint p = scriptedScreenPoint();
+    NSRect frame = ((NSWindow *)o.receiver).frame;
+    retPoint(o, NSMakePoint(p.x - frame.origin.x, p.y - frame.origin.y));
+}
 B32_OVERRIDE_WHEN(isWindow, "windowRef") { o.c.ret(b32::appkit::windowRefForCocoaWindow(o.c.rt, (NSWindow *)o.receiver)); }
 
 // B32_DUMP_WINDOW=1: every 5 seconds the app's frontmost visible window is drawn into
