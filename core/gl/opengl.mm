@@ -16,6 +16,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -303,6 +304,23 @@ B32_THUNK(_glShaderSource) {
 // B32_GL_SNAPSHOT=path.png saves what the guest just presented, every 60th
 // frame, and logs the frame count: a way to look at a game from a script.
 namespace {
+// B32_LOG_FPS=1: the presents of each five seconds, logged as a frame rate.
+void countPresent() {
+    static const bool enabled = getenv("B32_LOG_FPS") != nullptr;
+    if (!enabled) return;
+    static std::mutex lock;
+    static auto start = std::chrono::steady_clock::now();
+    static uint32_t frames = 0;
+    std::lock_guard guard(lock);
+    frames++;
+    auto now = std::chrono::steady_clock::now();
+    double seconds = std::chrono::duration<double>(now - start).count();
+    if (seconds >= 5) {
+        log("fps: %u frames in %.1f s, %.1f per second", frames, seconds, frames / seconds);
+        frames = 0;
+        start = now;
+    }
+}
 void snapshotIfAsked() {
     static const char *path = getenv("B32_GL_SNAPSHOT");
     static int frames = 0;
@@ -336,7 +354,10 @@ bool isOpenGLContext(id receiver) { return [receiver isKindOfClass:[NSOpenGLCont
 
 namespace b32::gl {
 // For the presents that don't come through here (AGL's).
-void snapshotPresented() { snapshotIfAsked(); }
+void snapshotPresented() {
+    countPresent();
+    snapshotIfAsked();
+}
 }  // namespace b32::gl
 
 // -[NSOpenGLContext cglContext]: Doom 3's own category, which reads the CGL context from the
@@ -345,10 +366,12 @@ B32_OVERRIDE_OVER_GUEST(isOpenGLContext, "cglContext") {
     o.c.ret(hostHandle([(NSOpenGLContext *)o.receiver CGLContextObj]));
 }
 B32_OVERRIDE_WHEN(isOpenGLContext, "flushBuffer") {
+    countPresent();
     snapshotIfAsked();
     [(NSOpenGLContext *)o.receiver flushBuffer];
 }
 B32_THUNK(_CGLFlushDrawable) {
+    countPresent();
     snapshotIfAsked();
     c.ret(uint32_t(CGLFlushDrawable(static_cast<CGLContextObj>(hostPointer(c.args.u32())))));
 }
