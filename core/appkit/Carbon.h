@@ -24,6 +24,9 @@ GuestAddr screenPixMap(Runtime &rt);
 void ensureCarbonApplication();
 // The content view behind a guest window or its port, or nil.
 NSView *carbonViewForPort(GuestAddr port);
+// The pointer of a scripted test run (B32_CLICKS, appkit.mm): where it is on the screen, from the top left of the
+// main display, and whether its button is down. False when no script is running, for the real mouse.
+bool scriptedPointer(double &x, double &y, bool &down);
 // The WindowRef standing for a Cocoa window the guest made itself (-[NSWindow windowRef]), so the Carbon and AGL
 // calls it hands that to find the window and its own content view; the window's view and delegate are left alone.
 GuestAddr windowRefForCocoaWindow(Runtime &rt, NSWindow *window);

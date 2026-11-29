@@ -56,6 +56,95 @@ bool isApplicationClass(id receiver) { return object_isClass(receiver) && [(Clas
 
 B32_DATA(_NSApp, 4) {}
 
+// B32_CLICKS="seconds:x,y seconds:x,y-x2,y2 seconds:kCODE ...": input for a test run with no one at the
+// screen, posted into the application's own event queue (nothing outside it is moved or pressed). A point is
+// in the frontmost window's content, from its top left, in points: a click there, or a drag between two
+// points over a quarter second; kCODE presses and lets go of the key with that virtual key code (36 Return,
+// kCODE*SECONDS holds it that long;
+// 49 Space, 53 Escape, 123-126 the arrows). Times count from the application's start.
+namespace {
+NSWindow *inputWindow() {
+    for (NSWindow *w in NSApp.orderedWindows)
+        if (w.isVisible && w.contentView) return w;
+    return NSApp.windows.firstObject;
+}
+bool scripted = false, scriptedDown = false;
+NSPoint scriptedAt;  // on the screen, from the main display's top left
+void postMouse(NSEventType type, CGPoint topLeft) {
+    NSWindow *w = inputWindow();
+    if (!w) return;
+    NSRect content = [w contentRectForFrameRect:w.frame];
+    NSPoint at = NSMakePoint(topLeft.x, content.size.height - topLeft.y);
+    scripted = true;
+    scriptedAt = NSMakePoint(content.origin.x + topLeft.x, NSScreen.screens.firstObject.frame.size.height - NSMaxY(content) + topLeft.y);
+    if (type == NSEventTypeLeftMouseDown) scriptedDown = true;
+    if (type == NSEventTypeLeftMouseUp) scriptedDown = false;
+    NSEvent *e = [NSEvent mouseEventWithType:type location:at modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                                windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1 pressure:type == NSEventTypeLeftMouseUp ? 0 : 1];
+    [NSApp postEvent:e atStart:NO];
+}
+void postKey(NSEventType type, uint16_t code) {
+    NSWindow *w = inputWindow();
+    NSString *chars = code == 36 ? @"\r" : code == 49 ? @" " : code == 53 ? @"\x1b" : @"";
+    NSEvent *e = [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                              windowNumber:w.windowNumber context:nil characters:chars charactersIgnoringModifiers:chars isARepeat:NO keyCode:code];
+    [NSApp postEvent:e atStart:NO];
+}
+void after(double seconds, void (^block)()) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), block);
+}
+void scheduleScriptedInput() {
+    static bool done = false;
+    const char *spec = getenv("B32_CLICKS");
+    if (done || !spec) return;
+    done = true;
+    for (NSString *entry in [@(spec) componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet]) {
+        NSArray<NSString *> *parts = [entry componentsSeparatedByString:@":"];
+        if (parts.count != 2) continue;
+        double when = parts[0].doubleValue;
+        NSString *what = parts[1];
+        if ([what hasPrefix:@"k"]) {
+            NSArray<NSString *> *held = [[what substringFromIndex:1] componentsSeparatedByString:@"*"];
+            uint16_t code = uint16_t(held[0].intValue);
+            double hold = held.count > 1 ? held[1].doubleValue : 0.1;
+            after(when, ^{
+                log("scripted key %u for %.1f s", code, hold);
+                postKey(NSEventTypeKeyDown, code);
+                after(hold, ^{ postKey(NSEventTypeKeyUp, code); });
+            });
+            continue;
+        }
+        NSArray<NSString *> *ends = [what componentsSeparatedByString:@"-"];
+        NSArray<NSString *> *xy = [ends[0] componentsSeparatedByString:@","];
+        NSArray<NSString *> *xy2 = ends.count > 1 ? [ends[1] componentsSeparatedByString:@","] : xy;
+        if (xy.count != 2 || xy2.count != 2) continue;
+        CGPoint from = CGPointMake(xy[0].doubleValue, xy[1].doubleValue), to = CGPointMake(xy2[0].doubleValue, xy2[1].doubleValue);
+        after(when, ^{
+            log("scripted %s at %.0f,%.0f", ends.count > 1 ? "drag" : "click", from.x, from.y);
+            postMouse(NSEventTypeMouseMoved, from);
+            after(0.05, ^{ postMouse(NSEventTypeLeftMouseDown, from); });
+            const int steps = 10;
+            for (int i = 1; i <= steps; i++) {
+                CGPoint p = CGPointMake(from.x + (to.x - from.x) * i / steps, from.y + (to.y - from.y) * i / steps);
+                after(0.05 + 0.025 * i, ^{ postMouse(ends.count > 1 ? NSEventTypeLeftMouseDragged : NSEventTypeMouseMoved, p); });
+            }
+            after(0.35, ^{ postMouse(NSEventTypeLeftMouseUp, to); });
+        });
+    }
+}
+}  // namespace
+bool b32::appkit::scriptedPointer(double &x, double &y, bool &down) {
+    if (!scripted) return false;
+    x = scriptedAt.x;
+    y = scriptedAt.y;
+    down = scriptedDown;
+    return true;
+}
+namespace {
+// Scheduled when the shell starts; the main queue runs once the guest's event loop does.
+__attribute__((constructor)) void scheduleAtStart() { scheduleScriptedInput(); }
+}  // namespace
+
 B32_OVERRIDE_WHEN(isApplicationClass, "sharedApplication") {
     id application = [(Class)o.receiver sharedApplication];
     updateNSApp(o.bridge);

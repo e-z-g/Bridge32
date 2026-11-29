@@ -540,6 +540,9 @@ uint16_t carbonModifiers(NSEventModifierFlags flags) {
 }
 
 NSPoint globalMouse() {
+    double sx, sy;
+    bool down;
+    if (b32::appkit::scriptedPointer(sx, sy, down)) return NSMakePoint(sx, sy);
     NSPoint p = NSEvent.mouseLocation;
     return NSMakePoint(p.x, NSScreen.screens.firstObject.frame.size.height - p.y);
 }
@@ -1735,7 +1738,33 @@ B32_THUNK(_HIAboutBox) {
 }
 
 // void GetKeys(KeyMap): 128 bits, a byte for every 8 key codes.
-B32_THUNK(_GetKeys) { c.mem.copyIn(c.args.ptr(), keyState, sizeof keyState); }
+// A program on Cocoa's own event loop (a Unity player) never has its events pulled here, so the keys it sees
+// through GetKeys are noted as the application handles them, by a monitor set up on the first call.
+void watchKeysForGetKeys() {
+    static bool watching = false;
+    if (watching) return;
+    watching = true;
+    void (^install)() = ^{
+        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged
+                                              handler:^NSEvent *(NSEvent *event) {
+                                                  if (event.type == NSEventTypeFlagsChanged) {
+                                                      static const struct { unsigned short key; NSEventModifierFlags flag; } kModifiers[] = {
+                                                          {55, NSEventModifierFlagCommand}, {56, NSEventModifierFlagShift}, {57, NSEventModifierFlagCapsLock},
+                                                          {58, NSEventModifierFlagOption}, {59, NSEventModifierFlagControl}};
+                                                      for (auto m : kModifiers) noteKey(m.key, event.modifierFlags & m.flag);
+                                                  } else {
+                                                      noteKey(event.keyCode, event.type == NSEventTypeKeyDown);
+                                                  }
+                                                  return event;
+                                              }];
+    };
+    if (NSThread.isMainThread) install();
+    else dispatch_async(dispatch_get_main_queue(), install);
+}
+B32_THUNK(_GetKeys) {
+    watchKeysForGetKeys();
+    c.mem.copyIn(c.args.ptr(), keyState, sizeof keyState);
+}
 // void GetMouse(Point *) (local to the current port), GetGlobalMouse.
 B32_THUNK(_GetGlobalMouse) {
     GuestAddr out = c.args.ptr();
@@ -1754,10 +1783,18 @@ B32_THUNK(_GetMouse) {
     c.mem.write<int16_t>(out, int16_t(p.y));
     c.mem.write<int16_t>(out + 2, int16_t(p.x));
 }
-B32_THUNK(_Button) { c.ret(NSEvent.pressedMouseButtons & 1); }
+namespace {
+uint32_t pressedButtons() {
+    double x, y;
+    bool down;
+    if (b32::appkit::scriptedPointer(x, y, down)) return down ? 1 : 0;
+    return uint32_t(NSEvent.pressedMouseButtons);
+}
+}  // namespace
+B32_THUNK(_Button) { c.ret(pressedButtons() & 1); }
 // UInt32 GetCurrentEventButtonState(void) and GetCurrentButtonState(void): bit 0 the primary button.
-B32_THUNK(_GetCurrentEventButtonState) { c.ret(uint32_t(NSEvent.pressedMouseButtons)); }
-B32_THUNK(_GetCurrentButtonState) { c.ret(uint32_t(NSEvent.pressedMouseButtons)); }
+B32_THUNK(_GetCurrentEventButtonState) { c.ret(pressedButtons()); }
+B32_THUNK(_GetCurrentButtonState) { c.ret(pressedButtons()); }
 // UInt32 GetCurrentEventKeyModifiers(void) and GetCurrentKeyModifiers(void): Carbon's modifier bits.
 B32_THUNK(_GetCurrentEventKeyModifiers) { c.ret(carbonModifiers(NSEvent.modifierFlags)); }
 B32_THUNK(_GetCurrentKeyModifiers) { c.ret(carbonModifiers(NSEvent.modifierFlags)); }
