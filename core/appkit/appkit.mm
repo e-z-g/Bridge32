@@ -185,6 +185,22 @@ bool assumeActive(id receiver) {
 }
 }  // namespace
 B32_OVERRIDE_WHEN(assumeActive, "isActive") { o.c.ret(1u); }
+// -[NSApplication isRunning] for a guest's own subclass (GLUT's GLUTApplication): the guest marks itself running
+// by writing NSApplication's _running ivar where 10.5's AppKit kept it, which today's never reads, and GLUT's
+// main loop ran once and returned (Super Hexagon). It is running until it is told to stop.
+namespace {
+std::atomic<bool> guestAppStopped{false};
+bool isGuestApplication(id receiver) {
+    if (object_isClass(receiver) || ![receiver isKindOfClass:[NSApplication class]]) return false;
+    const char *name = object_getClassName(receiver);  // AppKit's own classes are NS... or _...
+    return std::strncmp(name, "NS", 2) != 0 && name[0] != '_';
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isGuestApplication, "isRunning") { o.c.ret(guestAppStopped ? 0u : 1u); }
+B32_OVERRIDE_WHEN(isGuestApplication, "stop:") {
+    guestAppStopped = true;
+    [(NSApplication *)o.receiver stop:o.bridge.toHost(o.args.ptr())];
+}
 // ... and a window the guest brings forward is told it became key, though a background application's window never
 // does: SDL 1.2 takes input focus from windowDidBecomeKey:, and dropped every click without it (Sword & Sworcery).
 namespace {

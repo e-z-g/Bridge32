@@ -85,6 +85,8 @@ if [ -d "$input/Contents" ]; then
     clone() { cp -cR "$1" "$2" 2>/dev/null || cp -R "$1" "$2"; }
     clone "$guest/Contents/MacOS/." "$out/Contents/B32Guest/MacOS/"
     [ -d "$guest/Contents/Resources" ] && clone "$guest/Contents/Resources/." "$out/Contents/Resources/"
+    # and are found beside the executable too (openFrameworks reads "../Resources/data" from it: Super Hexagon).
+    ln -s ../Resources "$out/Contents/B32Guest/Resources"
     [ -d "$guest/Contents/Frameworks" ] && clone "$guest/Contents/Frameworks" "$out/Contents/B32Guest/Frameworks"
     # Whatever else sits beside the executable's folder goes with it: a game may keep its libraries in a
     # folder of its own (Contents/PhysX) and load them by a path relative to the executable.
