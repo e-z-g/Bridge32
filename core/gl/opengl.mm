@@ -116,12 +116,30 @@ GLint eraLimit(GLenum target, GLenum name, GLint value) {
     }
 }
 }  // namespace
-// void glGetProgramivARB(target, pname, GLint *params): one value for the names this is asked.
+// void glGetProgramivARB(target, pname, GLint *params): one value for the names this is asked. Today's Mac GL,
+// which runs on Metal, answers 0 for every "native" count of a program it accepted (within native limits), and
+// Telltale's engine (Sam & Max Season 3) takes 0 native instructions as "Fragment program not supported in
+// hardware" and deletes each program; such a count is answered with the program's own count instead.
 B32_THUNK(_glGetProgramivARB) {
     GLenum target = c.args.u32(), name = c.args.u32();
     GuestAddr out = c.args.ptr();
+    static const std::unordered_map<GLenum, GLenum> plainCount = {
+        {GL_PROGRAM_NATIVE_INSTRUCTIONS_ARB, GL_PROGRAM_INSTRUCTIONS_ARB},
+        {GL_PROGRAM_NATIVE_TEMPORARIES_ARB, GL_PROGRAM_TEMPORARIES_ARB},
+        {GL_PROGRAM_NATIVE_PARAMETERS_ARB, GL_PROGRAM_PARAMETERS_ARB},
+        {GL_PROGRAM_NATIVE_ATTRIBS_ARB, GL_PROGRAM_ATTRIBS_ARB},
+        {GL_PROGRAM_NATIVE_ADDRESS_REGISTERS_ARB, GL_PROGRAM_ADDRESS_REGISTERS_ARB},
+        {GL_PROGRAM_NATIVE_ALU_INSTRUCTIONS_ARB, GL_PROGRAM_ALU_INSTRUCTIONS_ARB},
+        {GL_PROGRAM_NATIVE_TEX_INSTRUCTIONS_ARB, GL_PROGRAM_TEX_INSTRUCTIONS_ARB},
+        {GL_PROGRAM_NATIVE_TEX_INDIRECTIONS_ARB, GL_PROGRAM_TEX_INDIRECTIONS_ARB},
+    };
     GLint value = 0;
     glGetProgramivARB(target, name, &value);
+    if (auto plain = plainCount.find(name); value == 0 && plain != plainCount.end()) {
+        GLint native = 0;
+        glGetProgramivARB(target, GL_PROGRAM_UNDER_NATIVE_LIMITS_ARB, &native);
+        if (native) glGetProgramivARB(target, plain->second, &value);
+    }
     if (out) c.mem.write<int32_t>(out, eraLimit(target, name, value));
 }
 
@@ -393,6 +411,12 @@ B32_THUNK(_glShaderSource) {
         source += length < 0 ? std::string(c.mem.cstr(text)) : std::string(c.mem.ptr<char>(text), size_t(length));
     }
     source = withoutReservedDefines(std::move(source));
+    // A shader naming no version is GLSL 1.10, which today's compiler holds to: a uniform given a value where it's
+    // declared ("uniform bool base_only = false;", Sam & Max Season 3) is refused, as 1.20 first allowed it. The
+    // Mac drivers of the time took it, so such a shader is compiled as 1.20, otherwise the same language.
+    static const std::regex uniformInitializer("\\buniform\\s[^;]*=");
+    if (source.find("#version") == std::string::npos && std::regex_search(source, uniformInitializer))
+        source = "#version 120\n" + source;
     const GLchar *pointer = source.c_str();
     glShaderSource(shader, 1, &pointer, nullptr);
 }
@@ -427,8 +451,11 @@ void snapshotIfAsked() {
     GLint binding = 0;
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &binding);
     NSOpenGLContext *current = [NSOpenGLContext currentContext];
-    log("frame %d: viewport %dx%d, error 0x%x, framebuffer %d status 0x%x, context %p view %s window %p layer %p renderer %s", frames, w, h, glGetError(),
-        binding, glCheckFramebufferStatus(GL_FRAMEBUFFER), current, object_getClassName(current.view), current.view.window, current.view.layer, glGetString(GL_RENDERER));
+    log("frame %d: viewport %dx%d, error 0x%x, framebuffer %d status 0x%x, context %p view %s window %p (visible %d, on screen %d, "
+        "frame %s) application hidden %d, layer %p renderer %s", frames, w, h, glGetError(), binding,
+        glCheckFramebufferStatus(GL_FRAMEBUFFER), current, object_getClassName(current.view), current.view.window,
+        current.view.window.isVisible, current.view.window.isOnActiveSpace, NSStringFromRect(current.view.window.frame).UTF8String,
+        NSApp.isHidden, current.view.layer, glGetString(GL_RENDERER));
     if (w <= 0 || h <= 0) return;
     // Opaque, as the screen shows it: what a game leaves in alpha (a glow's strength, nothing at all) isn't
     // part of the picture.
@@ -479,6 +506,21 @@ B32_OVERRIDE_WHEN_SUPER(isOpenGLView, "openGLContext") {
     }
     o.c.ret(o.bridge.toGuest(context));
 }
+// -[NSOpenGLContext setFullScreen], which does nothing since 10.7 (the context is left with no drawable, and every
+// draw fails with GL_INVALID_FRAMEBUFFER_OPERATION: Telltale's games): the context draws into the full-screen view
+// instead, as CGLSetFullScreen's does (core/appkit/agl.mm), at the size of the mode the game asked for.
+B32_OVERRIDE_WHEN(isOpenGLContext, "setFullScreen") {
+    NSOpenGLContext *context = (NSOpenGLContext *)o.receiver;
+    int width = 0, height = 0;
+    context.view = b32::appkit::carbonFullScreenView(width, height);
+    GLint size[2] = {width, height};
+    if (width > 0 && height > 0) {
+        CGLSetParameter(context.CGLContextObj, kCGLCPSurfaceBackingSize, size);
+        CGLEnable(context.CGLContextObj, kCGLCESurfaceBackingSize);
+    }
+    [context update];
+    log("-[NSOpenGLContext setFullScreen]: %d x %d", width, height);
+}
 B32_OVERRIDE_WHEN(isOpenGLContext, "flushBuffer") {
     b32::appkit::announceKeyWindowsOnce();
     countPresent();
@@ -505,6 +547,22 @@ B32_THUNK(_glCompileShader) {
     glGetShaderSource(shader, sourceLength + 1, nullptr, source.data());
     glGetShaderInfoLog(shader, GLsizei(info.size()), nullptr, info.data());
     log("shader %u compiled %s\n%s\n--- log:\n%s", shader, status ? "ok" : "FAILED", source.c_str(), info.c_str());
+}
+// void glProgramStringARB(GLenum target, GLenum format, GLsizei len, const void *string): an assembly program; with
+// B32_TRACE_SHADERS its text, and the GL's error position and message when it is refused.
+B32_THUNK(_glProgramStringARB) {
+    GLenum target = c.args.u32(), format = c.args.u32();
+    GLsizei length = c.args.i32();
+    GuestAddr text = c.args.ptr();
+    glProgramStringARB(target, format, length, c.mem.ptr<void>(text));
+    static const bool trace = getenv("B32_TRACE_SHADERS") != nullptr;
+    if (!trace) return;
+    GLint errorAt = -1, native = 0;
+    glGetIntegerv(GL_PROGRAM_ERROR_POSITION_ARB, &errorAt);
+    glGetProgramivARB(target, GL_PROGRAM_UNDER_NATIVE_LIMITS_ARB, &native);
+    const char *message = reinterpret_cast<const char *>(glGetString(GL_PROGRAM_ERROR_STRING_ARB));
+    log("ARB program 0x%x: error at %d, under native limits %d: %s\n%.*s", target, errorAt, native, message ? message : "",
+        length, c.mem.ptr<char>(text));
 }
 // The ARB names for the same calls: on the Mac a GLhandleARB is the object's name, so a shader made with
 // either set of calls takes the other's.

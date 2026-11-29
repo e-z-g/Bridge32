@@ -676,7 +676,6 @@
     {"glProgramParameteriEXT", "v:uui"},
     {"glProgramParameters4dvNV", "v:uuup"},
     {"glProgramParameters4fvNV", "v:uuup"},
-    {"glProgramStringARB", "v:uuip"},
     {"glProvokingVertex", "v:u"},
     {"glProvokingVertexEXT", "v:u"},
     {"glPushAttrib", "v:u"},

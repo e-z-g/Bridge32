@@ -169,6 +169,19 @@ bool b32::appkit::scriptedPointer(double &x, double &y, bool &down) {
 namespace {
 // Scheduled when the shell starts; the main queue runs once the guest's event loop does.
 __attribute__((constructor)) void scheduleAtStart() { scheduleScriptedInput(); }
+// B32_AUTO_OK=1 (as for Carbon dialogs, core/appkit/carbon_ui.mm): -[NSAlert runModal] logs the alert and answers
+// its first button without showing it, for a test run with no one at the screen, where scripted input doesn't
+// reach a modal alert of an inactive application. Replaced in AppKit itself, since a guest may run it through
+// an NSInvocation (StarCraft 1.18).
+__attribute__((constructor)) void autoAnswerAlerts() {
+    if (!getenv("B32_AUTO_OK")) return;
+    Method m = class_getInstanceMethod([NSAlert class], @selector(runModal));
+    method_setImplementation(m, imp_implementationWithBlock(^NSModalResponse(NSAlert *alert) {
+        b32::log("B32_AUTO_OK: answering \"%s\" (%s) with its first button", alert.messageText.UTF8String,
+                 alert.informativeText.UTF8String);
+        return NSAlertFirstButtonReturn;
+    }));
+}
 }  // namespace
 
 B32_OVERRIDE_WHEN(isApplicationClass, "sharedApplication") {

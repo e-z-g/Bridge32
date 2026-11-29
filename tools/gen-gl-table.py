@@ -22,7 +22,7 @@ ELEMENT = {"glDrawElements", "glDrawRangeElements", "glDrawRangeElementsEXT", "g
            "glDrawRangeElementsBaseVertex", "glDrawElementsInstancedBaseVertex", "glDrawElementsInstancedARB",
            "glDrawElementsInstancedEXT", "glDrawElementsInstanced"}
 SKIP = {"glMapBuffer", "glMapBufferARB", "glMapBufferRange", "glMapObjectBufferATI", "glCompileShader", "glShaderSource",
-        "glCompileShaderARB", "glShaderSourceARB"}
+        "glCompileShaderARB", "glShaderSourceARB", "glProgramStringARB"}
 
 INTEGER = {"GLint": "i", "GLsizei": "i", "GLshort": "i", "GLbyte": "i", "GLclampx": "i", "GLfixed": "i",
            "GLenum": "u", "GLuint": "u", "GLbitfield": "u", "GLboolean": "u", "GLubyte": "u", "GLushort": "u",

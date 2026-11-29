@@ -527,6 +527,11 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
             std::memcpy(storage[i].data(), &temp, sizeof temp);
         } else {
             toHostValue(t, bytes, storage[i].data());
+            if (trace && t.code == ':') {
+                SEL value;
+                std::memcpy(&value, storage[i].data(), sizeof value);
+                log("    (selector %s)", value ? sel_getName(value) : "nil");
+            }
             // B32_TRACE_RAW_POINTERS: pointers into a guest stack the host
             // gets as they are (void *, or a pointee laid out the same), once
             // per selector, to find host writes of host-sized values there.
