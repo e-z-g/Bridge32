@@ -511,6 +511,14 @@ B32_THUNK(_CGContextGetTextPosition) {
     c.mem.write<float>(out + 4, float(at.y));
 }
 
+// CGPoint CGEventGetLocation(CGEventRef): the event's place on the screen, from the top left.
+B32_THUNK(_CGEventGetLocation) {
+    StructResult out(c, 8);
+    auto event = (CGEventRef)c.rt.bridge().toHost(c.args.ptr());
+    CGPoint at = event ? CGEventGetLocation(event) : CGPointZero;
+    c.mem.write<float>(out, float(at.x));
+    c.mem.write<float>(out + 4, float(at.y));
+}
 // void CGContextDrawLinearGradient(CGContextRef, CGGradientRef, CGPoint start, CGPoint end, CGGradientDrawingOptions)
 B32_THUNK(_CGContextDrawLinearGradient) {
     auto ctx = ref<CGContextRef>(c);

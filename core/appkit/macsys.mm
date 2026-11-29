@@ -357,6 +357,8 @@ B32_THUNK(_LSFindApplicationForInfo) {
 
 B32_THUNK(_TISCopyCurrentKeyboardLayoutInputSource) { c.ret(0); }
 B32_THUNK(_TISGetInputSourceProperty) { c.ret(0); }
+B32_THUNK(_TISCopyCurrentKeyboardInputSource) { c.ret(0); }
+B32_THUNK(_TISCopyCurrentASCIICapableKeyboardLayoutInputSource) { c.ret(0); }
 B32_THUNK(_KBGetLayoutType) { c.ret(0); }
 B32_THUNK(_LMGetKbdType) { c.ret(0); }
 // The Keyboard Layout Services of 10.2 to 10.4 hand out the current layout's 'uchr' data, which

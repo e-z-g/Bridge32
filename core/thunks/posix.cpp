@@ -20,6 +20,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <arpa/inet.h>
 #include <sys/times.h>
 #include <libgen.h>
 #include <sys/file.h>
@@ -547,6 +548,13 @@ B32_THUNK(_getenv) {
 }
 // struct servent *getservbyname(name, proto): no services database is consulted; callers fall back to their port.
 B32_THUNK(_getservbyname) { c.ret(0); }
+// int inet_net_pton(int af, const char *, void *dst, size_t): the host's, into guest memory.
+B32_THUNK(_inet_net_pton) {
+    int af = c.args.i32();
+    GuestAddr text = c.args.ptr(), dst = c.args.ptr();
+    uint32_t size = c.args.u32();
+    c.ret(uint32_t(::inet_net_pton(af == 30 ? AF_INET6 : af, c.mem.cstr(text), c.mem.ptr<void>(dst), size)));
+}
 B32_THUNK(_strerror) { c.ret(c.rt.internString(std::strerror(c.args.i32()))); }
 // char *basename(char *): the last part of a path, in a buffer of its own that the next call reuses.
 B32_THUNK(_basename) {

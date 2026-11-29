@@ -54,6 +54,12 @@ const CFunction kCoreFoundation[] = {
     {"LSOpenCFURLRef", "i:op"},
     {"IORegistryEntrySearchCFProperty", "o:upoou"},
     {"CFStringAppendPascalString", "v:opu"},
+    // Unity 4 players' start-up (Get To The Chopper).
+    {"CFURLCreateWithBytes", "o:opiuo"},
+    {"CFNetworkCopyProxiesForURL", "o:oo"},
+    {"CSCopyMachineName", "o:"},
+    {"IORegistryEntryFromPath", "u:up"},
+    {"CGEventSourceFlagsState", "u:u"},
 };
 }  // namespace
 
@@ -544,6 +550,32 @@ B32_THUNK(_FixTSMDocument) { c.ret(0); }
 B32_THUNK(_UseInputWindow) { c.ret(0); }
 // UInt32 GetCaretTime(void): the insertion point's blink, in ticks (half a second).
 B32_THUNK(_GetCaretTime) { c.ret(30); }
+// The Pasteboard Manager: no pasteboard is opened, so copy and paste do nothing and a program reading one finds
+// it empty. OSStatus PasteboardCreate(CFStringRef, PasteboardRef *)
+B32_THUNK(_PasteboardCreate) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(-25130));  // badPasteboardSyncErr: no pasteboard
+}
+B32_THUNK(_PasteboardSynchronize) { c.ret(0); }
+B32_THUNK(_PasteboardClear) { c.ret(uint32_t(-25130)); }
+B32_THUNK(_PasteboardGetItemCount) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(0);
+}
+B32_THUNK(_PasteboardGetItemIdentifier) { c.ret(uint32_t(-25133)); }  // badPasteboardIndexErr
+B32_THUNK(_PasteboardCopyItemFlavors) { c.ret(uint32_t(-25133)); }
+B32_THUNK(_PasteboardCopyItemFlavorData) { c.ret(uint32_t(-25133)); }
+B32_THUNK(_PasteboardPutItemFlavor) { c.ret(uint32_t(-25130)); }
+// CGEventRef CGEventCreate(CGEventSourceRef) and CGPoint CGEventGetLocation(CGEventRef): where the pointer is.
+B32_THUNK(_CGEventCreate) {
+    c.args.ptr();
+    CGEventRef e = CGEventCreate(nullptr);
+    c.ret(c.rt.bridge().toGuest((id)CFBridgingRelease(e)));
+}
 // TextEncoding CreateTextEncoding(base, variant, format): the base encoding, with the variant and format in
 // their bits as the Text Encoding Converter packs them.
 B32_THUNK(_CreateTextEncoding) {
