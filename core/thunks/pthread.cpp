@@ -392,6 +392,8 @@ sem_t *semaphoreAt(uint32_t handle) {
 }
 }  // namespace
 
+// int sem_unlink(const char *name)
+B32_THUNK(_sem_unlink) { c.ret(uint32_t(::sem_unlink(c.mem.cstr(c.args.ptr())))); }
 // sem_t *sem_open(const char *name, int oflag, ...): mode and value follow with O_CREAT.
 B32_THUNK(_sem_open) {
     const char *name = c.mem.cstr(c.args.ptr());

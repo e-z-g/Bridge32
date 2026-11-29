@@ -10,6 +10,9 @@
 #include "core/Log.h"
 #include "core/Runtime.h"
 
+#include <cstdlib>
+#include <cstring>
+#include <cxxabi.h>
 #include <mutex>
 #include <unordered_map>
 
@@ -58,6 +61,32 @@ B32_THUNK(___cxa_guard_release) {
 B32_THUNK(___cxa_guard_abort) { guardLock.unlock(); }
 
 B32_THUNK(___cxa_atexit) { c.ret(0); }  // the process never runs static destructors
+// char *__cxa_demangle(const char *mangled, char *buf, size_t *length, int *status): the host's demangler (the
+// Itanium names are the same), the result in the guest's buffer, grown with the guest heap, or a new block.
+B32_THUNK(___cxa_demangle) {
+    GuestAddr mangled = c.args.ptr(), buf = c.args.ptr(), lengthOut = c.args.ptr(), statusOut = c.args.ptr();
+    int status = -3;
+    // A name the guest's memory doesn't hold (a caller handing over garbage) is an invalid argument, -3.
+    bool readable = mangled && c.mem.isMapped(mangled);
+    char *text = readable ? abi::__cxa_demangle(c.mem.cstr(mangled), nullptr, nullptr, &status) : nullptr;
+    if (statusOut) c.mem.write<int32_t>(statusOut, text ? 0 : status);
+    if (!text) {
+        c.ret(0);
+        return;
+    }
+    uint32_t need = uint32_t(std::strlen(text)) + 1;
+    uint32_t have = buf && lengthOut ? c.mem.read<uint32_t>(lengthOut) : 0;
+    GuestAddr out = buf;
+    if (!buf || have < need) {
+        if (buf) c.heap.free(buf);
+        out = c.heap.alloc(need);
+        have = need;
+    }
+    c.mem.writeArray<char>(out, text, need);
+    if (lengthOut) c.mem.write<uint32_t>(lengthOut, have);
+    std::free(text);
+    c.ret(out);
+}
 B32_THUNK(___cxa_pure_virtual) { fatal("guest called a pure virtual function (from 0x%08x)", c.cpu.returnAddress()); }
 
 // --- SjLj exception registration -------------------------------------------
@@ -147,6 +176,37 @@ B32_DATA(__ZTIj, 8) { fundamentalTypeInfo(rt, addr, "j"); }
 B32_DATA(__ZTIf, 8) { fundamentalTypeInfo(rt, addr, "f"); }
 B32_DATA(__ZTIPKc, 8) { fundamentalTypeInfo(rt, addr, "PKc"); }
 B32_DATA(__ZTIPc, 8) { fundamentalTypeInfo(rt, addr, "Pc"); }
+// The rest of the fundamental types and pointers to them (Telltale's reflection names its types through these).
+B32_DATA(__ZTIv, 8) { fundamentalTypeInfo(rt, addr, "v"); }
+B32_DATA(__ZTIb, 8) { fundamentalTypeInfo(rt, addr, "b"); }
+B32_DATA(__ZTIc, 8) { fundamentalTypeInfo(rt, addr, "c"); }
+B32_DATA(__ZTIa, 8) { fundamentalTypeInfo(rt, addr, "a"); }
+B32_DATA(__ZTIh, 8) { fundamentalTypeInfo(rt, addr, "h"); }
+B32_DATA(__ZTIs, 8) { fundamentalTypeInfo(rt, addr, "s"); }
+B32_DATA(__ZTIt, 8) { fundamentalTypeInfo(rt, addr, "t"); }
+B32_DATA(__ZTIl, 8) { fundamentalTypeInfo(rt, addr, "l"); }
+B32_DATA(__ZTIm, 8) { fundamentalTypeInfo(rt, addr, "m"); }
+B32_DATA(__ZTIx, 8) { fundamentalTypeInfo(rt, addr, "x"); }
+B32_DATA(__ZTIy, 8) { fundamentalTypeInfo(rt, addr, "y"); }
+B32_DATA(__ZTId, 8) { fundamentalTypeInfo(rt, addr, "d"); }
+B32_DATA(__ZTIe, 8) { fundamentalTypeInfo(rt, addr, "e"); }
+B32_DATA(__ZTIw, 8) { fundamentalTypeInfo(rt, addr, "w"); }
+B32_DATA(__ZTIPv, 8) { fundamentalTypeInfo(rt, addr, "Pv"); }
+B32_DATA(__ZTIPKv, 8) { fundamentalTypeInfo(rt, addr, "PKv"); }
+B32_DATA(__ZTIPi, 8) { fundamentalTypeInfo(rt, addr, "Pi"); }
+B32_DATA(__ZTIPKi, 8) { fundamentalTypeInfo(rt, addr, "PKi"); }
+B32_DATA(__ZTIPj, 8) { fundamentalTypeInfo(rt, addr, "Pj"); }
+B32_DATA(__ZTIPs, 8) { fundamentalTypeInfo(rt, addr, "Ps"); }
+B32_DATA(__ZTIPt, 8) { fundamentalTypeInfo(rt, addr, "Pt"); }
+B32_DATA(__ZTIPl, 8) { fundamentalTypeInfo(rt, addr, "Pl"); }
+B32_DATA(__ZTIPm, 8) { fundamentalTypeInfo(rt, addr, "Pm"); }
+B32_DATA(__ZTIPf, 8) { fundamentalTypeInfo(rt, addr, "Pf"); }
+B32_DATA(__ZTIPd, 8) { fundamentalTypeInfo(rt, addr, "Pd"); }
+B32_DATA(__ZTIPb, 8) { fundamentalTypeInfo(rt, addr, "Pb"); }
+B32_DATA(__ZTIPh, 8) { fundamentalTypeInfo(rt, addr, "Ph"); }
+B32_DATA(__ZTIPKh, 8) { fundamentalTypeInfo(rt, addr, "PKh"); }
+B32_DATA(__ZTIPKw, 8) { fundamentalTypeInfo(rt, addr, "PKw"); }
+B32_DATA(__ZTIPw, 8) { fundamentalTypeInfo(rt, addr, "Pw"); }
 
 // Only reached once something throws, which ___cxa_throw already rejects.
 B32_THUNK(___cxa_allocate_exception) { fatal("guest is about to throw a C++ exception; throwing is not supported yet"); }

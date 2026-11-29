@@ -396,6 +396,8 @@ namespace {
 constexpr uint32_t kRendererInfo = 0x52454E44;  // any non-zero handle
 }
 B32_THUNK(_aglQueryRendererInfo) { c.ret(kRendererInfo); }
+// AGLRendererInfo aglQueryRendererInfoForCGDirectDisplayIDs(const CGDirectDisplayID *, GLint count): the same one.
+B32_THUNK(_aglQueryRendererInfoForCGDirectDisplayIDs) { c.ret(kRendererInfo); }
 B32_THUNK(_aglNextRendererInfo) { c.ret(0); }
 B32_THUNK(_aglDestroyRendererInfo) {}
 // GLboolean aglDescribeRenderer(info, prop, GLint *value)

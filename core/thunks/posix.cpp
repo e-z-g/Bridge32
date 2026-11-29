@@ -20,6 +20,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <malloc/malloc.h>
 #include <arpa/inet.h>
 #include <sys/times.h>
 #include <libgen.h>
@@ -548,6 +549,14 @@ B32_THUNK(_getenv) {
 }
 // struct servent *getservbyname(name, proto): no services database is consulted; callers fall back to their port.
 B32_THUNK(_getservbyname) { c.ret(0); }
+// struct mstats mstats(void): five size_t of the malloc zone's totals, returned through a hidden pointer. The
+// host's, which is what the guest's heap lives in.
+B32_THUNK(_mstats) {
+    StructResult out(c, 20);
+    struct mstats m = ::mstats();
+    const uint32_t fields[5] = {uint32_t(m.bytes_total), uint32_t(m.chunks_used), uint32_t(m.bytes_used), uint32_t(m.chunks_free), uint32_t(m.bytes_free)};
+    for (int i = 0; i < 5; i++) c.mem.write<uint32_t>(out + 4 * i, fields[i]);
+}
 // int inet_net_pton(int af, const char *, void *dst, size_t): the host's, into guest memory.
 B32_THUNK(_inet_net_pton) {
     int af = c.args.i32();

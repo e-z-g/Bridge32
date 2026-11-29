@@ -518,6 +518,13 @@ B32_THUNK(_AddDurationToAbsolute) {
 }
 B32_THUNK(_DurationToAbsolute) { c.ret64(ticksFromNanos(durationNanos(c.args.i32()))); }
 B32_THUNK(_AbsoluteToNanoseconds) { c.ret64(nanosFromTicks(c.args.u64())); }
+// void Microseconds(UnsignedWide *): microseconds since start-up, high word first.
+B32_THUNK(_Microseconds) {
+    GuestAddr out = c.args.ptr();
+    uint64_t us = nanosFromTicks(mach_absolute_time()) / 1000;
+    c.mem.write<uint32_t>(out, uint32_t(us >> 32));
+    c.mem.write<uint32_t>(out + 4, uint32_t(us));
+}
 B32_THUNK(_NanosecondsToAbsolute) { c.ret64(ticksFromNanos(c.args.u64())); }
 // AbsoluteTime AddAbsoluteToAbsolute(AbsoluteTime, AbsoluteTime), and Sub: both by value, as 64-bit counts.
 B32_THUNK(_AddAbsoluteToAbsolute) {
