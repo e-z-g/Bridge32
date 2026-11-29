@@ -602,6 +602,19 @@ B32_THUNK(_CGEventGetLocation) {
     c.mem.write<float>(out, float(at.x));
     c.mem.write<float>(out + 4, float(at.y));
 }
+// CGError CGGetDisplaysWithPoint(CGPoint, uint32_t max, CGDirectDisplayID *displays, uint32_t *count): the point
+// by value, two floats on i386.
+B32_THUNK(_CGGetDisplaysWithPoint) {
+    float x = c.args.f32(), y = c.args.f32();
+    uint32_t max = c.args.u32();
+    GuestAddr out = c.args.ptr(), countOut = c.args.ptr();
+    CGDirectDisplayID ids[16];
+    uint32_t count = 0;
+    CGError e = CGGetDisplaysWithPoint(CGPointMake(x, y), std::min(max ? max : 16u, 16u), ids, &count);
+    if (out) for (uint32_t i = 0; i < count && i < max; i++) c.mem.write<uint32_t>(out + 4 * i, ids[i]);
+    if (countOut) c.mem.write<uint32_t>(countOut, count);
+    c.ret(uint32_t(e));
+}
 B32_THUNK(_CGEventCreate) {
     c.args.ptr();
     CGEventRef e = CGEventCreate(nullptr);
