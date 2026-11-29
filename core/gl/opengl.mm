@@ -17,6 +17,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 #include <regex>
 #include <string>
 #include <vector>
@@ -370,10 +372,55 @@ B32_THUNK(_glCompileShader) {
 B32_THUNK(_glShaderSourceARB) { thunk__glShaderSource(c); }
 B32_THUNK(_glCompileShaderARB) { thunk__glCompileShader(c); }
 
-// void *glMapBuffer returns host memory no guest pointer can reach.
-B32_THUNK(_glMapBuffer) {
-    log("glMapBuffer isn't supported; the guest gets NULL and must fall back");
+// void *glMapBuffer(GLenum target, GLenum access) returns host memory no guest pointer can reach, so the
+// guest gets a shadow copy in its own memory, written back to the host's mapping by glUnmapBuffer (as
+// glMapBufferOES is for the iOS guests, gles.mm). dim3 fills its model and map vertices this way.
+namespace {
+struct Mapping {
+    void *host;
+    GuestAddr shadow;
+    uint32_t size;
+};
+std::mutex mappingsLock;
+std::unordered_map<uint32_t, Mapping> mappings;  // by target (one context)
+
+void mapBuffer(Call &c, void *(*map)(GLenum, GLenum)) {
+    uint32_t target = c.args.u32(), access = c.args.u32();
+    void *host = map(target, access);
+    GLint size = 0;
+    if (host) glGetBufferParameteriv(target, GL_BUFFER_SIZE, &size);
+    if (!host || size <= 0) {
+        if (host) glUnmapBuffer(target);
+        c.ret(0);
+        return;
+    }
+    GuestAddr shadow = c.heap.alloc(uint32_t(size));
+    // The guest may write only part of it; the rest keeps the buffer's contents.
+    c.mem.copyIn(shadow, host, uint32_t(size));
+    std::lock_guard guard(mappingsLock);
+    mappings[target] = {host, shadow, uint32_t(size)};
+    c.ret(shadow);
+}
+void unmapBuffer(Call &c) {
+    uint32_t target = c.args.u32();
+    {
+        std::lock_guard guard(mappingsLock);
+        if (auto it = mappings.find(target); it != mappings.end()) {
+            std::memcpy(it->second.host, c.mem.ptr<void>(it->second.shadow), it->second.size);
+            c.heap.free(it->second.shadow);
+            mappings.erase(it);
+        }
+    }
+    c.ret(glUnmapBuffer(target));
+}
+}  // namespace
+B32_THUNK(_glMapBuffer) { mapBuffer(c, glMapBuffer); }
+B32_THUNK(_glMapBufferARB) { mapBuffer(c, glMapBuffer); }
+B32_THUNK(_glMapBufferRange) {
+    log("glMapBufferRange isn't supported; the guest gets NULL and must fall back");
     c.ret(0);
 }
-B32_THUNK(_glMapBufferARB) { c.ret(0); }
-B32_THUNK(_glMapBufferRange) { c.ret(0); }
+// These take the generated table's place (it registers first in this file), so the shadow goes back first.
+static void thunkUnmapBuffer(Call &c) { unmapBuffer(c); }
+static int unmapRegistration = (ThunkRegistry::all()["_glUnmapBuffer"] = thunkUnmapBuffer,
+                                ThunkRegistry::all()["_glUnmapBufferARB"] = thunkUnmapBuffer, 0);
