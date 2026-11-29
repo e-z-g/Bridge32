@@ -53,6 +53,32 @@ B32_THUNK(_CGContextSetRGBFillColor) {
     CGFloat r = cgf(c), g = cgf(c), b = cgf(c);
     CGContextSetRGBFillColor(ctx, r, g, b, cgf(c));
 }
+// The old CoreGraphics text calls (deprecated in 10.9, still in the host's CoreGraphics), which dim3
+// draws its fonts with. CGContextSelectFont(ctx, const char *name, CGFloat size, CGTextEncoding)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+B32_THUNK(_CGContextSelectFont) {
+    auto ctx = ref<CGContextRef>(c);
+    GuestAddr name = c.args.ptr();
+    CGFloat size = cgf(c);
+    CGTextEncoding encoding = CGTextEncoding(c.args.u32());
+    CGContextSelectFont(ctx, name ? c.mem.cstr(name) : "", size, encoding);
+}
+// CGContextShowTextAtPoint(ctx, CGFloat x, CGFloat y, const char *string, size_t length)
+B32_THUNK(_CGContextShowTextAtPoint) {
+    auto ctx = ref<CGContextRef>(c);
+    CGFloat x = cgf(c), y = cgf(c);
+    GuestAddr text = c.args.ptr();
+    uint32_t length = c.args.u32();
+    if (text) CGContextShowTextAtPoint(ctx, x, y, c.mem.ptr<char>(text), length);
+}
+B32_THUNK(_CGContextShowText) {
+    auto ctx = ref<CGContextRef>(c);
+    GuestAddr text = c.args.ptr();
+    uint32_t length = c.args.u32();
+    if (text) CGContextShowText(ctx, c.mem.ptr<char>(text), length);
+}
+#pragma clang diagnostic pop
 B32_THUNK(_CGContextSetRGBStrokeColor) {
     auto ctx = ref<CGContextRef>(c);
     CGFloat r = cgf(c), g = cgf(c), b = cgf(c);

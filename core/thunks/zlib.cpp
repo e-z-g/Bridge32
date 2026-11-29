@@ -9,6 +9,7 @@
 
 #include <zlib.h>
 
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
 
@@ -93,6 +94,28 @@ B32_THUNK(_deflate) {
     c.ret(uint32_t(rc));
 }
 
+B32_THUNK(_deflateReset) {
+    GuestAddr g = c.args.ptr();
+    z_stream *z = hostStream(g);
+    if (!z) return c.ret(uint32_t(Z_STREAM_ERROR));
+    int rc = ::deflateReset(z);
+    store(c, g, z);
+    c.ret(uint32_t(rc));
+}
+// const char *zError(int): the message, copied to guest memory once per code.
+B32_THUNK(_zError) {
+    int code = c.args.i32();
+    static std::mutex messagesLock;
+    static std::unordered_map<int, GuestAddr> messages;
+    std::lock_guard guard(messagesLock);
+    GuestAddr &m = messages[code];
+    if (!m) {
+        const char *text = ::zError(code);
+        m = c.heap.alloc(uint32_t(std::strlen(text) + 1));
+        std::memcpy(c.mem.ptr<char>(m), text, std::strlen(text) + 1);
+    }
+    c.ret(m);
+}
 B32_THUNK(_deflateEnd) {
     GuestAddr g = c.args.ptr();
     z_stream *z = hostStream(g);

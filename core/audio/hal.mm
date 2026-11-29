@@ -25,7 +25,8 @@
 using namespace b32;
 
 namespace {
-constexpr uint32_t kDevice = 1;
+// Not 1: that's kAudioObjectSystemObject to a guest using the AudioObject calls.
+constexpr uint32_t kDevice = 2;
 constexpr uint32_t kChannels = 2, kFrameBytes = kChannels * sizeof(Float32);
 constexpr uint32_t kMinFrames = 64, kMaxFrames = 4096;
 constexpr OSStatus kUnknownProperty = 'who?', kBadDevice = '!dev', kNotRunning = 'stop';
@@ -277,6 +278,83 @@ B32_THUNK(_AudioHardwareGetProperty) {
     c.mem.write<uint32_t>(size, 4);
     c.ret(0);
 }
+// --- AudioObject properties (10.5 and later), for the system object and the device --------------
+// OSStatus AudioObjectGetPropertyData(AudioObjectID, const AudioObjectPropertyAddress *, UInt32 qualifierSize,
+//     const void *qualifier, UInt32 *ioDataSize, void *outData); the address is {selector, scope, element}.
+namespace {
+bool objectProperty(Call &c, uint32_t object, GuestAddr address, std::vector<uint8_t> &value) {
+    uint32_t selector = c.mem.read<uint32_t>(address), scope = c.mem.read<uint32_t>(address + 4);
+    auto word = [&](uint32_t v) {
+        auto guest = GuestMemory::inGuestOrder(v);
+        value.assign(reinterpret_cast<uint8_t *>(&guest), reinterpret_cast<uint8_t *>(&guest) + 4);
+    };
+    if (object == kAudioObjectSystemObject) {
+        switch (selector) {
+        case kAudioHardwarePropertyDevices:
+        case kAudioHardwarePropertyDefaultOutputDevice:
+        case kAudioHardwarePropertyDefaultSystemOutputDevice: word(kDevice); return true;
+        case kAudioHardwarePropertyDefaultInputDevice: word(kAudioDeviceUnknown); return true;
+        }
+        logUnknown(selector);
+        return false;
+    }
+    if (object != kDevice) return false;
+    switch (selector) {
+    case kAudioDevicePropertyDeviceIsAlive: word(1); return true;
+    case kAudioDevicePropertyHogMode: word(uint32_t(-1)); return true;  // no process has it
+    case kAudioDevicePropertyDeviceIsRunning: word(device.running); return true;
+    case kAudioObjectPropertyName: word(c.rt.bridge().toGuest(@"Bridge32 output")); return true;
+    case kAudioDevicePropertyDeviceName: {
+        const char name[] = "Bridge32 output";
+        value.assign(name, name + sizeof name);
+        return true;
+    }
+    }
+    if (deviceProperty(c, scope == kAudioObjectPropertyScopeInput, selector, value)) return true;
+    logUnknown(selector);
+    return false;
+}
+}  // namespace
+B32_THUNK(_AudioObjectGetPropertyData) {
+    uint32_t object = c.args.u32();
+    GuestAddr address = c.args.ptr();
+    c.args.u32(), c.args.ptr();
+    GuestAddr size = c.args.ptr(), out = c.args.ptr();
+    std::vector<uint8_t> value;
+    std::lock_guard guard(device.lock);
+    if (!address || !objectProperty(c, object, address, value)) {
+        c.ret(uint32_t(object == kAudioObjectSystemObject || object == kDevice ? kUnknownProperty : kBadDevice));
+        return;
+    }
+    uint32_t n = std::min(c.mem.read<uint32_t>(size), uint32_t(value.size()));
+    if (out) c.mem.copyIn(out, value.data(), n);
+    c.mem.write<uint32_t>(size, n);
+    c.ret(0);
+}
+// OSStatus AudioObjectGetPropertyDataSize(AudioObjectID, address, qualifierSize, qualifier, UInt32 *outDataSize)
+B32_THUNK(_AudioObjectGetPropertyDataSize) {
+    uint32_t object = c.args.u32();
+    GuestAddr address = c.args.ptr();
+    c.args.u32(), c.args.ptr();
+    GuestAddr size = c.args.ptr();
+    std::vector<uint8_t> value;
+    std::lock_guard guard(device.lock);
+    if (!address || !objectProperty(c, object, address, value)) {
+        c.ret(uint32_t(object == kAudioObjectSystemObject || object == kDevice ? kUnknownProperty : kBadDevice));
+        return;
+    }
+    if (size) c.mem.write<uint32_t>(size, uint32_t(value.size()));
+    c.ret(0);
+}
+// Boolean AudioObjectHasProperty(AudioObjectID, const AudioObjectPropertyAddress *)
+B32_THUNK(_AudioObjectHasProperty) {
+    uint32_t object = c.args.u32();
+    GuestAddr address = c.args.ptr();
+    std::vector<uint8_t> value;
+    std::lock_guard guard(device.lock);
+    c.ret(address && objectProperty(c, object, address, value));
+}
+
 // One device that never changes, so there's nothing to tell a listener.
 B32_THUNK(_AudioHardwareAddPropertyListener) { c.ret(0); }
 B32_THUNK(_AudioHardwareRemovePropertyListener) { c.ret(0); }

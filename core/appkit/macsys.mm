@@ -900,11 +900,9 @@ B32_NOTHING(_OpenAComponent)
 B32_NOTHING(_CloseComponent)
 #endif
 
-// --- HAL properties and converters: not reached by playback through AudioUnit ----------
+// --- HAL converters: not reached by playback through AudioUnit (AudioObject properties are in hal.mm) ---
 
 constexpr uint32_t kAudioUnspecified = 'what';
-B32_THUNK(_AudioObjectGetPropertyData) { c.ret(kAudioUnspecified); }
-B32_THUNK(_AudioObjectGetPropertyDataSize) { c.ret(kAudioUnspecified); }
 B32_THUNK(_AudioObjectAddPropertyListener) { c.ret(0); }
 B32_THUNK(_AudioObjectRemovePropertyListener) { c.ret(0); }
 B32_THUNK(_AudioConverterNew) { c.ret(kAudioUnspecified); }

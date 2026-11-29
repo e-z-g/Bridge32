@@ -105,6 +105,12 @@ if [ -d "$input/Contents" ]; then
     # codesign refuses a bundle with extended attributes, which old apps have.
     xattr -cr "$out"
     codesign --force --sign - "$out"
+    # Folders at the bundle's top level, beside Contents (dim3 games keep theirs in Foo.app/Data), go to the
+    # same place, after signing, since codesign refuses a bundle root holding anything but Contents. The
+    # seal doesn't cover them, which only matters to Gatekeeper for a quarantined copy.
+    for item in "$guest"/*; do
+        [ "$(basename "$item")" = Contents ] || clone "$item" "$out/$(basename "$item")"
+    done
     # Re-wrapping leaves LaunchServices remembering the old signature.
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$out"
     echo "$out"

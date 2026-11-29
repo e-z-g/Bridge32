@@ -674,6 +674,32 @@ B32_THUNK(_CPSGetCurrentProcess) {
     c.ret(0);
 }
 B32_THUNK(_CPSEnableForegroundOperation) { c.ret(0); }
+// OSStatus TransformProcessType(const ProcessSerialNumber *, ProcessApplicationTransformState): the shell
+// is already a foreground application.
+B32_THUNK(_TransformProcessType) { c.ret(0); }
+// SInt32 CFUserNotificationDisplayAlert(CFTimeInterval timeout, CFOptionFlags, CFURLRef icon, CFURLRef sound,
+//     CFURLRef localization, CFStringRef header, CFStringRef message, CFStringRef defaultButton,
+//     CFStringRef alternateButton, CFStringRef otherButton, CFOptionFlags *response): shown as an alert,
+//     and logged; the default button is the answer.
+B32_THUNK(_CFUserNotificationDisplayAlert) {
+    c.args.f64();
+    c.args.u32();
+    c.args.ptr(), c.args.ptr(), c.args.ptr();
+    NSString *header = bridge(c).toHost(c.args.ptr());
+    NSString *message = bridge(c).toHost(c.args.ptr());
+    NSString *defaultButton = bridge(c).toHost(c.args.ptr());
+    c.args.ptr(), c.args.ptr();
+    GuestAddr response = c.args.ptr();
+    log("alert: %s: %s", header.UTF8String ?: "", message.UTF8String ?: "");
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = header ?: @"";
+    alert.informativeText = message ?: @"";
+    [alert addButtonWithTitle:defaultButton ?: @"OK"];
+    [alert runModal];
+    [alert release];
+    if (response) c.mem.write<uint32_t>(response, 0);  // kCFUserNotificationDefaultResponse
+    c.ret(0);
+}
 B32_THUNK(_CPSSetFrontProcess) { c.ret(0); }
 B32_THUNK(_EnterMovies) { c.ret(0); }
 // The movie toolbox: nothing plays, and a movie that isn't found is skipped

@@ -199,6 +199,12 @@ B32_THUNK(_AudioUnitSetProperty) {
         c.ret(uint32_t(AudioUnitSetProperty(unit->host, property, scope, element, &callback, sizeof callback)));
         return;
     }
+    // The guest's device is the HAL's virtual one (hal.mm), which the host's units don't know; they stay on
+    // the default output.
+    if (property == kAudioOutputUnitProperty_CurrentDevice) {
+        c.ret(0);
+        return;
+    }
     if (property == kAudioOutputUnitProperty_SetInputCallback) {
         log("audio input callbacks aren't supported; ignoring");
         c.ret(0);
