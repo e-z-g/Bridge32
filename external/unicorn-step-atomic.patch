@@ -16,7 +16,7 @@ index 77168f35..9aed2841 100644
  #include "qemu-common.h"
  #include "hw/core/cpu.h"
  #include "exec/exec-all.h"
-@@ -137,6 +138,27 @@ static void cpu_exec_nocache(CPUState *cpu, int max_cycles,
+@@ -137,6 +138,30 @@ static void cpu_exec_nocache(CPUState *cpu, int max_cycles,
      tcg_tb_remove(cpu->uc->tcg_ctx, tb);
  }
  
@@ -36,7 +36,10 @@ index 77168f35..9aed2841 100644
 +    tb = tb_gen_code(cpu, pc, cs_base, flags, CF_NOCACHE | 1);
 +    tb->orig_tb = NULL;
 +    cpu_tb_exec(cpu, tb);
-+    tb_phys_invalidate(cpu->uc->tcg_ctx, tb, -1);
++    /* Its page may have been invalidated while it ran (a write to code, another vCPU's flush), which took it
++       off the page lists already: removing it again asserts (Shank 2 loading a level). */
++    if (!(tb_cflags(tb) & CF_INVALID))
++        tb_phys_invalidate(cpu->uc->tcg_ctx, tb, -1);
 +    tcg_tb_remove(cpu->uc->tcg_ctx, tb);
 +    pthread_mutex_unlock(&lock);
 +}
