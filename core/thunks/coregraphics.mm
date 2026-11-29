@@ -409,6 +409,7 @@ B32_THUNK(_CGBitmapContextCreate) {
     }
     if (!data) data = c.heap.calloc(1, uint32_t(bytesPerRow * height));
     CGContextRef ctx = CGBitmapContextCreate(c.mem.ptr<void>(data), width, height, bpc, bytesPerRow, space, info);
+    if (getenv("B32_TRACE_BITMAPS")) log("CGBitmapContextCreate %zux%zu bpc %zu row %zu components %zu info 0x%x -> %p", width, height, bpc, bytesPerRow, space ? CGColorSpaceGetNumberOfComponents(space) : 0, info, ctx);
     c.ret(c.rt.bridge().toGuest((id)ctx));
 }
 

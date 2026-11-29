@@ -53,6 +53,7 @@ const CFunction kCoreFoundation[] = {
     {"CGColorSpaceCreateWithName", "o:o"},
     {"LSOpenCFURLRef", "i:op"},
     {"IORegistryEntrySearchCFProperty", "o:upoou"},
+    {"CFStringAppendPascalString", "v:opu"},
 };
 }  // namespace
 
@@ -543,6 +544,12 @@ B32_THUNK(_FixTSMDocument) { c.ret(0); }
 B32_THUNK(_UseInputWindow) { c.ret(0); }
 // UInt32 GetCaretTime(void): the insertion point's blink, in ticks (half a second).
 B32_THUNK(_GetCaretTime) { c.ret(30); }
+// TextEncoding CreateTextEncoding(base, variant, format): the base encoding, with the variant and format in
+// their bits as the Text Encoding Converter packs them.
+B32_THUNK(_CreateTextEncoding) {
+    uint32_t base = c.args.u32() & 0xffff, variant = c.args.u32() & 0x3f, format = c.args.u32() & 0xf;
+    c.ret(base | variant << 16 | format << 26);
+}
 // OSStatus MPDelayUntil(AbsoluteTime *)
 B32_THUNK(_MPDelayUntil) {
     mach_wait_until(c.mem.read<uint64_t>(c.args.ptr()));

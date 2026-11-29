@@ -830,7 +830,7 @@
     {"glTexGeni", "v:uui"},
     {"glTexGeniv", "v:uup"},
     {"glTexImage1D", "v:uiiiiuup"},
-    {"glTexImage2D", "v:uiiiiiuup"},
+    // glTexImage2D is a thunk of its own in opengl.mm (B32_DUMP_TEXTURES).
     {"glTexImage3D", "v:uiiiiiiuup"},
     {"glTexImage3DEXT", "v:uiuiiiiuup"},
     {"glTexParameterIivEXT", "v:uup"},

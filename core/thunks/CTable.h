@@ -40,6 +40,10 @@ void registerCFunctions(const CFunction *functions, size_t count, LibraryLoader 
 // installed by the GL module.
 using BufferBoundQuery = bool (*)(char code);
 void setBufferBoundQuery(BufferBoundQuery query);
+// Called before each of the table's gl* functions (core/gl/opengl.mm: a context for a guest that draws before
+// it made one current).
+using BeforeGLCall = void (*)();
+void setBeforeGLCall(BeforeGLCall hook);
 
 // The guest handles behind 'h': opaque host pointers as small integers.
 uint32_t hostHandle(void *pointer);

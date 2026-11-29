@@ -71,6 +71,7 @@ const CFunction kCGL[] = {
     {"gluCheckExtension", "B:pp"},
     {"gluErrorString", "s:u"},
     {"gluLookAt", "v:ddddddddd"},
+    {"gluPerspective", "v:dddd"},
 };
 }  // namespace
 
@@ -249,6 +250,93 @@ B32_THUNK(_glPixelStorei) {
 }
 #endif
 
+namespace {
+// A query made before any context is current (cocos2d for Mac reads the GL's strings and limits as its director
+// starts, before its view first draws) is answered by the context of the application's OpenGL view, made current
+// as the AppKit of 10.6 would have had it by then.
+NSOpenGLView *findOpenGLView(NSView *view) {
+    if ([view isKindOfClass:[NSOpenGLView class]]) return (NSOpenGLView *)view;
+    for (NSView *sub in view.subviews)
+        if (NSOpenGLView *found = findOpenGLView(sub)) return found;
+    return nil;
+}
+void ensureCurrentContext() {
+    if (CGLGetCurrentContext()) return;
+    if (!NSApp) return;
+    for (NSWindow *window in NSApp.windows)
+        if (NSOpenGLView *view = findOpenGLView(window.contentView)) {
+            [view.openGLContext makeCurrentContext];
+            log("no context was current: made %s's current", object_getClassName(view));
+            return;
+        }
+}
+// Every table GL call checks too: cocos2d for Mac sets its GL defaults (blending among them) before its view's
+// context is current, and they were lost, leaving clear parts of sprites black.
+const int kBeforeGLHook = (b32::setBeforeGLCall(ensureCurrentContext), 0);
+}  // namespace
+// void glTexImage2D(target, level, internal, width, height, border, format, type, pixels).
+// B32_DUMP_TEXTURES=folder writes each level-0 upload there as it was handed over, widened to 8-bit RGBA, as
+// <n>_<width>x<height>_<format>_<type>.png: whether a texture is wrong before or after the GL.
+namespace {
+void dumpTexture(GLsizei width, GLsizei height, GLenum format, GLenum type, const void *data) {
+    static const char *folder = getenv("B32_DUMP_TEXTURES");
+    static int count = 0;
+    if (!folder || !data || width <= 0 || height <= 0) return;
+    std::vector<uint8_t> rgba(size_t(width) * size_t(height) * 4);
+    const uint8_t *b = static_cast<const uint8_t *>(data);
+    const uint16_t *s = static_cast<const uint16_t *>(data);
+    for (size_t i = 0; i < size_t(width) * size_t(height); i++) {
+        uint8_t *o = &rgba[i * 4];
+        if (type == GL_UNSIGNED_BYTE && format == GL_RGBA) std::memcpy(o, b + i * 4, 4);
+        else if (type == GL_UNSIGNED_BYTE && format == GL_RGB) o[0] = b[i * 3], o[1] = b[i * 3 + 1], o[2] = b[i * 3 + 2], o[3] = 255;
+        else if (type == GL_UNSIGNED_BYTE && format == GL_ALPHA) o[0] = o[1] = o[2] = 255, o[3] = b[i];
+        else if (type == GL_UNSIGNED_BYTE && format == GL_LUMINANCE) o[0] = o[1] = o[2] = b[i], o[3] = 255;
+        else if (type == GL_UNSIGNED_SHORT_4_4_4_4) o[0] = uint8_t((s[i] >> 12 & 15) * 17), o[1] = uint8_t((s[i] >> 8 & 15) * 17), o[2] = uint8_t((s[i] >> 4 & 15) * 17), o[3] = uint8_t((s[i] & 15) * 17);
+        else if (type == GL_UNSIGNED_SHORT_5_5_5_1) o[0] = uint8_t((s[i] >> 11 & 31) * 255 / 31), o[1] = uint8_t((s[i] >> 6 & 31) * 255 / 31), o[2] = uint8_t((s[i] >> 1 & 31) * 255 / 31), o[3] = (s[i] & 1) ? 255 : 0;
+        else if (type == GL_UNSIGNED_SHORT_5_6_5) o[0] = uint8_t((s[i] >> 11 & 31) * 255 / 31), o[1] = uint8_t((s[i] >> 5 & 63) * 255 / 63), o[2] = uint8_t((s[i] & 31) * 255 / 31), o[3] = 255;
+        else return;
+    }
+    unsigned char *planes[1] = {rgba.data()};
+    NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:planes pixelsWide:width pixelsHigh:height
+        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+        bitmapFormat:NSBitmapFormatAlphaNonpremultiplied bytesPerRow:width * 4 bitsPerPixel:32] autorelease];
+    NSString *path = [NSString stringWithFormat:@"%s/%03d_%dx%d_%04x_%04x.png", folder, count++, width, height, format, type];
+    NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    NSError *error = nil;
+    if (![png writeToFile:path options:0 error:&error]) log("texture dump to %s failed: %s", path.UTF8String, error.localizedDescription.UTF8String ?: "no PNG");
+}
+}  // namespace
+B32_THUNK(_glTexImage2D) {
+    GLenum target = c.args.u32();
+    GLint level = c.args.i32(), internal = c.args.i32();
+    GLsizei width = c.args.i32(), height = c.args.i32();
+    GLint border = c.args.i32();
+    GLenum format = c.args.u32(), type = c.args.u32();
+    GuestAddr pixels = c.args.ptr();
+    const void *data = pixels ? c.mem.ptr<void>(pixels) : nullptr;
+    if (level == 0) dumpTexture(width, height, format, type, data);
+    glTexImage2D(target, level, internal, width, height, border, format, type, data);
+}
+// const GLubyte *glGetString(GLenum): copied into guest memory once per name.
+B32_THUNK(_glGetString) {
+    ensureCurrentContext();
+    GLenum name = c.args.u32();
+    static std::unordered_map<GLenum, GuestAddr> strings;
+    auto it = strings.find(name);
+    if (it != strings.end()) {
+        c.ret(it->second);
+        return;
+    }
+    const char *s = reinterpret_cast<const char *>(glGetString(name));
+    if (!s) {
+        c.ret(0);
+        return;
+    }
+    GuestAddr copy = c.rt.internString(s);
+    strings[name] = copy;
+    c.ret(copy);
+}
+
 // The ARB and ATI names of calls that became core, which the host's OpenGL still exports but the SDK's
 // headers (and so the generated table) no longer declare. Doom 3 looks them up by name.
 const CFunction kExtensionNames[] = {
@@ -365,6 +453,21 @@ void snapshotPresented() {
 // class's private _contextAuxiliary, as 10.3's NSOpenGLContext kept it.
 B32_OVERRIDE_OVER_GUEST(isOpenGLContext, "cglContext") {
     o.c.ret(hostHandle([(NSOpenGLContext *)o.receiver CGLContextObj]));
+}
+// -[NSOpenGLView openGLContext]: the view's context is made current, when no other is, the first time the guest
+// asks for it. Programs of 10.6's time (cocos2d for Mac's MacGLView) read the GL's limits straight after
+// setting the view up, which the AppKit of then let them do; now the context is current only once the view
+// draws, and glGetString answering NULL left every texture "invalid".
+namespace {
+bool isOpenGLView(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSOpenGLView class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isOpenGLView, "openGLContext") {
+    NSOpenGLContext *context = [(NSOpenGLView *)o.receiver openGLContext];
+    if (context && !NSOpenGLContext.currentContext) {
+        [context makeCurrentContext];
+        log("made the view's context %p current (thread %p)", context, NSThread.currentThread);
+    }
+    o.c.ret(o.bridge.toGuest(context));
 }
 B32_OVERRIDE_WHEN(isOpenGLContext, "flushBuffer") {
     countPresent();

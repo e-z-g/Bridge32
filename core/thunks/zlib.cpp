@@ -4,10 +4,12 @@
 // data_type 44, adler 48) has a host z_stream, and the buffers stay in guest
 // memory.
 
+#include "CTable.h"
 #include "Thunks.h"
 #include "core/Runtime.h"
 
 #include <zlib.h>
+#include <dlfcn.h>
 
 #include <cstring>
 #include <mutex>
@@ -190,3 +192,17 @@ B32_THUNK(_get_crc_table) {
     }();
     c.ret(table);
 }
+
+// gzip files: a gzFile is a host handle; paths and buffers are guest memory, which is the host's.
+namespace {
+void *zlibLibrary() { return RTLD_DEFAULT; }
+const b32::CFunction kGzip[] = {
+    {"gzopen", "h:pp"},
+    {"gzread", "i:hpu"},
+    {"gzwrite", "i:hpu"},
+    {"gzclose", "i:h"},
+    {"gzeof", "i:h"},
+    {"gzrewind", "i:h"},
+};
+}  // namespace
+B32_C_FUNCTIONS(kGzip, zlibLibrary);

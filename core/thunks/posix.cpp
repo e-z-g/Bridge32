@@ -545,6 +545,8 @@ B32_THUNK(_getenv) {
     const char *value = ::getenv(c.mem.cstr(c.args.ptr()));
     c.ret(value ? c.rt.internString(value) : 0);
 }
+// struct servent *getservbyname(name, proto): no services database is consulted; callers fall back to their port.
+B32_THUNK(_getservbyname) { c.ret(0); }
 B32_THUNK(_strerror) { c.ret(c.rt.internString(std::strerror(c.args.i32()))); }
 // char *basename(char *): the last part of a path, in a buffer of its own that the next call reuses.
 B32_THUNK(_basename) {

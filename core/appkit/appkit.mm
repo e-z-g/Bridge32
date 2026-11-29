@@ -379,6 +379,31 @@ B32_OVERRIDE_WHEN(isBitmapRep, "getBitmapDataPlanes:") {
     for (int i = 0; i < 5 && out; i++) o.c.mem.write<uint32_t>(out + 4 * i, g->planes[i]);
 }
 B32_OVERRIDE_WHEN(isBitmapRep, "bitmapData") { o.c.ret(planesFor(o)->planes[0]); }
+// -[NSBitmapImageRep initWithFocusedViewRect:]: what the focused view or image holds in the rect, as the AppKit
+// of 10.6 gave it: one pixel a point, 8-bit RGBA with the alpha last. Today's is the backing's own (two pixels
+// a point on a Retina screen, 16-bit floats), which a program reading bytes itself takes apart wrongly
+// (cocos2d for Mac reads every fourth byte as a label's alpha: its text came out on black boxes).
+B32_OVERRIDE_WHEN(isBitmapRep, "initWithFocusedViewRect:") {
+    NSRect rect;
+    rect.origin.x = o.args.f32();
+    rect.origin.y = o.args.f32();
+    rect.size.width = o.args.f32();
+    rect.size.height = o.args.f32();
+    NSBitmapImageRep *backing = [[(NSBitmapImageRep *)o.receiver initWithFocusedViewRect:rect] autorelease];
+    NSInteger w = std::max<NSInteger>(1, NSInteger(rect.size.width + 0.5)), h = std::max<NSInteger>(1, NSInteger(rect.size.height + 0.5));
+    if (!backing) return o.c.ret(0);
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:w pixelsHigh:h bitsPerSample:8
+                                                               samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+                                                                colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:w * 4 bitsPerPixel:32];
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext *context = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+    NSGraphicsContext.currentContext = context;
+    context.imageInterpolation = NSImageInterpolationHigh;
+    [backing drawInRect:NSMakeRect(0, 0, w, h) fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1 respectFlipped:NO hints:nil];
+    [context flushGraphics];
+    [NSGraphicsContext restoreGraphicsState];
+    o.c.ret(o.bridge.toGuest(rep));
+}
 
 // NSArray *_NSUniqueMenuItemNamesForFullPaths(NSArray *paths): AppKit's private names for a menu of
 // files (Xcode 3's Window menu), gone from today's AppKit: each file's name, with its folder's after

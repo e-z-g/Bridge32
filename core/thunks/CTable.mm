@@ -83,7 +83,10 @@ void *pointerOrOffset(Call &c, uint32_t word, char code) {
     return c.mem.ptr<void>(word);
 }
 
+BeforeGLCall beforeGL = nullptr;
+
 void cThunk(Call &c) {
+    if (beforeGL && c.name[0] == '_' && c.name[1] == 'g' && c.name[2] == 'l') beforeGL();
     Prepared &p = prepare(c);
     union Value {
         int32_t i;
@@ -112,6 +115,9 @@ void cThunk(Call &c) {
             continue;
         }
         uint32_t word = c.args.u32();
+        // B32_TRACE_ARGS=name logs the integer arguments of the table's functions whose name contains it.
+        static const char *traceArgs = getenv("B32_TRACE_ARGS");
+        if (traceArgs && std::strstr(c.name, traceArgs)) log("%s arg %zu = 0x%08x (%d)", c.name, k + 1, word, int32_t(word));
         switch (p.args[k]) {
         case 'i': v.i = int32_t(word); break;
         case 'u': v.u = word; break;
@@ -216,6 +222,7 @@ void registerCFunctions(const CFunction *functions, size_t count, LibraryLoader 
 }
 
 void setBufferBoundQuery(BufferBoundQuery query) { bufferBound = query; }
+void setBeforeGLCall(BeforeGLCall hook) { beforeGL = hook; }
 
 uint32_t hostHandle(void *p) {
     if (!p) return 0;
