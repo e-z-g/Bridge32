@@ -189,6 +189,89 @@ B32_OVERRIDE_WHEN(isGraphicsContext, "graphicsPort") {
     o.c.ret(o.bridge.toGuest((id)static_cast<NSGraphicsContext *>(o.receiver).CGContext));
 }
 
+// NSBitmapImageRep's planes: -initWithBitmapDataPlanes:... takes an array of up to five plane pointers
+// (or NULL, for the rep to allocate them), and -getBitmapDataPlanes: fills one in, neither of which the
+// type encoding (unsigned char **) describes. The planes live in guest memory, so the guest can write
+// them (SDL 1.2 builds its cursors this way); the host rep gets their host addresses. Planes the host
+// allocated itself (reps made from data or an image) are copied to guest memory to be read.
+namespace {
+bool isBitmapRep(id receiver) { return [receiver isKindOfClass:[NSBitmapImageRep class]]; }
+char guestPlanesKey;
+struct GuestPlanes {
+    GuestAddr planes[5] = {};
+};
+GuestPlanes *guestPlanes(id rep) {
+    NSValue *v = objc_getAssociatedObject(rep, &guestPlanesKey);
+    return v ? static_cast<GuestPlanes *>(v.pointerValue) : nullptr;
+}
+void initBitmapRep(OverrideCall &o, bool withFormat) {
+    GuestAddr planesIn = o.args.ptr();
+    int32_t w = int32_t(o.args.u32()), h = int32_t(o.args.u32());
+    int32_t bps = int32_t(o.args.u32()), spp = int32_t(o.args.u32());
+    BOOL alpha = o.args.u32() & 0xff, planar = o.args.u32() & 0xff;
+    NSString *space = o.bridge.toHost(o.args.ptr());
+    NSBitmapFormat format = withFormat ? NSBitmapFormat(o.args.u32()) : NSBitmapFormat(0);
+    int32_t rowBytes = int32_t(o.args.u32()), bpp = int32_t(o.args.u32());
+    int count = planar ? std::max(spp, 1) : 1;
+    int32_t pixelBits = planar ? bps : (bpp ? bpp : bps * spp);
+    int32_t row = rowBytes ? rowBytes : (w * pixelBits + 7) / 8;
+    auto *g = new GuestPlanes;
+    unsigned char *host[5] = {};
+    for (int i = 0; i < count && i < 5; i++) {
+        GuestAddr p = planesIn ? o.c.mem.read<uint32_t>(planesIn + 4 * i) : 0;
+        if (!p && !planesIn) p = o.c.heap.calloc(1, uint32_t(std::max(row * h, 1)));
+        if (!p) continue;
+        g->planes[i] = p;
+        host[i] = o.c.mem.ptr<unsigned char>(p);
+    }
+    NSBitmapImageRep *rep = static_cast<NSBitmapImageRep *>(o.receiver);
+    rep = withFormat ? [rep initWithBitmapDataPlanes:host pixelsWide:w pixelsHigh:h bitsPerSample:bps
+                                     samplesPerPixel:spp hasAlpha:alpha isPlanar:planar colorSpaceName:space
+                                        bitmapFormat:format bytesPerRow:rowBytes bitsPerPixel:bpp]
+                     : [rep initWithBitmapDataPlanes:host pixelsWide:w pixelsHigh:h bitsPerSample:bps
+                                     samplesPerPixel:spp hasAlpha:alpha isPlanar:planar colorSpaceName:space
+                                         bytesPerRow:rowBytes bitsPerPixel:bpp];
+    if (!rep) {
+        delete g;
+        return o.c.ret(0);
+    }
+    // The planes stay with the guest heap for the rep's life and after it (no hook on its dealloc).
+    objc_setAssociatedObject(rep, &guestPlanesKey, [NSValue valueWithPointer:g], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    o.c.ret(o.bridge.toGuest(rep));
+}
+GuestPlanes *planesFor(OverrideCall &o) {
+    NSBitmapImageRep *rep = o.receiver;
+    if (GuestPlanes *g = guestPlanes(rep)) return g;
+    auto *g = new GuestPlanes;
+    unsigned char *host[5] = {};
+    [rep getBitmapDataPlanes:host];
+    uint32_t size = uint32_t(rep.bytesPerPlane);
+    for (int i = 0; i < 5 && host[i]; i++) {
+        g->planes[i] = o.c.heap.alloc(std::max(size, 1u));
+        std::memcpy(o.c.mem.ptr<unsigned char>(g->planes[i]), host[i], size);
+    }
+    log("-[NSBitmapImageRep %s]: host planes copied to guest memory; guest writes won't reach the rep", o.name);
+    objc_setAssociatedObject(rep, &guestPlanesKey, [NSValue valueWithPointer:g], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return g;
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isBitmapRep,
+                  "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:"
+                  "colorSpaceName:bytesPerRow:bitsPerPixel:") {
+    initBitmapRep(o, false);
+}
+B32_OVERRIDE_WHEN(isBitmapRep,
+                  "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:"
+                  "colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:") {
+    initBitmapRep(o, true);
+}
+B32_OVERRIDE_WHEN(isBitmapRep, "getBitmapDataPlanes:") {
+    GuestAddr out = o.args.ptr();
+    GuestPlanes *g = planesFor(o);
+    for (int i = 0; i < 5 && out; i++) o.c.mem.write<uint32_t>(out + 4 * i, g->planes[i]);
+}
+B32_OVERRIDE_WHEN(isBitmapRep, "bitmapData") { o.c.ret(planesFor(o)->planes[0]); }
+
 // NSArray *_NSUniqueMenuItemNamesForFullPaths(NSArray *paths): AppKit's private names for a menu of
 // files (Xcode 3's Window menu), gone from today's AppKit: each file's name, with its folder's after
 // it where two files share a name.

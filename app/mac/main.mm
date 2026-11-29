@@ -102,6 +102,10 @@ int main(int argc, char **argv) {
 
         std::vector<std::string> guestArgv = {path.fileSystemRepresentation};
         for (int i = 1; i < argc; i++) guestArgv.push_back(argv[i]);
+        // Started from Finder or open (by launchd) with no arguments: the guest gets the process serial
+        // number argument older macOS passed then, which SDL 1.2's SDLMain and others read as a Finder
+        // start (it then works from the folder the app is in).
+        if (argc == 1 && getppid() == 1) guestArgv.push_back("-psn_0_0");
         std::vector<std::string> envp = {std::string("HOME=") + NSHomeDirectory().fileSystemRepresentation,
                                          std::string("TMPDIR=") + NSTemporaryDirectory().fileSystemRepresentation,
                                          std::string("USER=") + NSUserName().UTF8String, "PATH=/usr/bin:/bin:/usr/sbin:/sbin"};

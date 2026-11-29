@@ -230,6 +230,20 @@ B32_THUNK(_CGDisplayBestModeForParameters) {
     if (exact) c.mem.write<uint32_t>(exact, 1);
     c.ret(bridge(c).toGuest(modeDictionary(width, height, 60)));
 }
+// Display palettes, gamma and direct framebuffer access, gone from 64-bit
+// CoreGraphics; SDL 1.2's Quartz driver asks for them while setting up. None
+// is available: a null palette, no framebuffer address, and gamma calls fail,
+// so SDL skips its fades.
+B32_THUNK(_CGPaletteCreateDefaultColorPalette) { c.ret(0); }
+B32_THUNK(_CGPaletteRelease) { c.args.ptr(); }
+B32_THUNK(_CGPaletteSetColorAtIndex) {}
+B32_THUNK(_CGDisplayCanSetPalette) { c.args.u32(); c.ret(0); }
+B32_THUNK(_CGDisplaySetPalette) { c.ret(1001); }  // kCGErrorIllegalArgument
+B32_THUNK(_CGDisplayBaseAddress) { c.args.u32(); c.ret(0); }
+B32_THUNK(_CGDisplayBytesPerRow) { c.args.u32(); c.ret(0); }
+B32_THUNK(_CGDisplayBeamPosition) { c.args.u32(); c.ret(0); }
+B32_THUNK(_CGGetDisplayTransferByFormula) { c.ret(1000); }  // kCGErrorFailure
+B32_THUNK(_CGSetDisplayTransferByFormula) { c.ret(1000); }
 // CGDataProviderRef CGDataProviderCreateWithURL(CFURLRef)
 B32_THUNK(_CGDataProviderCreateWithURL) {
     NSURL *url = (NSURL *)bridge(c).toHost(c.args.ptr());
@@ -768,6 +782,26 @@ B32_THUNK(_IONotificationPortCreate) {
     ports[handle] = port;
     c.ret(handle);
 }
+// io_connect_t IORegisterForSystemPower(refcon, IONotificationPortRef *, callback, io_object_t *notifier):
+// the guest gets a real notification port, which SDL 1.2 adds to its run loop even when registration
+// fails, and a connection that never delivers a sleep or wake message.
+B32_THUNK(_IORegisterForSystemPower) {
+    c.args.ptr();
+    GuestAddr portOut = c.args.ptr();
+    c.args.ptr();
+    GuestAddr notifier = c.args.ptr();
+    IONotificationPortRef port = IONotificationPortCreate(kIOMasterPortDefault);
+    uint32_t handle = 0;
+    if (port) {
+        handle = mintFakeIterator({});
+        std::lock_guard guard(portsLock);
+        ports[handle] = port;
+    }
+    if (portOut) c.mem.write<uint32_t>(portOut, handle);
+    if (notifier) c.mem.write<uint32_t>(notifier, mintFakeIterator({}));
+    c.ret(port ? mintFakeIterator({}) : 0);
+}
+B32_THUNK(_IOAllowPowerChange) { c.ret(0); }
 // CFRunLoopSourceRef IONotificationPortGetRunLoopSource(IONotificationPortRef)
 B32_THUNK(_IONotificationPortGetRunLoopSource) {
     IONotificationPortRef port = hostPort(c.args.u32());
