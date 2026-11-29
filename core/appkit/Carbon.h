@@ -44,6 +44,17 @@ GuestAddr windowRefForCocoaWindow(Runtime &rt, NSWindow *window);
 NSView *carbonFullScreenView(int &width, int &height);
 // Remembers the resolution a guest asked for, as CGDisplayBestModeForParameters is given it.
 void setRequestedDisplaySize(int width, int height);
+// A full-screen mode change a game asks for itself (CGDisplaySetDisplayMode: SDL 2's, Telltale's The Wolf Among Us)
+// leaves the real screen as it is. While one is in force the game is told the display has the mode's size, its
+// full-screen window fills the real screen but tells the game it has the mode's size, its picture is drawn at the
+// mode's size and scaled to the window, and the pointer is scaled to match. 0 x 0: no mode change in force.
+void setEmulatedDisplayMode(int width, int height);
+bool emulatedDisplaySize(int &width, int &height);
+// The window standing for the emulated display (nil when there is none), set from -[NSWindow setContentSize:].
+NSWindow *emulatedDisplayWindow();
+void setEmulatedDisplayWindow(NSWindow *window);
+// A point in that window as the game measures it (the mode's size), from one in the real window, and back.
+CGPoint toEmulatedWindowPoint(CGPoint point);
 // A point on the screen a game believes it fills, as the point of the real screen that shows it: where the
 // cursor goes when the game moves it. The point itself when no game has a full-screen picture.
 CGPoint gameScreenPoint(CGPoint point);

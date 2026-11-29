@@ -47,15 +47,6 @@ const CFunction kDisplays[] = {
 #endif
     {"CGDisplayIsMain", "i:u"},
     {"CGDisplayMirrorsDisplay", "u:u"},
-    {"CGDisplayPixelsWide", "z:u"},
-    {"CGDisplayPixelsHigh", "z:u"},
-    {"CGDisplayCopyAllDisplayModes", "o:uo"},
-    {"CGDisplayCopyDisplayMode", "o:u"},
-    {"CGDisplayModeGetWidth", "z:o"},
-    {"CGDisplayModeGetHeight", "z:o"},
-    {"CGDisplayModeGetRefreshRate", "d:o"},
-    {"CGDisplayModeRetain", "o:o"},
-    {"CGDisplayModeRelease", "v:o"},
     {"CGDisplayIDToOpenGLDisplayMask", "u:u"},
     {"CGShieldingWindowLevel", "i:"},
     {"CGWindowLevelForKey", "i:i"},
@@ -84,10 +75,23 @@ B32_THUNK(_CGDisplayModeCopyPixelEncoding) {
 B32_THUNK(_CGDisplayBounds) {
     StructResult out(c, 16);
     CGRect r = CGDisplayBounds(c.args.u32());
+    int width, height;
+    if (appkit::emulatedDisplaySize(width, height)) r = CGRectMake(0, 0, width, height);
     c.mem.write<float>(out, float(r.origin.x));
     c.mem.write<float>(out + 4, float(r.origin.y));
     c.mem.write<float>(out + 8, float(r.size.width));
     c.mem.write<float>(out + 12, float(r.size.height));
+}
+// The display's size is the emulated mode's while one is in force (appkit::setEmulatedDisplayMode).
+B32_THUNK(_CGDisplayPixelsWide) {
+    CGDirectDisplayID display = c.args.u32();
+    int width, height;
+    c.ret(uint32_t(appkit::emulatedDisplaySize(width, height) ? width : CGDisplayPixelsWide(display)));
+}
+B32_THUNK(_CGDisplayPixelsHigh) {
+    CGDirectDisplayID display = c.args.u32();
+    int width, height;
+    c.ret(uint32_t(appkit::emulatedDisplaySize(width, height) ? height : CGDisplayPixelsHigh(display)));
 }
 B32_THUNK(_CGDisplayScreenSize) {
     StructResult out(c, 8);
@@ -182,23 +186,63 @@ NSDictionary *modeDictionary(size_t width, size_t height, double refresh) {
              @"SamplesPerPixel" : @3, @"RefreshRate" : @(refresh), @"UsableForDesktopGUI" : @YES};
 }
 }  // namespace
-// CFArrayRef CGDisplayAvailableModes(display): the sizes games of the day offered, up to the screen's,
-// and the screen's own.
-B32_THUNK(_CGDisplayAvailableModes) {
-    CGDirectDisplayID display = c.args.u32();
+// The modes offered, for CGDisplayAvailableModes and 10.6's CGDisplayMode calls (SDL 2's) alike: the sizes games of
+// the day offered, up to the screen's, and the screen's own, as dictionaries. A host mode (none is handed out now)
+// is read as itself.
+namespace {
+NSArray *modeList(CGDirectDisplayID display) {
     size_t screenWidth = CGDisplayPixelsWide(display), screenHeight = CGDisplayPixelsHigh(display);
     static const size_t sizes[][2] = {{640, 480}, {800, 600}, {1024, 768}, {1152, 864}, {1280, 720}, {1280, 800},
                                       {1280, 960}, {1280, 1024}, {1440, 900}, {1600, 1200}, {1680, 1050}, {1920, 1080},
                                       {1920, 1200}};
+    static NSMutableDictionary<NSNumber *, NSArray *> *lists = [[NSMutableDictionary alloc] init];
+    if (NSArray *kept = lists[@(display)]) return kept;
     NSMutableArray *modes = [NSMutableArray array];
     for (const auto &size : sizes)
         if (size[0] <= screenWidth && size[1] <= screenHeight && !(size[0] == screenWidth && size[1] == screenHeight))
             [modes addObject:modeDictionary(size[0], size[1], 60)];
     [modes addObject:modeDictionary(screenWidth, screenHeight, 60)];
-    // Kept, so the guest can hold on to the array and its modes as it could the system's.
-    static NSMutableDictionary<NSNumber *, NSArray *> *lists = [[NSMutableDictionary alloc] init];
-    lists[@(display)] = modes;
-    c.ret(bridge(c).toGuest(modes));
+    lists[@(display)] = modes;  // kept, as the system's modes would be while the guest holds them
+    return modes;
+}
+double modeValue(id mode, NSString *key) {
+    if ([mode isKindOfClass:[NSDictionary class]]) return [((NSDictionary *)mode)[key] doubleValue];
+    if (!mode) return 0;
+    CGDisplayModeRef ref = (__bridge CGDisplayModeRef)mode;
+    if ([key isEqualToString:@"Width"]) return CGDisplayModeGetWidth(ref);
+    if ([key isEqualToString:@"Height"]) return CGDisplayModeGetHeight(ref);
+    return CGDisplayModeGetRefreshRate(ref);
+}
+}  // namespace
+B32_THUNK(_CGDisplayAvailableModes) { c.ret(bridge(c).toGuest(modeList(c.args.u32()))); }
+// CFArrayRef CGDisplayCopyAllDisplayModes(display, CFDictionaryRef options), at +1 as its name says (SDL 2
+// releases it, and keeps the modes it retains).
+B32_THUNK(_CGDisplayCopyAllDisplayModes) {
+    CGDirectDisplayID display = c.args.u32();
+    c.ret(bridge(c).toGuest([modeList(display) retain]));
+}
+// CGDisplayModeRef CGDisplayCopyDisplayMode(display): the screen's (the last mode in the list), at +1.
+B32_THUNK(_CGDisplayCopyDisplayMode) { c.ret(bridge(c).toGuest([modeList(c.args.u32()).lastObject retain])); }
+B32_THUNK(_CGDisplayModeGetWidth) { c.ret(uint32_t(modeValue(bridge(c).toHost(c.args.ptr()), @"Width"))); }
+B32_THUNK(_CGDisplayModeGetHeight) { c.ret(uint32_t(modeValue(bridge(c).toHost(c.args.ptr()), @"Height"))); }
+B32_THUNK(_CGDisplayModeGetRefreshRate) { c.retF64(modeValue(bridge(c).toHost(c.args.ptr()), @"RefreshRate")); }
+B32_THUNK(_CGDisplayModeRetain) {
+    GuestAddr mode = c.args.ptr();
+    [bridge(c).toHost(mode) retain];
+    c.ret(mode);
+}
+B32_THUNK(_CGDisplayModeRelease) { [bridge(c).toHost(c.args.ptr()) release]; }
+// CGError CGDisplaySetDisplayMode(display, CGDisplayModeRef, options): the screen stays as it is, and a mode of
+// another size than the screen's is emulated (appkit::setEmulatedDisplayMode).
+B32_THUNK(_CGDisplaySetDisplayMode) {
+    CGDirectDisplayID display = c.args.u32();
+    id mode = bridge(c).toHost(c.args.ptr());
+    if (mode) {
+        int width = int(modeValue(mode, @"Width")), height = int(modeValue(mode, @"Height"));
+        bool same = size_t(width) == CGDisplayPixelsWide(display) && size_t(height) == CGDisplayPixelsHigh(display);
+        appkit::setEmulatedDisplayMode(same ? 0 : width, same ? 0 : height);
+    }
+    c.ret(0);
 }
 // CGError CGDisplaySwitchToMode(display, CFDictionaryRef mode): the screen stays as it is, and the game's
 // picture is scaled to it from the size it asked for.
@@ -276,7 +320,6 @@ B32_SUCCEEDS(_CGCaptureAllDisplays)
 B32_SUCCEEDS(_CGReleaseAllDisplays)
 B32_SUCCEEDS(_CGDisplayCapture)
 B32_SUCCEEDS(_CGDisplayRelease)
-B32_SUCCEEDS(_CGDisplaySetDisplayMode)
 B32_SUCCEEDS(_CGSetDisplayTransferByTable)
 B32_THUNK(_CGDisplayRestoreColorSyncSettings) {}  // the gamma was never changed
 B32_SUCCEEDS(_CGDisplayFade)

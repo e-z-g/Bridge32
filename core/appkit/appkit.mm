@@ -359,7 +359,7 @@ NSPoint scriptedScreenPoint() {  // bottom-left origin, as AppKit's
     b32::appkit::scriptedPointer(x, y, down);
     return NSMakePoint(x, NSScreen.screens.firstObject.frame.size.height - y);
 }
-bool scriptedWindow(id r) { return isWindow(r) && scriptedOn(r); }
+bool scriptedWindow(id r) { return isWindow(r) && scriptedOn(r) && r != b32::appkit::emulatedDisplayWindow(); }
 }  // namespace
 bool scriptedEventClass(id r) { return isEventClass(r) && scriptedOn(r); }
 B32_OVERRIDE_WHEN(scriptedEventClass, "mouseLocation") { retPoint(o, scriptedScreenPoint()); }
@@ -367,6 +367,51 @@ B32_OVERRIDE_WHEN(scriptedWindow, "mouseLocationOutsideOfEventStream") {
     NSPoint p = scriptedScreenPoint();
     NSRect frame = ((NSWindow *)o.receiver).frame;
     retPoint(o, NSMakePoint(p.x - frame.origin.x, p.y - frame.origin.y));
+}
+// An emulated display mode (appkit::setEmulatedDisplayMode): a borderless window given the mode's size fills the real
+// screen instead and stands for the emulated display; the guest is told it has the mode's size, its origin stays
+// at the screen's, and pointer positions in it are scaled to the mode.
+namespace {
+bool isEmulatedDisplayWindow(id r) { return isWindow(r) && r == b32::appkit::emulatedDisplayWindow(); }
+bool isEventInEmulatedDisplay(id r) {
+    NSWindow *window = b32::appkit::emulatedDisplayWindow();
+    return window && !object_isClass(r) && [r isKindOfClass:[NSEvent class]] && ((NSEvent *)r).window == window;
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isWindow, "setContentSize:") {
+    NSWindow *window = (NSWindow *)o.receiver;
+    NSSize size;
+    size.width = o.args.f32();
+    size.height = o.args.f32();
+    int width, height;
+    if (b32::appkit::emulatedDisplaySize(width, height) && int(size.width) == width && int(size.height) == height &&
+        (window.styleMask & NSWindowStyleMaskTitled) == 0) {
+        b32::appkit::setEmulatedDisplayWindow(window);
+        [window setFrame:(window.screen ?: NSScreen.mainScreen).frame display:YES];
+        log("window %p stands for the emulated %d x %d display", window, width, height);
+        return;
+    }
+    if (window == b32::appkit::emulatedDisplayWindow()) b32::appkit::setEmulatedDisplayWindow(nil);
+    [window setContentSize:size];
+}
+B32_OVERRIDE_WHEN(isEmulatedDisplayWindow, "setFrameOrigin:", "setFrameTopLeftPoint:", "center") {}
+B32_OVERRIDE_WHEN(isEmulatedDisplayWindow, "frame") {
+    int width, height;
+    b32::appkit::emulatedDisplaySize(width, height);
+    float rect[4] = {0, 0, float(width), float(height)};
+    for (int i = 0; i < 4; i++) o.c.mem.write<float>(o.retPtr + 4 * i, rect[i]);
+}
+B32_OVERRIDE_WHEN(isEmulatedDisplayWindow, "mouseLocationOutsideOfEventStream") {
+    NSWindow *window = (NSWindow *)o.receiver;
+    NSPoint point = window.mouseLocationOutsideOfEventStream;
+    if (scriptedOn(window)) {  // a B32_CLICKS run's pointer, as for any other window
+        NSPoint screen = scriptedScreenPoint();
+        point = NSMakePoint(screen.x - window.frame.origin.x, screen.y - window.frame.origin.y);
+    }
+    retPoint(o, b32::appkit::toEmulatedWindowPoint(point));
+}
+B32_OVERRIDE_WHEN(isEventInEmulatedDisplay, "locationInWindow") {
+    retPoint(o, b32::appkit::toEmulatedWindowPoint(((NSEvent *)o.receiver).locationInWindow));
 }
 B32_OVERRIDE_WHEN(isWindow, "windowRef") { o.c.ret(b32::appkit::windowRefForCocoaWindow(o.c.rt, (NSWindow *)o.receiver)); }
 

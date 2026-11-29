@@ -521,6 +521,26 @@ B32_OVERRIDE_WHEN(isOpenGLContext, "setFullScreen") {
     [context update];
     log("-[NSOpenGLContext setFullScreen]: %d x %d", width, height);
 }
+// A context drawing in the window that stands for an emulated display mode (appkit::setEmulatedDisplayMode) draws
+// at the mode's size, scaled to the window; any other gets its view's own size back.
+B32_OVERRIDE_WHEN(isOpenGLContext, "update") {
+    NSOpenGLContext *context = (NSOpenGLContext *)o.receiver;
+    [context update];
+    int width, height;
+    bool emulated = context.view && context.view.window == b32::appkit::emulatedDisplayWindow() &&
+                    b32::appkit::emulatedDisplaySize(width, height);
+    static NSMapTable<NSOpenGLContext *, NSNumber *> *scaled = [[NSMapTable weakToStrongObjectsMapTable] retain];
+    if (emulated) {
+        GLint size[2] = {width, height};
+        CGLSetParameter(context.CGLContextObj, kCGLCPSurfaceBackingSize, size);
+        CGLEnable(context.CGLContextObj, kCGLCESurfaceBackingSize);
+        if (![scaled objectForKey:context]) log("context %p draws at %d x %d, scaled to its window", context, width, height);
+        [scaled setObject:@YES forKey:context];
+    } else if ([scaled objectForKey:context]) {
+        CGLDisable(context.CGLContextObj, kCGLCESurfaceBackingSize);
+        [scaled removeObjectForKey:context];
+    }
+}
 B32_OVERRIDE_WHEN(isOpenGLContext, "flushBuffer") {
     b32::appkit::announceKeyWindowsOnce();
     countPresent();

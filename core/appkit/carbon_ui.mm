@@ -809,7 +809,37 @@ void pumpForPresent() {
     pumpOne(0, false);
 }
 
+namespace {
+int emulatedWidth = 0, emulatedHeight = 0;
+NSWindow *emulatedWindow = nil;
+}  // namespace
+void setEmulatedDisplayMode(int width, int height) {
+    emulatedWidth = width > 0 && height > 0 ? width : 0;
+    emulatedHeight = width > 0 && height > 0 ? height : 0;
+    log("display mode %d x %d emulated on the %g x %g screen", width, height, NSScreen.mainScreen.frame.size.width,
+        NSScreen.mainScreen.frame.size.height);
+}
+bool emulatedDisplaySize(int &width, int &height) {
+    if (!emulatedWidth) return false;
+    width = emulatedWidth;
+    height = emulatedHeight;
+    return true;
+}
+NSWindow *emulatedDisplayWindow() { return emulatedWidth ? emulatedWindow : nil; }
+void setEmulatedDisplayWindow(NSWindow *window) { emulatedWindow = window; }
+CGPoint toEmulatedWindowPoint(CGPoint point) {
+    NSWindow *window = emulatedDisplayWindow();
+    if (!window) return point;
+    NSSize real = window.frame.size;
+    return NSMakePoint(point.x * emulatedWidth / real.width, point.y * emulatedHeight / real.height);
+}
+
 CGPoint gameScreenPoint(CGPoint point) {
+    if (NSWindow *window = emulatedDisplayWindow()) {
+        // Quartz's top-left origin is the same corner on the emulated display and the real one.
+        NSRect real = window.frame;
+        return CGPointMake(point.x * real.size.width / emulatedWidth, point.y * real.size.height / emulatedHeight);
+    }
     if (!gameView || gameSize.width <= 0 || gameSize.height <= 0) return point;
     NSSize bounds = gameView.bounds.size;
     NSPoint inView = NSMakePoint(point.x * bounds.width / gameSize.width, point.y * bounds.height / gameSize.height);
