@@ -31,6 +31,9 @@ struct Callback {
     GuestAddr proc = 0, refCon = 0;
     GuestAddr scratch = 0;  // the callback's guest arguments
     uint32_t scratchSize = 0;
+    // AudioUnit version 1's AUInputRenderCallback (kAudioUnitProperty_SetInputCallback, SDL 1.2's): the flags by
+    // value and one AudioBuffer rather than a list: OSStatus (*)(refCon, flags, timeStamp, bus, AudioBuffer *).
+    bool version1 = false;
 };
 
 struct Unit {
@@ -87,8 +90,9 @@ OSStatus callGuest(void *data, AudioUnitRenderActionFlags *flags, const AudioTim
         samples += b.mDataByteSize;
     }
 
-    auto status = OSStatus(Runtime::threadCpu().call(
-        unit->proc, {unit->refCon, base, base + kTimeStampOffset, bus, frames, list}));
+    auto status = unit->version1
+                      ? OSStatus(Runtime::threadCpu().call(unit->proc, {unit->refCon, flags ? *flags : 0u, base + kTimeStampOffset, bus, list + 4}))
+                      : OSStatus(Runtime::threadCpu().call(unit->proc, {unit->refCon, base, base + kTimeStampOffset, bus, frames, list}));
 
     if (flags) *flags = mem.read<uint32_t>(base);
     for (uint32_t i = 0; i < count; i++) {
@@ -148,7 +152,23 @@ B32_THUNK(_AudioComponentInstanceDispose) {
 // The old Component Manager's names for the same thing, with the same shapes: Component
 // FindNextComponent(Component, ComponentDescription *) (whose description is AudioComponentDescription's),
 // OSErr OpenAComponent(Component, ComponentInstance *), OSErr CloseComponent(ComponentInstance).
-B32_THUNK(_FindNextComponent) { thunk__AudioComponentFindNext(c); }
+B32_THUNK(_FindNextComponent) {
+    auto after = static_cast<AudioComponent>(hostPointer(c.cpu.arg(0)));
+    AudioComponentDescription desc = *c.mem.ptr<AudioComponentDescription>(c.cpu.arg(1));
+    // The Component Manager's 'sdev' (kSoundOutputDeviceType) and an old default output subtype are today's
+    // output units; a mask of zero bits means "any".
+    // AudioUnit version 1's description of the default output ('aunt', 'out ', 'def ': SDL 1.2's) is today's
+    // kAudioUnitType_Output / kAudioUnitSubType_DefaultOutput / Apple.
+    if (desc.componentType == 'aunt' && desc.componentSubType == 'out ') {
+        desc.componentType = kAudioUnitType_Output;
+        desc.componentSubType = desc.componentManufacturer == 'sys ' ? kAudioUnitSubType_SystemOutput : kAudioUnitSubType_DefaultOutput;
+        desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+    }
+    AudioComponent found = AudioComponentFindNext(after, &desc);
+    if (!found) log("FindNextComponent found nothing for '%.4s' '%.4s' '%.4s' flags %x mask %x", (char *)&desc.componentType,
+                    (char *)&desc.componentSubType, (char *)&desc.componentManufacturer, desc.componentFlags, desc.componentFlagsMask);
+    c.ret(found ? hostHandle(found) : 0);
+}
 B32_THUNK(_OpenAComponent) { thunk__AudioComponentInstanceNew(c); }
 B32_THUNK(_CloseComponent) { thunk__AudioComponentInstanceDispose(c); }
 // OSErr GetComponentInfo(Component, ComponentDescription *, Handle name, Handle info, Handle icon): the
@@ -191,6 +211,16 @@ B32_THUNK(_AudioUnitSetProperty) {
     AudioUnitElement element = c.args.u32();
     GuestAddr data = c.args.ptr();
     UInt32 size = c.args.u32();
+    constexpr AudioUnitPropertyID kVersion1InputCallback = 7;  // kAudioUnitProperty_SetInputCallback, gone since 10.5's SDK
+    if (property == kVersion1InputCallback) {
+        // AudioUnitInputCallback { inputProc, inputProcRefCon }, run as today's render callback.
+        unit->render.proc = data ? c.mem.read<uint32_t>(data) : 0;
+        unit->render.refCon = data ? c.mem.read<uint32_t>(data + 4) : 0;
+        unit->render.version1 = true;
+        AURenderCallbackStruct callback = {unit->render.proc ? callGuest : nullptr, &unit->render};
+        c.ret(uint32_t(AudioUnitSetProperty(unit->host, kAudioUnitProperty_SetRenderCallback, scope, element, &callback, sizeof callback)));
+        return;
+    }
     if (property == kAudioUnitProperty_SetRenderCallback) {
         // AURenderCallbackStruct { proc, refCon }: two guest words.
         unit->render.proc = data ? c.mem.read<uint32_t>(data) : 0;

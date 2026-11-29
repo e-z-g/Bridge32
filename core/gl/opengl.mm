@@ -76,6 +76,9 @@ const CFunction kCGL[] = {
     {"gluErrorString", "s:u"},
     {"gluLookAt", "v:ddddddddd"},
     {"gluPerspective", "v:dddd"},
+    {"gluOrtho2D", "v:dddd"},
+    {"gluProject", "i:dddpppppp"},
+    {"gluUnProject", "i:dddpppppp"},
 };
 }  // namespace
 
