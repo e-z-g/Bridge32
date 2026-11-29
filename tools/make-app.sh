@@ -118,6 +118,9 @@ if [ -d "$input/Contents" ]; then
     # codesign refuses a bundle with extended attributes, which old apps have.
     xattr -crs "$out"  # -s: on links themselves (a Steam copy's dangling data link: DEFCON)
     codesign --force --sign - "$out"
+    # The guest's Frameworks are found through the bundle too (an Adobe AIR app's launcher looks for its runtime at
+    # [NSBundle mainBundle]'s Frameworks/Adobe AIR.framework: Osada); after signing, which would check the code in it.
+    [ -d "$out/Contents/B32Guest/Frameworks" ] && [ ! -e "$out/Contents/Frameworks" ] && ln -s B32Guest/Frameworks "$out/Contents/Frameworks"
     # Folders at the bundle's top level, beside Contents (dim3 games keep theirs in Foo.app/Data), go to the
     # same place, after signing, since codesign refuses a bundle root holding anything but Contents. The
     # seal doesn't cover them, which only matters to Gatekeeper for a quarantined copy.

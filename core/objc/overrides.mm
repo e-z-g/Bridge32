@@ -885,3 +885,17 @@ B32_OVERRIDE_WHEN(isObjectArray, "pointerAtIndex:") {
 B32_OVERRIDE_WHEN([](id receiver) { return [receiver isKindOfClass:[NSProcessInfo class]]; }, "physicalMemory") {
     o.c.ret64(uint64_t(512) << 20);
 }
+
+// B32_TRACE_FILES=1 also logs -[NSFileManager fileExistsAtPath:] and its answer, which file thunks don't see.
+namespace {
+bool tracingFileManager(id receiver) {
+    static const bool on = getenv("B32_TRACE_FILES") != nullptr;
+    return on && !object_isClass(receiver) && [receiver isKindOfClass:[NSFileManager class]];
+}
+}  // namespace
+B32_OVERRIDE_WHEN(tracingFileManager, "fileExistsAtPath:") {
+    NSString *path = (NSString *)o.bridge.toHost(o.args.ptr());
+    BOOL exists = [(NSFileManager *)o.receiver fileExistsAtPath:path];
+    b32::log("fileExistsAtPath(%s) = %d", [path description].UTF8String, exists);
+    o.c.ret(exists ? 1u : 0u);
+}
