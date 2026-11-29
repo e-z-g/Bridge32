@@ -16,6 +16,9 @@
 #import <AppKit/AppKit.h>
 #include <objc/runtime.h>
 #include <crt_externs.h>
+#include <unordered_map>
+#include <mutex>
+#include <atomic>
 
 using namespace b32;
 using namespace b32::objc;
@@ -70,12 +73,14 @@ NSWindow *inputWindow() {
 }
 bool scripted = false, scriptedDown = false;
 NSPoint scriptedAt;  // on the screen, from the main display's top left
+NSPoint scriptedContent;  // in the window's content, from its top left
 void postMouse(NSEventType type, CGPoint topLeft) {
     NSWindow *w = inputWindow();
     if (!w) return;
     NSRect content = [w contentRectForFrameRect:w.frame];
     NSPoint at = NSMakePoint(topLeft.x, content.size.height - topLeft.y);
     scripted = true;
+    scriptedContent = NSMakePoint(topLeft.x, topLeft.y);
     scriptedAt = NSMakePoint(content.origin.x + topLeft.x, NSScreen.screens.firstObject.frame.size.height - NSMaxY(content) + topLeft.y);
     if (type == NSEventTypeLeftMouseDown) scriptedDown = true;
     if (type == NSEventTypeLeftMouseUp) scriptedDown = false;
@@ -146,6 +151,12 @@ void scheduleScriptedInput() {
     }
 }
 }  // namespace
+bool b32::appkit::scriptedContentPoint(double &x, double &y) {
+    if (!scripted) return false;
+    x = scriptedContent.x;
+    y = scriptedContent.y;
+    return true;
+}
 bool b32::appkit::scriptedPointer(double &x, double &y, bool &down) {
     if (!scripted) return false;
     x = scriptedAt.x;
@@ -174,6 +185,38 @@ bool assumeActive(id receiver) {
 }
 }  // namespace
 B32_OVERRIDE_WHEN(assumeActive, "isActive") { o.c.ret(1u); }
+// ... and a window the guest brings forward is told it became key, though a background application's window never
+// does: SDL 1.2 takes input focus from windowDidBecomeKey:, and dropped every click without it (Sword & Sworcery).
+namespace {
+bool assumeActiveWindow(id receiver) {
+    static const bool on = getenv("B32_ASSUME_ACTIVE") != nullptr;
+    return on && !object_isClass(receiver) && [receiver isKindOfClass:[NSWindow class]];
+}
+void announceKey(NSWindow *window) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:window];
+    });
+}
+}  // namespace
+void b32::appkit::announceKeyWindowsOnce() {
+    static const bool on = getenv("B32_ASSUME_ACTIVE") != nullptr;
+    static std::atomic<bool> done{false};
+    if (!on || done.exchange(true)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (NSWindow *window in NSApp.windows)
+            [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:window];
+    });
+}
+B32_OVERRIDE_WHEN(assumeActiveWindow, "makeKeyAndOrderFront:") {
+    NSWindow *window = (NSWindow *)o.receiver;
+    [window makeKeyAndOrderFront:o.bridge.toHost(o.args.ptr())];
+    announceKey(window);
+}
+B32_OVERRIDE_WHEN(assumeActiveWindow, "makeKeyWindow") {
+    NSWindow *window = (NSWindow *)o.receiver;
+    [window makeKeyWindow];
+    announceKey(window);
+}
 
 // WindowRef -[NSWindow windowRef]: there is no Carbon window behind a host window, so it is a handle the Carbon
 // layer knows (Unity 3 players attach their AGL context to it with aglSetDrawable).
@@ -338,6 +381,58 @@ B32_OVERRIDE_WHEN(isImage, "unlockFocus") {
 namespace {
 bool isGraphicsContext(id receiver) { return [receiver isKindOfClass:[NSGraphicsContext class]]; }
 }  // namespace
+// +[NSGraphicsContext graphicsContextWithWindow:]: drawing straight into a window outside -drawRect: (SDL 1.2's
+// software surfaces blit there each frame) no longer reaches the screen. The window gets a bitmap of its content's
+// size instead, and each CGContextFlush of it puts the picture on the content view's layer.
+namespace b32 {
+extern void (*contextFlushHook)(CGContextRef);
+}
+namespace {
+bool isGraphicsContextClass(id receiver) { return receiver == [NSGraphicsContext class]; }
+std::mutex windowBitmapsLock;
+std::unordered_map<CGContextRef, NSWindow *> windowOfBitmap;
+char windowBitmapKey;
+void showWindowBitmap(CGContextRef ctx) {
+    NSWindow *window = nil;
+    {
+        std::lock_guard guard(windowBitmapsLock);
+        auto it = windowOfBitmap.find(ctx);
+        if (it == windowOfBitmap.end()) return;
+        window = it->second;
+    }
+    CGImageRef image = CGBitmapContextCreateImage(ctx);
+    if (!image) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSView *view = window.contentView;
+        view.wantsLayer = YES;
+        view.layer.contents = (__bridge id)image;
+        CGImageRelease(image);
+    });
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isGraphicsContextClass, "graphicsContextWithWindow:") {
+    NSWindow *window = (NSWindow *)o.bridge.toHost(o.args.ptr());
+    NSSize size = window.contentView.bounds.size;
+    NSGraphicsContext *existing = objc_getAssociatedObject(window, &windowBitmapKey);
+    if (existing && CGBitmapContextGetWidth(existing.CGContext) == size_t(size.width) &&
+        CGBitmapContextGetHeight(existing.CGContext) == size_t(size.height)) {
+        o.c.ret(o.bridge.toGuest(existing));
+        return;
+    }
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef bitmap = CGBitmapContextCreate(nullptr, size_t(size.width), size_t(size.height), 8, 0, space,
+                                                kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(space);
+    NSGraphicsContext *context = [NSGraphicsContext graphicsContextWithCGContext:bitmap flipped:NO];
+    CGContextRelease(bitmap);
+    objc_setAssociatedObject(window, &windowBitmapKey, context, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    {
+        std::lock_guard guard(windowBitmapsLock);
+        windowOfBitmap[context.CGContext] = window;
+    }
+    b32::contextFlushHook = showWindowBitmap;
+    o.c.ret(o.bridge.toGuest(context));
+}
 B32_OVERRIDE_WHEN(isGraphicsContext, "graphicsPort") {
     o.c.ret(o.bridge.toGuest((id)static_cast<NSGraphicsContext *>(o.receiver).CGContext));
 }

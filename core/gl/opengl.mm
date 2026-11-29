@@ -5,6 +5,7 @@
 // threads.
 
 #include "core/Log.h"
+#include "core/appkit/Carbon.h"
 #include "core/Runtime.h"
 #include "core/objc/Dispatch.h"
 #include "core/thunks/CTable.h"
@@ -473,11 +474,13 @@ B32_OVERRIDE_WHEN(isOpenGLView, "openGLContext") {
     o.c.ret(o.bridge.toGuest(context));
 }
 B32_OVERRIDE_WHEN(isOpenGLContext, "flushBuffer") {
+    b32::appkit::announceKeyWindowsOnce();
     countPresent();
     snapshotIfAsked();
     [(NSOpenGLContext *)o.receiver flushBuffer];
 }
 B32_THUNK(_CGLFlushDrawable) {
+    b32::appkit::announceKeyWindowsOnce();
     countPresent();
     snapshotIfAsked();
     c.ret(uint32_t(CGLFlushDrawable(static_cast<CGLContextObj>(hostPointer(c.args.u32())))));

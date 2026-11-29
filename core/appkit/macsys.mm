@@ -113,6 +113,23 @@ B32_THUNK(_CGGetLastMouseDelta) {
     GuestAddr dxOut = c.args.ptr(), dyOut = c.args.ptr();
     int32_t dx = 0, dy = 0;
     CGGetLastMouseDelta(&dx, &dy);
+    // During a scripted run (B32_CLICKS) the movement is the scripted pointer's: the first call pins a full-screen
+    // game's relative pointer to its top left corner (SDL 1.2 moves its pointer by these deltas alone in full
+    // screen), and each later one moves it by the change since the last.
+    double x, y;
+    if (appkit::scriptedContentPoint(x, y)) {
+        static bool pinned = false;
+        static double lastX = 0, lastY = 0;
+        if (!pinned) {
+            pinned = true;
+            dx = dy = -20000;
+        } else {
+            dx = int32_t(std::lround(x - lastX));
+            dy = int32_t(std::lround(y - lastY));
+            lastX = x;
+            lastY = y;
+        }
+    }
     if (dxOut) c.mem.write<int32_t>(dxOut, dx);
     if (dyOut) c.mem.write<int32_t>(dyOut, dy);
 }

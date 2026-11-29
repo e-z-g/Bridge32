@@ -27,6 +27,12 @@ NSView *carbonViewForPort(GuestAddr port);
 // The pointer of a scripted test run (B32_CLICKS, appkit.mm): where it is on the screen, from the top left of the
 // main display, and whether its button is down. False when no script is running, for the real mouse.
 bool scriptedPointer(double &x, double &y, bool &down);
+// The same pointer in the frontmost window's content, from its top left, as B32_CLICKS gives it.
+bool scriptedContentPoint(double &x, double &y);
+// With B32_ASSUME_ACTIVE, once: every window of the application, hidden ones too, is announced as having become key
+// (called at the first presented frame; SDL 1.2 in full screen draws through Bridge32's own window and never
+// heard its own become key).
+void announceKeyWindowsOnce();
 // The WindowRef standing for a Cocoa window the guest made itself (-[NSWindow windowRef]), so the Carbon and AGL
 // calls it hands that to find the window and its own content view; the window's view and delegate are left alone.
 GuestAddr windowRefForCocoaWindow(Runtime &rt, NSWindow *window);

@@ -362,7 +362,7 @@ constexpr CFunction kCoreGraphics[] = {
     {"CGContextSetTextDrawingMode", "v:oi"}, {"CGContextAddPath", "v:oo"}, {"CGContextSetShouldAntialias", "v:ou"},
     {"CGContextSetAllowsFontSubpixelPositioning", "v:ou"}, {"CGContextSetShouldSubpixelQuantizeFonts", "v:ou"},
     {"CGContextSetAllowsAntialiasing", "v:ou"}, {"CGContextDrawPath", "v:oi"}, {"CGContextEOFillPath", "v:o"},
-    {"CGContextRelease", "v:o"}, {"CGContextRetain", "o:o"}, {"CGContextFlush", "v:o"},
+    {"CGContextRelease", "v:o"}, {"CGContextRetain", "o:o"},
     {"CGBitmapContextCreateImage", "o:o"}, {"CGBitmapContextGetWidth", "z:o"},
     {"CGBitmapContextGetHeight", "z:o"}, {"CGBitmapContextGetBytesPerRow", "z:o"},
     {"CGPathCreateMutable", "o:"}, {"CGPathRelease", "v:o"}, {"CGPathRetain", "o:o"}, {"CGPathCloseSubpath", "v:o"},
@@ -1104,4 +1104,16 @@ B32_THUNK(_CFPropertyListCreateWithData) {
     if (formatOut) c.mem.write<int32_t>(formatOut, int32_t(format));
     if (errorOut) c.mem.write<uint32_t>(errorOut, error ? c.rt.bridge().toGuest((id)error) : 0);
     c.ret(plist ? c.rt.bridge().toGuest((id)plist) : 0);
+}
+
+// void CGContextFlush(CGContextRef): the host's, after a hook the Mac shell sets (a window's drawing that SDL 1.2
+// flushes, shown on its view: core/appkit/appkit.mm).
+namespace b32 {
+void (*contextFlushHook)(CGContextRef) = nullptr;
+}
+B32_THUNK(_CGContextFlush) {
+    auto ctx = (CGContextRef)c.rt.bridge().toHost(c.args.ptr());
+    if (!ctx) return;
+    CGContextFlush(ctx);
+    if (b32::contextFlushHook) b32::contextFlushHook(ctx);
 }
