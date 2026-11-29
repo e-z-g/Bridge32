@@ -152,9 +152,27 @@ B32_THUNK(_CFURLCreateFromFSRef) {
     c.args.ptr();
     c.ret(bridge(c).toGuest((__bridge id)CFURLCreateFromFSRef(nullptr, fsRef(c, c.args.ptr()))));
 }
+// OSStatus FSPathMakeRef(const UInt8 *path, FSRef *, Boolean *isDirectory); with B32_TRACE_FILES each path
+// and its result are logged.
+B32_THUNK(_FSPathMakeRef) {
+    const char *path = c.mem.cstr(c.args.ptr());
+    GuestAddr ref = c.args.ptr(), isDirectory = c.args.ptr();
+    Boolean directory = false;
+    OSStatus status = FSPathMakeRef(reinterpret_cast<const UInt8 *>(path), ref ? fsRef(c, ref) : nullptr, &directory);
+    if (isDirectory) c.mem.write<uint8_t>(isDirectory, directory);
+    static const bool trace = getenv("B32_TRACE_FILES") != nullptr;
+    if (trace) log("FSPathMakeRef(%s) = %d", path, int(status));
+    c.ret(uint32_t(status));
+}
+// Boolean CFURLGetFSRef(CFURLRef, FSRef *): the URL made absolute first. CFBundleCopyResourcesDirectoryURL gives
+// one relative to the bundle, which today's CFURLGetFSRef refuses ("passed a URL which has no scheme"), so Gratuitous
+// Space Battles never found its Resources folder to change to.
 B32_THUNK(_CFURLGetFSRef) {
     NSURL *url = object(c);
-    c.ret(CFURLGetFSRef((CFURLRef)url, fsRef(c, c.args.ptr())));
+    if ([url isKindOfClass:[NSURL class]] && url.baseURL) url = url.absoluteURL;
+    Boolean ok = CFURLGetFSRef((CFURLRef)url, fsRef(c, c.args.ptr()));
+    if (!ok) log("CFURLGetFSRef(%s) failed", [url description].UTF8String);
+    c.ret(ok);
 }
 // The allocator argument is a guest value the host can't use; the default is fine.
 B32_THUNK(_CFBundleCreate) {
@@ -192,7 +210,6 @@ B32_THUNK(_CFBundleGetFunctionPointerForName) {
 namespace {
 const CFunction kFiles[] = {
     {"FSFindFolder", "i:iuup"},
-    {"FSPathMakeRef", "i:ppp"},
     {"FSRefMakePath", "i:ppu"},
     {"FSDeleteObject", "i:p"},
     {"FSCloseFork", "i:i"},

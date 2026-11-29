@@ -956,6 +956,41 @@ B32_THUNK(_CreateNewWindow) {
     c.mem.write<uint32_t>(out, window->handle);
     c.ret(0);
 }
+// OSStatus CreateCustomWindow(const WindowDefSpec *, WindowClass, WindowAttributes, const Rect *bounds, WindowRef *):
+// a window whose frame the application's own definition draws (Gratuitous Space Battles' plain one); here a
+// window without a frame, which is what such definitions mostly drew.
+B32_THUNK(_CreateCustomWindow) {
+    ensureCarbonApplication();
+    c.args.ptr();
+    c.args.u32();
+    c.args.u32();
+    NSRect rect = readRect(c, c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    CWindow *window = registerWindow(c, makeNSWindow(rect, NSWindowStyleMaskBorderless));
+    window->window.acceptsMouseMovedEvents = YES;
+    c.mem.write<uint32_t>(out, window->handle);
+    c.ret(0);
+}
+// OSStatus RegisterToolboxObjectClass(CFStringRef, ToolboxObjectClassRef base, ItemCount, const EventTypeSpec *,
+// EventHandlerUPP, void *, ToolboxObjectClassRef *out): only for custom window definitions, which
+// CreateCustomWindow doesn't call; a token for the class.
+B32_THUNK(_RegisterToolboxObjectClass) {
+    for (int i = 0; i < 6; i++) c.args.u32();
+    GuestAddr out = c.args.ptr();
+    static GuestAddr token = 0;
+    if (!token) token = c.heap.calloc(1, 16);
+    if (out) c.mem.write<uint32_t>(out, token);
+    c.ret(0);
+}
+B32_THUNK(_RegisterAppearanceClient) { c.ret(0); }
+// void SetWTitle(WindowRef, ConstStr255Param): the title from a Pascal string.
+B32_THUNK(_SetWTitle) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr title = c.args.ptr();
+    if (!w || !title) return;
+    std::string text(c.mem.ptr<char>(title + 1), c.mem.read<uint8_t>(title));
+    w->window.title = [[[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSMacOSRomanStringEncoding] autorelease] ?: @"";
+}
 B32_THUNK(_DisposeWindow) {
     GuestAddr handle = c.args.ptr();
     if (CWindow *w = windowOf(handle)) {
@@ -1074,6 +1109,36 @@ B32_THUNK(_GetWindowBounds) {
     c.args.u32();
     GuestAddr out = c.args.ptr();
     if (w) writeRect(c, out, globalBounds(w));
+    c.ret(0);
+}
+// OSStatus GetAvailableWindowPositioningBounds(GDHandle, Rect *out): the main screen less the menu bar and Dock.
+B32_THUNK(_GetAvailableWindowPositioningBounds) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    NSScreen *screen = NSScreen.mainScreen;
+    CGFloat height = NSScreen.screens.firstObject.frame.size.height;
+    NSRect visible = screen.visibleFrame;
+    writeRect(c, out, NSMakeRect(visible.origin.x, height - NSMaxY(visible), visible.size.width, visible.size.height));
+    c.ret(0);
+}
+// OSStatus GetWindowStructureWidths(WindowRef, Rect *out): the frame's width on each side, the title bar on top.
+B32_THUNK(_GetWindowStructureWidths) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    NSRect frame = w ? w->window.frame : NSZeroRect, content = w ? [w->window contentRectForFrameRect:frame] : NSZeroRect;
+    const int16_t widths[4] = {int16_t(NSMaxY(frame) - NSMaxY(content)), int16_t(content.origin.x - frame.origin.x),
+                               int16_t(content.origin.y - frame.origin.y), int16_t(NSMaxX(frame) - NSMaxX(content))};
+    c.mem.writeArray<int16_t>(out, widths, 4);
+    c.ret(0);
+}
+// GDHandle GetWindowGreatestAreaDevice(WindowRef, WindowRegionCode, GDHandle *out, Rect *outBounds): the main screen.
+B32_THUNK(_GetWindowGreatestAreaDevice) {
+    c.args.ptr();
+    c.args.u32();
+    GuestAddr device = c.args.ptr(), bounds = c.args.ptr();
+    if (device) c.mem.write<uint32_t>(device, b32::appkit::mainDeviceHandle(c.rt));
+    NSRect screen = NSScreen.screens.firstObject.frame;
+    if (bounds) writeRect(c, bounds, NSMakeRect(0, 0, screen.size.width, screen.size.height));
     c.ret(0);
 }
 B32_THUNK(_SetWindowBounds) {

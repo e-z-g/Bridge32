@@ -827,6 +827,37 @@ B32_THUNK(_GetHandleSize) {
     c.ret(master ? c.heap.sizeOf(c.mem.read<uint32_t>(master)) : 0);
 }
 B32_THUNK(_DisposeHandle) {}
+// OSErr PtrAndHand(const void *, Handle, long size): the bytes added at the handle's end, the block moved to a
+// larger one.
+B32_THUNK(_PtrAndHand) {
+    GuestAddr from = c.args.ptr(), master = c.args.ptr();
+    uint32_t size = c.args.u32();
+    if (!master) {
+        c.ret(uint32_t(int32_t(-109)));  // nilHandleErr
+        return;
+    }
+    GuestAddr old = c.mem.read<uint32_t>(master);
+    uint32_t had = old ? c.heap.sizeOf(old) : 0;
+    GuestAddr block = c.heap.calloc(1, had + size ? had + size : 1);
+    if (had) c.mem.copyIn(block, c.mem.ptr<char>(old), had);
+    if (size) c.mem.copyIn(block + had, c.mem.ptr<char>(from), size);
+    c.mem.write<uint32_t>(master, block);
+    if (old) c.heap.free(old);
+    c.ret(0);
+}
+// Handle NewHandle(Size), NewHandleClear(Size): a master pointer to a zeroed block of that size on the guest heap.
+B32_THUNK(_NewHandle) {
+    uint32_t size = c.args.u32();
+    GuestAddr master = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(master, c.heap.calloc(1, size ? size : 1));
+    c.ret(master);
+}
+B32_THUNK(_NewHandleClear) {
+    uint32_t size = c.args.u32();
+    GuestAddr master = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(master, c.heap.calloc(1, size ? size : 1));
+    c.ret(master);
+}
 // void GetIndString(Str255 out, resID, index): the index'th Pascal string of a 'STR#' resource.
 B32_THUNK(_GetIndString) {
     GuestAddr out = c.args.ptr();

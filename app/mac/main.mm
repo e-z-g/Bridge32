@@ -97,6 +97,10 @@ int main(int argc, char **argv) {
         }
         // A launcher script usually cd's there first.
         if ([[bundle objectForInfoDictionaryKey:@"B32GuestChdir"] boolValue]) chdir(macos.fileSystemRepresentation);
+        // B32_GUEST_CWD=Resources (the bundle's Resources folder) or a path: the folder the guest starts in, for a
+        // test of a program that opens its data by relative paths.
+        if (const char *cwd = getenv("B32_GUEST_CWD"))
+            chdir(std::strcmp(cwd, "Resources") == 0 ? bundle.resourcePath.fileSystemRepresentation : cwd);
         rt.load(path.fileSystemRepresentation);
         b32::log("loaded %s", path.fileSystemRepresentation);
 

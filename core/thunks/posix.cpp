@@ -880,9 +880,13 @@ int b32::scanGuest(Call &c, Args &args, const char *input, const char *format, s
         char conv = *f;
         spec += length;
         if (conv == '[') {
+            // A ']' first in the set (after '[' or '[^') is one of its characters, not its end: iniparser's
+            // section pattern "[%[^]]" (Gratuitous Tank Battles read no section, and so no text, without this).
+            spec += *f++;
+            if (*f == '^') spec += *f++;
+            if (*f == ']') spec += *f++;
             while (*f && *f != ']') spec += *f++;
             if (*f == ']') spec += *f++;
-            if (spec.back() != ']' && *f) spec += *f++;
         } else {
             spec += *f++;
         }

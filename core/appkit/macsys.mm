@@ -48,6 +48,9 @@ const CFunction kDisplays[] = {
     {"CGDisplayIsMain", "i:u"},
     {"CGDisplayMirrorsDisplay", "u:u"},
     {"CGDisplayIDToOpenGLDisplayMask", "u:u"},
+    {"CGDisplayUnitNumber", "u:u"},
+    {"CGDisplayVendorNumber", "u:u"},
+    {"CGDisplayModelNumber", "u:u"},
     {"CGShieldingWindowLevel", "i:"},
     {"CGWindowLevelForKey", "i:i"},
 #if !defined(B32_GUEST_BIG_ENDIAN)
@@ -327,6 +330,26 @@ B32_SUCCEEDS(_CGReleaseDisplayFadeReservation)
 // CGDisplayErr: kCGErrorFailure, so no fade is attempted.
 B32_THUNK(_CGAcquireDisplayFadeReservation) { c.ret(1000); }
 
+B32_THUNK(_LSRegisterURL) { c.ret(0); }  // the application is known to Launch Services as it is
+// OSStatus UCConvertUTCDateTimeToCFAbsoluteTime(const UTCDateTime *, CFAbsoluteTime *out)
+B32_THUNK(_UCConvertUTCDateTimeToCFAbsoluteTime) {
+    UTCDateTime date;
+    std::memcpy(&date, c.mem.ptr<char>(c.args.ptr()), sizeof date);
+    GuestAddr out = c.args.ptr();
+    CFAbsoluteTime time = 0;
+    OSStatus status = UCConvertUTCDateTimeToCFAbsoluteTime(&date, &time);
+    c.mem.write<double>(out, time);
+    c.ret(uint32_t(status));
+}
+// OSStatus UCConvertCFAbsoluteTimeToSeconds(CFAbsoluteTime, UInt32 *out)
+B32_THUNK(_UCConvertCFAbsoluteTimeToSeconds) {
+    CFAbsoluteTime time = c.args.f64();
+    GuestAddr out = c.args.ptr();
+    UInt32 seconds = 0;
+    OSStatus status = UCConvertCFAbsoluteTimeToSeconds(time, &seconds);
+    c.mem.write<uint32_t>(out, seconds);
+    c.ret(uint32_t(status));
+}
 B32_THUNK(_HideMenuBar) { [NSMenu setMenuBarVisible:NO]; }
 B32_THUNK(_ShowMenuBar) { [NSMenu setMenuBarVisible:YES]; }
 B32_THUNK(_UpdateSystemActivity) { c.ret(0); }

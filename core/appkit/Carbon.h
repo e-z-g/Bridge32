@@ -20,6 +20,8 @@ namespace appkit {
 // (core/appkit/quickdraw.mm).
 extern GuestAddr currentPort;
 GuestAddr screenPixMap(Runtime &rt);
+// The handle of the GDevice standing for the main screen (GetMainDevice's).
+GuestAddr mainDeviceHandle(Runtime &rt);
 // Makes the guest a running Mac application the first time Carbon UI is used.
 void ensureCarbonApplication();
 // The content view behind a guest window or its port, or nil.

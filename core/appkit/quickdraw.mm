@@ -118,6 +118,10 @@ b32::appkit::PortState &stateOf(GuestAddr port) {
 }  // namespace
 
 namespace b32::appkit {
+GuestAddr mainDeviceHandle(Runtime &rt) { return screenDeviceHandle(rt); }
+}  // namespace b32::appkit
+
+namespace b32::appkit {
 
 GuestAddr currentQuickDrawPort() { return currentPort; }
 
