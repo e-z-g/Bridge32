@@ -421,15 +421,48 @@ B32_THUNK(_KLGetCurrentKeyboardLayout) {
     c.ret(0);
 }
 // OSStatus KLGetKeyboardLayoutProperty(KeyboardLayoutRef, KeyboardLayoutPropertyTag, const void **value):
-// kKLuchrData (1) is the host's layout; there is no 'KCHR' (0), and the rest aren't known.
+// kKLuchrData (1) is the host's layout; there is no 'KCHR' (0). The names (kKLLocalizedName 4, kKLName 5) and
+// kKLLanguageCode (9) are the host's current layout's, as CFStrings the guest doesn't own; kKLIdentifier (2),
+// kKLGroupIdentifier (6) and kKLKind (7) are numbers in the pointer: U.S. (0), Roman (0), uchr only (1).
+// (DEFCON passes the name straight to CFStringGetCString.)
 B32_THUNK(_KLGetKeyboardLayoutProperty) {
     c.args.u32();
     uint32_t tag = c.args.u32();
     GuestAddr out = c.args.ptr();
-    constexpr uint32_t kKLKCHRData = 0, kKLuchrData = 1;
-    GuestAddr value = tag == kKLuchrData ? guestUchr(c) : 0;
+    constexpr uint32_t kKLKCHRData = 0, kKLuchrData = 1, kKLIdentifier = 2, kKLLocalizedName = 4, kKLName = 5,
+                       kKLGroupIdentifier = 6, kKLKind = 7, kKLLanguageCode = 9;
+    GuestAddr value = 0;
+    bool known = tag == kKLKCHRData;
+    if (tag == kKLuchrData) {
+        value = guestUchr(c);
+        known = value != 0;
+    } else if (tag == kKLIdentifier || tag == kKLGroupIdentifier) {
+        known = true;
+    } else if (tag == kKLKind) {
+        value = 1;  // kKLuchrKind
+        known = true;
+    } else if (tag == kKLLocalizedName || tag == kKLName || tag == kKLLanguageCode) {
+        static GuestAddr names[3];
+        int slot = tag == kKLLanguageCode ? 2 : tag == kKLName ? 1 : 0;
+        if (!names[slot]) {
+            CFStringRef text = CFSTR("U.S.");
+            if (TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource()) {
+                if (slot == 2) {
+                    auto languages = (CFArrayRef)TISGetInputSourceProperty(source, kTISPropertyInputSourceLanguages);
+                    text = languages && CFArrayGetCount(languages) ? (CFStringRef)CFArrayGetValueAtIndex(languages, 0) : CFSTR("en");
+                } else if (auto name = (CFStringRef)TISGetInputSourceProperty(source, kTISPropertyLocalizedName)) {
+                    text = name;
+                }
+                text = CFStringCreateCopy(nullptr, text);  // kept for the run: the guest doesn't own it
+                CFRelease(source);
+            }
+            names[slot] = c.rt.bridge().toGuest((__bridge id)text);
+        }
+        value = names[slot];
+        known = true;
+    }
     if (out) c.mem.write<uint32_t>(out, value);
-    c.ret(value || tag == kKLKCHRData ? 0 : uint32_t(-50));  // paramErr
+    c.ret(known ? 0 : uint32_t(-50));  // paramErr
 }
 // OSStatus UCKeyTranslate(const UCKeyboardLayout *, UInt16 keyCode, UInt16 action, UInt32 modifiers,
 //     UInt32 keyboardType, OptionBits options, UInt32 *deadKeyState, UniCharCount max,

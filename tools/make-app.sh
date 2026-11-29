@@ -107,7 +107,7 @@ if [ -d "$input/Contents" ]; then
         cat "$guest/Contents/$relative/..namedfork/rsrc" > "$out/Contents/B32Guest/Forks/$relative"
     done
     # codesign refuses a bundle with extended attributes, which old apps have.
-    xattr -cr "$out"
+    xattr -crs "$out"  # -s: on links themselves (a Steam copy's dangling data link: DEFCON)
     codesign --force --sign - "$out"
     # Folders at the bundle's top level, beside Contents (dim3 games keep theirs in Foo.app/Data), go to the
     # same place, after signing, since codesign refuses a bundle root holding anything but Contents. The
