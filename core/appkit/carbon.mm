@@ -661,6 +661,20 @@ B32_THUNK(_SameProcess) {
 B32_THUNK(_GetFrontProcess) { c.ret(0); }
 B32_THUNK(_SetFrontProcess) { c.ret(0); }
 B32_THUNK(_GetProcessInformation) { c.ret(uint32_t(-600)); }  // procNotFound
+// CoreGraphics Services' private process calls, which SDL 1.2's SDLMain uses
+// to bring an app started outside a bundle to the front. The shell is already
+// a foreground app, so each succeeds without doing anything.
+// OSErr CPSGetCurrentProcess(CPSProcessSerNum *psn): kCurrentProcess, {0, 2}
+B32_THUNK(_CPSGetCurrentProcess) {
+    uint32_t psn = c.args.ptr();
+    if (psn) {
+        c.mem.write<uint32_t>(psn, 0);
+        c.mem.write<uint32_t>(psn + 4, 2);
+    }
+    c.ret(0);
+}
+B32_THUNK(_CPSEnableForegroundOperation) { c.ret(0); }
+B32_THUNK(_CPSSetFrontProcess) { c.ret(0); }
 B32_THUNK(_EnterMovies) { c.ret(0); }
 // The movie toolbox: nothing plays, and a movie that isn't found is skipped
 // where one that fails to open gets retried.
