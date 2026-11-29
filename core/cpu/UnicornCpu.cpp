@@ -101,6 +101,34 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
     uc_hook hook;
     check(uc_hook_add(uc_, &hook, UC_HOOK_MEM_UNMAPPED, reinterpret_cast<void *>(onUnmapped), this, 1, 0),
           "unmapped hook");
+    // B32_PEEK=addr,addr,...: each time the guest reaches one of these addresses, log eip, esp, ebp, eax, ecx,
+    // edx and the sixteen words below ebp (a function's locals), to see when a value goes wrong.
+    if (const char *peek = getenv("B32_PEEK")) {
+        for (const char *p = peek; *p;) {
+            char *end = nullptr;
+            uint64_t addr = std::strtoull(p, &end, 0);
+            if (end == p) break;
+            uc_hook peekHook;
+            check(uc_hook_add(uc_, &peekHook, UC_HOOK_CODE, reinterpret_cast<void *>(+[](uc_engine *uc, uint64_t at, uint32_t, void *user) {
+                      auto *cpu = static_cast<UnicornCpu *>(user);
+                      uint32_t r[6];
+                      int ids[6] = {UC_X86_REG_ESP, UC_X86_REG_EBP, UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_ESI};
+                      for (int i = 0; i < 6; i++) uc_reg_read(uc, ids[i], &r[i]);
+                      std::string words;
+                      for (int i = 16; i >= 1; i--) {
+                          uint32_t a = r[1] - 4 * i;
+                          char text[24];
+                          std::snprintf(text, sizeof text, " -%x:%08x", 4 * i, cpu->mem().isMapped(a) ? cpu->mem().read<uint32_t>(a) : 0);
+                          words += text;
+                      }
+                      log("peek eip=%08llx esp=%08x ebp=%08x eax=%08x ecx=%08x edx=%08x esi=%08x;%s", (unsigned long long)at, r[0], r[1],
+                          r[2], r[3], r[4], r[5], words.c_str());
+                  }),
+                  this, addr, addr),
+                  "peek hook");
+            p = *end == ',' ? end + 1 : end;
+        }
+    }
 
     // The sentinel's page, eagerly: it holds the GDT, which segment loads
     // read outside of emulation.

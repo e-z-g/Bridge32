@@ -85,6 +85,15 @@ if [ -d "$input/Contents" ]; then
     clone() { cp -cR "$1" "$2" 2>/dev/null || cp -R "$1" "$2"; }
     clone "$guest/Contents/MacOS/." "$out/Contents/B32Guest/MacOS/"
     [ -d "$guest/Contents/Resources" ] && clone "$guest/Contents/Resources/." "$out/Contents/Resources/"
+    # An i386 or PowerPC app inside the Resources (a launcher's game: Trine's TrineGame.app) is wrapped too, in
+    # place; -[NSWorkspace launchApplication:] on it starts it through Bridge32 (core/appkit/appkit.mm).
+    find "$out/Contents/Resources" -maxdepth 2 -type d -name '*.app' | while IFS= read -r nested; do
+        nested_exec=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$nested/Contents/Info.plist" 2>/dev/null) || continue
+        runs_here "$nested/Contents/MacOS/$nested_exec" || continue
+        mv "$nested" "$nested.b32guest"
+        sh "$here/make-app.sh" "$nested.b32guest" "$nested" > /dev/null
+        rm -rf "$nested.b32guest"
+    done
     # and are found beside the executable too (openFrameworks reads "../Resources/data" from it: Super Hexagon).
     ln -s ../Resources "$out/Contents/B32Guest/Resources"
     [ -d "$guest/Contents/Frameworks" ] && clone "$guest/Contents/Frameworks" "$out/Contents/B32Guest/Frameworks"

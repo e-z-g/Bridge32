@@ -16,6 +16,8 @@
 #import <AppKit/AppKit.h>
 #include <objc/runtime.h>
 #include <crt_externs.h>
+#include <cmath>
+#include <spawn.h>
 #include <unordered_map>
 #include <mutex>
 #include <atomic>
@@ -196,6 +198,88 @@ bool isGuestApplication(id receiver) {
     return std::strncmp(name, "NS", 2) != 0 && name[0] != '_';
 }
 }  // namespace
+// -[NSWorkspace launchApplication:] and -openFile: on an app tools/make-app.sh wrapped (a launcher's game inside its
+// Resources: Trine's TrineGame.app) start its Bridge32 program directly, as a child with this run's environment
+// (B32_GUEST_LIBS, B32_WINDOWED, the log), which LaunchServices wouldn't pass on. Anything else is the host's.
+namespace {
+bool isWorkspace(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSWorkspace class]]; }
+bool launchWrapped(NSString *path) {
+    // The program inside a bundle (Foo.app/Contents/MacOS/Foo, Trine's launcher's way) stands for the bundle.
+    NSRange contents = [path rangeOfString:@".app/Contents/MacOS/" options:NSBackwardsSearch];
+    if (contents.location != NSNotFound) path = [path substringToIndex:contents.location + 4];
+    if (![path.pathExtension isEqualToString:@"app"]) return false;
+    if (!path.isAbsolutePath) path = [NSFileManager.defaultManager.currentDirectoryPath stringByAppendingPathComponent:path];
+    NSBundle *bundle = [NSBundle bundleWithPath:path];
+    if (!bundle.infoDictionary[@"B32GuestExecutable"] || !bundle.executablePath) return false;
+    const char *program = bundle.executablePath.fileSystemRepresentation;
+    char *argv[] = {const_cast<char *>(program), nullptr};
+    // The child's scripted input is B32_CHILD_CLICKS, not this run's B32_CLICKS (a launcher's clicks).
+    std::vector<std::string> env;
+    for (char **e = *_NSGetEnviron(); *e; e++) {
+        if (std::strncmp(*e, "B32_CLICKS=", 11) == 0) continue;
+        if (std::strncmp(*e, "B32_CHILD_CLICKS=", 17) == 0) env.push_back(std::string("B32_CLICKS=") + (*e + 17));
+        else env.push_back(*e);
+    }
+    std::vector<char *> envp;
+    for (std::string &e : env) envp.push_back(e.data());
+    envp.push_back(nullptr);
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, program, nullptr, nullptr, argv, envp.data());
+    b32::log("started the wrapped app %s (pid %d, %s)", path.UTF8String, pid, rc ? strerror(rc) : "ok");
+    return rc == 0;
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isWorkspace, "launchApplication:", "openFile:") {
+    NSString *path = (NSString *)o.bridge.toHost(o.args.ptr());
+    if ([path isKindOfClass:[NSString class]] && launchWrapped(path)) {
+        o.c.ret(1u);
+        return;
+    }
+    BOOL ok = std::strcmp(o.name, "openFile:") == 0 ? [(NSWorkspace *)o.receiver openFile:path]
+                                                     : [(NSWorkspace *)o.receiver launchApplication:path];
+    o.c.ret(ok ? 1u : 0u);
+}
+// A window or view rect whose size no window can have (negative, not finite, or over 100,000 points) is the main
+// screen's. SDL 1.2's full-screen path (Sword & Sworcery's, Trine's build) makes its window and view from a rect it
+// never filled in, so its size is whatever was on the stack: here a negative width, which AppKit turns into an
+// origin 9.7e9 points away, and every pointer position SDL converts through the view is lost (no click lands).
+namespace {
+bool isWindowInstance(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSWindow class]]; }
+bool isViewInstance(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSView class]]; }
+NSRect guestRect(OverrideCall &o) {
+    NSRect rect;
+    rect.origin.x = o.args.f32();
+    rect.origin.y = o.args.f32();
+    rect.size.width = o.args.f32();
+    rect.size.height = o.args.f32();
+    auto bad = [](CGFloat v) { return !std::isfinite(v) || std::fabs(v) > 100000; };
+    if (bad(rect.origin.x) || bad(rect.origin.y) || bad(rect.size.width) || bad(rect.size.height) || rect.size.width < 0 ||
+        rect.size.height < 0) {
+        NSRect screen = NSScreen.mainScreen.frame;
+        log("-%s given the rect {%g %g %g %g}; the main screen's size instead", o.name, rect.origin.x, rect.origin.y,
+            rect.size.width, rect.size.height);
+        rect = NSMakeRect(0, 0, screen.size.width, screen.size.height);
+    }
+    return rect;
+}
+}  // namespace
+B32_OVERRIDE_WHEN_SUPER(isWindowInstance, "initWithContentRect:styleMask:backing:defer:") {
+    NSRect rect = guestRect(o);
+    NSWindowStyleMask style = o.args.u32();
+    NSBackingStoreType backing = NSBackingStoreType(o.args.u32());
+    BOOL defer = (o.args.u32() & 0xff) != 0;
+    using Init = id (*)(id, SEL, NSRect, NSWindowStyleMask, NSBackingStoreType, BOOL);
+    id result = o.superClass ? ((Init)class_getMethodImplementation(o.superClass, o.sel))(o.receiver, o.sel, rect, style, backing, defer)
+                             : [(NSWindow *)o.receiver initWithContentRect:rect styleMask:style backing:backing defer:defer];
+    o.c.ret(o.bridge.toGuest(result));
+}
+B32_OVERRIDE_WHEN_SUPER(isViewInstance, "initWithFrame:") {
+    NSRect rect = guestRect(o);
+    using Init = id (*)(id, SEL, NSRect);
+    id result = o.superClass ? ((Init)class_getMethodImplementation(o.superClass, o.sel))(o.receiver, o.sel, rect)
+                             : [(NSView *)o.receiver initWithFrame:rect];
+    o.c.ret(o.bridge.toGuest(result));
+}
 B32_OVERRIDE_WHEN(isGuestApplication, "isRunning") { o.c.ret(guestAppStopped ? 0u : 1u); }
 B32_OVERRIDE_WHEN(isGuestApplication, "stop:") {
     guestAppStopped = true;
@@ -262,9 +346,9 @@ NSPoint scriptedScreenPoint() {  // bottom-left origin, as AppKit's
     b32::appkit::scriptedPointer(x, y, down);
     return NSMakePoint(x, NSScreen.screens.firstObject.frame.size.height - y);
 }
-bool scriptedEventClass(id r) { return isEventClass(r) && scriptedOn(r); }
 bool scriptedWindow(id r) { return isWindow(r) && scriptedOn(r); }
 }  // namespace
+bool scriptedEventClass(id r) { return isEventClass(r) && scriptedOn(r); }
 B32_OVERRIDE_WHEN(scriptedEventClass, "mouseLocation") { retPoint(o, scriptedScreenPoint()); }
 B32_OVERRIDE_WHEN(scriptedWindow, "mouseLocationOutsideOfEventStream") {
     NSPoint p = scriptedScreenPoint();

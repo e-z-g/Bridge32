@@ -8,6 +8,7 @@
 #include "core/Log.h"
 #include "core/Runtime.h"
 
+#include <glob.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
 #include <fts.h>
@@ -1436,4 +1437,62 @@ B32_THUNK(_uuid_compare) {
 B32_THUNK(_uuid_parse) {
     const char *in = c.mem.cstr(c.args.ptr());
     c.ret(uint32_t(::uuid_parse(in, c.mem.ptr<unsigned char>(c.args.ptr()))));
+}
+
+// int glob(const char *pattern, int flags, int (*errfunc)(const char *, int), glob_t *g) and
+// void globfree(glob_t *g): the host's glob, its matches copied into guest memory. The i386 glob_t is
+// { gl_pathc, gl_matchc, gl_offs, gl_flags, gl_pathv, gl_errfunc, then five directory function pointers }
+// (44 bytes). GLOB_ALTDIRFUNC's functions and the error callback are guest code and aren't called; GLOB_APPEND
+// keeps the guest's earlier matches, and GLOB_DOOFFS leaves gl_offs empty slots in front. (Trine lists its data
+// files with it.)
+B32_THUNK(_glob) {
+    const char *pattern = c.mem.cstr(c.args.ptr());
+    int flags = c.args.i32();
+    c.args.ptr();  // errfunc
+    GuestAddr g = c.args.ptr();
+    constexpr int kAppend = 0x1, kDoOffs = 0x2, kAltDirFunc = 0x40;
+    std::vector<GuestAddr> earlier;
+    uint32_t offs = (flags & kDoOffs) ? c.mem.read<uint32_t>(g + 8) : 0;
+    GuestAddr oldPathv = c.mem.read<uint32_t>(g + 16);
+    if ((flags & kAppend) && oldPathv) {
+        uint32_t count = c.mem.read<uint32_t>(g);
+        for (uint32_t i = 0; i < count; i++) earlier.push_back(c.mem.read<uint32_t>(oldPathv + (offs + i) * 4));
+        c.heap.free(oldPathv);
+    }
+    glob_t host{};
+    int rc = ::glob(pattern, flags & ~(kAppend | kDoOffs | kAltDirFunc), nullptr, &host);
+    std::vector<GuestAddr> paths = earlier;
+    for (size_t i = 0; rc == 0 && i < host.gl_pathc; i++) {
+        size_t n = std::strlen(host.gl_pathv[i]) + 1;
+        GuestAddr copy = c.heap.alloc(uint32_t(n));
+        c.mem.copyIn(copy, host.gl_pathv[i], n);
+        paths.push_back(copy);
+    }
+    uint32_t matched = rc == 0 ? uint32_t(host.gl_matchc) : 0;
+    globfree(&host);
+    // As the system's: with nothing matched (and nothing kept), gl_pathv stays NULL, which callers test (Trine).
+    GuestAddr pathv = 0;
+    if (!paths.empty() || offs) {
+        pathv = c.heap.calloc(offs + uint32_t(paths.size()) + 1, 4);
+        for (size_t i = 0; i < paths.size(); i++) c.mem.write<uint32_t>(pathv + uint32_t(offs + i) * 4, paths[i]);
+    }
+    c.mem.write<uint32_t>(g, uint32_t(paths.size()));
+    c.mem.write<uint32_t>(g + 4, matched);
+    c.mem.write<uint32_t>(g + 8, offs);  // 0 without GLOB_DOOFFS, as the system's sets it
+    c.mem.write<uint32_t>(g + 12, uint32_t(flags));
+    c.mem.write<uint32_t>(g + 16, pathv);
+    c.ret(uint32_t(rc));
+}
+B32_THUNK(_globfree) {
+    GuestAddr g = c.args.ptr();
+    if (!g) return;
+    GuestAddr pathv = c.mem.read<uint32_t>(g + 16);
+    if (!pathv) return;
+    uint32_t count = c.mem.read<uint32_t>(g);
+    uint32_t offs = (c.mem.read<uint32_t>(g + 12) & 0x2) ? c.mem.read<uint32_t>(g + 8) : 0;  // GLOB_DOOFFS
+    for (uint32_t i = 0; i < count; i++)
+        if (GuestAddr p = c.mem.read<uint32_t>(pathv + (offs + i) * 4)) c.heap.free(p);
+    c.heap.free(pathv);
+    c.mem.write<uint32_t>(g, 0);
+    c.mem.write<uint32_t>(g + 16, 0);
 }

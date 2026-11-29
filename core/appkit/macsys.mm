@@ -994,12 +994,12 @@ B32_THUNK(_CGDataProviderCreateSequential) {
     }
     c.heap.free(buffer);
     if (release) c.cpu.call(release, {info});
-    c.ret(bridge(c).toGuest((id)CFBridgingRelease(CGDataProviderCreateWithCFData((CFDataRef)all))));
+    c.ret(bridge(c).toGuest((__bridge id)CGDataProviderCreateWithCFData((CFDataRef)all)));
 }
 B32_THUNK(_CGImageSourceCreateWithURL) {
     NSURL *url = bridge(c).toHost(c.args.ptr());
     NSDictionary *options = bridge(c).toHost(c.args.ptr());
-    c.ret(bridge(c).toGuest((id)CFBridgingRelease(CGImageSourceCreateWithURL((CFURLRef)url, (CFDictionaryRef)options))));
+    c.ret(bridge(c).toGuest((__bridge id)CGImageSourceCreateWithURL((CFURLRef)url, (CFDictionaryRef)options)));
 }
 B32_THUNK(_CGImageSourceGetType) {
     CGImageSourceRef source = (CGImageSourceRef)bridge(c).toHost(c.args.ptr());

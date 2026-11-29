@@ -516,6 +516,8 @@ B32_THUNK(_sched_yield) {
     std::this_thread::yield();
     c.ret(0);
 }
+// void pthread_yield_np(void)
+B32_THUNK(_pthread_yield_np) { std::this_thread::yield(); }
 
 // --- the rest of the API apps touch ---------------------------------------------------------
 

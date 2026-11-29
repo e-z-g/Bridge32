@@ -117,9 +117,25 @@ B32_THUNK(___cxa_throw) {
     GuestAddr exception = c.args.ptr();
     GuestAddr typeInfo = c.args.ptr();
     // std::type_info is {vtable, const char *name}.
-    GuestAddr name = typeInfo ? c.mem.read<uint32_t>(typeInfo + 4) : 0;
-    fatal("guest threw a C++ exception of type %s (object 0x%08x, from 0x%08x); throwing is not supported yet",
-          name ? c.mem.cstr(name) : "?", exception, c.cpu.returnAddress());
+    GuestAddr name = typeInfo && c.mem.isMapped(typeInfo + 4) ? c.mem.read<uint32_t>(typeInfo + 4) : 0;
+    // A std::exception from GCC's libstdc++ (logic_error, runtime_error) keeps its message as a reference-counted
+    // string's characters at object + 4: printed when it reads as one.
+    std::string message;
+    GuestAddr chars = exception && c.mem.isMapped(exception + 4) ? c.mem.read<uint32_t>(exception + 4) : 0;
+    if (chars && c.mem.isMapped(chars)) {
+        const char *text = c.mem.cstr(chars);
+        message = std::string(text, strnlen(text, 200));
+    }
+    std::string frames;
+    for (uint32_t ret : c.cpu.frameChain(8)) {
+        char text[16];
+        std::snprintf(text, sizeof text, " %08x", ret);
+        frames += text;
+    }
+    fatal("guest threw a C++ exception of type %s (type_info 0x%08x, object 0x%08x, \"%s\", from 0x%08x; frames%s); "
+          "throwing is not supported yet",
+          name && c.mem.isMapped(name) ? c.mem.cstr(name) : "?", typeInfo, exception, message.c_str(),
+          c.cpu.returnAddress(), frames.c_str());
 }
 
 // --- keymgr (libgcc keeps its EH and atexit globals here) -------------------
@@ -210,8 +226,13 @@ B32_DATA(__ZTIPKh, 8) { fundamentalTypeInfo(rt, addr, "PKh"); }
 B32_DATA(__ZTIPKw, 8) { fundamentalTypeInfo(rt, addr, "PKw"); }
 B32_DATA(__ZTIPw, 8) { fundamentalTypeInfo(rt, addr, "Pw"); }
 
-// Only reached once something throws, which ___cxa_throw already rejects.
-B32_THUNK(___cxa_allocate_exception) { fatal("guest is about to throw a C++ exception; throwing is not supported yet"); }
+// The exception object, with room for the runtime's header in front (as libc++abi's, 0x80 bytes on i386), so that
+// ___cxa_throw is reached and names the type and where it was thrown from.
+B32_THUNK(___cxa_allocate_exception) {
+    uint32_t size = c.args.u32();
+    GuestAddr block = c.heap.calloc(1, size + 0x80);
+    c.ret(block + 0x80);
+}
 B32_THUNK(___cxa_begin_catch) { fatal("___cxa_begin_catch without a supported throw"); }
 B32_THUNK(___cxa_end_catch) { fatal("___cxa_end_catch without a supported throw"); }
 

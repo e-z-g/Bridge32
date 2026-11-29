@@ -150,7 +150,7 @@ B32_THUNK(_CFStringGetPascalString) {
 }
 B32_THUNK(_CFURLCreateFromFSRef) {
     c.args.ptr();
-    c.ret(bridge(c).toGuest((id)CFBridgingRelease(CFURLCreateFromFSRef(nullptr, fsRef(c, c.args.ptr())))));
+    c.ret(bridge(c).toGuest((__bridge id)CFURLCreateFromFSRef(nullptr, fsRef(c, c.args.ptr()))));
 }
 B32_THUNK(_CFURLGetFSRef) {
     NSURL *url = object(c);
@@ -159,17 +159,17 @@ B32_THUNK(_CFURLGetFSRef) {
 // The allocator argument is a guest value the host can't use; the default is fine.
 B32_THUNK(_CFBundleCreate) {
     c.args.ptr();
-    c.ret(bridge(c).toGuest((id)CFBridgingRelease(CFBundleCreate(nullptr, (CFURLRef)object(c)))));
+    c.ret(bridge(c).toGuest((__bridge id)CFBundleCreate(nullptr, (CFURLRef)object(c))));
 }
 B32_THUNK(_CFURLCreateCopyAppendingPathComponent) {
     c.args.ptr();
     NSURL *url = object(c);
     NSString *component = object(c);
-    c.ret(bridge(c).toGuest((id)CFBridgingRelease(CFURLCreateCopyAppendingPathComponent(nullptr, (CFURLRef)url, (CFStringRef)component, c.args.u32() & 0xff))));
+    c.ret(bridge(c).toGuest((__bridge id)CFURLCreateCopyAppendingPathComponent(nullptr, (CFURLRef)url, (CFStringRef)component, c.args.u32() & 0xff)));
 }
 B32_THUNK(_CFURLCreateCopyDeletingLastPathComponent) {
     c.args.ptr();
-    c.ret(bridge(c).toGuest((id)CFBridgingRelease(CFURLCreateCopyDeletingLastPathComponent(nullptr, (CFURLRef)object(c)))));
+    c.ret(bridge(c).toGuest((__bridge id)CFURLCreateCopyDeletingLastPathComponent(nullptr, (CFURLRef)object(c))));
 }
 // void *CFBundleGetFunctionPointerForName(CFBundleRef, CFStringRef name): how a program asks a framework
 // for a function it may not have (OpenGL's extensions, looked up one name at a time). A function with a
