@@ -212,3 +212,77 @@ B32_DATA(__ZTIPw, 8) { fundamentalTypeInfo(rt, addr, "Pw"); }
 B32_THUNK(___cxa_allocate_exception) { fatal("guest is about to throw a C++ exception; throwing is not supported yet"); }
 B32_THUNK(___cxa_begin_catch) { fatal("___cxa_begin_catch without a supported throw"); }
 B32_THUNK(___cxa_end_catch) { fatal("___cxa_end_catch without a supported throw"); }
+
+// --- thread-local variables (C++11 thread_local; StarCraft 1.18's libClientSdk) -------------------
+// An image's thread-local variables are descriptors { thunk, key, offset } in __thread_vars, their thunk
+// bound to __tlv_bootstrap; on i386 the code calls the thunk with the descriptor in eax and gets the variable's
+// address back in eax, every other register kept. Each host thread (a guest thread runs on one) has, per image,
+// a block copied from the image's template: its S_THREAD_LOCAL_REGULAR sections, then the zero-filled ones.
+#if defined(B32_GUEST_I386)
+#include "core/arch/i386/X86Cpu.h"
+#include <mach-o/loader.h>
+namespace {
+struct TlvTemplate {
+    GuestAddr start = 0;
+    uint32_t size = 0;
+    std::vector<uint8_t> data;  // the initialized part, from start
+};
+// The template of the image holding `addr`, found from its Mach-O header in guest memory.
+const TlvTemplate &tlvTemplateFor(Runtime &rt, GuestAddr addr) {
+    static std::mutex lock;
+    static std::unordered_map<GuestAddr, TlvTemplate> byHeader;
+    GuestMemory &mem = rt.mem();
+    GuestAddr header = addr & ~0xfffu;
+    while (header && !(mem.isMapped(header) && mem.read<uint32_t>(header) == MH_MAGIC)) header -= 0x1000;
+    std::lock_guard guard(lock);
+    auto found = byHeader.find(header);
+    if (found != byHeader.end()) return found->second;
+    TlvTemplate t;
+    uint32_t ncmds = mem.read<uint32_t>(header + 16);
+    GuestAddr cmd = header + sizeof(mach_header);
+    uint32_t textVm = 0;
+    GuestAddr lo = 0xffffffff, hi = 0;
+    std::vector<std::pair<GuestAddr, uint32_t>> regular;
+    for (uint32_t i = 0; i < ncmds; i++) {
+        uint32_t type = mem.read<uint32_t>(cmd), size = mem.read<uint32_t>(cmd + 4);
+        if (type == LC_SEGMENT) {
+            char segname[17] = {};
+            for (int k = 0; k < 16; k++) segname[k] = char(mem.read<uint8_t>(cmd + 8 + k));
+            if (!std::strcmp(segname, "__TEXT")) textVm = mem.read<uint32_t>(cmd + 24);
+            uint32_t nsects = mem.read<uint32_t>(cmd + 48);
+            for (uint32_t s = 0; s < nsects; s++) {
+                GuestAddr sect = cmd + sizeof(segment_command) + s * sizeof(section);
+                uint32_t saddr = mem.read<uint32_t>(sect + 32), ssize = mem.read<uint32_t>(sect + 36);
+                uint32_t flags = mem.read<uint32_t>(sect + 56) & SECTION_TYPE;
+                if (flags == S_THREAD_LOCAL_REGULAR || flags == S_THREAD_LOCAL_ZEROFILL) {
+                    lo = std::min(lo, saddr);
+                    hi = std::max(hi, saddr + ssize);
+                    if (flags == S_THREAD_LOCAL_REGULAR) regular.push_back({saddr, ssize});
+                }
+            }
+        }
+        cmd += size;
+    }
+    uint32_t slide = header - textVm;
+    if (hi > lo) {
+        t.start = lo + slide;
+        t.size = hi - lo;
+        t.data.assign(t.size, 0);
+        for (auto [a, n] : regular)
+            for (uint32_t k = 0; k < n; k++) t.data[a - lo + k] = mem.read<uint8_t>(a + slide + k);
+    }
+    return byHeader.emplace(header, std::move(t)).first->second;
+}
+}  // namespace
+B32_THUNK(__tlv_bootstrap) {
+    GuestAddr descriptor = c.cpu.reg(X86Cpu::EAX);
+    const TlvTemplate &t = tlvTemplateFor(c.rt, descriptor);
+    thread_local std::unordered_map<GuestAddr, GuestAddr> blocks;  // template start -> this thread's block
+    GuestAddr &block = blocks[t.start];
+    if (!block) {
+        block = c.heap.calloc(1, std::max(t.size, 16u));
+        if (!t.data.empty()) c.mem.copyIn(block, t.data.data(), t.data.size());
+    }
+    c.ret(block + c.mem.read<uint32_t>(descriptor + 8));
+}
+#endif

@@ -304,6 +304,7 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
         }
         case LC_LOAD_DYLIB:
         case LC_LOAD_WEAK_DYLIB:
+        case LC_LOAD_UPWARD_DYLIB:  // StarCraft 1.18 loads its libClientSdk this way
         case LC_REEXPORT_DYLIB: {
             dylib_command dc;
             dc = fetch<decltype(dc)>(cmd);
