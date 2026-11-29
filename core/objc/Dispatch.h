@@ -17,9 +17,19 @@ struct OverrideCall {
     const char *name;
     Args &args;           // positioned at the first argument after _cmd
     GuestAddr retPtr;     // stret result pointer, or 0
+    // For a guest's super send, the host class the lookup starts at (the guest subclass's host superclass);
+    // otherwise nil. Only overrides marked with B32_OVERRIDE_ACCEPTS_SUPER see super sends, and those call
+    // the host method found from here, not through the receiver (whose class is the guest's, back in the guest).
+    Class superClass = nil;
 };
 
 using OverrideFn = void (*)(OverrideCall &);
+
+// Marks an override as handling a guest's super send of its selector (through OverrideCall::superClass).
+struct OverrideAcceptsSuper {
+    explicit OverrideAcceptsSuper(OverrideFn fn);
+};
+bool overrideAcceptsSuper(OverrideFn fn);
 
 // Whether a host NSHashTable was made (by the guest) with a personality that isn't objects, so
 // it holds plain guest values (overrides.mm).
@@ -50,6 +60,14 @@ struct OverrideRegistry {
 #define B32_OVERRIDE_WHEN_IMPL(fn, condition, ...)                                    \
     static void fn(::b32::objc::OverrideCall &o);                                     \
     static ::b32::objc::OverrideRegistry B32_OVERRIDE_CONCAT(fn, _registry)({__VA_ARGS__}, fn, condition); \
+    static void fn(::b32::objc::OverrideCall &o)
+
+// B32_OVERRIDE_WHEN_SUPER(condition, "sel") { ... }: as B32_OVERRIDE_WHEN, and for a guest's super send too.
+#define B32_OVERRIDE_WHEN_SUPER(condition, ...) B32_OVERRIDE_WHEN_SUPER_IMPL(B32_OVERRIDE_CONCAT(override_, __LINE__), condition, __VA_ARGS__)
+#define B32_OVERRIDE_WHEN_SUPER_IMPL(fn, condition, ...)                              \
+    static void fn(::b32::objc::OverrideCall &o);                                     \
+    static ::b32::objc::OverrideRegistry B32_OVERRIDE_CONCAT(fn, _registry)({__VA_ARGS__}, fn, condition); \
+    static ::b32::objc::OverrideAcceptsSuper B32_OVERRIDE_CONCAT(fn, _super)(fn);     \
     static void fn(::b32::objc::OverrideCall &o)
 
 // B32_OVERRIDE_OVER_GUEST(condition, "sel") { ... }: as B32_OVERRIDE_WHEN, and in place of a guest

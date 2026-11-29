@@ -468,8 +468,11 @@ B32_OVERRIDE_OVER_GUEST(isOpenGLContext, "cglContext") {
 namespace {
 bool isOpenGLView(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSOpenGLView class]]; }
 }  // namespace
-B32_OVERRIDE_WHEN(isOpenGLView, "openGLContext") {
-    NSOpenGLContext *context = [(NSOpenGLView *)o.receiver openGLContext];
+B32_OVERRIDE_WHEN_SUPER(isOpenGLView, "openGLContext") {
+    // A guest subclass's own -openGLContext that sends it to super (Bejeweled 3's) gets NSOpenGLView's.
+    NSOpenGLContext *context = o.superClass
+        ? ((NSOpenGLContext * (*)(id, SEL))class_getMethodImplementation(o.superClass, o.sel))(o.receiver, o.sel)
+        : [(NSOpenGLView *)o.receiver openGLContext];
     if (context && !NSOpenGLContext.currentContext) {
         [context makeCurrentContext];
         log("made the view's context %p current (thread %p)", context, NSThread.currentThread);

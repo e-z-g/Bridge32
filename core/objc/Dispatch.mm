@@ -15,6 +15,7 @@
 #include "core/mem/Layout.h"
 #include "core/Runtime.h"
 
+#include <unordered_set>
 #include <pthread.h>
 
 #include <atomic>
@@ -128,6 +129,15 @@ bool overridesGuestCategory(const char *name, id receiver) {
 }
 
 }  // namespace
+
+namespace {
+std::unordered_set<OverrideFn> &superAccepting() {
+    static std::unordered_set<OverrideFn> fns;
+    return fns;
+}
+}  // namespace
+OverrideAcceptsSuper::OverrideAcceptsSuper(OverrideFn fn) { superAccepting().insert(fn); }
+bool b32::objc::overrideAcceptsSuper(OverrideFn fn) { return superAccepting().count(fn) != 0; }
 
 OverrideRegistry::OverrideRegistry(std::initializer_list<const char *> selectors, OverrideFn fn,
                                    OverrideCondition when, bool overGuestCategories) {
@@ -439,8 +449,9 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
 
     for (auto [it, end] = overrides().equal_range(name); !direct && it != end; ++it) {
         if (it->second.when && !it->second.when(recv)) continue;
-        if (superInfo) fatal("super send of overridden selector %s is not supported yet", name);
-        OverrideCall oc{c, *this, recv, receiver, hsel, name, args, retPtr};
+        if (superInfo && !overrideAcceptsSuper(it->second.fn))
+            fatal("super send of overridden selector %s is not supported yet", name);
+        OverrideCall oc{c, *this, recv, receiver, hsel, name, args, retPtr, superInfo ? superInfo->host : nil};
         it->second.fn(oc);
         if (stret) c.cpu.popStructPointer();
         return;
