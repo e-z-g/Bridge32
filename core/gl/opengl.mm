@@ -417,6 +417,22 @@ B32_THUNK(_glShaderSource) {
     static const std::regex uniformInitializer("\\buniform\\s[^;]*=");
     if (source.find("#version") == std::string::npos && std::regex_search(source, uniformInitializer))
         source = "#version 120\n" + source;
+    // texture2DLod and its kin in a fragment shader: the Mac drivers of the time took them as they are, today's
+    // compiler only with GL_ARB_shader_texture_lod enabled ("Invalid call of undeclared identifier
+    // 'texture2DLod'": Hector). The directive goes after any #version line, which must come first.
+    GLint type = 0;
+    glGetShaderiv(shader, GL_SHADER_TYPE, &type);
+    static const std::regex lodCall("\\b(texture2DLod|texture2DProjLod|textureCubeLod)\\s*\\(");
+    if (type == GL_FRAGMENT_SHADER && source.find("GL_ARB_shader_texture_lod") == std::string::npos &&
+        std::regex_search(source, lodCall)) {
+        size_t at = 0;
+        size_t version = source.find("#version");
+        if (version != std::string::npos) {
+            size_t end = source.find('\n', version);
+            at = end == std::string::npos ? source.size() : end + 1;
+        }
+        source.insert(at, "#extension GL_ARB_shader_texture_lod : enable\n");
+    }
     const GLchar *pointer = source.c_str();
     glShaderSource(shader, 1, &pointer, nullptr);
 }

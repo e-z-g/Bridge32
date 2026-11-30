@@ -814,10 +814,15 @@ int emulatedWidth = 0, emulatedHeight = 0;
 NSWindow *emulatedWindow = nil;
 }  // namespace
 void setEmulatedDisplayMode(int width, int height) {
+    int wasWidth = emulatedWidth, wasHeight = emulatedHeight;
     emulatedWidth = width > 0 && height > 0 ? width : 0;
     emulatedHeight = width > 0 && height > 0 ? height : 0;
-    log("display mode %d x %d emulated on the %g x %g screen", width, height, NSScreen.mainScreen.frame.size.width,
-        NSScreen.mainScreen.frame.size.height);
+    if (emulatedWidth == wasWidth && emulatedHeight == wasHeight) return;
+    if (emulatedWidth)
+        log("display mode %d x %d emulated on the %g x %g screen", width, height, NSScreen.mainScreen.frame.size.width,
+            NSScreen.mainScreen.frame.size.height);
+    else
+        log("display mode back to the screen's");
 }
 bool emulatedDisplaySize(int &width, int &height) {
     if (!emulatedWidth) return false;

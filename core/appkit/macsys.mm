@@ -244,6 +244,9 @@ B32_THUNK(_CGDisplaySetDisplayMode) {
         int width = int(modeValue(mode, @"Width")), height = int(modeValue(mode, @"Height"));
         bool same = size_t(width) == CGDisplayPixelsWide(display) && size_t(height) == CGDisplayPixelsHigh(display);
         appkit::setEmulatedDisplayMode(same ? 0 : width, same ? 0 : height);
+        // and is the size a full-screen picture is made at (CGLSetFullScreen, aglSetFullScreen: SDL 1.2's), as
+        // CGDisplaySwitchToMode's is; Superfrog HD drew for the screen into a window of 1024 x 768 without it.
+        if (width > 0 && height > 0) appkit::setRequestedDisplaySize(width, height);
     }
     c.ret(0);
 }
