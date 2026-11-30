@@ -508,7 +508,10 @@ thread_local GuestAddr dlErrorMessage = 0;
 constexpr uint32_t kMaxLibraryHandle = 0x10000;
 }  // namespace
 
+// dyld clears the last error at the start of dlopen and dlsym, so dlerror() after a dlsym that worked is NULL even
+// when an earlier dlopen failed (wormed tries GMX_mod_stdmain.dylib, then mac_modules/..., then checks dlerror()).
 B32_THUNK(_dlopen) {
+    dlErrorMessage = 0;
     GuestAddr path = c.args.ptr();
     if (!path) {
         c.ret(kRtldDefault);
@@ -538,6 +541,7 @@ B32_THUNK(_dlopen) {
 }
 
 B32_THUNK(_dlsym) {
+    dlErrorMessage = 0;
     uint32_t handle = c.args.u32();
     std::string name = std::string("_") + c.mem.cstr(c.args.ptr());
     GuestAddr addr = handle && handle < kMaxLibraryHandle ? c.rt.librarySymbol(handle, name)

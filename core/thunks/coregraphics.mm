@@ -792,6 +792,81 @@ B32_THUNK(_CGContextDrawShading) {
     CGContextDrawShading(ctx, ref<CGShadingRef>(c));
 }
 B32_THUNK(_CGShadingRelease) { CGShadingRelease(ref<CGShadingRef>(c)); }
+// CGFunctionRef CGFunctionCreate(void *info, size_t domainDimension, const CGFloat *domain, size_t rangeDimension,
+// const CGFloat *range, const CGFunctionCallbacks *callbacks): a host CGFunction whose evaluate calls the guest's
+// evaluate(info, const CGFloat *in, CGFloat *out) with the values in guest memory (CGFloat is a float here).
+// CoreGraphics evaluates while it draws, which happens inside a guest call on the same thread (Otis's gradients).
+namespace {
+struct GuestFunction {
+    Runtime *rt;
+    GuestAddr info, evaluate, releaseInfo, scratch;
+    size_t in, out;
+};
+void evaluateGuest(void *info, const CGFloat *in, CGFloat *out) {
+    auto *f = static_cast<GuestFunction *>(info);
+    Cpu *cpu = Runtime::currentCpu();
+    if (!cpu || !f->evaluate) {
+        for (size_t i = 0; i < f->out; i++) out[i] = 0;
+        return;
+    }
+    for (size_t i = 0; i < f->in; i++) f->rt->mem().write<float>(f->scratch + uint32_t(i) * 4, float(in[i]));
+    GuestAddr outAddr = f->scratch + uint32_t(f->in) * 4;
+    cpu->call(f->evaluate, {f->info, f->scratch, outAddr});
+    for (size_t i = 0; i < f->out; i++) out[i] = CGFloat(f->rt->mem().read<float>(outAddr + uint32_t(i) * 4));
+}
+void releaseGuest(void *info) {
+    auto *f = static_cast<GuestFunction *>(info);
+    if (Cpu *cpu = Runtime::currentCpu(); cpu && f->releaseInfo) cpu->call(f->releaseInfo, {f->info});
+    f->rt->heap().free(f->scratch);
+    delete f;
+}
+std::vector<CGFloat> floats(Call &c, GuestAddr at, size_t count) {
+    std::vector<CGFloat> values;
+    for (size_t i = 0; at && i < count; i++) values.push_back(CGFloat(c.mem.read<float>(at + uint32_t(i) * 4)));
+    return values;
+}
+}  // namespace
+B32_THUNK(_CGFunctionCreate) {
+    GuestAddr info = c.args.ptr();
+    size_t domainDimension = c.args.u32();
+    GuestAddr domain = c.args.ptr();
+    size_t rangeDimension = c.args.u32();
+    GuestAddr range = c.args.ptr(), callbacks = c.args.ptr();
+    auto *f = new GuestFunction{&c.rt, info, 0, 0, 0, domainDimension, rangeDimension};
+    if (callbacks) {
+        f->evaluate = c.mem.read<uint32_t>(callbacks + 4);
+        f->releaseInfo = c.mem.read<uint32_t>(callbacks + 8);
+    }
+    f->scratch = c.rt.heap().alloc(uint32_t(domainDimension + rangeDimension) * 4 + 4);
+    std::vector<CGFloat> d = floats(c, domain, domainDimension * 2), r = floats(c, range, rangeDimension * 2);
+    static const CGFunctionCallbacks hostCallbacks = {0, evaluateGuest, releaseGuest};
+    CGFunctionRef fn = CGFunctionCreate(f, domainDimension, domain ? d.data() : nullptr, rangeDimension,
+                                        range ? r.data() : nullptr, &hostCallbacks);
+    c.ret(c.rt.bridge().toGuest((id)fn));
+}
+B32_THUNK(_CGFunctionRelease) { CGFunctionRelease(ref<CGFunctionRef>(c)); }
+B32_THUNK(_CGFunctionRetain) {
+    GuestAddr guest = c.args.ptr();
+    CGFunctionRetain((CGFunctionRef)c.rt.bridge().toHost(guest));
+    c.ret(guest);
+}
+// CGShadingRef CGShadingCreateAxial(space, CGPoint start, CGPoint end, CGFunctionRef, bool extendStart, bool extendEnd)
+B32_THUNK(_CGShadingCreateAxial) {
+    auto space = ref<CGColorSpaceRef>(c);
+    CGFloat x0 = cgs(c), y0 = cgs(c), x1 = cgs(c), y1 = cgs(c);
+    auto fn = ref<CGFunctionRef>(c);
+    bool extendStart = c.args.u32() & 0xff, extendEnd = c.args.u32() & 0xff;
+    c.ret(c.rt.bridge().toGuest((id)CGShadingCreateAxial(space, CGPointMake(x0, y0), CGPointMake(x1, y1), fn, extendStart, extendEnd)));
+}
+// CGShadingRef CGShadingCreateRadial(space, CGPoint start, CGFloat startRadius, CGPoint end, CGFloat endRadius,
+// CGFunctionRef, bool extendStart, bool extendEnd)
+B32_THUNK(_CGShadingCreateRadial) {
+    auto space = ref<CGColorSpaceRef>(c);
+    CGFloat x0 = cgs(c), y0 = cgs(c), r0 = cgf(c), x1 = cgs(c), y1 = cgs(c), r1 = cgf(c);
+    auto fn = ref<CGFunctionRef>(c);
+    bool extendStart = c.args.u32() & 0xff, extendEnd = c.args.u32() & 0xff;
+    c.ret(c.rt.bridge().toGuest((id)CGShadingCreateRadial(space, CGPointMake(x0, y0), r0, CGPointMake(x1, y1), r1, fn, extendStart, extendEnd)));
+}
 // CGPathRef CGPathCreateCopyByTransformingPath(CGPathRef, const CGAffineTransform *)
 B32_THUNK(_CGPathCreateCopyByTransformingPath) {
     auto path = ref<CGPathRef>(c);

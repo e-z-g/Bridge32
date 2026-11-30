@@ -374,8 +374,11 @@ uint32_t Runtime::openLibrary(const std::string &requested, Cpu &cpu) {
     // As given, then relative to the app's folder (where its libraries ship).
     std::string base = requested.substr(requested.rfind('/') + 1);
     std::string path;
+    // Also the bundle's Frameworks folder beside MacOS, with the path as given (wormed's GameMaker runner opens
+    // "mac_modules/GMX_mod_stdmain.dylib", which ships in Contents/Frameworks/mac_modules).
     for (const std::string &candidate : {requested, mainDir_ + "/" + requested, mainDir_ + "/" + base,
-                                         mainDir_ + "/Frameworks/" + base})
+                                         mainDir_ + "/Frameworks/" + base, mainDir_ + "/../Frameworks/" + requested,
+                                         mainDir_ + "/../Frameworks/" + base})
         if (!candidate.empty() && access(candidate.c_str(), R_OK) == 0) {
             path = candidate;
             break;

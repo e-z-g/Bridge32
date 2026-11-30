@@ -646,6 +646,13 @@ B32_OVERRIDE_WHEN(isGraphicsContextClass, "graphicsContextWithWindow:") {
     b32::contextFlushHook = showWindowBitmap;
     o.c.ret(o.bridge.toGuest(context));
 }
+// +[NSGraphicsContext graphicsContextWithGraphicsPort:flipped:] takes the CGContext as void *, so it comes as the
+// guest's reference to it, not a host pointer (Otis draws its pieces into bitmap contexts this way).
+B32_OVERRIDE_WHEN(isGraphicsContextClass, "graphicsContextWithGraphicsPort:flipped:") {
+    auto ctx = (CGContextRef)o.bridge.toHost(o.args.ptr());
+    bool flipped = o.args.u32() & 0xff;
+    o.c.ret(ctx ? o.bridge.toGuest([NSGraphicsContext graphicsContextWithCGContext:ctx flipped:flipped]) : 0);
+}
 B32_OVERRIDE_WHEN(isGraphicsContext, "graphicsPort") {
     o.c.ret(o.bridge.toGuest((id)static_cast<NSGraphicsContext *>(o.receiver).CGContext));
 }
