@@ -299,6 +299,25 @@ B32_THUNK(_NewGWorldFromPtr) {
     c.mem.write<uint32_t>(out, port);
     c.ret(0);
 }
+// OSErr QTNewGWorldFromPtr(GWorldPtr *out, OSType pixelFormat, const Rect *bounds, CTabHandle, GDHandle,
+// GWorldFlags, void *base, long rowBytes): a small number is a depth (k32ARGBPixelFormat is 32); a four-character
+// format is 32-bit in that byte order, kept in the PixMap's pixelFormat for the importers.
+B32_THUNK(_QTNewGWorldFromPtr) {
+    GuestAddr out = c.args.ptr();
+    uint32_t format = c.args.u32();
+    GuestAddr bounds = c.args.ptr();
+    c.args.ptr();
+    c.args.ptr();
+    c.args.u32();
+    GuestAddr base = c.args.ptr();
+    uint32_t rowBytes = c.args.u32();
+    int16_t depth = format <= 32 ? int16_t(format) : (format == 'b16g' || format == 'L565' || format == 'L555' ? 16 : 32);
+    GuestAddr pixmapHandle = newPixMapHandle(c.rt, base, rowBytes & 0x3fff, bounds, depth);
+    c.mem.write<uint32_t>(c.mem.read<uint32_t>(pixmapHandle) + 38, format);
+    GuestAddr port = newWorldPort(c.rt, pixmapHandle, bounds);
+    c.mem.write<uint32_t>(out, port);
+    c.ret(0);
+}
 // void DisposeGWorld(GWorldPtr): the heap holds what it allocated until the guest ends
 B32_THUNK(_DisposeGWorld) { c.args.ptr(); }
 // PixMapHandle GetGWorldPixMap(GWorldPtr)
@@ -846,9 +865,14 @@ GuestAddr newImporter(Call &c) {
     return instance;
 }
 
+// QuickTime's pointer data handler ('ptr '), as pyglet opens one to hand an image's bytes to an importer: the
+// instance only keeps the PointerDataRefRecord { void *data; Size dataLength; } it was opened with.
+std::unordered_map<GuestAddr, std::pair<GuestAddr, uint32_t>> dataHandlers;
+
 const bool importerHookSet = [] {
     b32::closeComponentHook = [](GuestAddr instance) {
         std::lock_guard guard(importersLock);
+        if (dataHandlers.erase(instance)) return true;
         Importer *imp = importerFor(instance);
         if (!imp) return false;
         [imp->data release];
@@ -888,6 +912,10 @@ B32_THUNK(_GetGraphicsImporterForDataRef) {
         GuestAddr dataHandle = c.mem.read<uint32_t>(block);
         GuestAddr bytes = dataHandle ? c.mem.read<uint32_t>(dataHandle) : 0;
         if (bytes) data = [NSData dataWithBytes:c.mem.ptr<char>(bytes) length:c.heap.sizeOf(bytes)];
+    } else if (block && refType == 'ptr ') {
+        GuestAddr bytes = c.mem.read<uint32_t>(block);
+        uint32_t length = c.mem.read<uint32_t>(block + 4);
+        if (bytes && length) data = [NSData dataWithBytes:c.mem.ptr<char>(bytes) length:length];
     } else if (block && refType == 'url ') {
         NSString *text = [NSString stringWithUTF8String:c.mem.ptr<char>(block)];
         NSURL *url = text ? [NSURL URLWithString:text] : nil;
@@ -905,6 +933,54 @@ B32_THUNK(_GetGraphicsImporterForDataRef) {
         setData(*importerFor(instance), data);
     }
     if (out) c.mem.write<uint32_t>(out, instance);
+    c.ret(0);
+}
+// OSErr OpenADataHandler(Handle dataRef, OSType subType, Handle anchor, OSType anchorType, TimeBase, long flags,
+// ComponentInstance *out): pointer data references only.
+B32_THUNK(_OpenADataHandler) {
+    GuestAddr ref = c.args.ptr();
+    uint32_t subtype = c.args.u32();
+    c.args.ptr();
+    c.args.u32();
+    c.args.ptr();
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    GuestAddr block = ref ? c.mem.read<uint32_t>(ref) : 0;
+    if (subtype != 'ptr ' || !block) {
+        log("OpenADataHandler: no '%.4s' data handler", (char *)&subtype);
+        if (out) c.mem.write<uint32_t>(out, 0);
+        c.ret(uint32_t(kNoComponentErr));
+        return;
+    }
+    GuestAddr instance = c.heap.calloc(1, 16);
+    {
+        std::lock_guard guard(importersLock);
+        dataHandlers[instance] = {c.mem.read<uint32_t>(block), c.mem.read<uint32_t>(block + 4)};
+    }
+    if (out) c.mem.write<uint32_t>(out, instance);
+    c.ret(0);
+}
+// ComponentResult DataHSetDataRefExtension(DataHandler, Handle extension, OSType idType): the file name is only a
+// hint to the importer's choice, which ImageIO makes from the bytes.
+B32_THUNK(_DataHSetDataRefExtension) { c.ret(0); }
+// ComponentResult DataHGetDataRef(DataHandler, Handle *dataRef): a new handle holding the same record.
+B32_THUNK(_DataHGetDataRef) {
+    GuestAddr instance = c.args.ptr(), out = c.args.ptr();
+    std::pair<GuestAddr, uint32_t> record;
+    {
+        std::lock_guard guard(importersLock);
+        auto it = dataHandlers.find(instance);
+        if (it == dataHandlers.end()) {
+            c.ret(uint32_t(kParamErr));
+            return;
+        }
+        record = it->second;
+    }
+    GuestAddr master = c.heap.calloc(1, 4), block = c.heap.calloc(1, 8);
+    c.mem.write<uint32_t>(master, block);
+    c.mem.write<uint32_t>(block, record.first);
+    c.mem.write<uint32_t>(block + 4, record.second);
+    if (out) c.mem.write<uint32_t>(out, master);
     c.ret(0);
 }
 // ComponentResult GraphicsImportSetDataHandle(GraphicsImportComponent, Handle): the bytes the handle holds now
@@ -999,6 +1075,10 @@ B32_THUNK(_GraphicsImportDraw) {
     CGContextDrawImage(context, CGRectMake(left, CGFloat(height) - bottom, right - left, bottom - top), imp->image);
     CGContextRelease(context);
     uint8_t *pixels = c.mem.ptr<uint8_t>(px.base);
+    // The PixMap's pixelFormat (38): QTNewGWorldFromPtr's 'BGRA', 'RGBA' or 'ABGR'; anything else is ARGB.
+    GuestAddr port = imp->port ? imp->port : currentPort;
+    GuestAddr pixmapHandle = c.mem.read<uint32_t>(port + 4);
+    uint32_t order = pixmapHandle ? c.mem.read<uint32_t>(c.mem.read<uint32_t>(pixmapHandle) + 38) : 0;
     for (int y = std::max(top, 0); y < std::min(bottom, int(height)); y++)
         for (int x = std::max(left, 0); x < std::min(right, int(width)); x++) {
             const uint8_t *s = &argb[(size_t(y) * width + size_t(x)) * 4];
@@ -1010,7 +1090,10 @@ B32_THUNK(_GraphicsImportDraw) {
             }
             if (px.depth == 32) {
                 uint8_t *d = pixels + size_t(y) * px.rowBytes + size_t(x) * 4;
-                d[0] = a, d[1] = r, d[2] = g, d[3] = b;
+                if (order == 'BGRA') d[0] = b, d[1] = g, d[2] = r, d[3] = a;
+                else if (order == 'RGBA') d[0] = r, d[1] = g, d[2] = b, d[3] = a;
+                else if (order == 'ABGR') d[0] = a, d[1] = b, d[2] = g, d[3] = r;
+                else d[0] = a, d[1] = r, d[2] = g, d[3] = b;
             } else {
                 uint16_t v = uint16_t((r >> 3) << 10 | (g >> 3) << 5 | (b >> 3));
                 uint8_t *d = pixels + size_t(y) * px.rowBytes + size_t(x) * 2;

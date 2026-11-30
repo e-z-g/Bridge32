@@ -184,6 +184,9 @@ struct Layout {
     std::vector<Run> runs;
     GuestAddr records = 0;  // the glyph records ATSUDirectGetLayoutDataArrayPtrFromTextLayout hands out
     uint32_t recordCapacity = 0;
+    GuestAddr context = 0;  // kATSUCGContextTag: a CGContext to draw into, in its own coordinates, not the port
+    GuestAddr overrideUPP = 0;  // kATSULayoutOperationOverrideTag's callback and the operations it is for
+    uint32_t overrideSelector = 0;
 };
 std::mutex atsuiLock;
 std::unordered_map<uint32_t, TextStyle> styles;
@@ -619,6 +622,14 @@ B32_THUNK(_ATSUSetAttributes) {
         case 256: style.bold = c.mem.read<uint8_t>(value) != 0; break;
         case 257: style.italic = c.mem.read<uint8_t>(value) != 0; break;
         case 258: style.underline = c.mem.read<uint8_t>(value) != 0; break;
+        case 288: {  // kATSURGBAlphaColorTag: four floats
+            float rgba[4];
+            for (int k = 0; k < 4; k++) rgba[k] = c.mem.read<float>(value + uint32_t(k) * 4);
+            style.colored = true;
+            auto channel = [](float v) { return uint16_t(std::clamp(v, 0.0f, 1.0f) * 65535); };
+            style.color = {channel(rgba[0]), channel(rgba[1]), channel(rgba[2])};
+            break;
+        }
         case 263:
             style.colored = true;
             style.color = {c.mem.read<uint16_t>(value), c.mem.read<uint16_t>(value + 2), c.mem.read<uint16_t>(value + 4)};
@@ -694,6 +705,78 @@ B32_THUNK(_ATSUSetRunStyle) {
     c.ret(kNoErr);
 }
 
+// OSStatus ATSUSetLayoutControls(ATSUTextLayout, ItemCount, const ATSUAttributeTag *, const ByteCount *,
+// const ATSUAttributeValuePtr *): the CGContext to draw into (32767) and a layout operation override (15, an
+// ATSULayoutOperationOverrideSpecifier { selector, UPP }) are kept; the rest have no effect. pyglet's Carbon fonts
+// (gw0rp) use both.
+B32_THUNK(_ATSUSetLayoutControls) {
+    uint32_t handle = c.args.u32(), count = c.args.u32();
+    GuestAddr tags = c.args.ptr();
+    c.args.ptr();
+    GuestAddr values = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) {
+        c.ret(uint32_t(kInvalidLayoutStatus));
+        return;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t tag = c.mem.read<uint32_t>(tags + i * 4);
+        GuestAddr value = c.mem.read<uint32_t>(values + i * 4);
+        if (!value) continue;
+        if (tag == 32767) it->second.context = c.mem.read<uint32_t>(value);
+        else if (tag == 15) {
+            it->second.overrideSelector = c.mem.read<uint32_t>(value);
+            it->second.overrideUPP = c.mem.read<uint32_t>(value + 4);
+        }
+    }
+    c.ret(kNoErr);
+}
+B32_THUNK(_ATSUSetTransientFontMatching) { c.ret(kNoErr); }
+// OSStatus ATSUGetLineControl(ATSUTextLayout, UniCharArrayOffset, ATSUAttributeTag, ByteCount, void *value,
+// ByteCount *actual): the line's ascent (8) and descent (9), as Fixed, from its first run's font.
+B32_THUNK(_ATSUGetLineControl) {
+    uint32_t handle = c.args.u32();
+    c.args.u32();
+    uint32_t tag = c.args.u32(), size = c.args.u32();
+    GuestAddr value = c.args.ptr(), actual = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) {
+        c.ret(uint32_t(kInvalidLayoutStatus));
+        return;
+    }
+    if ((tag != 8 && tag != 9) || size < 4 || !value) {
+        c.ret(uint32_t(-8794));  // kATSUNotSetErr
+        return;
+    }
+    TextStyle style;
+    if (!it->second.runs.empty())
+        if (auto s = styles.find(it->second.runs.front().style); s != styles.end()) style = s->second;
+    CTFontRef font = copyStyleFont(style);
+    double metric = tag == 8 ? CTFontGetAscent(font) : CTFontGetDescent(font);
+    CFRelease(font);
+    c.mem.write<int32_t>(value, int32_t(std::lround(metric * 65536)));
+    if (actual) c.mem.write<uint32_t>(actual, 4);
+    c.ret(kNoErr);
+}
+// OSStatus ATSUFindFontFromName(const void *name, ByteCount length, FontNameCode, FontPlatformCode, FontScriptCode,
+// FontLanguageCode, ATSUFontID *): by full, PostScript or family name, as ATSFontFindFromName.
+B32_THUNK(_ATSUFindFontFromName) {
+    GuestAddr name = c.args.ptr();
+    uint32_t length = c.args.u32();
+    for (int i = 0; i < 4; i++) c.args.u32();
+    GuestAddr out = c.args.ptr();
+    NSString *text = name ? [[[NSString alloc] initWithBytes:c.mem.ptr<char>(name) length:length encoding:NSMacOSRomanStringEncoding] autorelease] : nil;
+    uint32_t font = 0;
+    if (text.length) {
+        std::lock_guard fontsGuard(fontsLock);
+        font = findFont(text);
+    }
+    if (out) c.mem.write<uint32_t>(out, font);
+    c.ret(font ? kNoErr : uint32_t(kInvalidFontStatus));
+}
+
 // OSStatus ATSUMeasureTextImage(ATSUTextLayout, UniCharArrayOffset, UniCharCount, ATSUTextMeasurement x,
 //                               ATSUTextMeasurement y, Rect *): the ink's bounds drawn at (x, y), in QuickDraw's
 // coordinates (down from the top), rounded out to whole pixels. Nothing to ink is an empty rect.
@@ -723,13 +806,31 @@ B32_THUNK(_ATSUMeasureTextImage) {
 
 // OSStatus ATSUDirectGetLayoutDataArrayPtrFromTextLayout(ATSUTextLayout, UniCharArrayOffset line,
 //     ATSUDirectDataSelector, void **data, ItemCount *count): the glyph records (selector 100), one an
-// ATSLayoutRecord of 16 bytes (glyph 0, flags 4, the character's byte offset in the line 8, the glyph's
-// position as a Fixed 12), and a terminator after the last. The array is the layout's until it is laid out
+// ATSLayoutRecord of 14 bytes (glyph 0, flags 2, the character's byte offset in the line 6, the glyph's
+// position as a Fixed 10), and a terminator after the last. The array is the layout's until it is laid out
 // again.
+namespace {
+void layoutRecords(Call &c, uint32_t handle, uint32_t lineOffset, uint32_t selector, GuestAddr dataOut, GuestAddr countOut);
+}
 B32_THUNK(_ATSUDirectGetLayoutDataArrayPtrFromTextLayout) {
     uint32_t handle = c.args.u32(), lineOffset = c.args.u32(), selector = c.args.u32();
     GuestAddr dataOut = c.args.ptr(), countOut = c.args.ptr();
-    constexpr uint32_t kLayoutRecords = 100, kRecordSize = 16, kTerminator = 0x00080000, kWhiteSpace = 0x00040000;
+    layoutRecords(c, handle, lineOffset, selector, dataOut, countOut);
+}
+// OSStatus ATSUDirectGetLayoutDataArrayPtrFromLineRef(ATSULineRef, ATSUDirectDataSelector, Boolean create,
+// void **data, ItemCount *count): inside a layout operation callback, where the line is the layout's whole text
+// (the line reference handed to the callback is the layout here).
+B32_THUNK(_ATSUDirectGetLayoutDataArrayPtrFromLineRef) {
+    uint32_t handle = c.args.u32(), selector = c.args.u32();
+    c.args.u32();
+    GuestAddr dataOut = c.args.ptr(), countOut = c.args.ptr();
+    layoutRecords(c, handle, kFromTextBeginning, selector, dataOut, countOut);
+}
+namespace {
+void layoutRecords(Call &c, uint32_t handle, uint32_t lineOffset, uint32_t selector, GuestAddr dataOut, GuestAddr countOut) {
+    // ATSLayoutRecord is packed to 2 bytes (ATSLayoutTypes.h, #pragma pack(push, 2)): 14 bytes, with the flags at
+    // 2, the offset at 6 and the position at 10 (pyglet reads the last one's position as the advance: gw0rp).
+    constexpr uint32_t kLayoutRecords = 100, kRecordSize = 14, kTerminator = 0x00080000, kWhiteSpace = 0x00040000;
     std::lock_guard guard(atsuiLock);
     auto it = layouts.find(handle);
     if (it == layouts.end()) {
@@ -780,15 +881,15 @@ B32_THUNK(_ATSUDirectGetLayoutDataArrayPtrFromTextLayout) {
     for (size_t i = 0; i < records.size(); i++) {
         GuestAddr r = layout.records + uint32_t(i) * kRecordSize;
         c.mem.write<uint16_t>(r, records[i].glyph);
-        c.mem.write<uint16_t>(r + 2, 0);
-        c.mem.write<uint32_t>(r + 4, records[i].flags);
-        c.mem.write<uint32_t>(r + 8, records[i].offset);
-        c.mem.write<int32_t>(r + 12, records[i].position);
+        c.mem.write<uint32_t>(r + 2, records[i].flags);
+        c.mem.write<uint32_t>(r + 6, records[i].offset);
+        c.mem.write<int32_t>(r + 10, records[i].position);
     }
     if (dataOut) c.mem.write<uint32_t>(dataOut, layout.records);
     if (countOut) c.mem.write<uint32_t>(countOut, uint32_t(records.size()));
     c.ret(kNoErr);
 }
+}  // namespace
 // OSStatus ATSUDirectReleaseLayoutDataArrayPtr(ATSULineRef, ATSUDirectDataSelector, void **): the array stays
 // with its layout.
 B32_THUNK(_ATSUDirectReleaseLayoutDataArrayPtr) {
@@ -848,6 +949,46 @@ B32_THUNK(_ATSUGlyphGetScreenMetrics) {
 // style has its own. A 1-bit port gets ink where the text is, unsmoothed, as QuickDraw drew it there.
 B32_THUNK(_ATSUDrawText) {
     uint32_t handle = c.args.u32(), offset = c.args.u32(), length = c.args.u32(), xArg = c.args.u32(), yArg = c.args.u32();
+    // A layout given a CGContext draws there, at (x, y) in its coordinates, after its post-layout callback (the
+    // guest's; pyglet reads the advance from the glyph records there) has run.
+    GuestAddr cgContext = 0, upp = 0;
+    uint32_t selector = 0;
+    {
+        std::lock_guard guard(atsuiLock);
+        if (auto it = layouts.find(handle); it != layouts.end()) {
+            cgContext = it->second.context;
+            upp = it->second.overrideUPP;
+            selector = it->second.overrideSelector;
+        }
+    }
+    if (upp && (selector & 0x20)) {
+        GuestAddr status = c.heap.calloc(1, 4);
+        c.cpu.call(upp, {0x20u, handle, 0u, 0u, status});
+        c.heap.free(status);
+    }
+    if (cgContext) {
+        auto context = (CGContextRef)c.rt.bridge().toHost(cgContext);
+        CTLineRef line = nullptr;
+        {
+            std::lock_guard guard(atsuiLock);
+            auto it = layouts.find(handle);
+            if (it == layouts.end()) {
+                c.ret(uint32_t(kInvalidLayoutStatus));
+                return;
+            }
+            line = copyLine(c, it->second, offset, length);
+        }
+        if (context && line) {
+            CGContextSaveGState(context);
+            CGContextSetTextMatrix(context, CGAffineTransformIdentity);
+            CGContextSetTextPosition(context, xArg == kUsePenLocation ? 0 : fixed(xArg), yArg == kUsePenLocation ? 0 : fixed(yArg));
+            CTLineDraw(line, context);
+            CGContextRestoreGState(context);
+        }
+        if (line) CFRelease(line);
+        c.ret(kNoErr);
+        return;
+    }
     GuestAddr port = b32::appkit::currentQuickDrawPort();
     b32::appkit::PortPixels px;
     if (!b32::appkit::portPixels(c.rt, port, px) || (px.depth != 1 && px.depth != 16 && px.depth != 32)) {

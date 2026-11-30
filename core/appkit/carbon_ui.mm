@@ -1919,6 +1919,13 @@ B32_THUNK(_QuitApplicationEventLoop) {
     [NSApp stop:nil];
     [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:NO];
 }
+// ItemCount GetNumEventsInQueue(EventQueueRef): events wait in AppKit's queue, not one the guest sees.
+B32_THUNK(_GetNumEventsInQueue) { c.ret(0); }
+// OSStatus QuitEventLoop(EventLoopRef): wakes a ReceiveNextEvent that waits (pyglet's Carbon loop: gw0rp).
+B32_THUNK(_QuitEventLoop) {
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:NO];
+    c.ret(0);
+}
 B32_THUNK(_RunAppModalLoopForWindow) {
     if (CWindow *w = windowOf(c.args.ptr())) {
         autoPressOK(w);
@@ -1953,6 +1960,32 @@ B32_THUNK(_RemoveEventLoopTimer) {
     timers.erase(handle);
     c.ret(0);
 }
+
+// OSStatus SetEventLoopTimerNextFireTime(EventLoopTimerRef, EventTimerInterval): seconds from now.
+B32_THUNK(_SetEventLoopTimerNextFireTime) {
+    GuestAddr handle = c.args.ptr();
+    double next = c.args.f64();
+    if (NSTimer *timer = timers[handle]) timer.fireDate = [NSDate dateWithTimeIntervalSinceNow:std::max(next, 0.0)];
+    c.ret(0);
+}
+
+// Calls pyglet's Carbon window makes (gw0rp) that have nothing to do here: the standard handlers are AppKit's,
+// events never wait in a guest-visible queue, and the window's zoom, collapse, limits and tracking regions are
+// left to AppKit.
+B32_THUNK(_InstallStandardEventHandler) { c.ret(0); }
+B32_THUNK(_IsEventInQueue) { c.ret(0); }
+B32_THUNK(_RemoveEventFromQueue) { c.ret(0); }
+B32_THUNK(_AEProcessAppleEvent) { c.ret(0); }
+B32_THUNK(_SetWindowResizeLimits) { c.ret(0); }
+B32_THUNK(_CollapseWindow) { c.ret(0); }
+B32_THUNK(_IsWindowInStandardState) { c.ret(0); }
+B32_THUNK(_ZoomWindowIdeal) { c.ret(0); }
+B32_THUNK(_ChangeMouseTrackingRegion) { c.ret(0); }
+B32_THUNK(_SetApplicationDockTileImage) { c.ret(0); }
+B32_THUNK(_HiliteMenu) {}
+// OSErr BeginFullScreen(...): the old QuickTime full-screen switch; refused, so the guest stays windowed.
+B32_THUNK(_BeginFullScreen) { c.ret(uint32_t(-50)); }  // paramErr
+B32_THUNK(_EndFullScreen) { c.ret(0); }
 
 // --- QuickDraw geometry and regions ---------------------------------------------------------
 

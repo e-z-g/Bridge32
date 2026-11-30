@@ -375,7 +375,15 @@ const CFunction kExtensionNames[] = {
     {"glStencilFuncSeparateATI", "v:uuiu"},
 };
 
+// GLU, which the host's OpenGL.framework still exports (pyglet asks gluGetString for each context: gw0rp).
+const CFunction kGLU[] = {
+    {"gluGetString", "s:u"}, {"gluErrorString", "s:u"}, {"gluOrtho2D", "v:dddd"}, {"gluPerspective", "v:dddd"},
+    {"gluLookAt", "v:ddddddddd"}, {"gluBuild2DMipmaps", "i:uiiiuup"}, {"gluScaleImage", "i:uiiupiiup"},
+    {"gluProject", "i:dddpppppp"}, {"gluUnProject", "i:dddpppppp"},
+};
+
 B32_C_FUNCTIONS(kFunctions, library);
+B32_C_FUNCTIONS(kGLU, library);
 B32_C_FUNCTIONS(kExtensionNames, library);
 B32_C_FUNCTIONS(kCGL, library);
 

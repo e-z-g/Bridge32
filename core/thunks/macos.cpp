@@ -138,9 +138,19 @@ B32_THUNK(_setrlimit) {
     struct rlimit limit {c.mem.read<uint64_t>(in), c.mem.read<uint64_t>(in + 8)};
     retErrno(c, ::setrlimit(resource, &limit));
 }
+// A signal to this process that the guest has a handler for runs that handler (Cpu::deliverSignal) rather
+// than reaching the host, where only the default action would happen.
 B32_THUNK(_kill) {
     pid_t pid = c.args.i32();
-    retErrno(c, ::kill(pid, c.args.i32()));
+    int sig = c.args.i32();
+    if ((pid == getpid() || pid == 0) && sig > 0 && sig < 32) {
+        GuestAddr handler = Cpu::signalAction(sig).handler;
+        if (handler == 1 || c.cpu.deliverSignal(sig)) {
+            c.ret(0);
+            return;
+        }
+    }
+    retErrno(c, ::kill(pid, sig));
 }
 // exec, posix_spawn and wait are in spawn.cpp.
 

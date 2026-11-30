@@ -320,6 +320,20 @@ B32_THUNK(_aglSetInteger) {
     (void)kSwapRect;
     c.ret(1);
 }
+// GLboolean aglGetInteger(AGLContext, GLenum pname, GLint *params): only the swap interval is answered.
+B32_THUNK(_aglGetInteger) {
+    NSOpenGLContext *context = contextOf(c.args.u32());
+    int32_t name = c.args.i32();
+    GuestAddr params = c.args.ptr();
+    if (name == kSwapInterval && params) {
+        GLint interval = 0;
+        if (context) [context getValues:&interval forParameter:NSOpenGLContextParameterSwapInterval];
+        c.mem.write<int32_t>(params, interval);
+        c.ret(1);
+        return;
+    }
+    c.ret(0);
+}
 B32_THUNK(_aglGetError) { c.ret(0); }
 B32_THUNK(_aglGetVersion) {
     GuestAddr major = c.args.ptr(), minor = c.args.ptr();

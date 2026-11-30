@@ -9,6 +9,7 @@
 #include "Thunks.h"
 #include "core/Log.h"
 #include "core/Runtime.h"
+#include "core/mem/Layout.h"
 
 #include <langinfo.h>
 #include <mach/clock.h>
@@ -629,6 +630,21 @@ B32_THUNK(_mmap) {
         // heap gives the guest that address if nothing has it yet (Halo keeps
         // its map cache at 0x40000000).
         std::lock_guard guard(vmLock);
+        // Below the guest libraries, past the main program, the address space is otherwise unused: a fixed mapping
+        // there gets fresh pages if none of them is in use (SBCL maps its spaces at 0x04000000 and up: xiotank).
+        uint64_t end = uint64_t(addr) + length;
+        bool low = addr >= 0x1000 && end <= b32::layout::kLibraryBase;
+        if (low && !mappingHolding(addr, length)) {
+            for (uint64_t a = addr; a < end; a += 4096)
+                if (c.mem.isMapped(GuestAddr(a))) {
+                    low = false;
+                    break;
+                }
+            if (low) {
+                c.mem.map(addr, length);
+                mappings[addr] = {addr, length};
+            }
+        }
         if (!mappingHolding(addr, length)) {
             if (!c.heap.allocAt(addr, length)) {
                 setGuestErrno(c, ENOMEM);

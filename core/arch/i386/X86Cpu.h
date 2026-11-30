@@ -55,6 +55,7 @@ public:
 
 protected:
     void deliverFault(uint32_t addr, bool write) override;
+    bool deliverSignal(int sig) override;
 
     // Whether the x87 stack has a value on top (a function just returned one).
     virtual bool x87HasResult() = 0;

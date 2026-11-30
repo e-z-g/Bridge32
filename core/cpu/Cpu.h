@@ -146,6 +146,9 @@ public:
     static SignalAction signalAction(int sig);
     static SignalAction setSignalAction(int sig, SignalAction action);  // returns the old one
     static bool guestHandlesFaults();
+    // Runs the guest's handler for a signal the guest sent itself (kill(getpid(), sig)), from inside the thunk,
+    // with a siginfo (SI_USER) and a ucontext of the caller's state. False when this CPU can't (only i386 does).
+    virtual bool deliverSignal(int sig) { (void)sig; return false; }
 
 protected:
     // Executes until a thunk trap; returns its index. The PC is left where

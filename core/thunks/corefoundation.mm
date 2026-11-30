@@ -100,7 +100,7 @@ constexpr CFunction kCoreFoundation[] = {
     {"CFStringCreateMutableCopy", "o:ozo"}, {"CFStringCreateWithSubstring", "o:oozz"},
     {"CFStringHasPrefix", "B:oo"}, {"CFStringHasSuffix", "B:oo"}, {"CFStringLowercase", "v:oo"},
     {"CFStringUppercase", "v:oo"}, {"CFStringCreateArrayBySeparatingStrings", "o:ooo"},
-    {"CFStringFind", "z:oou"}, {"CFStringAppend", "v:oo"},
+    {"CFStringAppend", "v:oo"},
     // Mutable string edits and lookups Xcode 3's plug-ins make (a CFRange is its two words).
     {"CFStringReplace", "v:ozzo"}, {"CFStringInsert", "v:ozo"}, {"CFStringTrimWhitespace", "v:o"},
     {"CFStringCompareWithOptions", "z:oozzz"}, {"CFStringCreateWithFileSystemRepresentation", "o:op"},
@@ -128,7 +128,7 @@ constexpr CFunction kCoreFoundation[] = {
     {"CFURLCreateStringByReplacingPercentEscapesUsingEncoding", "o:ooou"},
     {"CFURLCreateFromFileSystemRepresentation", "o:opzu"}, {"CFURLGetFileSystemRepresentation", "B:oupz"},
     {"CFURLCreateFromFileSystemRepresentationRelativeToBase", "o:opzuo"},
-    {"CFStringCreateByCombiningStrings", "o:ooo"}, {"CFBundleCopyAuxiliaryExecutableURL", "o:oo"},
+    {"CFStringCreateByCombiningStrings", "o:ooo"},
     {"CFURLCopyFileSystemPath", "o:oi"}, {"CFURLCopyPathExtension", "o:o"}, {"CFURLGetString", "o:o"},
     {"CFAttributedStringSetAttribute", "v:ozzoo"}, {"CFAttributedStringRemoveAttribute", "v:ozzo"},
 };
@@ -666,6 +666,16 @@ B32_THUNK(_CFStringGetCharacters) {
     c.mem.writeArray<UniChar>(out, characters.data(), characters.size());
 }
 
+// CFRange CFStringFind(CFStringRef, CFStringRef toFind, CFStringCompareFlags): an 8-byte struct, which i386 returns
+// in eax:edx. The location alone left the length unset (py2app's bootstrap builds its framework path from both:
+// gw0rp).
+B32_THUNK(_CFStringFind) {
+    auto string = (CFStringRef)bridge(c).toHost(c.args.ptr());
+    auto toFind = (CFStringRef)bridge(c).toHost(c.args.ptr());
+    CFStringCompareFlags flags = c.args.u32();
+    CFRange r = string && toFind ? CFStringFind(string, toFind, flags) : CFRangeMake(kCFNotFound, 0);
+    c.ret64(uint64_t(uint32_t(r.location)) | (uint64_t(uint32_t(r.length)) << 32));
+}
 // Boolean CFStringFindWithOptions(CFStringRef, CFStringRef toFind, CFRange rangeToSearch,
 //                                 CFStringCompareFlags, CFRange *result)
 B32_THUNK(_CFStringFindWithOptions) {
@@ -797,6 +807,21 @@ B32_THUNK(_CFDictionaryGetCountOfKey) {
 // CFBundleRef CFBundleGetBundleWithIdentifier(CFStringRef): the host's, or else one of the guest's own frameworks
 // with that identifier (Ogre finds its RenderSystem_GL.bundle in Ogre.framework's Resources: Tiny Tumblers), from
 // the wrapped app's frameworks and those beside its program. Kept, as Get bundles are.
+// CFURLRef CFBundleCopyAuxiliaryExecutableURL(CFBundleRef, CFStringRef name): a wrapped app's own programs are in
+// Contents/B32Guest/MacOS, not beside the host's Bridge32 (py2app's bootstrap looks for its "python": gw0rp).
+B32_THUNK(_CFBundleCopyAuxiliaryExecutableURL) {
+    auto bundle = (CFBundleRef)bridge(c).toHost(c.args.ptr());
+    auto name = (CFStringRef)bridge(c).toHost(c.args.ptr());
+    CFURLRef url = bundle && name ? CFBundleCopyAuxiliaryExecutableURL(bundle, name) : nullptr;
+    if (!url && bundle && name) {
+        CFURLRef bundleURL = CFBundleCopyBundleURL(bundle);
+        NSString *path = [[(__bridge NSURL *)bundleURL path] stringByAppendingPathComponent:@"Contents/B32Guest/MacOS"];
+        if (bundleURL) CFRelease(bundleURL);
+        path = [path stringByAppendingPathComponent:(__bridge NSString *)name];
+        if ([NSFileManager.defaultManager isExecutableFileAtPath:path]) url = (CFURLRef)CFBridgingRetain([NSURL fileURLWithPath:path]);
+    }
+    c.ret(url ? bridge(c).toGuest((id)url) : 0);
+}
 B32_THUNK(_CFBundleGetBundleWithIdentifier) {
     NSString *identifier = (NSString *)bridge(c).toHost(c.args.ptr());
     if (![identifier isKindOfClass:[NSString class]]) {

@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <algorithm>
 #include <cstring>
+#include <mach-o/dyld.h>
 #include <ctime>
 #include <cwchar>
 #include <mutex>
@@ -182,6 +183,17 @@ void statPath(Call &c, int (*host)(const char *, struct stat *), bool inode64) {
     GuestAddr out = c.args.ptr();
     struct stat st;
     int rc = host(path, &st), error = errno;
+    // Since macOS 11 the system's libraries and framework programs are only in the dyld shared cache, not files;
+    // a guest that checks one exists before loading it (pyglet's find_framework: gw0rp) is told it's a file.
+    if (rc != 0 && (std::strncmp(path, "/System/Library/", 16) == 0 || std::strncmp(path, "/usr/lib/", 9) == 0) &&
+        (_dyld_shared_cache_contains_path(path) ||
+         // Gone from macOS; Bridge32 stands in for the calls games make (QuickTime: pyglet's Carbon window).
+         std::strcmp(path, "/System/Library/Frameworks/QuickTime.framework/QuickTime") == 0)) {
+        std::memset(&st, 0, sizeof st);
+        st.st_mode = S_IFREG | 0755;
+        st.st_nlink = 1;
+        rc = 0;
+    }
     if (rc == 0) (inode64 ? writeStat : writeStat32)(c.mem, out, st);
     B32_FILE_LOG("stat(%s) = %d", path, rc);
     errno = error;

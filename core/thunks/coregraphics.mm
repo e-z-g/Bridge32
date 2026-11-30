@@ -791,6 +791,18 @@ B32_THUNK(_CGContextDrawShading) {
     auto ctx = ref<CGContextRef>(c);
     CGContextDrawShading(ctx, ref<CGShadingRef>(c));
 }
+B32_THUNK(_CGContextSetShouldSmoothFonts) {
+    auto ctx = ref<CGContextRef>(c);
+    CGContextSetShouldSmoothFonts(ctx, c.args.u32() & 0xff);
+}
+// double Fix2X(Fixed), Fixed X2Fix(double), Fixed Long2Fix(long), long Fix2Long(Fixed): the Toolbox's fixed point.
+B32_THUNK(_Fix2X) { c.retF64(int32_t(c.args.u32()) / 65536.0); }
+B32_THUNK(_X2Fix) { c.ret(uint32_t(int32_t(std::lround(std::clamp(c.args.f64(), -32768.0, 32767.99998) * 65536)))); }
+B32_THUNK(_Long2Fix) {
+    int32_t v = c.args.i32();
+    c.ret(uint32_t(v > 32767 ? 0x7fffffff : v < -32768 ? int32_t(0x80000000) : v * 65536));
+}
+B32_THUNK(_Fix2Long) { c.ret(uint32_t((int32_t(c.args.u32()) + 0x8000) >> 16)); }
 B32_THUNK(_CGShadingRelease) { CGShadingRelease(ref<CGShadingRef>(c)); }
 // CGFunctionRef CGFunctionCreate(void *info, size_t domainDimension, const CGFloat *domain, size_t rangeDimension,
 // const CGFloat *range, const CGFunctionCallbacks *callbacks): a host CGFunction whose evaluate calls the guest's

@@ -166,6 +166,44 @@ void X86Cpu::deliverFault(uint32_t addr, bool write) {
     setReg(EIP, mem().read<uint32_t>(mc + kSs + kEipSlot * 4));
 }
 
+// A signal the guest sent itself goes to its handler at once, as the kernel delivers one sent to the calling
+// thread before kill() returns. SBCL's runtime tests its handler this way at start (SIGUSR1 in interrupt_init,
+// then a wait for the flag the handler sets): Thopter, sanctuary, xiotank. The context is the caller's state at
+// the thunk; what the handler changes in it is not put back.
+bool X86Cpu::deliverSignal(int sig) {
+    SignalAction action = signalAction(sig);
+    if (action.handler <= 1) return false;
+    constexpr uint32_t kUcontext = 32, kMcontext = 600, kSiginfo = 64;
+    constexpr uint32_t kSs = 12, kFs = kSs + 64;
+    static constexpr Reg kStateOrder[] = {EAX, EBX, ECX, EDX, EDI, ESI, EBP, ESP};
+    constexpr uint32_t kEflagsSlot = 9, kEipSlot = 10;
+    uint32_t esp = reg(ESP);
+    GuestAddr frame = (esp - 256 - (kUcontext + kMcontext + kSiginfo)) & ~15u;
+    if (!mem().isMapped(frame)) return false;
+    GuestAddr uc = frame, mc = frame + kUcontext, si = mc + kMcontext;
+    std::memset(mem().ptr<void>(frame), 0, kUcontext + kMcontext + kSiginfo);
+    mem().write<uint32_t>(uc + 4, action.mask);
+    mem().write<uint32_t>(uc + 24, kMcontext);
+    mem().write<uint32_t>(uc + 28, mc);
+    for (uint32_t i = 0; i < 8; i++) mem().write<uint32_t>(mc + kSs + i * 4, reg(kStateOrder[i]));
+    const uint32_t segments[] = {0x10, 0x08, 0x10, 0x10, 0x10, 0x18};
+    mem().write<uint32_t>(mc + kSs + 8 * 4, segments[0]);
+    mem().write<uint32_t>(mc + kSs + kEflagsSlot * 4, reg(EFLAGS));
+    mem().write<uint32_t>(mc + kSs + kEipSlot * 4, reg(EIP));
+    for (uint32_t i = 1; i < 6; i++) mem().write<uint32_t>(mc + kSs + (10 + i) * 4, segments[i]);
+    mem().write<uint16_t>(mc + kFs + 8, 0x037F);
+    mem().write<uint32_t>(mc + kFs + 32, 0x1F80);
+    mem().write<uint32_t>(si, uint32_t(sig));
+    mem().write<uint32_t>(si + 8, 0x10001);  // SI_USER
+    mem().write<uint32_t>(si + 12, uint32_t(getpid()));
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 8) log("signal %d the guest sent itself goes to its handler at 0x%08x", sig, action.handler);
+    setReg(ESP, frame);
+    call(action.handler, {uint32_t(sig), si, uc});
+    setReg(ESP, esp);
+    return true;
+}
+
 // --- x87 extended precision -------------------------------------------------------
 
 void toFloat80(double value, uint8_t out[10]) {
