@@ -42,7 +42,6 @@ const CFunction kCoreFoundation[] = {
     {"CFCharacterSetGetPredefined", "o:z"},
     {"CFCharacterSetIsCharacterMember", "B:ou"},
     {"CFBundleCopyBundleURL", "o:o"},
-    {"CFBundleLoadExecutable", "B:o"},
     {"CFBundleCopyLocalizedString", "o:oooo"},
     {"CFURLCopyLastPathComponent", "o:o"},
     // Unity 3 players' start-up (Kids vs Goblins). The wrapped app's Info.plist carries the guest's own
@@ -188,6 +187,45 @@ B32_THUNK(_CFURLCreateCopyAppendingPathComponent) {
 B32_THUNK(_CFURLCreateCopyDeletingLastPathComponent) {
     c.args.ptr();
     c.ret(bridge(c).toGuest((__bridge id)CFURLCreateCopyDeletingLastPathComponent(nullptr, (CFURLRef)object(c))));
+}
+// Boolean CFBundleLoadExecutable(CFBundleRef): a bundle whose program is the guest's kind (an i386 plug-in: Ogre's
+// RenderSystem_GL.bundle in Tiny Tumblers) is loaded as guest code, its exports then found by
+// CFBundleGetFunctionPointerForName; any other is the host's to load.
+B32_THUNK(_CFBundleLoadExecutable) {
+    CFBundleRef bundle = (__bridge CFBundleRef)object(c);
+    if (!bundle) {
+        c.ret(0);
+        return;
+    }
+    CFURLRef url = CFBundleCopyExecutableURL(bundle);
+    char path[PATH_MAX] = "";
+    bool have = url && CFURLGetFileSystemRepresentation(url, true, reinterpret_cast<UInt8 *>(path), sizeof path);
+    if (url) CFRelease(url);
+    // The guest's kind: a thin i386 Mach-O, or a fat file with an i386 slice.
+    auto guestKind = [](const char *file) {
+        FILE *f = std::fopen(file, "rb");
+        if (!f) return false;
+        uint32_t head[2] = {0, 0};
+        bool ok = std::fread(head, 4, 2, f) == 2;
+        bool found = false;
+        if (ok && head[0] == 0xfeedface && head[1] == 7) found = true;  // MH_MAGIC, CPU_TYPE_X86
+        if (ok && head[0] == 0xbebafeca) {  // FAT_MAGIC, read little-endian
+            uint32_t count = __builtin_bswap32(head[1]);
+            for (uint32_t i = 0; i < count && i < 8 && !found; i++) {
+                uint32_t arch[5];
+                if (std::fread(arch, 4, 5, f) != 5) break;
+                if (__builtin_bswap32(arch[0]) == 7) found = true;
+            }
+        }
+        std::fclose(f);
+        return found;
+    };
+    if (have && guestKind(path) && c.rt.openLibrary(path, c.cpu)) {
+        log("CFBundleLoadExecutable: %s loaded as guest code", path);
+        c.ret(1);
+        return;
+    }
+    c.ret(CFBundleLoadExecutable(bundle) ? 1u : 0u);
 }
 // void *CFBundleGetFunctionPointerForName(CFBundleRef, CFStringRef name): how a program asks a framework
 // for a function it may not have (OpenGL's extensions, looked up one name at a time). A function with a

@@ -67,7 +67,7 @@ constexpr CFunction kCoreFoundation[] = {
     {"CFDateFormatterCreateStringWithAbsoluteTime", "o:ood"},
     {"CFNumberFormatterCreate", "o:ooz"}, {"CFNumberFormatterCopyProperty", "o:oo"},
     {"CFNumberFormatterSetProperty", "v:ooo"}, {"CFNumberFormatterCreateStringWithValue", "o:oozp"},
-    {"CFBundleGetBundleWithIdentifier", "o:o"}, {"CFURLCreateWithString", "o:ooo"}, {"CFURLCopyNetLocation", "o:o"},
+    {"CFURLCreateWithString", "o:ooo"}, {"CFURLCopyNetLocation", "o:o"},
     // CFNetwork: proxies, HTTP messages and streams.
     {"CFNetworkCopySystemProxySettings", "o:"}, {"CFHTTPMessageCreateRequest", "o:oooo"},
     {"CFHTTPMessageSetHeaderFieldValue", "v:ooo"}, {"CFHTTPMessageSetBody", "v:oo"},
@@ -771,6 +771,43 @@ B32_THUNK(_CFStringGetBytes) {
 B32_THUNK(_CFDictionaryGetCountOfKey) {
     id dict = bridge(c).toHost(c.args.ptr());
     c.ret(uint32_t(CFDictionaryGetCountOfKey((CFDictionaryRef)dict, hostValue(c, rawFlags(dict) & kRawKeys, c.args.ptr()))));
+}
+
+// CFBundleRef CFBundleGetBundleWithIdentifier(CFStringRef): the host's, or else one of the guest's own frameworks
+// with that identifier (Ogre finds its RenderSystem_GL.bundle in Ogre.framework's Resources: Tiny Tumblers), from
+// the wrapped app's frameworks and those beside its program. Kept, as Get bundles are.
+B32_THUNK(_CFBundleGetBundleWithIdentifier) {
+    NSString *identifier = (NSString *)bridge(c).toHost(c.args.ptr());
+    if (![identifier isKindOfClass:[NSString class]]) {
+        c.ret(0);
+        return;
+    }
+    if (CFBundleRef host = CFBundleGetBundleWithIdentifier((CFStringRef)identifier)) {
+        c.ret(bridge(c).toGuest((__bridge id)host));
+        return;
+    }
+    static NSMutableDictionary<NSString *, NSBundle *> *found = [[NSMutableDictionary alloc] init];
+    NSBundle *bundle = found[identifier];
+    if (!bundle) {
+        NSString *contents = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents"];
+        for (NSString *folder in @[@"B32Guest/Frameworks", @"Frameworks", @"B32Guest/MacOS"]) {
+            NSString *dir = [contents stringByAppendingPathComponent:folder];
+            for (NSString *entry in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil]) {
+                if (![entry.pathExtension isEqualToString:@"framework"] && ![entry.pathExtension isEqualToString:@"bundle"]) continue;
+                NSBundle *candidate = [NSBundle bundleWithPath:[dir stringByAppendingPathComponent:entry]];
+                if ([candidate.bundleIdentifier isEqualToString:identifier]) {
+                    bundle = candidate;
+                    break;
+                }
+            }
+            if (bundle) break;
+        }
+        if (bundle) found[identifier] = bundle;
+    }
+    CFBundleRef ref = bundle ? CFBundleCreate(nullptr, (__bridge CFURLRef)bundle.bundleURL) : nullptr;
+    static NSMutableArray *kept = [[NSMutableArray alloc] init];
+    if (ref) [kept addObject:(__bridge id)ref];
+    c.ret(ref ? bridge(c).toGuest((__bridge id)ref) : 0);
 }
 
 // const char *CFStringGetCStringPtr(CFStringRef, CFStringEncoding): the string's bytes in that encoding, as a copy
