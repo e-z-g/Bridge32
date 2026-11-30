@@ -907,6 +907,27 @@ CGPoint gameScreenPoint(CGPoint point) {
     return CGPointMake(onScreen.x, NSScreen.screens.firstObject.frame.size.height - onScreen.y);
 }
 
+// The other way: a point on the real screen (Quartz, from the top left of the first screen) on the display a
+// full-screen game believes in, for a GetMouse with no window of the game's as the port (Nanosaur 2's menu
+// cursor). False when the game has no such display.
+bool screenToGamePoint(CGPoint point, CGPoint &out) {
+    double top = NSScreen.screens.firstObject.frame.size.height;
+    if (NSWindow *window = emulatedDisplayWindow()) {
+        NSRect content = [window contentRectForFrameRect:window.frame];
+        out = CGPointMake((point.x - content.origin.x) * emulatedWidth / content.size.width,
+                          (point.y - (top - NSMaxY(content))) * emulatedHeight / content.size.height);
+        return true;
+    }
+    if (!gameView || gameSize.width <= 0 || gameSize.height <= 0 || !gameView.window) return false;
+    NSPoint inWindow = [gameView.window convertPointFromScreen:NSMakePoint(point.x, top - point.y)];
+    NSPoint inView = [gameView convertPoint:inWindow fromView:nil];
+    NSSize bounds = gameView.bounds.size;
+    if (bounds.width <= 0 || bounds.height <= 0) return false;
+    double y = gameView.isFlipped ? inView.y : bounds.height - inView.y;
+    out = CGPointMake(inView.x * gameSize.width / bounds.width, y * gameSize.height / bounds.height);
+    return true;
+}
+
 }  // namespace b32::appkit
 
 using b32::appkit::ensureCarbonApplication;
@@ -2152,6 +2173,10 @@ B32_THUNK(_GetMouse) {
         NSRect bounds = globalBounds(w);
         p.x -= bounds.origin.x;
         p.y -= bounds.origin.y;
+    } else {
+        // A full-screen game's port: where the pointer is on the display it believes in.
+        CGPoint game;
+        if (b32::appkit::screenToGamePoint(CGPointMake(p.x, p.y), game)) p = NSMakePoint(game.x, game.y);
     }
     c.mem.write<int16_t>(out, int16_t(p.y));
     c.mem.write<int16_t>(out + 2, int16_t(p.x));

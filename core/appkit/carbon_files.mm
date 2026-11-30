@@ -998,7 +998,9 @@ B32_THUNK(_FSpOpenResFile) {
     FSRef ref;
     ResFileRefNum number = -1;
     if (FSPathMakeRef(reinterpret_cast<const UInt8 *>(path.c_str()), &ref, nullptr) == noErr) number = openResFile(&ref, permission);
+    static const bool trace = getenv("B32_TRACE_RESFILES") != nullptr;
     if (number == -1) log("FSpOpenResFile(%s): not opened", path.c_str());
+    else if (trace) log("FSpOpenResFile(%s) -> %d", path.c_str(), number);
     c.ret(uint32_t(int32_t(number)));
 }
 B32_THUNK(_Count1Resources) { c.ret(uint32_t(Count1Resources(ResType(c.args.u32())))); }
@@ -1012,13 +1014,33 @@ B32_THUNK(_DetachResource) {
             break;
         }
 }
-B32_THUNK(_UseResFile) { UseResFile(ResFileRefNum(int16_t(c.args.u32()))); }
+B32_THUNK(_UseResFile) {
+    ResFileRefNum number = ResFileRefNum(int16_t(c.args.u32()));
+    static const bool trace = getenv("B32_TRACE_RESFILES") != nullptr;
+    if (trace) log("UseResFile(%d)", number);
+    UseResFile(number);
+}
 B32_THUNK(_CurResFile) { c.ret(uint32_t(int32_t(CurResFile()))); }
-B32_THUNK(_CloseResFile) { CloseResFile(ResFileRefNum(int16_t(c.args.u32()))); }
+B32_THUNK(_CloseResFile) {
+    ResFileRefNum number = ResFileRefNum(int16_t(c.args.u32()));
+    static const bool trace = getenv("B32_TRACE_RESFILES") != nullptr;
+    if (trace) log("CloseResFile(%d)", number);
+    // The file's resources go with it, and the host may hand their addresses to the next file's: the guest
+    // copies made for them are forgotten, or a later resource would come back as an earlier file's copy
+    // (Nanosaur 2's skeletons: Wormhole's 'Hedr' read as an earlier skeleton's, with more bones than it has).
+    for (auto it = guestHandles.begin(); it != guestHandles.end();)
+        if (HomeResFile(it->first) == number) it = guestHandles.erase(it);
+        else ++it;
+    CloseResFile(number);
+}
 B32_THUNK(_ResError) { c.ret(uint32_t(int32_t(ResError()))); }
 B32_THUNK(_GetResource) {
     uint32_t type = c.args.u32();
-    c.ret(toGuestHandle(c, GetResource(type, ResID(int16_t(c.args.u32())))));
+    ResID id = ResID(int16_t(c.args.u32()));
+    Handle h = GetResource(type, id);
+    if (!h) log("GetResource('%c%c%c%c', %d): none (ResError %d, file %d)", char(type >> 24), char(type >> 16), char(type >> 8),
+                char(type), id, ResError(), CurResFile());
+    c.ret(toGuestHandle(c, h));
 }
 B32_THUNK(_Get1Resource) {
     uint32_t type = c.args.u32();
