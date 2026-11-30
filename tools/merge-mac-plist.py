@@ -15,6 +15,9 @@ DROP = {
     "LSMinimumSystemVersion", "LSMinimumSystemVersionByArchitecture", "LSArchitecturePriority", "LSRequiresCarbon",
     "LSRequiresNativeExecution", "NSJavaNeeded", "NSJavaPath", "NSJavaRoot", "DTPlatformBuild", "DTPlatformVersion",
     "DTSDKBuild", "DTSDKName", "DTCompiler", "DTXcode", "DTXcodeBuild", "BuildMachineOSBuild",
+    # Signing rules of the original (ResourceRules.plist), which today's codesign refuses ("invalid resource
+    # specification rule(s)": The Missing Ink could not be wrapped).
+    "CFBundleResourceSpecification",
 }
 FROM_SHELL = {"CFBundleExecutable", "NSRequiresAquaSystemAppearance"}
 

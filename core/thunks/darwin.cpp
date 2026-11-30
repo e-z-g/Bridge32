@@ -180,7 +180,13 @@ GuestAddr findSection(Call &c, GuestAddr header, const char *segment, const char
 B32_THUNK(_getsectbynamefromheader) {
     GuestAddr header = c.args.ptr();
     const char *segment = c.mem.cstr(c.args.ptr());
-    c.ret(findSection(c, header, segment, c.mem.cstr(c.args.ptr())));
+    const char *name = c.mem.cstr(c.args.ptr());
+    GuestAddr s = findSection(c, header, segment, name);
+    static const bool trace = getenv("B32_TRACE_GC") != nullptr;
+    if (trace && s)
+        log("getsectbynamefromheader(0x%08x, %s, %s): addr 0x%08x size 0x%x", header, segment, name, c.mem.read<uint32_t>(s + 32),
+            c.mem.read<uint32_t>(s + 36));
+    c.ret(s);
 }
 // const struct section *getsectbyname(const char *seg, const char *sect): in the main program
 B32_THUNK(_getsectbyname) {
@@ -209,7 +215,11 @@ B32_THUNK(__dyld_get_image_vmaddr_slide) {
 // called right away for the images already loaded.
 B32_THUNK(__dyld_register_func_for_add_image) {
     GuestAddr fn = c.args.ptr();
-    for (size_t i = 0; i < c.rt.imageCount(); i++) c.cpu.call(fn, {c.rt.imageAt(i).base, c.rt.imageAt(i).slide});
+    static const bool trace = getenv("B32_TRACE_GC") != nullptr;
+    for (size_t i = 0; i < c.rt.imageCount(); i++) {
+        if (trace) log("add-image callback: header 0x%08x slide 0x%08x %s", c.rt.imageAt(i).base, c.rt.imageAt(i).slide, c.rt.imageAt(i).path.c_str());
+        c.cpu.call(fn, {c.rt.imageAt(i).base, c.rt.imageAt(i).slide});
+    }
 }
 // uint8_t *getsectiondata(const struct mach_header *, const char *segname, const char *sectname,
 //                         unsigned long *size): the section's slid address.
@@ -387,6 +397,11 @@ B32_THUNK(_thread_get_state) {
         c.ret(KERN_INVALID_ARGUMENT);
         return;
     }
+    // B32_TRACE_GC=1: what a collector is told of each thread (eip, esp, ebp).
+    static const bool trace = getenv("B32_TRACE_GC") != nullptr;
+    if (trace)
+        log("thread_get_state(%s): eip 0x%08x esp 0x%08x ebp 0x%08x", cpu == &c.cpu ? "self" : "other",
+            c.mem.read<uint32_t>(state + 40), c.mem.read<uint32_t>(state + 28), c.mem.read<uint32_t>(state + 24));
     c.ret(KERN_SUCCESS);
 }
 

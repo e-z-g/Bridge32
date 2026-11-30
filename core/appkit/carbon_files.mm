@@ -574,6 +574,31 @@ B32_THUNK(_ATSFontActivateFromFileSpecification) {
     if (out) c.mem.write<uint32_t>(out, container);
     c.ret(ok ? 0 : uint32_t(kFnfErr));
 }
+// OSStatus ATSFontActivateFromFileReference(const FSRef *, ATSFontContext, ATSFontFormat, void *refCon,
+//                                           ATSOptionFlags, ATSFontContainerRef *): as from a file specification
+B32_THUNK(_ATSFontActivateFromFileReference) {
+    GuestAddr ref = c.args.ptr();
+    for (int i = 0; i < 4; i++) c.args.u32();
+    GuestAddr out = c.args.ptr();
+    char path[PATH_MAX] = "";
+    if (!ref || FSRefMakePath(fsRef(c, ref), reinterpret_cast<UInt8 *>(path), sizeof path) != noErr) {
+        c.ret(uint32_t(kFnfErr));
+        return;
+    }
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(nullptr, reinterpret_cast<const UInt8 *>(path), std::strlen(path), false);
+    CFErrorRef error = nullptr;
+    bool ok = CTFontManagerRegisterFontsForURL(url, kCTFontManagerScopeProcess, &error);
+    if (error) CFRelease(error);
+    uint32_t container = 0;
+    if (ok) {
+        container = nextFontContainer++;
+        fontContainers[container] = url;
+    } else if (url) {
+        CFRelease(url);
+    }
+    if (out) c.mem.write<uint32_t>(out, container);
+    c.ret(ok ? 0 : uint32_t(kFnfErr));
+}
 // OSStatus ATSFontDeactivate(ATSFontContainerRef, ATSFontDeactivateOptions, ItemCount)
 B32_THUNK(_ATSFontDeactivate) {
     uint32_t container = c.args.u32();

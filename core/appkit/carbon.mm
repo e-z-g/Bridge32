@@ -715,9 +715,13 @@ B32_THUNK(_CreateStandardAlert) {
     NSString *title = object(c), *text = object(c);
     c.args.ptr();
     GuestAddr out = c.args.ptr();
-    NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = title ?: @"";
-    alert.informativeText = text ?: @"";
+    __block NSAlert *alert = nil;
+    // On the main thread, which AppKit wants for its windows (Improviso raises one from a game thread).
+    b32::appkit::onMainThread(^{
+        alert = [[NSAlert alloc] init];
+        alert.messageText = title ?: @"";
+        alert.informativeText = text ?: @"";
+    });
     // The guest's frames too: an alert with empty text still says who is asking.
     std::string frames;
     for (uint32_t ret : c.cpu.frameChain(12)) {
@@ -734,7 +738,7 @@ B32_THUNK(_RunStandardAlert) {
     NSAlert *alert = object(c);
     c.args.ptr();
     GuestAddr hit = c.args.ptr();
-    [alert runModal];
+    b32::appkit::onMainThread(^{ [alert runModal]; });
     if (hit) c.mem.write<uint16_t>(hit, 1);
     c.ret(0);
 }

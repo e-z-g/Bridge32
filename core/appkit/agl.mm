@@ -161,6 +161,38 @@ B32_THUNK(_aglChoosePixelFormat) {
     c.ret(format ? hostHandle(format) : 0);
 }
 B32_THUNK(_aglDestroyPixelFormat) {}
+// AGLPixelFormat aglNextPixelFormat(pix): one format is chosen, so there is no next.
+B32_THUNK(_aglNextPixelFormat) { c.ret(0); }
+// GLboolean aglConfigure(GLenum pname, GLuint param): AGL's global options (the format cache, retained renderers)
+// have no counterpart; accepted.
+B32_THUNK(_aglConfigure) { c.ret(1); }
+// GLboolean aglDescribePixelFormat(pix, GLint attrib, GLint *value): from the host format, AGL's attribute numbers
+// being NSOpenGL's for most (double buffer 5, alpha 11, depth 12, stencil 13, sample buffers 55, samples 56,
+// renderer 70, accelerated 73); RGBA is always so, and the pixel and buffer sizes are the colour size.
+B32_THUNK(_aglDescribePixelFormat) {
+    auto *format = (NSOpenGLPixelFormat *)hostPointer(c.args.u32());
+    int32_t attribute = c.args.i32();
+    GuestAddr out = c.args.ptr();
+    GLint value = 0;
+    if (format) {
+        switch (attribute) {
+        case 4: value = 1; break;  // AGL_RGBA
+        case 2: case 50: [format getValues:&value forAttribute:NSOpenGLPFAColorSize forVirtualScreen:0]; break;
+        case 8: case 9: case 10:  // red, green, blue: a third of the colour
+            [format getValues:&value forAttribute:NSOpenGLPFAColorSize forVirtualScreen:0];
+            value = value >= 24 ? 8 : value / 3;
+            break;
+        default: [format getValues:&value forAttribute:NSOpenGLPixelFormatAttribute(attribute) forVirtualScreen:0]; break;
+        }
+    }
+    if (out) c.mem.write<int32_t>(out, value);
+    c.ret(format ? 1u : 0u);
+}
+// CGDirectDisplayID QDGetCGDirectDisplayID(GDHandle): the main display, the only one Bridge32's GDevice stands for.
+B32_THUNK(_QDGetCGDirectDisplayID) {
+    c.args.ptr();
+    c.ret(CGMainDisplayID());
+}
 // AGLContext aglCreateContext(pix, share)
 B32_THUNK(_aglCreateContext) {
     auto *format = (NSOpenGLPixelFormat *)hostPointer(c.args.u32());

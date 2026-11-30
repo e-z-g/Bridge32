@@ -46,6 +46,9 @@ GuestAddr windowRefForCocoaWindow(Runtime &rt, NSWindow *window);
 NSView *carbonFullScreenView(int &width, int &height);
 // Remembers the resolution a guest asked for, as CGDisplayBestModeForParameters is given it.
 void setRequestedDisplaySize(int width, int height);
+// Runs AppKit work on the main thread (at once there; from another thread through the main queue and the work
+// that guest waits on the main thread run, falling back to the calling thread after ten seconds).
+void onMainThread(void (^work)(void));
 // A full-screen mode change a game asks for itself (CGDisplaySetDisplayMode: SDL 2's, Telltale's The Wolf Among Us)
 // leaves the real screen as it is. While one is in force the game is told the display has the mode's size, its
 // full-screen window fills the real screen but tells the game it has the mode's size, its picture is drawn at the

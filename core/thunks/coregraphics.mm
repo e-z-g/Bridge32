@@ -376,6 +376,7 @@ constexpr CFunction kCoreGraphics[] = {
     {"CGFontGetGlyphWithGlyphName", "u:oo"}, {"CGFontCopyFullName", "o:o"},
     {"CGColorSpaceGetBaseColorSpace", "o:o"}, {"CGContextSetShouldSubpixelPositionFonts", "v:ou"},
     {"CGImageSourceCreateWithDataProvider", "o:oo"}, {"CGImageSourceCreateImageAtIndex", "o:ozo"},
+    {"CGImageSourceCreateWithData", "o:oo"}, {"CGImageSourceGetCount", "z:o"}, {"UTTypeEqual", "B:oo"}, {"UTTypeCreatePreferredIdentifierForTag", "o:ooo"}, {"HIShapeCreateEmpty", "o:"}, {"__CFStringMakeConstantString", "o:p"},
     {"CFAttributedStringCreate", "o:ooo"}, {"CFAttributedStringCreateWithSubstring", "o:oozz"},
     {"CFPropertyListCreateDeepCopy", "o:ooz"}, {"CFWriteStreamCopyProperty", "o:oo"},
     {"CFStringTokenizerCreate", "o:oozzzo"}, {"CFStringTokenizerAdvanceToNextToken", "z:o"},

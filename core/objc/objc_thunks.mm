@@ -242,6 +242,21 @@ B32_THUNK(_object_getClass) {
     GuestAddr obj = c.args.ptr();
     c.ret(obj ? c.mem.read<uint32_t>(obj) : 0);
 }
+// const char *object_getClassName(id): its class's name, from the bridge's record of the class, or the host
+// object's own (Dream Meanies' cocos2d asks).
+B32_THUNK(_object_getClassName) {
+    GuestAddr obj = c.args.ptr();
+    if (!obj) {
+        c.ret(c.rt.internString("nil"));
+        return;
+    }
+    if (ClassInfo *info = bridge(c).classInfo(c.mem.read<uint32_t>(obj))) {
+        c.ret(c.rt.internString(info->name));
+        return;
+    }
+    id host = bridge(c).toHost(obj);
+    c.ret(c.rt.internString(host ? object_getClassName(host) : "?"));
+}
 B32_THUNK(_class_getName) {
     GuestAddr cls = c.args.ptr();
     if (ClassInfo *info = bridge(c).classInfo(cls)) {
@@ -262,6 +277,8 @@ B32_THUNK(_class_getName) {
 B32_THUNK(_sel_registerName) { c.ret(bridge(c).guestSel(c.mem.cstr(c.args.ptr()))); }
 B32_THUNK(_sel_getUid) { c.ret(bridge(c).guestSel(c.mem.cstr(c.args.ptr()))); }
 B32_THUNK(_sel_getName) { c.ret(c.args.ptr()); }  // a guest SEL is its name string
+// BOOL sel_isMapped(SEL): a guest SEL is a name string the bridge gave out, so any non-null one is (MonoMac checks).
+B32_THUNK(_sel_isMapped) { c.ret(c.args.ptr() ? 1u : 0u); }
 
 B32_THUNK(_objc_enumerationMutation) { fatal("collection mutated during fast enumeration (from 0x%08x)", c.cpu.returnAddress()); }
 

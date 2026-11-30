@@ -393,6 +393,8 @@ B32_THUNK(_pthread_get_stackaddr_np) {
     c.args.u32();
     GuestAddr sp = c.cpu.sp();
     GuestAddr slot = (sp - layout::kStackBase) / layout::kStackSize;
+    static const bool trace = getenv("B32_TRACE_GC") != nullptr;
+    if (trace) log("pthread_get_stackaddr_np from esp 0x%08x -> 0x%08x", sp, layout::kStackBase + (slot + 1) * layout::kStackSize);
     c.ret(layout::kStackBase + (slot + 1) * layout::kStackSize);
 }
 B32_THUNK(_pthread_get_stacksize_np) { c.ret(layout::kStackSize); }

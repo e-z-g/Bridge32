@@ -19,6 +19,7 @@
 #include <ImageIO/ImageIO.h>
 #include <OpenGL/OpenGL.h>
 #include <IOKit/IOKitLib.h>
+#include <IOKit/hid/IOHIDKeys.h>
 #include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <sys/sysctl.h>
@@ -701,9 +702,17 @@ B32_THUNK(_IOServiceGetMatchingServices) {
         return;
     }
     std::vector<uint32_t> entries;
-    while (io_object_t entry = IOIteratorNext(iterator)) entries.push_back(entry);
-    IOObjectRelease(iterator);
     CFStringRef provider = (CFStringRef)CFDictionaryGetValue(dictionary, CFSTR("IOProviderClass"));
+    // HID devices are none: they are only good for their IOCFPlugIn device interfaces, which
+    // IOCreatePlugInInterfaceForService can't give, and older code calls through those unchecked (Unity 2.x's
+    // players enumerate joysticks this way and fault on this Mac's keyboard and trackpad).
+    bool hid = provider && CFGetTypeID(provider) == CFStringGetTypeID() &&
+               CFStringCompare(provider, CFSTR(kIOHIDDeviceKey), 0) == kCFCompareEqualTo;
+    while (io_object_t entry = IOIteratorNext(iterator)) {
+        if (hid) IOObjectRelease(entry);
+        else entries.push_back(entry);
+    }
+    IOObjectRelease(iterator);
     bool optical = provider && (CFStringCompare(provider, CFSTR("IOCDMedia"), 0) == 0 ||
                                 CFStringCompare(provider, CFSTR("IODVDMedia"), 0) == 0 ||
                                 CFStringCompare(provider, CFSTR("IOBDMedia"), 0) == 0);

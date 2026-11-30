@@ -105,6 +105,9 @@ void X86Cpu::deliverFault(uint32_t addr, bool write) {
     if (action.handler > 1)
         log("guest %s of unmapped 0x%08x (eip=0x%08x, code %s; frames%s), to the guest's handler at 0x%08x",
             write ? "write" : "read", addr, reg(EIP), code.c_str(), frames.c_str(), action.handler);
+    if (action.handler > 1)
+        log("  eax %08x ebx %08x ecx %08x edx %08x esi %08x edi %08x ebp %08x esp %08x", reg(EAX), reg(EBX), reg(ECX),
+            reg(EDX), reg(ESI), reg(EDI), reg(EBP), reg(ESP));
     if (action.handler <= 1) {
         fatal("guest %s of unmapped 0x%08x (eip=0x%08x esp=0x%08x, word there 0x%08x; frames%s)", write ? "write" : "read",
               addr, reg(EIP), reg(ESP), mem().isMapped(reg(ESP)) ? mem().read<uint32_t>(reg(ESP)) : 0, frames.c_str());

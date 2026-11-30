@@ -342,14 +342,22 @@ void b32::appkit::announceKeyWindowsOnce() {
             [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:window];
     });
 }
-B32_OVERRIDE_WHEN(assumeActiveWindow, "makeKeyAndOrderFront:") {
+// Both also take a guest subclass's send to super (a MonoMac window's: The Missing Ink), calling the host method from there.
+B32_OVERRIDE_WHEN_SUPER(assumeActiveWindow, "makeKeyAndOrderFront:") {
     NSWindow *window = (NSWindow *)o.receiver;
-    [window makeKeyAndOrderFront:o.bridge.toHost(o.args.ptr())];
+    id sender = o.bridge.toHost(o.args.ptr());
+    if (o.superClass)
+        ((void (*)(id, SEL, id))class_getMethodImplementation(o.superClass, o.sel))(window, o.sel, sender);
+    else
+        [window makeKeyAndOrderFront:sender];
     announceKey(window);
 }
-B32_OVERRIDE_WHEN(assumeActiveWindow, "makeKeyWindow") {
+B32_OVERRIDE_WHEN_SUPER(assumeActiveWindow, "makeKeyWindow") {
     NSWindow *window = (NSWindow *)o.receiver;
-    [window makeKeyWindow];
+    if (o.superClass)
+        ((void (*)(id, SEL))class_getMethodImplementation(o.superClass, o.sel))(window, o.sel);
+    else
+        [window makeKeyWindow];
     announceKey(window);
 }
 

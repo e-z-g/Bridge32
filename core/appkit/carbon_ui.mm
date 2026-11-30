@@ -501,7 +501,7 @@ CWindow *registerWindow(Call &c, NSWindow *ns) {
 // through the main dispatch queue and postMainThreadWork, for when the main thread is itself in a guest's wait for
 // that thread (Unity 3.5's applicationDidFinishLaunching in MPWaitOnSemaphore). If neither comes round within ten
 // seconds, the work is done on the calling thread as before.
-void onMainThread(void (^work)(void)) {
+void runOnMainThread(void (^work)(void)) {
     if (NSThread.isMainThread) {
         work();
         return;
@@ -530,7 +530,7 @@ NSWindow *makeNSWindow(NSRect contentRect, NSWindowStyleMask style) {
     CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
     NSRect cocoa = NSMakeRect(contentRect.origin.x, screen - NSMaxY(contentRect), contentRect.size.width, contentRect.size.height);
     __block NSWindow *made = nil;
-    onMainThread(^{
+    runOnMainThread(^{
         made = [[NSWindow alloc] initWithContentRect:cocoa styleMask:style backing:NSBackingStoreBuffered defer:NO];
     });
     return made;
@@ -587,6 +587,13 @@ NSPoint globalMouse() {
 double lastGuestPull = 0;
 
 PumpedEvent pumpOne(double seconds, bool handedToGuest = true) {
+    if (!NSThread.isMainThread) {
+        // A guest that runs its event loop on a thread of its own (Torque's Improviso): AppKit hands out events
+        // on the main thread only, so the pull is done there.
+        __block PumpedEvent pulled;
+        runOnMainThread(^{ pulled = pumpOne(seconds, handedToGuest); });
+        return pulled;
+    }
     b32::appkit::ensureCarbonApplication();
     if (handedToGuest) lastGuestPull = NSProcessInfo.processInfo.systemUptime;
     PumpedEvent out;
@@ -746,6 +753,8 @@ void deliverKey(NSView *view, NSEvent *event, uint32_t kind) {
 }  // namespace
 
 namespace b32::appkit {
+void onMainThread(void (^work)(void)) { runOnMainThread(work); }
+
 
 void ensureCarbonApplication() {
     static bool done = false;
@@ -786,6 +795,14 @@ void setRequestedDisplaySize(int width, int height) {
     requestedHeight = height;
 }
 NSView *carbonFullScreenView(int &width, int &height) {
+    if (!NSThread.isMainThread) {  // aglSetFullScreen from a game thread (Torque's Improviso)
+        __block NSView *view = nil;
+        __block int w = width, h = height;
+        runOnMainThread(^{ view = carbonFullScreenView(w, h); });
+        width = w;
+        height = h;
+        return view;
+    }
     static NSWindow *window = nil;
     if (!window) {
         ensureCarbonApplication();
@@ -983,7 +1000,7 @@ B32_THUNK(_NewCWindow) {
         title = [[NSString alloc] initWithBytes:c.mem.ptr<char>(titlePtr + 1) length:length encoding:NSMacOSRomanStringEncoding];
     }
     __block CWindow *window = nullptr;
-    onMainThread(^{
+    runOnMainThread(^{
         if (title) ns.title = title;
         window = registerWindow(c, ns);
         window->refcon = refcon;
@@ -1233,6 +1250,16 @@ B32_THUNK(_CreateWindowGroup) {
     c.ret(0);
 }
 B32_THUNK(_SetWindowGroup) { c.ret(0); }
+// WindowGroupRef GetWindowGroupOfClass(WindowClass): a token; window groups are not kept.
+B32_THUNK(_GetWindowGroupOfClass) {
+    c.args.u32();
+    static GuestAddr token = 0;
+    if (!token) token = c.heap.calloc(1, 16);
+    c.ret(token);
+}
+// OSStatus ProcessHICommand(const HICommand *): no standard handler takes it (eventNotHandledErr).
+B32_THUNK(_ProcessHICommand) { c.ret(uint32_t(int32_t(-9874))); }
+B32_THUNK(_SetEventMask) {}  // which classic events are posted: all are
 B32_THUNK(_SetWindowGroupLevel) { c.ret(0); }
 B32_THUNK(_ReleaseWindowGroup) { c.ret(0); }
 B32_THUNK(_IsWindowContainedInGroup) { c.ret(0); }

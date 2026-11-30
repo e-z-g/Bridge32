@@ -93,7 +93,7 @@ constexpr CFunction kCoreFoundation[] = {
     {"CFHTTPMessageCopySerializedMessage", "o:o"}, {"CFReadStreamUnscheduleFromRunLoop", "v:ooo"},
     {"CFRunLoopTimerSetNextFireDate", "v:od"},
     {"CFStringGetFastestEncoding", "u:o"}, {"CFStringGetSmallestEncoding", "u:o"},
-    {"CFStringGetMaximumSizeForEncoding", "z:zu"}, {"CFStringGetCStringPtr", "s:ou"},
+    {"CFStringGetMaximumSizeForEncoding", "z:zu"},
     {"CFStringConvertEncodingToNSStringEncoding", "z:u"}, {"CFStringConvertNSStringEncodingToEncoding", "u:z"},
     {"CFStringConvertEncodingToIANACharSetName", "o:u"}, {"CFStringConvertIANACharSetNameToEncoding", "u:o"},
     {"CFStringCreateMutableCopy", "o:ozo"}, {"CFStringCreateWithSubstring", "o:oozz"},
@@ -771,6 +771,31 @@ B32_THUNK(_CFStringGetBytes) {
 B32_THUNK(_CFDictionaryGetCountOfKey) {
     id dict = bridge(c).toHost(c.args.ptr());
     c.ret(uint32_t(CFDictionaryGetCountOfKey((CFDictionaryRef)dict, hostValue(c, rawFlags(dict) & kRawKeys, c.args.ptr()))));
+}
+
+// const char *CFStringGetCStringPtr(CFStringRef, CFStringEncoding): the string's bytes in that encoding, as a copy
+// kept in guest memory (one per distinct text). Today's CoreFoundation often answers NULL where the systems of the
+// time gave the bytes, and code of the time read them unchecked (Dream Meanies' colour strings).
+B32_THUNK(_CFStringGetCStringPtr) {
+    CFStringRef string = (CFStringRef)bridge(c).toHost(c.args.ptr());
+    CFStringEncoding encoding = c.args.u32();
+    if (!string || CFGetTypeID(string) != CFStringGetTypeID()) {
+        c.ret(0);
+        return;
+    }
+    std::string text;
+    if (const char *direct = CFStringGetCStringPtr(string, encoding)) {
+        text = direct;
+    } else {
+        CFIndex size = CFStringGetMaximumSizeForEncoding(CFStringGetLength(string), encoding) + 1;
+        std::vector<char> buffer(size_t(size > 0 ? size : 1));
+        if (!CFStringGetCString(string, buffer.data(), size, encoding)) {
+            c.ret(0);
+            return;
+        }
+        text = buffer.data();
+    }
+    c.ret(c.rt.internString(text));
 }
 
 // void CFDictionaryApplyFunction(CFDictionaryRef, CFDictionaryApplierFunction, void *context):

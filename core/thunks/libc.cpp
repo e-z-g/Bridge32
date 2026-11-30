@@ -18,6 +18,7 @@
 #include <cwchar>
 #include <mutex>
 #include <unordered_map>
+#include <dlfcn.h>
 
 using namespace b32;
 
@@ -520,6 +521,17 @@ B32_THUNK(_dlopen) {
         return;
     }
     uint32_t handle = c.rt.openLibrary(name, c.cpu);
+    // A system library named without its folder (Mono's DllImport("libc.dylib"): The Missing Ink) is the host's, as
+    // one named by its path is, if the host has it.
+    if (!handle && name.find('/') == std::string::npos) {
+        void *host = ::dlopen(name.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+        if (!host) host = ::dlopen(("/usr/lib/" + name).c_str(), RTLD_LAZY);
+        if (host) {
+            log("dlopen(%s): the host's", name.c_str());
+            c.ret(kDlHandle);
+            return;
+        }
+    }
     log("dlopen(%s) -> %s", name.c_str(), handle ? "guest library" : "not found");
     if (!handle) dlErrorMessage = c.rt.internString("dlopen(" + name + "): image not found");
     c.ret(handle);
