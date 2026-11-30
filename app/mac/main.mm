@@ -1,3 +1,4 @@
+#include <CoreAudio/CoreAudio.h>
 // The AppKit shell for i386 and PowerPC Mac apps. tools/make-app.sh wraps a guest .app into
 // a copy of this app: the guest's Resources become the shell's, so NSBundle
 // mainBundle, its nibs and its Info.plist are the guest's, and its executable
@@ -106,6 +107,15 @@ int main(int argc, char **argv) {
         // No System V semaphores here (semget fails): Mono's io-layer (Unity 2.x) asks for them again for ever,
         // or aborts, unless told to keep its handles in the process.
         setenv("MONO_DISABLE_SHM", "1", 0);
+        // B32_MUTE=1: nothing this process plays is heard, whichever audio path the guest uses (Sound Manager,
+        // OpenAL, AudioQueue, AudioUnit, the HAL), and the Mac's own volume is left as its user set it.
+        if (const char *mute = getenv("B32_MUTE"); mute && *mute && std::strcmp(mute, "0") != 0) {
+            AudioObjectPropertyAddress audible{kAudioHardwarePropertyProcessIsAudible, kAudioObjectPropertyScopeGlobal,
+                                               kAudioObjectPropertyElementMain};
+            UInt32 no = 0;
+            OSStatus status = AudioObjectSetPropertyData(kAudioObjectSystemObject, &audible, 0, nullptr, sizeof no, &no);
+            b32::log("B32_MUTE: this process's audio %s", status == noErr ? "not heard" : "could not be muted");
+        }
         rt.load(path.fileSystemRepresentation);
         b32::log("loaded %s", path.fileSystemRepresentation);
 

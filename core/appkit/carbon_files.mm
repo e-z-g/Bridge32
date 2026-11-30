@@ -1030,22 +1030,22 @@ B32_THUNK(_HLock) {}
 B32_THUNK(_HLockHi) {}
 B32_THUNK(_HNoPurge) {}
 // OSErr GetSoundHeaderOffset(SndListHandle, long *offset): where a 'snd ' resource's sound header starts, from
-// its first sound or buffer command that points into the resource (big-endian, as stored). Format 1 has a
-// count of modifiers (6 bytes each) before the commands, format 2 a reference count.
+// its first sound or buffer command that points into the resource. The resource is in the host's byte order: the
+// Resource Manager swaps Apple's own resource types for a little-endian program, 'snd ' among them, as Mac OS X
+// did on Intel (checked 30 Nov 2026: GetResource gives a format word of 01 00 where the fork holds 00 01).
+// Format 1 has a count of modifiers (6 bytes each) before the commands, format 2 a reference count.
 B32_THUNK(_GetSoundHeaderOffset) {
     GuestAddr handle = c.args.ptr(), out = c.args.ptr();
     GuestAddr bytes = handle ? c.mem.read<uint32_t>(handle) : 0;
-    auto be16 = [&](uint32_t at) { return uint16_t(c.mem.read<uint8_t>(bytes + at) << 8 | c.mem.read<uint8_t>(bytes + at + 1)); };
-    auto be32 = [&](uint32_t at) { return uint32_t(be16(at)) << 16 | be16(at + 2); };
     if (!bytes) return c.ret(uint32_t(-50));
-    uint16_t format = be16(0);
-    uint32_t at = format == 1 ? 4 + 6 * be16(2) : 4;
-    uint16_t commands = be16(at);
+    uint16_t format = c.mem.read<uint16_t>(bytes);
+    uint32_t at = format == 1 ? 4 + 6 * c.mem.read<uint16_t>(bytes + 2) : 4;
+    uint16_t commands = c.mem.read<uint16_t>(bytes + at);
     at += 2;
     for (uint16_t i = 0; i < commands; i++, at += 8) {
-        uint16_t cmd = be16(at);
+        uint16_t cmd = c.mem.read<uint16_t>(bytes + at);
         if ((cmd & 0x8000) && ((cmd & 0x7fff) == 80 || (cmd & 0x7fff) == 81)) {  // soundCmd, bufferCmd
-            if (out) c.mem.write<int32_t>(out, int32_t(be32(at + 4)));
+            if (out) c.mem.write<int32_t>(out, int32_t(c.mem.read<uint32_t>(bytes + at + 4)));
             return c.ret(0);
         }
     }
