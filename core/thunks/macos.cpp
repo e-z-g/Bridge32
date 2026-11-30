@@ -23,6 +23,7 @@
 #include <iconv.h>
 #include <mach/mach.h>
 #include <mach/semaphore.h>
+#include <servers/bootstrap.h>
 #include <netdb.h>
 #include <notify.h>
 #include <pwd.h>
@@ -922,7 +923,21 @@ B32_THUNK(_MPFree) {
 namespace {
 constexpr uint32_t kBootstrapUnknownService = 1102;
 }
-B32_THUNK(_bootstrap_look_up) { c.ret(kBootstrapUnknownService); }
+// kern_return_t bootstrap_look_up(mach_port_t bp, const name_t service_name, mach_port_t *sp)
+// Steam's ipcserver is the one host service a guest reaches: its messages are simple (no descriptors),
+// so they read the same in a 32-bit guest, and libsteam_api asks it for Steam's folder before loading
+// steamclient.dylib (see core/thunks/steam.mm).
+B32_THUNK(_bootstrap_look_up) {
+    c.args.u32();
+    std::string service = c.mem.cstr(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (service != "com.valvesoftware.steam.ipctool") return c.ret(kBootstrapUnknownService);
+    mach_port_t port = MACH_PORT_NULL;
+    kern_return_t kr = ::bootstrap_look_up(bootstrap_port, service.c_str(), &port);
+    if (out) c.mem.write<uint32_t>(out, port);
+    log("bootstrap_look_up(%s) -> %d", service.c_str(), kr);
+    c.ret(uint32_t(kr));
+}
 B32_THUNK(_launch_data_alloc) { c.ret(0); }
 B32_THUNK(_launch_data_new_string) { c.ret(0); }
 B32_THUNK(_launch_data_dict_insert) { c.ret(0); }

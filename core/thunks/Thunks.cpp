@@ -37,7 +37,14 @@ std::string withoutVariants(std::string symbol, bool keepInode64) {
 
 std::string baseSymbol(const std::string &symbol) { return withoutVariants(symbol, false); }
 
+std::vector<std::pair<std::string, ThunkFn>> &ThunkPrefix::all() {
+    static std::vector<std::pair<std::string, ThunkFn>> prefixes;
+    return prefixes;
+}
+
 ThunkFn ThunkRegistry::find(const std::string &symbol) {
+    for (const auto &[prefix, fn] : ThunkPrefix::all())
+        if (symbol.rfind(prefix, 0) == 0) return fn;
     auto &registry = all();
     auto it = registry.find(symbol);
     if (it == registry.end()) it = registry.find(withoutVariants(symbol, true));

@@ -154,6 +154,14 @@ struct ThunkRegistry {
     static ThunkFn find(const std::string &symbol);
 };
 
+// One host function for every import whose name starts with `prefix`: stubs made at run time with
+// generated names (Steamworks' interface methods, "__b32steam$<version>$<index>": steam.mm). The
+// function tells them apart by Call::name.
+struct ThunkPrefix {
+    static std::vector<std::pair<std::string, ThunkFn>> &all();
+    ThunkPrefix(const char *prefix, ThunkFn fn) { all().emplace_back(prefix, fn); }
+};
+
 // i386 Mac binaries import libSystem's variant symbols: _fputs$UNIX2003,
 // _stat$INODE64, _open$NOCANCEL, _opendir$INODE64$UNIX2003, _nanosleep$1050...
 // A symbol is served by a thunk under its own name, then under its name with

@@ -497,7 +497,9 @@ constexpr GuestAddr kDlHandle = 0xD1000000;  // any non-null value; never derefe
 // dlopen(NULL) is RTLD_DEFAULT on iOS, and Mono only looks a P/Invoke up in
 // its table of registered symbols when the handle is exactly that.
 constexpr GuestAddr kRtldDefault = 0xFFFFFFFE;
+constexpr GuestAddr kSteamHandle = 0xD1000010;  // the host's steamclient.dylib (steam.mm)
 }  // namespace
+bool b32SteamOpen(const std::string &path, const std::string &programDir);
 
 // Guest libraries get real handles (their index in the runtime's library
 // list, so they're small numbers); anything else, a system library, gets
@@ -518,6 +520,16 @@ B32_THUNK(_dlopen) {
         return;
     }
     std::string name = c.mem.cstr(path);
+#if defined(B32_GUEST_MAC) && defined(B32_GUEST_I386)
+    // Steam's client library, which Steam ships for 64-bit only: the host's, called through steam.mm.
+    if (name.size() >= 17 && name.compare(name.size() - 17, 17, "steamclient.dylib") == 0) {
+        std::string program = c.rt.imageCount() ? c.rt.imageAt(0).path : "";
+        bool opened = b32SteamOpen(name, program.substr(0, program.rfind('/')));
+        if (!opened) dlErrorMessage = c.rt.internString("dlopen(" + name + "): image not found");
+        c.ret(opened ? kSteamHandle : 0);
+        return;
+    }
+#endif
     if (name.rfind("/System/", 0) == 0 || name.rfind("/usr/lib/", 0) == 0) {
         log("dlopen(%s)", name.c_str());
         c.ret(kDlHandle);
@@ -544,6 +556,15 @@ B32_THUNK(_dlsym) {
     dlErrorMessage = 0;
     uint32_t handle = c.args.u32();
     std::string name = std::string("_") + c.mem.cstr(c.args.ptr());
+    if (handle == kSteamHandle) {
+        // steamclient.dylib's functions the bridge has (steam.mm), under their names with a prefix, so they
+        // never stand in for a guest library's own CreateInterface (Source games have one).
+        GuestAddr stub = ThunkRegistry::find("_b32steam" + name) ? c.rt.thunks().stubFor("_b32steam" + name) : 0;
+        log("dlsym(steamclient, %s) -> 0x%08x", name.c_str(), stub);
+        if (!stub) dlErrorMessage = c.rt.internString("dlsym: symbol not found: " + name);
+        c.ret(stub);
+        return;
+    }
     GuestAddr addr = handle && handle < kMaxLibraryHandle ? c.rt.librarySymbol(handle, name)
                                                           : c.rt.lookUp(name, handle != kDlHandle);
     log("dlsym(%s) -> 0x%08x", name.c_str(), addr);
