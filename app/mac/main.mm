@@ -36,7 +36,8 @@ std::unique_ptr<b32::Cpu> makeCpu(b32::GuestMemory &mem, b32::Cpu::SvcHandler ha
 // would run it, with the wrapped app's frameworks to hand.
 int runStartedProgram(int argc, char **argv) {
     static b32::Runtime &rt = *new b32::Runtime(makeCpu);
-    if (const char *dir = getenv("B32_GUEST_LIBS")) rt.addGuestLibraryDir(dir);
+    if (const char *dirs = getenv("B32_GUEST_LIBS"))  // one folder, or several separated by colons
+            for (NSString *dir in [@(dirs) componentsSeparatedByString:@":"]) if (dir.length) rt.addGuestLibraryDir(dir.fileSystemRepresentation);
     NSString *guest = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents/B32Guest"];
     rt.addGuestLibraryDir([guest stringByAppendingPathComponent:@"Frameworks"].fileSystemRepresentation);
     rt.load(argv[2]);
@@ -83,7 +84,8 @@ int main(int argc, char **argv) {
         // Never destroyed: quitting runs exit()'s static destructors while the
         // guest's threads are still running.
         static b32::Runtime &rt = *new b32::Runtime(makeCpu);
-        if (const char *dir = getenv("B32_GUEST_LIBS")) rt.addGuestLibraryDir(dir);
+        if (const char *dirs = getenv("B32_GUEST_LIBS"))  // one folder, or several separated by colons
+            for (NSString *dir in [@(dirs) componentsSeparatedByString:@":"]) if (dir.length) rt.addGuestLibraryDir(dir.fileSystemRepresentation);
         // A guest's libraries: its Frameworks folder and, for apps that set
         // DYLD_LIBRARY_PATH in a launcher script, folders beside the executable.
         rt.addGuestLibraryDir([guest stringByAppendingPathComponent:@"Frameworks"].fileSystemRepresentation);

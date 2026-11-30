@@ -12,8 +12,10 @@
 
 #import <AppKit/AppKit.h>
 
+#include <atomic>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -493,11 +495,45 @@ CWindow *registerWindow(Call &c, NSWindow *ns) {
     return window;
 }
 
+// Runs AppKit work on the main thread, which today's AppKit insists on for windows ("NSWindow should only be
+// instantiated on the main thread", "...geometry should only be modified on the main thread"): at once on the main
+// thread, and from a thread of the guest's own (Unity 3.5's player makes and titles its window from its game thread)
+// through the main dispatch queue and postMainThreadWork, for when the main thread is itself in a guest's wait for
+// that thread (Unity 3.5's applicationDidFinishLaunching in MPWaitOnSemaphore). If neither comes round within ten
+// seconds, the work is done on the calling thread as before.
+void onMainThread(void (^work)(void)) {
+    if (NSThread.isMainThread) {
+        work();
+        return;
+    }
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    auto taken = std::make_shared<std::atomic<bool>>(false);
+    void (^once)(void) = [^{
+        if (taken->exchange(true)) return;
+        work();
+        dispatch_semaphore_signal(done);
+    } copy];
+    dispatch_async(dispatch_get_main_queue(), once);
+    b32::postMainThreadWork([once] { once(); });
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0) {
+        if (!taken->exchange(true)) {
+            log("the main thread didn't come round within 10 s; doing its window work on this thread");
+            work();
+            return;
+        }
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);  // being done right now
+    }
+}
+
 NSWindow *makeNSWindow(NSRect contentRect, NSWindowStyleMask style) {
     // Carbon's rectangles are global with the origin at the top left of the main display.
     CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
     NSRect cocoa = NSMakeRect(contentRect.origin.x, screen - NSMaxY(contentRect), contentRect.size.width, contentRect.size.height);
-    return [[NSWindow alloc] initWithContentRect:cocoa styleMask:style backing:NSBackingStoreBuffered defer:NO];
+    __block NSWindow *made = nil;
+    onMainThread(^{
+        made = [[NSWindow alloc] initWithContentRect:cocoa styleMask:style backing:NSBackingStoreBuffered defer:NO];
+    });
+    return made;
 }
 
 CWindow *portWindow(GuestAddr port) { return windowOf(port); }  // a window's port is the window
@@ -941,13 +977,18 @@ B32_THUNK(_NewCWindow) {
     c.args.u32();
     GuestAddr refcon = c.args.u32();
     NSWindow *ns = makeNSWindow(rect, NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable);
+    NSString *title = nil;
     if (titlePtr) {
         uint8_t length = c.mem.read<uint8_t>(titlePtr);
-        ns.title = [[NSString alloc] initWithBytes:c.mem.ptr<char>(titlePtr + 1) length:length encoding:NSMacOSRomanStringEncoding];
+        title = [[NSString alloc] initWithBytes:c.mem.ptr<char>(titlePtr + 1) length:length encoding:NSMacOSRomanStringEncoding];
     }
-    CWindow *window = registerWindow(c, ns);
-    window->refcon = refcon;
-    if (visible) [ns makeKeyAndOrderFront:nil];
+    __block CWindow *window = nullptr;
+    onMainThread(^{
+        if (title) ns.title = title;
+        window = registerWindow(c, ns);
+        window->refcon = refcon;
+        if (visible) [ns makeKeyAndOrderFront:nil];
+    });
     c.ret(window->handle);
 }
 // OSStatus CreateNewWindow(class, attributes, const Rect *bounds, WindowRef *out)
@@ -1342,6 +1383,12 @@ B32_THUNK(_GetControlPopupMenuHandle) {
 B32_IDENTITY_UPP(_NewControlActionUPP)
 B32_IDENTITY_UPP(_NewControlUserPaneDrawUPP)
 B32_IDENTITY_UPP(_NewEventHandlerUPP)
+B32_IDENTITY_UPP(_NewDeviceLoopDrawingUPP)
+B32_IDENTITY_UPP(_NewDragReceiveHandlerUPP)
+B32_IDENTITY_UPP(_NewDragTrackingHandlerUPP)
+B32_IDENTITY_UPP(_NewGrowZoneUPP)
+B32_IDENTITY_UPP(_NewIconActionUPP)
+B32_IDENTITY_UPP(_NewNavEventUPP)
 B32_IDENTITY_UPP(_NewEventLoopTimerUPP)
 B32_THUNK(_DisposeControlActionUPP) {}
 B32_THUNK(_DisposeControlUserPaneDrawUPP) {}

@@ -795,6 +795,29 @@ B32_THUNK(_SetQDGlobalsRandomSeed) {}
 B32_THUNK(_RegisterEventHotKey) { c.ret(0); }
 B32_THUNK(__ZSt15set_new_handlerPFvvE) { c.ret(0); }
 B32_THUNK(_GetCurrentProcess) { c.ret(0); }
+// OSStatus GetProcessBundleLocation(const ProcessSerialNumber *, FSRef *): this application's bundle
+B32_THUNK(_GetProcessBundleLocation) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    c.ret(uint32_t(int32_t(FSPathMakeRef(reinterpret_cast<const UInt8 *>(NSBundle.mainBundle.bundlePath.fileSystemRepresentation),
+                                         fsRef(c, out), nullptr))));
+}
+B32_THUNK(_CFStringIsEncodingAvailable) { c.ret(uint32_t(CFStringIsEncodingAvailable(CFStringEncoding(c.args.u32())))); }
+// void NumToString(long, Str255): the number in decimal as a Pascal string
+B32_THUNK(_NumToString) {
+    int32_t number = c.args.i32();
+    GuestAddr out = c.args.ptr();
+    char text[16];
+    int length = std::snprintf(text, sizeof text, "%d", number);
+    c.mem.write<uint8_t>(out, uint8_t(length));
+    c.mem.copyIn(out + 1, text, size_t(length));
+}
+// OSErr GetCurrentThread(ThreadID *): the application's own thread (kApplicationThreadID)
+B32_THUNK(_GetCurrentThread) {
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 2);
+    c.ret(0);
+}
 B32_THUNK(_SameProcess) {
     c.args.ptr();
     c.args.ptr();

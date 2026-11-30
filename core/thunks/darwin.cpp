@@ -15,6 +15,7 @@
 #include <mach/mach.h>
 #include <mach/mach_error.h>
 #include <mach/mach_vm.h>
+#include <map>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/xattr.h>
@@ -107,6 +108,94 @@ B32_THUNK(__dyld_image_count) { c.ret(uint32_t(c.rt.imageCount())); }
 B32_THUNK(__dyld_get_image_header) {
     uint32_t i = c.args.u32();
     c.ret(i < c.rt.imageCount() ? c.rt.imageAt(i).base : 0);
+}
+// const struct mach_header *NSAddImage(const char *path, uint32_t options): the old way of loading a library
+// (py2app's start-up, gw0rp's). A system library is the host's, standing as a small header of its own; any other
+// goes through dlopen's loader and is answered with its image's header.
+namespace {
+std::map<GuestAddr, std::string> systemImages;  // a stand-in header for each system library asked for
+}  // namespace
+B32_THUNK(_NSAddImage) {
+    std::string path = c.mem.cstr(c.args.ptr());
+    c.args.u32();
+    GuestAddr header = 0;
+    if (path.rfind("/System/", 0) == 0 || path.rfind("/usr/lib/", 0) == 0) {
+        for (const auto &[at, name] : systemImages)
+            if (name == path) header = at;
+        if (!header) {
+            header = c.heap.calloc(1, 32);
+            c.mem.write<uint32_t>(header, 0xfeedface);
+            c.mem.write<uint32_t>(header + 4, 7);  // CPU_TYPE_X86
+            systemImages[header] = path;
+        }
+    } else if (c.rt.openLibrary(path, c.cpu)) {
+        for (size_t i = 0; i < c.rt.imageCount(); i++)
+            if (c.rt.imageAt(i).path == path || c.rt.imageAt(i).installName == path) header = c.rt.imageAt(i).base;
+        if (!header && c.rt.imageCount() > 1) header = c.rt.imageAt(c.rt.imageCount() - 1).base;
+    }
+    log("NSAddImage(%s) -> 0x%08x", path.c_str(), header);
+    c.ret(header);
+}
+// NSSymbol NSLookupSymbolInImage(const struct mach_header *, const char *name, uint32_t options): the symbol is
+// its address. In a system library's stand-in, the host's thunks and constants; in a guest image, its exports.
+B32_THUNK(_NSLookupSymbolInImage) {
+    GuestAddr header = c.args.ptr();
+    std::string name = c.mem.cstr(c.args.ptr());
+    c.args.u32();
+    GuestAddr found = c.rt.lookUp(name, !systemImages.count(header));
+    if (!found) log("NSLookupSymbolInImage(%s): not found", name.c_str());
+    c.ret(found);
+}
+B32_THUNK(_NSAddressOfSymbol) { c.ret(c.args.ptr()); }
+// bool NSIsSymbolNameDefinedWithHint(const char *, const char *libraryHint), NSIsSymbolNameDefined(const char *)
+B32_THUNK(_NSIsSymbolNameDefinedWithHint) { c.ret(c.rt.lookUp(c.mem.cstr(c.args.ptr())) ? 1u : 0u); }
+B32_THUNK(_NSIsSymbolNameDefined) { c.ret(c.rt.lookUp(c.mem.cstr(c.args.ptr())) ? 1u : 0u); }
+// NSSymbol NSLookupAndBindSymbolWithHint(const char *, const char *), NSLookupAndBindSymbol(const char *)
+B32_THUNK(_NSLookupAndBindSymbolWithHint) { c.ret(c.rt.lookUp(c.mem.cstr(c.args.ptr()))); }
+B32_THUNK(_NSLookupAndBindSymbol) { c.ret(c.rt.lookUp(c.mem.cstr(c.args.ptr()))); }
+namespace {
+// The section named, in the 32-bit Mach-O whose header is at `header` in guest memory: the address of its
+// struct section (68 bytes: sectname, segname, addr, size, ...) among the load commands, or 0.
+GuestAddr findSection(Call &c, GuestAddr header, const char *segment, const char *section) {
+    if (!header || c.mem.read<uint32_t>(header) != 0xfeedface) return 0;
+    uint32_t count = c.mem.read<uint32_t>(header + 16);
+    GuestAddr command = header + 28;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t cmd = c.mem.read<uint32_t>(command), size = c.mem.read<uint32_t>(command + 4);
+        if (cmd == 1 /* LC_SEGMENT */) {
+            uint32_t sections = c.mem.read<uint32_t>(command + 48);
+            for (uint32_t k = 0; k < sections; k++) {
+                GuestAddr s = command + 56 + k * 68;
+                if (std::strncmp(c.mem.ptr<char>(s), section, 16) == 0 && std::strncmp(c.mem.ptr<char>(s + 16), segment, 16) == 0)
+                    return s;
+            }
+        }
+        if (!size) break;
+        command += size;
+    }
+    return 0;
+}
+}  // namespace
+// const struct section *getsectbynamefromheader(const struct mach_header *, const char *seg, const char *sect)
+B32_THUNK(_getsectbynamefromheader) {
+    GuestAddr header = c.args.ptr();
+    const char *segment = c.mem.cstr(c.args.ptr());
+    c.ret(findSection(c, header, segment, c.mem.cstr(c.args.ptr())));
+}
+// const struct section *getsectbyname(const char *seg, const char *sect): in the main program
+B32_THUNK(_getsectbyname) {
+    const char *segment = c.mem.cstr(c.args.ptr());
+    c.ret(findSection(c, c.rt.imageAt(0).base, segment, c.mem.cstr(c.args.ptr())));
+}
+// char *getsectdata(const char *seg, const char *sect, unsigned long *size): the main program's section's
+// address, as linked, and its size
+B32_THUNK(_getsectdata) {
+    const char *segment = c.mem.cstr(c.args.ptr());
+    const char *name = c.mem.cstr(c.args.ptr());
+    GuestAddr size = c.args.ptr();
+    GuestAddr s = findSection(c, c.rt.imageAt(0).base, segment, name);
+    if (size) c.mem.write<uint32_t>(size, s ? c.mem.read<uint32_t>(s + 36) : 0);
+    c.ret(s ? c.mem.read<uint32_t>(s + 32) : 0);
 }
 B32_THUNK(__dyld_get_image_name) {
     uint32_t i = c.args.u32();

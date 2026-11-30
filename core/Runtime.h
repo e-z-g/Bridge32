@@ -16,6 +16,14 @@
 
 namespace b32 {
 
+// Work a guest thread needs done on the host's main thread (AppKit's windows), for when the main thread is itself
+// held in a guest's wait for that thread: posted here, and run by such waits on the main thread
+// (MPWaitOnSemaphore) as well as through the main dispatch queue, whichever comes first.
+void postMainThreadWork(std::function<void()> work);
+// On the main thread: runs what is waiting. False if there was nothing.
+bool runMainThreadWork();
+
+
 namespace objc {
 class Bridge;
 }

@@ -1092,8 +1092,55 @@ B32_THUNK(_getcwd) {
     c.ret(::getcwd(c.mem.ptr<char>(buf), size) ? buf : 0);
 }
 
+// size_t mbsrtowcs(wchar_t *dst, const char **src, size_t len, mbstate_t *): wchar_t is four bytes on both sides;
+// the state is the host's own (a guest's is left as it is).
+B32_THUNK(_mbsrtowcs) {
+    GuestAddr dst = c.args.ptr(), srcp = c.args.ptr();
+    uint32_t len = c.args.u32();
+    c.args.ptr();
+    GuestAddr src = c.mem.read<uint32_t>(srcp);
+    const char *text = c.mem.cstr(src);
+    const char *p = text;
+    mbstate_t state{};
+    if (!dst) {
+        c.ret(uint32_t(::mbsrtowcs(nullptr, &p, 0, &state)));
+        return;
+    }
+    std::vector<wchar_t> out(len + 1);
+    size_t n = ::mbsrtowcs(out.data(), &p, len, &state);
+    if (n != size_t(-1))
+        for (size_t i = 0; i < n + (p ? 0 : 1) && i < len; i++) c.mem.write<uint32_t>(dst + uint32_t(i) * 4, uint32_t(out[i]));
+    c.mem.write<uint32_t>(srcp, p ? src + GuestAddr(p - text) : 0);
+    c.ret(uint32_t(n));
+}
+// size_t wcsrtombs(char *dst, const wchar_t **src, size_t len, mbstate_t *)
+B32_THUNK(_wcsrtombs) {
+    GuestAddr dst = c.args.ptr(), srcp = c.args.ptr();
+    uint32_t len = c.args.u32();
+    c.args.ptr();
+    GuestAddr src = c.mem.read<uint32_t>(srcp);
+    std::wstring wide;
+    for (GuestAddr q = src;; q += 4) {
+        uint32_t ch = c.mem.read<uint32_t>(q);
+        if (!ch) break;
+        wide.push_back(wchar_t(ch));
+    }
+    const wchar_t *p = wide.c_str();
+    mbstate_t state{};
+    if (!dst) {
+        c.ret(uint32_t(::wcsrtombs(nullptr, &p, 0, &state)));
+        return;
+    }
+    std::vector<char> out(len + 1);
+    size_t n = ::wcsrtombs(out.data(), &p, len, &state);
+    if (n != size_t(-1)) c.mem.copyIn(dst, out.data(), std::min<size_t>(len, p ? n : n + 1));
+    c.mem.write<uint32_t>(srcp, p ? src + GuestAddr((p - wide.c_str()) * 4) : 0);
+    c.ret(uint32_t(n));
+}
 // char *realpath(const char *path, char *resolved): resolved holds PATH_MAX
 // (1024) bytes, or is allocated when NULL.
+static void thunk__realpath$DARWIN_EXTSN(::b32::Call &c);
+B32_THUNK(_realpath) { thunk__realpath$DARWIN_EXTSN(c); }
 B32_THUNK(_realpath$DARWIN_EXTSN) {
     const char *path = c.mem.cstr(c.args.ptr());
     GuestAddr out = c.args.ptr();

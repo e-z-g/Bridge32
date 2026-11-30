@@ -90,7 +90,8 @@ int main(int argc, char **argv) {
         // make-app.sh copies guest libraries (--guest-libs) into the bundle.
         rt.addGuestLibraryDir([NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"B32GuestLibraries"]
                                   .fileSystemRepresentation);
-        if (const char *dir = getenv("B32_GUEST_LIBS")) rt.addGuestLibraryDir(dir);
+        if (const char *dirs = getenv("B32_GUEST_LIBS"))  // one folder, or several separated by colons
+            for (NSString *dir in [@(dirs) componentsSeparatedByString:@":"]) if (dir.length) rt.addGuestLibraryDir(dir.fileSystemRepresentation);
         rt.load(path.fileSystemRepresentation);
         b32::log("loaded %s", path.fileSystemRepresentation);
 

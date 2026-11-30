@@ -43,6 +43,7 @@
 #include <algorithm>
 #include <cstring>
 #include <chrono>
+#include <pthread.h>
 #include <condition_variable>
 #include <mutex>
 #include <unordered_map>
@@ -679,7 +680,20 @@ B32_THUNK(_MPWaitOnSemaphore) {
     }
     std::unique_lock guard(s->lock);
     auto ready = [&] { return s->value > 0; };
-    if (timeout == kDurationForever)
+    if (pthread_main_np() && timeout != kDurationImmediate) {
+        // On the main thread, what other threads wait for it to do (postMainThreadWork) is done meanwhile.
+        auto deadline = std::chrono::steady_clock::now() +
+                        (timeout == kDurationForever ? std::chrono::microseconds(0) : waitFor(timeout));
+        while (!s->changed.wait_for(guard, std::chrono::milliseconds(10), ready)) {
+            guard.unlock();
+            runMainThreadWork();
+            guard.lock();
+            if (timeout != kDurationForever && std::chrono::steady_clock::now() >= deadline && !ready()) {
+                c.ret(kMPTimeoutErr);
+                return;
+            }
+        }
+    } else if (timeout == kDurationForever)
         s->changed.wait(guard, ready);
     else if (timeout == kDurationImmediate ? !ready() : !s->changed.wait_for(guard, waitFor(timeout), ready)) {
         c.ret(kMPTimeoutErr);

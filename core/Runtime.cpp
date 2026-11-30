@@ -22,6 +22,25 @@ extern "C" void objc_autoreleasePoolPop(void *);
 namespace b32 {
 
 namespace {
+std::mutex mainWorkLock;
+std::vector<std::function<void()>> mainWork;
+}  // namespace
+void postMainThreadWork(std::function<void()> work) {
+    std::lock_guard guard(mainWorkLock);
+    mainWork.push_back(std::move(work));
+}
+bool runMainThreadWork() {
+    std::vector<std::function<void()>> now;
+    {
+        std::lock_guard guard(mainWorkLock);
+        now.swap(mainWork);
+    }
+    for (auto &work : now) work();
+    return !now.empty();
+}
+
+
+namespace {
 // Thrown by Runtime::exit from inside a thunk. SVCs are dispatched outside the
 // JIT, so this only unwinds host frames.
 struct ExitRequest {

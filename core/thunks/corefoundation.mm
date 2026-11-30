@@ -125,6 +125,8 @@ constexpr CFunction kCoreFoundation[] = {
     {"CFURLCreateStringByReplacingPercentEscapes", "o:ooo"},
     {"CFURLCreateStringByReplacingPercentEscapesUsingEncoding", "o:ooou"},
     {"CFURLCreateFromFileSystemRepresentation", "o:opzu"}, {"CFURLGetFileSystemRepresentation", "B:oupz"},
+    {"CFURLCreateFromFileSystemRepresentationRelativeToBase", "o:opzuo"},
+    {"CFStringCreateByCombiningStrings", "o:ooo"}, {"CFBundleCopyAuxiliaryExecutableURL", "o:oo"},
     {"CFURLCopyFileSystemPath", "o:oi"}, {"CFURLCopyPathExtension", "o:o"}, {"CFURLGetString", "o:o"},
     {"CFAttributedStringSetAttribute", "v:ozzoo"}, {"CFAttributedStringRemoveAttribute", "v:ozzo"},
 };
