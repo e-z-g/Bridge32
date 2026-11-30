@@ -111,7 +111,7 @@ constexpr CFunction kCoreFoundation[] = {
     {"CFURLCopyAbsoluteURL", "o:o"}, {"CFURLCreateWithFileSystemPathRelativeToBase", "o:oozuo"},
     {"CFBundleCopyExecutableURL", "o:o"}, {"CFBundleCopyResourceURLsOfType", "o:ooo"},
     {"CFBundleCopyResourceURLForLocalization", "o:ooooo"},
-    {"CFBundleCopyBundleLocalizations", "o:o"},
+    {"CFBundleCopyBundleLocalizations", "o:o"}, {"CFBundleCopyLocalizationsForPreferences", "o:oo"},
     {"CFBundleCopyResourceURLsOfTypeForLocalization", "o:oooo"},
     {"CFPreferencesCopyValue", "o:oooo"}, {"CFTimeZoneCreateWithName", "o:oou"},
     {"CFRunLoopAddCommonMode", "v:oo"}, {"CFPropertyListCreateXMLData", "o:oo"}, {"CFShow", "v:o"},
