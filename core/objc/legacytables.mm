@@ -17,6 +17,7 @@
 #include "core/cpu/Cpu.h"
 
 #import <Foundation/Foundation.h>
+#include <algorithm>
 #include <objc/runtime.h>
 
 #include <cstring>
@@ -598,6 +599,13 @@ B32_THUNK(_NSRecycleZone) {}
 B32_THUNK(_NSSetZoneName) {}
 B32_THUNK(_NSZoneName) { c.ret(c.rt.bridge().toGuest(@"DefaultMallocZone")); }
 B32_THUNK(_NSZoneFromPointer) { c.ret(0); }
+// BOOL NSShouldRetainWithZone(id, NSZone *): whether -copyWithZone: may retain instead of copying. Zones are
+// all the default one, so it may.
+B32_THUNK(_NSShouldRetainWithZone) {
+    c.args.ptr();
+    c.args.ptr();
+    c.ret(1);
+}
 B32_THUNK(_NSZoneMalloc) {
     c.args.ptr();
     c.ret(c.heap.alloc(c.args.u32()));
@@ -615,6 +623,21 @@ B32_THUNK(_NSZoneRealloc) {
 B32_THUNK(_NSZoneFree) {
     c.args.ptr();
     if (GuestAddr p = c.args.ptr()) c.heap.free(p);
+}
+// void *NSAllocateCollectable(NSUInteger size, NSUInteger options): the collector's memory, zeroed. Nothing is
+// collected here, so it is a zeroed block of the heap (what an app built for garbage collection allocates
+// with it is never freed, as nothing else it makes is: see Bridge::setCollecting).
+B32_THUNK(_NSAllocateCollectable) {
+    uint32_t size = c.args.u32();
+    c.args.u32();
+    c.ret(c.heap.calloc(1, std::max(size, 1u)));
+}
+// void *NSReallocateCollectable(void *, NSUInteger size, NSUInteger options)
+B32_THUNK(_NSReallocateCollectable) {
+    GuestAddr p = c.args.ptr();
+    uint32_t size = c.args.u32();
+    c.args.u32();
+    c.ret(c.heap.realloc(p, size));
 }
 B32_THUNK(_NSPageSize) { c.ret(4096); }
 B32_THUNK(_NSLogPageSize) { c.ret(12); }

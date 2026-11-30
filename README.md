@@ -40,6 +40,9 @@ entry.
 
 - An Apple Silicon Mac and a recent Xcode
 - CMake 3.24+ and Ninja
+- For the Mac shell (`-DB32_MAC=ON`), network access on its first build: it
+  fetches [Graphite](https://github.com/PureSwift/Graphite), where its Carbon
+  comes from when the host has none, with SwiftPM
 - Decrypted 32-bit `.ipa` files or `.app` bundles
 - Optional: armv6/armv7 builds of libstdc++, libgcc_s, libc++, libc++abi and
   libxml2 (an old iPhoneOS SDK's `/usr/lib`) for apps that link them

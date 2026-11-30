@@ -151,6 +151,7 @@ private:
     void bindPendingImports(const std::unordered_map<std::string, GuestAddr> &exports);
     std::unordered_map<GuestAddr, GuestAddr> thisShims_;  // library constructor -> shim returning this
     GuestAddr nextLibraryBase_;
+    bool sharedRegionReserved_ = false;  // split-segment libraries' addresses, taken from the heap
     std::unordered_map<std::string, GuestAddr> data_;
     std::unordered_map<std::string, GuestAddr> strings_;
 };

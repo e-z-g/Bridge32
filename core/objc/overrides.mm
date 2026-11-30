@@ -7,6 +7,7 @@
 #include "core/thunks/Format.h"
 
 #import <Foundation/Foundation.h>
+#include <cstring>
 #include <objc/message.h>
 
 #include <algorithm>
@@ -679,8 +680,30 @@ B32_OVERRIDE_WHEN(isArray, "sortUsingFunction:context:") {
 }
 - (void)setValue:(id)value inObject:(id)object {
     if (setter) {
-        reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(object, setter, value);
-        return;
+        // A scalar setter gets the value unboxed, as key-value coding unboxes it (Xcode 2's
+        // _setActiveArgIndex: takes an unsigned int); a value that can't be (a string for an unsigned
+        // int) raises, as it does there, and the key is left.
+        NSMethodSignature *signature = [object methodSignatureForSelector:setter];
+        const char *arg = signature.numberOfArguments == 3 ? [signature getArgumentTypeAtIndex:2] : "@";
+        while (*arg && std::strchr("rnNoORV", *arg)) arg++;
+        auto unbox = [&](const char *getter) { return NSSelectorFromString(@(getter)); };
+        auto call = [&](auto v) { reinterpret_cast<void (*)(id, SEL, decltype(v))>(objc_msgSend)(object, setter, v); };
+        switch (*arg) {
+        case 'c': return call(reinterpret_cast<char (*)(id, SEL)>(objc_msgSend)(value, unbox("charValue")));
+        case 'C': return call(reinterpret_cast<unsigned char (*)(id, SEL)>(objc_msgSend)(value, unbox("unsignedCharValue")));
+        case 'B': return call(reinterpret_cast<bool (*)(id, SEL)>(objc_msgSend)(value, unbox("boolValue")));
+        case 's': return call(reinterpret_cast<short (*)(id, SEL)>(objc_msgSend)(value, unbox("shortValue")));
+        case 'S': return call(reinterpret_cast<unsigned short (*)(id, SEL)>(objc_msgSend)(value, unbox("unsignedShortValue")));
+        case 'i': return call(reinterpret_cast<int (*)(id, SEL)>(objc_msgSend)(value, unbox("intValue")));
+        case 'I': return call(reinterpret_cast<unsigned (*)(id, SEL)>(objc_msgSend)(value, unbox("unsignedIntValue")));
+        case 'l': return call(reinterpret_cast<int (*)(id, SEL)>(objc_msgSend)(value, unbox("intValue")));
+        case 'L': return call(reinterpret_cast<unsigned (*)(id, SEL)>(objc_msgSend)(value, unbox("unsignedIntValue")));
+        case 'q': return call(reinterpret_cast<long long (*)(id, SEL)>(objc_msgSend)(value, unbox("longLongValue")));
+        case 'Q': return call(reinterpret_cast<unsigned long long (*)(id, SEL)>(objc_msgSend)(value, unbox("unsignedLongLongValue")));
+        case 'f': return call(reinterpret_cast<float (*)(id, SEL)>(objc_msgSend)(value, unbox("floatValue")));
+        case 'd': return call(reinterpret_cast<double (*)(id, SEL)>(objc_msgSend)(value, unbox("doubleValue")));
+        default: return call(value);
+        }
     }
     b32::GuestMemory &mem = bridge->runtime().mem();
     b32::GuestAddr slot = [self slotIn:object];

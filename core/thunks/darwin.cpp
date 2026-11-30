@@ -488,6 +488,32 @@ B32_THUNK(_vm_allocate) {
     c.mem.write<uint32_t>(out, vmAllocate(c, c.args.u32()));
     c.ret(KERN_SUCCESS);
 }
+// kern_return_t map_fd(int fd, vm_offset_t offset, vm_offset_t *va, boolean_t findspace, vm_size_t size):
+// a file's bytes from offset, in new memory that the caller vm_deallocates (Xcode 2 reads files so).
+// The memory is always found anew.
+B32_THUNK(_map_fd) {
+    int fd = c.args.i32();
+    uint32_t offset = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    c.args.u32();
+    uint32_t size = c.args.u32();
+    GuestAddr addr = vmAllocate(c, std::max(size, 1u));
+    for (uint32_t done = 0; done < size;) {
+        ssize_t n = pread(fd, c.mem.ptr<char>(addr + done), size - done, off_t(offset) + done);
+        if (n <= 0) {
+            std::lock_guard guard(vmLock);
+            if (auto it = vmBlocks.find(addr); it != vmBlocks.end()) {
+                c.heap.free(it->second);
+                vmBlocks.erase(it);
+            }
+            c.ret(KERN_FAILURE);
+            return;
+        }
+        done += uint32_t(n);
+    }
+    c.mem.write<uint32_t>(out, addr);
+    c.ret(KERN_SUCCESS);
+}
 B32_THUNK(_vm_deallocate) {
     c.args.u32();
     GuestAddr addr = c.args.ptr();

@@ -644,9 +644,14 @@ struct Trampoline {
 // does so for the guest's own calls, which reach it directly. Host code calls
 // these too, with the usual arguments, and keeps Foundation's methods: a
 // HeyZap category's -[NSUserDefaults valueForKeyPath:] takes an array of
-// keys, and Foundation now sends it key path strings (SuShi).
+// keys, and Foundation now sends it key path strings (SuShi). Others are kept because the guest's version
+// reaches into the old runtime's layout of a host object: Xcode 2's DevToolsSupport has its own
+// +isSubclassOfClass:, which walks super_class pointers the host's classes don't have, and its
+// DevToolsInterface a -[NSNibConnector setDestination:] that stores into the connector's instance
+// variable at offset 8, so no nib connection the host loads would get its destination.
 bool hostCallersKeepHostMethod(const char *sel) {
-    for (const char *name : {"valueForKey:", "valueForKeyPath:", "setValue:forKey:", "setValue:forKeyPath:"})
+    for (const char *name : {"valueForKey:", "valueForKeyPath:", "setValue:forKey:", "setValue:forKeyPath:", "isSubclassOfClass:",
+                             "setDestination:"})
         if (std::strcmp(sel, name) == 0) return true;
     return false;
 }

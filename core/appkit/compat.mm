@@ -36,6 +36,7 @@
 // as the weak reference it is meant to be.
 #include <objc/runtime.h>
 
+#include <cstring>
 #include <initializer_list>
 
 namespace {
@@ -96,6 +97,82 @@ id bundleInitWithPath(id self, SEL _cmd, NSString *path) {
     if (Method m = class_getInstanceMethod([NSBundle class], @selector(initWithPath:))) {
         hostBundleInitWithPath = reinterpret_cast<id (*)(id, SEL, NSString *)>(method_getImplementation(m));
         method_setImplementation(m, reinterpret_cast<IMP>(bundleInitWithPath));
+    }
+    return true;
+}();
+}  // namespace
+
+// An NSViewController made with a nil nib name loaded, before 10.10, whatever nib its bundle found
+// for a nil name: the first one, top-level resources before localized ones, in the file system's
+// (alphabetical) order. Apps relied on it; Bean makes its page layout's controller with -init and
+// gets its view from BEANAutoAlignView.nib that way. Today's AppKit looks for a nib named after the
+// class instead, and with none makes an empty view, so a controller with neither gets the old nib.
+// Its top-level objects live as long as the controller, as the old one kept them. Only the guest's
+// controllers get it.
+namespace {
+void (*hostViewControllerLoadView)(id, SEL);
+char topLevelObjectsKey;
+NSString *nilNamedNib(NSBundle *bundle) {
+    NSString *resources = [[bundle resourcePath] stringByStandardizingPath];
+    NSArray<NSString *> *paths = [[bundle pathsForResourcesOfType:@"nib" inDirectory:nil]
+        sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *path in paths)
+        if ([[[path stringByDeletingLastPathComponent] stringByStandardizingPath] isEqualToString:resources]) return path;
+    return paths.firstObject;
+}
+// The guest's classes are made at run time, so they come from no image; the host's own controllers (the
+// text input system makes some with -init) keep today's behavior. KVO's subclasses are made at run time too.
+bool isGuestController(NSViewController *controller) {
+    for (Class cls = object_getClass(controller); cls && cls != [NSViewController class]; cls = class_getSuperclass(cls))
+        if (!class_getImageName(cls) && strncmp(class_getName(cls), "NSKVONotifying_", 15) != 0) return true;
+    return false;
+}
+void viewControllerLoadView(NSViewController *self, SEL _cmd) {
+    if (!isGuestController(self)) return hostViewControllerLoadView(self, _cmd);
+    NSBundle *bundle = self.nibBundle ?: [NSBundle mainBundle];
+    NSString *name = NSStringFromClass([self class]);
+    NSString *trimmed = [name hasSuffix:@"Controller"] ? [name substringToIndex:name.length - 10] : name;
+    NSString *path = nil;
+    if (!self.nibName && ![bundle pathForResource:name ofType:@"nib"] && ![bundle pathForResource:trimmed ofType:@"nib"])
+        path = nilNamedNib(bundle);
+    NSArray *objects = nil;
+    if (path) {
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        NSNib *nib = data ? [[[NSNib alloc] initWithNibData:data bundle:bundle] autorelease] : nil;
+        if ([nib instantiateWithOwner:self topLevelObjects:&objects] && self.view) {
+            objc_setAssociatedObject(self, &topLevelObjectsKey, objects, OBJC_ASSOCIATION_RETAIN);
+            return;
+        }
+    }
+    hostViewControllerLoadView(self, _cmd);
+}
+[[maybe_unused]] const bool viewControllersLoadNilNamedNibs = [] {
+    if (Method m = class_getInstanceMethod([NSViewController class], @selector(loadView))) {
+        hostViewControllerLoadView = reinterpret_cast<void (*)(id, SEL)>(method_getImplementation(m));
+        method_setImplementation(m, reinterpret_cast<IMP>(viewControllerLoadView));
+    }
+    return true;
+}();
+}  // namespace
+
+// Apps of the time named their document types by CFBundleTypeName ("Xcode Project File") when they asked
+// for a document class (Xcode 2's -makeDocumentWithContentsOfFile:ofType:). A type that lists
+// LSItemContentTypes is known to today's AppKit by those UTIs alone, so it finds no class for the old name.
+// One it can't find is looked up by name in the app's CFBundleDocumentTypes.
+namespace {
+Class (*hostDocumentClassForType)(id, SEL, NSString *);
+Class documentClassForType(id self, SEL _cmd, NSString *typeName) {
+    if (Class cls = hostDocumentClassForType(self, _cmd, typeName)) return cls;
+    for (NSDictionary *type in [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDocumentTypes"]) {
+        if (![type isKindOfClass:[NSDictionary class]] || ![type[@"CFBundleTypeName"] isEqual:typeName]) continue;
+        if (NSString *name = type[@"NSDocumentClass"]) return NSClassFromString(name);
+    }
+    return Nil;
+}
+[[maybe_unused]] const bool documentTypesFoundByName = [] {
+    if (Method m = class_getInstanceMethod([NSDocumentController class], @selector(documentClassForType:))) {
+        hostDocumentClassForType = reinterpret_cast<Class (*)(id, SEL, NSString *)>(method_getImplementation(m));
+        method_setImplementation(m, reinterpret_cast<IMP>(documentClassForType));
     }
     return true;
 }();

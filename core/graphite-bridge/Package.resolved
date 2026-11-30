@@ -1,0 +1,103 @@
+{
+  "originHash" : "d83d63940ba6fd39744ae20045e60bb4aabfb7483cb5b6982621575ddebb3b97",
+  "pins" : [
+    {
+      "identity" : "cacao",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/PureSwift/Cacao.git",
+      "state" : {
+        "revision" : "8d8901bb73dfca2e59ce536c103f562544aaa6a2"
+      }
+    },
+    {
+      "identity" : "cairo",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/PureSwift/Cairo.git",
+      "state" : {
+        "revision" : "10f92a4d1cd9c47a5eba39743907f4ec9381ea01",
+        "version" : "1.4.0"
+      }
+    },
+    {
+      "identity" : "dbus",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/PureSwift/DBus.git",
+      "state" : {
+        "revision" : "57a53fb33911924520d188afc66eaf588b3817a3",
+        "version" : "0.3.1"
+      }
+    },
+    {
+      "identity" : "fontconfig",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/PureSwift/FontConfig.git",
+      "state" : {
+        "revision" : "02b7b628cfff1406731dde5e912e020f0f6f00c1",
+        "version" : "2.0.0"
+      }
+    },
+    {
+      "identity" : "graphite",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/PureSwift/Graphite.git",
+      "state" : {
+        "revision" : "de22e12bcc78b507d4abb8cad38b54230cb612a6"
+      }
+    },
+    {
+      "identity" : "sdl",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/PureSwift/SDL.git",
+      "state" : {
+        "revision" : "9609062945011b3a0f1c04305322a493eb523e02",
+        "version" : "3.3.0"
+      }
+    },
+    {
+      "identity" : "silica",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/PureSwift/Silica.git",
+      "state" : {
+        "branch" : "master",
+        "revision" : "b4d06c44327fd4672d68f17705ee53db3157389f"
+      }
+    },
+    {
+      "identity" : "socket",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/PureSwift/Socket.git",
+      "state" : {
+        "revision" : "5f74e4d29c614911dcba497cc049e0c7a05a198d",
+        "version" : "0.7.0"
+      }
+    },
+    {
+      "identity" : "swift-freetype",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/PureSwift/swift-freetype.git",
+      "state" : {
+        "revision" : "971f6dc9f6041508f406cc3cff1f10edd7767e69",
+        "version" : "0.1.1"
+      }
+    },
+    {
+      "identity" : "swift-syntax",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/swiftlang/swift-syntax.git",
+      "state" : {
+        "revision" : "79e4b74a295b6eb74a8b585e3a39d29e70c1dbd1",
+        "version" : "603.0.2"
+      }
+    },
+    {
+      "identity" : "swift-system",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/swift-system.git",
+      "state" : {
+        "revision" : "640e5755b5826f4437eaeedd366fd776737db62c",
+        "version" : "1.9.0"
+      }
+    }
+  ],
+  "version" : 3
+}

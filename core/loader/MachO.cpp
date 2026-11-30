@@ -17,6 +17,13 @@
 
 namespace b32 {
 
+bool Image::contains(GuestAddr addr) const {
+    if (addr < base || addr >= end) return false;
+    for (const Section &s : sections)
+        if (addr >= s.addr && addr - s.addr < s.size) return true;
+    return false;
+}
+
 const Section *Image::section(const char *segment, const char *name) const {
     for (const auto &s : sections)
         if (s.segment == segment && s.name == name) return &s;
@@ -198,6 +205,28 @@ uint32_t MachOLoader::span(const std::string &path) {
         cmd += lc.cmdsize;
     }
     return end > start ? end - start : 0;
+}
+
+std::vector<MachOLoader::Segment> MachOLoader::segments(const std::string &path, bool *splitSegments) {
+    std::vector<uint8_t> file = readFile(path);
+    auto [sliceOffset, sliceSize] = pickSlice(file);
+    const uint8_t *slice = file.data() + sliceOffset;
+    mach_header header;
+    header = fetch<decltype(header)>(slice);
+    if (splitSegments) *splitSegments = header.flags & MH_SPLIT_SEGS;
+    std::vector<Segment> out;
+    const uint8_t *cmd = slice + sizeof header;
+    for (uint32_t i = 0; i < header.ncmds; i++) {
+        load_command lc;
+        lc = fetch<decltype(lc)>(cmd);
+        if (lc.cmd == LC_SEGMENT) {
+            segment_command seg;
+            seg = fetch<decltype(seg)>(cmd);
+            if (seg.vmsize) out.push_back({seg.vmaddr, seg.vmsize});
+        }
+        cmd += lc.cmdsize;
+    }
+    return out;
 }
 
 Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
@@ -405,7 +434,15 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
                 }
             }
         } else {
+            // A local relocation's address counts from the first segment, or in a split-segment image
+            // from the first writable one.
             GuestAddr base = segments.empty() ? 0 : segments.front().vmaddr;
+            if (header.flags & MH_SPLIT_SEGS)
+                for (const auto &seg : segments)
+                    if (seg.initprot & VM_PROT_WRITE) {
+                        base = seg.vmaddr;
+                        break;
+                    }
             for (uint32_t i = 0; i < dysymtab.nlocrel; i++) {
                 relocation_info rel;
                 rel = fetch<decltype(rel)>(slice + dysymtab.locreloff + i * sizeof rel);
@@ -500,7 +537,14 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
     // the address it was bound to instead, which its undefined symbol's value
     // records, so the addend is what's stored beyond that.
     const bool prebound = header.flags & MH_PREBOUND;
+    // As with local relocations, a split-segment image counts from its first writable segment.
     GuestAddr relocBase = segments.empty() ? 0 : segments.front().vmaddr;
+    if (header.flags & MH_SPLIT_SEGS)
+        for (const auto &seg : segments)
+            if (seg.initprot & VM_PROT_WRITE) {
+                relocBase = seg.vmaddr;
+                break;
+            }
     for (uint32_t i = 0; i < dysymtab.nextrel; i++) {
         relocation_info rel;
         rel = fetch<decltype(rel)>(slice + dysymtab.extreloff + i * sizeof rel);

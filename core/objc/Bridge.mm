@@ -168,7 +168,7 @@ std::string Bridge::guestBundlePath(Class c) {
     // The app's own classes are the main bundle's, which the host already answers.
     for (size_t i = 1; i < rt_.imageCount(); i++) {
         const Image &image = rt_.imageAt(i);
-        if (addr >= image.base && addr < image.end) return bundleDirectoryOf(image.path);
+        if (image.contains(addr)) return bundleDirectoryOf(image.path);
     }
     return {};
 }
@@ -1644,7 +1644,9 @@ void Bridge::toGuestValue(const Type &t, const uint8_t *h, uint8_t *g) {
     case '*': case '^': case '?': {
         void *p = load<void *>(h);
         auto *bytes = static_cast<uint8_t *>(p);
-        if (!p)
+        // A zone goes over as NULL, the default zone: zones have long been ignored (allocWithZone: takes any as
+        // the default), and a guest method that takes one (an allocWithZone: override) only passes it on.
+        if (!p || (t.code == '^' && t.pointee && t.pointee->isStruct() && t.pointee->name == "_NSZone"))
             gstore<uint32_t>(g, 0);
         else if (bytes >= mem.base() && bytes < mem.base() + GuestMemory::kSize)
             gstore<uint32_t>(g, mem.guestAddrOf(p));

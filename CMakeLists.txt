@@ -217,7 +217,7 @@ if(B32_MAC)
     if(NOT (B32_GUEST_ARCH STREQUAL "i386" OR B32_GUEST_ARCH STREQUAL "ppc") OR NOT B32_HAVE_ENGINE)
         message(FATAL_ERROR "The AppKit shell is the Mac guests' and needs Unicorn in external/unicorn")
     endif()
-    target_sources(b32core PRIVATE core/objc/foundation.mm core/objc/legacytables.mm core/appkit/appkit.mm core/appkit/compat.mm
+    target_sources(b32core PRIVATE core/objc/foundation.mm core/objc/legacytables.mm core/objc/nxmaptable.mm core/appkit/appkit.mm core/appkit/compat.mm
         core/appkit/macsys.mm core/appkit/carbon.mm core/appkit/carbon_ui.mm core/appkit/carbon_files.mm core/appkit/quickdraw.mm core/appkit/ats.mm core/appkit/agl.mm core/appkit/controller.mm core/gl/opengl.mm core/audio/hal.mm)
     # AudioQueue, AudioUnit, OpenAL and the Sound Manager aren't converted for the big-endian guest yet.
     if(NOT B32_GUEST_ARCH STREQUAL "ppc")
@@ -226,6 +226,29 @@ if(B32_MAC)
     target_link_libraries(b32core PUBLIC "-framework AppKit" "-framework CoreMedia" "-framework CoreLocation"
         "-framework QuartzCore" "-framework CoreData" "-framework OpenGL" "-framework ImageIO"
         "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreAudio" "-framework ApplicationServices" "-framework CoreVideo" "-framework GameController" "-framework Carbon" "-framework CoreServices" "-framework IOKit")
+
+    # The Carbon the host has nothing to forward to (QuickDraw's regions so far)
+    # comes from Graphite, a Swift package: core/graphite-bridge exports it as C
+    # functions, built by SwiftPM into a static library. B32_GRAPHITE_PATH builds
+    # against a local Graphite checkout instead of the revision it pins.
+    set(B32_GRAPHITE_PATH "" CACHE PATH "A local Graphite checkout to build against instead of the pinned revision")
+    execute_process(COMMAND xcrun --find swift OUTPUT_VARIABLE B32_SWIFT OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND xcrun --show-sdk-path OUTPUT_VARIABLE B32_SDK OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    get_filename_component(B32_SWIFT_TOOLCHAIN "${B32_SWIFT}/../.." ABSOLUTE)
+    set(B32_GRAPHITE_BUILD "${CMAKE_BINARY_DIR}/graphite-bridge")
+    set(B32_GRAPHITE_LIB "${B32_GRAPHITE_BUILD}/release/libB32Graphite.a")
+    # Always run: SwiftPM knows when Graphite or the bridge changed, and does nothing when neither has.
+    add_custom_target(b32graphite
+        COMMAND ${CMAKE_COMMAND} -E env "B32_GRAPHITE_PATH=${B32_GRAPHITE_PATH}"
+                "${B32_SWIFT}" build -c release --product B32Graphite
+                --package-path "${CMAKE_SOURCE_DIR}/core/graphite-bridge" --scratch-path "${B32_GRAPHITE_BUILD}"
+        BYPRODUCTS "${B32_GRAPHITE_LIB}"
+        COMMENT "Building Graphite's Carbon with SwiftPM"
+        USES_TERMINAL)
+    add_dependencies(b32core b32graphite)
+    # The library's objects name the Swift runtime and overlays they need; these are where the linker finds them.
+    target_link_libraries(b32core PUBLIC "${B32_GRAPHITE_LIB}" "-L${B32_SDK}/usr/lib/swift"
+        "-L${B32_SWIFT_TOOLCHAIN}/lib/swift/macosx")
 
     add_executable(Bridge32 MACOSX_BUNDLE app/mac/main.mm)
     target_link_libraries(Bridge32 PRIVATE b32core)
@@ -276,6 +299,9 @@ if(B32_HAVE_ENGINE AND B32_GUEST_ARCH STREQUAL "i386")
     add_test(NAME run-objclegacy COMMAND b32-run "${B32_GUEST_DIR}/objclegacy")
     set_tests_properties(run-objclegacy PROPERTIES PASS_REGULAR_EXPRESSION "objclegacy passed")
     if(B32_MAC)
+        # QuickDraw's regions, which the Mac shell's Carbon has from Graphite.
+        add_test(NAME run-quickdraw COMMAND b32-run "${B32_GUEST_DIR}/quickdraw")
+        set_tests_properties(run-quickdraw PROPERTIES PASS_REGULAR_EXPRESSION "quickdraw passed")
         # Opens a window for a moment, so it needs a logged-in session.
         add_test(NAME wrap-appkit COMMAND sh "${CMAKE_SOURCE_DIR}/tools/make-app.sh" "${B32_GUEST_DIR}/AppKitTest.app")
         set_tests_properties(wrap-appkit PROPERTIES FIXTURES_SETUP AppKitTestApp)

@@ -14,6 +14,7 @@
 #include "core/thunks/Format.h"
 
 #import <AppKit/AppKit.h>
+#include <vector>
 #include <objc/runtime.h>
 #include <crt_externs.h>
 #include <cmath>
@@ -803,6 +804,18 @@ B32_THUNK(_NSRectFillUsingOperation) {
     NSRectFillUsingOperation(r, NSCompositingOperation(c.args.u32()));
 }
 B32_THUNK(_NSFrameRect) { NSFrameRect(rectArg(c)); }
+// void NSRectFillList(const NSRect *, NSInteger count): the guest's rects are four floats each.
+B32_THUNK(_NSRectFillList) {
+    GuestAddr rects = c.args.ptr();
+    int32_t count = c.args.i32();
+    std::vector<NSRect> list;
+    for (int32_t i = 0; i < count; i++) {
+        GuestAddr r = rects + uint32_t(i) * 16;
+        list.push_back(NSMakeRect(c.mem.read<float>(r), c.mem.read<float>(r + 4), c.mem.read<float>(r + 8), c.mem.read<float>(r + 12)));
+    }
+    if (!list.empty()) NSRectFillList(list.data(), NSInteger(list.size()));
+}
+B32_THUNK(_NSDrawWindowBackground) { NSDrawWindowBackground(rectArg(c)); }
 B32_THUNK(_NSFrameRectWithWidth) {
     NSRect r = rectArg(c);
     NSFrameRectWithWidth(r, c.args.f32());

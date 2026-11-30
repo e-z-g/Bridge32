@@ -11,6 +11,7 @@
 #include "core/appkit/Carbon.h"
 #include "core/appkit/Fonts.h"
 #include "core/appkit/QuickDraw.h"
+#include "core/graphite-bridge/Graphite.h"
 #include "core/thunks/Thunks.h"
 
 #import <AppKit/AppKit.h>
@@ -19,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -554,9 +556,12 @@ B32_THUNK(_GetQDGlobalsWhite) { c.ret(patternBytes(c, 0x00)); }
 B32_THUNK(_GetQDGlobalsGray) { c.ret(patternBytes(c, 0xaa)); }
 
 // --- regions: what a game invalidates and clips with --------------------------
-// NewRgn and SetRectRgn live in carbon_ui.mm; the rest of the family takes the
-// bounding box as the region, which is what they were used for here. A handle
-// that isn't one (0 from a stub that had nothing) reads as an empty region.
+// The host has no QuickDraw, so these work on Graphite2D's Region
+// (core/graphite-bridge). A region's record lives in its handle's block in the
+// guest's byte order, as QuickDraw kept it: rgnSize, rgnBBox, then the
+// scanlines of one that isn't a rectangle. NewRgn and SetRectRgn live in
+// carbon_ui.mm. A handle that isn't one (0 from a stub that had nothing) reads
+// as an empty region.
 
 namespace {
 // The region behind a handle, or 0: what a game hands over can be a handle it
@@ -571,46 +576,152 @@ bool regionEmpty(Call &c, GuestAddr region) {
     return c.mem.read<int16_t>(region + 2) >= c.mem.read<int16_t>(region + 6) ||
            c.mem.read<int16_t>(region + 4) >= c.mem.read<int16_t>(region + 8);
 }
+
+// A region's record as Graphite reads it, its words big-endian; no region is the empty one. rgnSize is the
+// record's length, or its low 15 bits for one over 32 KB, so a block that holds more is read to its end.
+std::vector<uint8_t> regionRecord(Call &c, GuestAddr region) {
+    if (!region) return std::vector<uint8_t>{0, 10, 0, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t size = std::max<uint32_t>(c.mem.read<uint16_t>(region), 10);
+    uint32_t block = c.heap.sizeOf(region);
+    if (block >= size + 0x8000) size = block;
+    else if (block) size = std::min(size, block);
+    size = std::max<uint32_t>(size & ~1u, 10);
+    std::vector<uint8_t> bytes(size);
+    for (uint32_t i = 0; i < size; i += 2) {
+        uint16_t word = c.mem.read<uint16_t>(region + i);
+        bytes[i] = uint8_t(word >> 8);
+        bytes[i + 1] = uint8_t(word);
+    }
+    return bytes;
+}
+// Writes a big-endian record into a region's handle, growing its block when it needs room. A block the heap
+// didn't make can't grow, so one too small for the record gets the region's bounds alone.
+void setRegion(Call &c, GuestAddr handle, const uint8_t *record, uint32_t length) {
+    GuestAddr region = regionOf(c, handle);
+    if (!region || length < 10) return;
+    uint32_t block = c.heap.sizeOf(region);
+    if (block && block < length) {
+        if (GuestAddr grown = c.heap.realloc(region, length)) {
+            c.mem.write<uint32_t>(handle, grown);
+            region = grown;
+            block = length;
+        }
+    }
+    if (block < length && length > 10) {
+        uint8_t bounds[10];
+        std::copy(record, record + 10, bounds);
+        bounds[0] = 0;
+        bounds[1] = 10;
+        return setRegion(c, handle, bounds, 10);
+    }
+    for (uint32_t i = 0; i < length; i += 2) c.mem.write<uint16_t>(region + i, uint16_t(record[i] << 8 | record[i + 1]));
+}
+void setRectRegion(Call &c, GuestAddr handle, int16_t top, int16_t left, int16_t bottom, int16_t right) {
+    if (top >= bottom || left >= right) top = left = bottom = right = 0;
+    const int16_t words[5] = {10, top, left, bottom, right};
+    uint8_t record[10];
+    for (int i = 0; i < 5; i++) {
+        record[i * 2] = uint8_t(uint16_t(words[i]) >> 8);
+        record[i * 2 + 1] = uint8_t(words[i]);
+    }
+    setRegion(c, handle, record, 10);
+}
+// Puts what Graphite made into a region's handle and frees it; a record that didn't parse leaves it alone.
+void takeRegion(Call &c, GuestAddr handle, long length, uint8_t *record) {
+    if (length > 0 && record) setRegion(c, handle, record, uint32_t(length));
+    std::free(record);
+}
+// UnionRgn, SectRgn, DiffRgn and XorRgn: (RgnHandle a, RgnHandle b, RgnHandle out), where out may be either.
+void combineRegions(Call &c, B32RegionOperation operation) {
+    GuestAddr a = c.args.ptr(), b = c.args.ptr(), out = c.args.ptr();
+    std::vector<uint8_t> ra = regionRecord(c, regionOf(c, a)), rb = regionRecord(c, regionOf(c, b));
+    uint8_t *record = nullptr;
+    long length = b32_region_combine(operation, ra.data(), long(ra.size()), rb.data(), long(rb.size()), &record);
+    takeRegion(c, out, length, record);
+}
 }  // namespace
 
-// void DisposeRgn(RgnHandle)
-B32_THUNK(_DisposeRgn) { c.args.ptr(); }
+// void DisposeRgn(RgnHandle): frees what NewRgn made; a handle the heap didn't make is left.
+B32_THUNK(_DisposeRgn) {
+    GuestAddr handle = c.args.ptr();
+    if (!handle || !c.heap.sizeOf(handle)) return;
+    if (GuestAddr region = c.mem.read<uint32_t>(handle); region && c.heap.sizeOf(region)) c.heap.free(region);
+    c.heap.free(handle);
+}
 // Boolean EmptyRgn(RgnHandle)
 B32_THUNK(_EmptyRgn) { c.ret(regionEmpty(c, regionOf(c, c.args.ptr()))); }
-// void GetRegionBounds(RgnHandle, Rect *out)
+// Boolean IsRegionRectangular(RgnHandle)
+B32_THUNK(_IsRegionRectangular) {
+    GuestAddr region = regionOf(c, c.args.ptr());
+    c.ret(!region || c.mem.read<uint16_t>(region) <= 10);
+}
+// Rect *GetRegionBounds(RgnHandle, Rect *out)
 B32_THUNK(_GetRegionBounds) {
-    GuestAddr out = c.args.ptr(), region = regionOf(c, c.args.ptr());
+    GuestAddr handle = c.args.ptr(), out = c.args.ptr(), region = regionOf(c, handle);
     if (region)
         copyRect(c.rt, out, region + 2);
     else
         writeRect(c.rt, out, 0, 0, 0, 0);
+    c.ret(out);
+}
+// void SetEmptyRgn(RgnHandle)
+B32_THUNK(_SetEmptyRgn) { setRectRegion(c, c.args.ptr(), 0, 0, 0, 0); }
+// void RectRgn(RgnHandle, const Rect *)
+B32_THUNK(_RectRgn) {
+    GuestAddr handle = c.args.ptr(), rect = c.args.ptr();
+    setRectRegion(c, handle, c.mem.read<int16_t>(rect), c.mem.read<int16_t>(rect + 2), c.mem.read<int16_t>(rect + 4),
+                  c.mem.read<int16_t>(rect + 6));
+}
+// void CopyRgn(RgnHandle src, RgnHandle dst)
+B32_THUNK(_CopyRgn) {
+    GuestAddr src = c.args.ptr(), dst = c.args.ptr();
+    std::vector<uint8_t> record = regionRecord(c, regionOf(c, src));
+    setRegion(c, dst, record.data(), uint32_t(record.size()));
 }
 // void OffsetRgn(RgnHandle, short dh, short dv)
 B32_THUNK(_OffsetRgn) {
-    GuestAddr region = regionOf(c, c.args.ptr());
-    int16_t dh = c.args.i32(), dv = c.args.i32();
-    if (!region) return;
-    int16_t box[4];
-    for (int i = 0; i < 4; i++) box[i] = c.mem.read<int16_t>(region + 2 + uint32_t(i) * 2);
-    writeRect(c.rt, region + 2, int16_t(box[0] + dv), int16_t(box[1] + dh), int16_t(box[2] + dv), int16_t(box[3] + dh));
+    GuestAddr handle = c.args.ptr();
+    int16_t dh = int16_t(c.args.i32()), dv = int16_t(c.args.i32());
+    GuestAddr region = regionOf(c, handle);
+    if (!region || regionEmpty(c, region)) return;
+    std::vector<uint8_t> record = regionRecord(c, region);
+    uint8_t *out = nullptr;
+    takeRegion(c, handle, b32_region_offset(record.data(), long(record.size()), dh, dv, &out), out);
 }
-// void SectRgn(RgnHandle, RgnHandle, RgnHandle out)
-B32_THUNK(_SectRgn) {
-    GuestAddr a = regionOf(c, c.args.ptr()), b = regionOf(c, c.args.ptr()), out = regionOf(c, c.args.ptr());
-    int16_t box[4] = {0, 0, 0, 0};
-    if (a && b) {
-        int16_t ra[4], rb[4];
-        for (int i = 0; i < 4; i++) {
-            ra[i] = c.mem.read<int16_t>(a + 2 + uint32_t(i) * 2);
-            rb[i] = c.mem.read<int16_t>(b + 2 + uint32_t(i) * 2);
-        }
-        box[0] = int16_t(std::max(ra[0], rb[0]));
-        box[1] = int16_t(std::max(ra[1], rb[1]));
-        box[2] = int16_t(std::min(ra[2], rb[2]));
-        box[3] = int16_t(std::min(ra[3], rb[3]));
-        if (box[0] >= box[2] || box[1] >= box[3]) box[0] = box[1] = box[2] = box[3] = 0;
-    }
-    if (out) c.mem.writeArray<int16_t>(out + 2, box, 4);
+// void InsetRgn(RgnHandle, short dh, short dv)
+B32_THUNK(_InsetRgn) {
+    GuestAddr handle = c.args.ptr();
+    int16_t dh = int16_t(c.args.i32()), dv = int16_t(c.args.i32());
+    GuestAddr region = regionOf(c, handle);
+    if (!region) return;
+    std::vector<uint8_t> record = regionRecord(c, region);
+    uint8_t *out = nullptr;
+    takeRegion(c, handle, b32_region_inset(record.data(), long(record.size()), dh, dv, &out), out);
+}
+// void SectRgn(RgnHandle, RgnHandle, RgnHandle out), and the rest of the family
+B32_THUNK(_SectRgn) { combineRegions(c, kB32RegionSect); }
+B32_THUNK(_UnionRgn) { combineRegions(c, kB32RegionUnion); }
+B32_THUNK(_DiffRgn) { combineRegions(c, kB32RegionDiff); }
+B32_THUNK(_XorRgn) { combineRegions(c, kB32RegionXor); }
+// Boolean PtInRgn(Point, RgnHandle): a Point is { v, h }, v in the low word.
+B32_THUNK(_PtInRgn) {
+    uint32_t pt = c.args.u32();
+    GuestAddr region = regionOf(c, c.args.ptr());
+    std::vector<uint8_t> record = regionRecord(c, region);
+    c.ret(region && b32_region_contains_point(record.data(), long(record.size()), int16_t(pt >> 16), int16_t(pt)) == 1);
+}
+// Boolean RectInRgn(const Rect *, RgnHandle): whether any of the rectangle is in the region.
+B32_THUNK(_RectInRgn) {
+    GuestAddr rect = c.args.ptr(), region = regionOf(c, c.args.ptr());
+    std::vector<uint8_t> record = regionRecord(c, region);
+    c.ret(region && b32_region_intersects_rect(record.data(), long(record.size()), c.mem.read<int16_t>(rect),
+                                               c.mem.read<int16_t>(rect + 2), c.mem.read<int16_t>(rect + 4),
+                                               c.mem.read<int16_t>(rect + 6)) == 1);
+}
+// Boolean EqualRgn(RgnHandle, RgnHandle)
+B32_THUNK(_EqualRgn) {
+    std::vector<uint8_t> a = regionRecord(c, regionOf(c, c.args.ptr())), b = regionRecord(c, regionOf(c, c.args.ptr()));
+    c.ret(b32_region_equal(a.data(), long(a.size()), b.data(), long(b.size())) == 1);
 }
 // void EmptyRect(Rect *)
 B32_THUNK(_EmptyRect) {

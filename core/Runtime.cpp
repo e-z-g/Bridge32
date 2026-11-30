@@ -265,6 +265,13 @@ std::string Runtime::findGuestLibrary(const std::string &installName, const std:
         return {};
     }
     std::string base = installName.substr(installName.rfind('/') + 1);
+    // A framework named by where it was installed (Xcode 2's in /Developer/Library/PrivateFrameworks) may
+    // come with the app instead: its bundle, from Name.framework on, in a guest library folder.
+    if (size_t framework = installName.rfind("/" + base + ".framework/"); framework != std::string::npos) {
+        std::string rest = installName.substr(framework + 1);
+        for (const auto &dir : guestLibraryDirs_)
+            if (readable(dir + "/" + rest)) return dir + "/" + rest;
+    }
     // libstdc++.6.dylib may be there as its versioned file, libstdc++.6.0.9.dylib.
     std::string stem = base.substr(0, base.rfind(".dylib")) + ".";
     for (const auto &dir : guestLibraryDirs_) {
@@ -350,10 +357,27 @@ size_t Runtime::loadGuestLibrary(const std::string &path) {
     // Each library gets its window before it loads, since its own
     // dependencies load (and take the next windows) part way through. A
     // window fits the library, in whole megabytes.
-    uint32_t window = (MachOLoader::span(path) + layout::kLibraryAlignment - 1) & ~(layout::kLibraryAlignment - 1);
-    GuestAddr base = nextLibraryBase_;
-    nextLibraryBase_ += std::max(window, layout::kLibraryAlignment);
-    if (nextLibraryBase_ > layout::kHeapBase) fatal("guest libraries have used up their address space");
+    // A split-segment library (Mac OS X 10.4's, Xcode 2's frameworks) was linked at its place in the shared
+    // region, its writable segments 256 MB above the rest: far more than a window. It goes where it was
+    // linked, as the shared region put it. The region is the heap's range, so the first such library takes
+    // the whole of it from the heap, before anything is allocated in the gaps between libraries.
+    bool splitSegments = false;
+    std::vector<MachOLoader::Segment> segments = MachOLoader::segments(path, &splitSegments);
+    GuestAddr base = 0;
+    if (splitSegments && !segments.empty()) {
+        if (!sharedRegionReserved_ && !heap_->allocAt(layout::kSharedRegionBase, layout::kSharedRegionSize))
+            fatal("%s: the shared region's addresses are already in use", path.c_str());
+        sharedRegionReserved_ = true;
+        for (const auto &seg : segments)
+            if (seg.addr < layout::kSharedRegionBase || uint64_t(seg.addr) + seg.size > uint64_t(layout::kSharedRegionBase) + layout::kSharedRegionSize)
+                fatal("%s: its segment at 0x%08x is outside the shared region", path.c_str(), seg.addr);
+        base = segments.front().addr;
+    } else {
+        uint32_t window = (MachOLoader::span(path) + layout::kLibraryAlignment - 1) & ~(layout::kLibraryAlignment - 1);
+        base = nextLibraryBase_;
+        nextLibraryBase_ += std::max(window, layout::kLibraryAlignment);
+        if (nextLibraryBase_ > layout::kHeapBase) fatal("guest libraries have used up their address space");
+    }
     Image lib = makeLoader().load(path, base);
     for (const auto &[name, addr] : lib.exports) libraryExports_.emplace(name, addr);
     bindPendingImports(lib.exports);
@@ -420,6 +444,16 @@ void Runtime::load(const std::string &path) {
         mem_->write<uint32_t>(image_.dyldSection + 4, thunks_->stubFor("__dyld_func_lookup"));
     }
     bridge_->setupImage(image_);
+#if defined(B32_GUEST_PPC)
+    // GCC's Objective-C for PowerPC (10.4 and later) sends messages with `bla 0xfffeff00`: objc_msgSend at a
+    // fixed address in the runtime's own page, near the top of the address space. A jump there reaches ours.
+    //     lis r11, target@h;  ori r11, r11, target@l;  mtctr r11;  bctr
+    constexpr GuestAddr kRuntimePageMsgSend = 0xfffeff00;
+    mem_->map(kRuntimePageMsgSend & ~(GuestMemory::kPageSize - 1), GuestMemory::kPageSize);
+    GuestAddr msgSend = resolve("_objc_msgSend");
+    const uint32_t jump[4] = {0x3D600000u | (msgSend >> 16), 0x616B0000u | (msgSend & 0xFFFF), 0x7D6903A6, 0x4E800420};
+    for (uint32_t i = 0; i < 4; i++) mem_->write<uint32_t>(kRuntimePageMsgSend + i * 4, jump[i]);
+#endif
 #if defined(B32_GUEST_MAC)
     // An executable built for the garbage collector (image info flags: 2 supports it, 4 requires it) ran
     // with it: see Bridge::setCollecting.
