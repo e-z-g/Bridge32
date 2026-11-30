@@ -15,6 +15,7 @@
 
 #import <AppKit/AppKit.h>
 #include <CoreText/CoreText.h>
+#include <ImageIO/ImageIO.h>
 
 #include <algorithm>
 #include <cmath>
@@ -788,3 +789,233 @@ B32_THUNK(_DMDisposeList) {
 // On Mac OS X a UPP is the function itself.
 B32_THUNK(_NewDMDisplayModeListIteratorUPP) { c.ret(c.args.ptr()); }
 B32_THUNK(_DisposeDMDisplayModeListIteratorUPP) { c.args.ptr(); }
+
+// --- QuickTime's graphics importers ------------------------------------------
+// A 'grip' component reads an image file (PNG, JPEG, TIFF, ...) and draws it into a port. Here ImageIO decodes
+// it and CoreGraphics draws it, scaled to the importer's bounds, into a GWorld's pixels: 32-bit ones as ARGB
+// with the image's alpha unpremultiplied (what QuickTime's copy mode leaves), 16-bit ones as xRGB 1555.
+
+namespace b32 {
+extern bool (*closeComponentHook)(GuestAddr);  // audiounit.mm's CloseComponent asks it first
+}
+
+namespace {
+
+struct Importer {
+    NSData *data = nil;            // the file's bytes
+    CGImageRef image = nullptr;    // decoded the first time it is needed
+    int16_t bounds[4] = {0, 0, 0, 0};  // top, left, bottom, right; the image's own size until set
+    bool boundsSet = false;
+    GuestAddr port = 0;
+};
+std::mutex importersLock;
+std::unordered_map<GuestAddr, Importer> importers;
+
+Importer *importerFor(GuestAddr instance) {
+    auto it = importers.find(instance);
+    return it == importers.end() ? nullptr : &it->second;
+}
+
+bool decode(Importer &imp) {
+    if (imp.image) return true;
+    if (!imp.data) return false;
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)imp.data, nullptr);
+    if (!source) return false;
+    imp.image = CGImageSourceCreateImageAtIndex(source, 0, nullptr);
+    CFRelease(source);
+    if (!imp.image) return false;
+    if (!imp.boundsSet) {
+        imp.bounds[0] = imp.bounds[1] = 0;
+        imp.bounds[2] = int16_t(CGImageGetHeight(imp.image));
+        imp.bounds[3] = int16_t(CGImageGetWidth(imp.image));
+    }
+    return true;
+}
+
+void setData(Importer &imp, NSData *data) {
+    [imp.data release];
+    imp.data = [data retain];
+    if (imp.image) CGImageRelease(imp.image);
+    imp.image = nullptr;
+}
+
+GuestAddr newImporter(Call &c) {
+    GuestAddr instance = c.heap.calloc(1, 16);
+    std::lock_guard guard(importersLock);
+    importers[instance] = {};
+    return instance;
+}
+
+const bool importerHookSet = [] {
+    b32::closeComponentHook = [](GuestAddr instance) {
+        std::lock_guard guard(importersLock);
+        Importer *imp = importerFor(instance);
+        if (!imp) return false;
+        [imp->data release];
+        if (imp->image) CGImageRelease(imp->image);
+        importers.erase(instance);
+        return true;
+    };
+    return true;
+}();
+
+constexpr uint32_t kGraphicsImporterType = 'grip';
+constexpr int32_t kNoComponentErr = -2000;  // invalidComponentID
+constexpr int32_t kParamErr = -50;
+
+}  // namespace
+
+// ComponentInstance OpenDefaultComponent(OSType type, OSType subType): a graphics importer for any image type
+// ImageIO reads; no other kind here.
+B32_THUNK(_OpenDefaultComponent) {
+    uint32_t type = c.args.u32(), subtype = c.args.u32();
+    if (type != kGraphicsImporterType) {
+        log("OpenDefaultComponent: no '%.4s' '%.4s' component", (char *)&type, (char *)&subtype);
+        c.ret(0);
+        return;
+    }
+    c.ret(newImporter(c));
+}
+// OSErr GetGraphicsImporterForDataRef(Handle dataRef, OSType dataRefType, ComponentInstance *): a handle data
+// reference ('hndl', a handle that holds the handle of the bytes) or a URL one ('url ', a C string).
+B32_THUNK(_GetGraphicsImporterForDataRef) {
+    GuestAddr ref = c.args.ptr();
+    uint32_t refType = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    NSData *data = nil;
+    GuestAddr block = ref ? c.mem.read<uint32_t>(ref) : 0;
+    if (block && refType == 'hndl') {
+        GuestAddr dataHandle = c.mem.read<uint32_t>(block);
+        GuestAddr bytes = dataHandle ? c.mem.read<uint32_t>(dataHandle) : 0;
+        if (bytes) data = [NSData dataWithBytes:c.mem.ptr<char>(bytes) length:c.heap.sizeOf(bytes)];
+    } else if (block && refType == 'url ') {
+        NSString *text = [NSString stringWithUTF8String:c.mem.ptr<char>(block)];
+        NSURL *url = text ? [NSURL URLWithString:text] : nil;
+        if (url) data = [NSData dataWithContentsOfURL:url];
+    }
+    if (!data) {
+        log("GetGraphicsImporterForDataRef: nothing read from a '%.4s' reference", (char *)&refType);
+        if (out) c.mem.write<uint32_t>(out, 0);
+        c.ret(uint32_t(kNoComponentErr));
+        return;
+    }
+    GuestAddr instance = newImporter(c);
+    {
+        std::lock_guard guard(importersLock);
+        setData(*importerFor(instance), data);
+    }
+    if (out) c.mem.write<uint32_t>(out, instance);
+    c.ret(0);
+}
+// ComponentResult GraphicsImportSetDataHandle(GraphicsImportComponent, Handle): the bytes the handle holds now
+B32_THUNK(_GraphicsImportSetDataHandle) {
+    GuestAddr instance = c.args.ptr(), handle = c.args.ptr();
+    GuestAddr bytes = handle ? c.mem.read<uint32_t>(handle) : 0;
+    std::lock_guard guard(importersLock);
+    Importer *imp = importerFor(instance);
+    if (!imp || !bytes) {
+        c.ret(uint32_t(kParamErr));
+        return;
+    }
+    setData(*imp, [NSData dataWithBytes:c.mem.ptr<char>(bytes) length:c.heap.sizeOf(bytes)]);
+    c.ret(0);
+}
+// ComponentResult GraphicsImportGetNaturalBounds(GraphicsImportComponent, Rect *)
+B32_THUNK(_GraphicsImportGetNaturalBounds) {
+    GuestAddr instance = c.args.ptr(), rect = c.args.ptr();
+    std::lock_guard guard(importersLock);
+    Importer *imp = importerFor(instance);
+    if (!imp || !decode(*imp)) {
+        c.ret(uint32_t(kParamErr));
+        return;
+    }
+    writeRect(c.rt, rect, 0, 0, int16_t(CGImageGetHeight(imp->image)), int16_t(CGImageGetWidth(imp->image)));
+    c.ret(0);
+}
+// ComponentResult GraphicsImportGetBoundsRect(GraphicsImportComponent, Rect *)
+B32_THUNK(_GraphicsImportGetBoundsRect) {
+    GuestAddr instance = c.args.ptr(), rect = c.args.ptr();
+    std::lock_guard guard(importersLock);
+    Importer *imp = importerFor(instance);
+    if (!imp || !decode(*imp)) {
+        c.ret(uint32_t(kParamErr));
+        return;
+    }
+    writeRect(c.rt, rect, imp->bounds[0], imp->bounds[1], imp->bounds[2], imp->bounds[3]);
+    c.ret(0);
+}
+// ComponentResult GraphicsImportSetBoundsRect(GraphicsImportComponent, const Rect *)
+B32_THUNK(_GraphicsImportSetBoundsRect) {
+    GuestAddr instance = c.args.ptr(), rect = c.args.ptr();
+    std::lock_guard guard(importersLock);
+    Importer *imp = importerFor(instance);
+    if (!imp || !rect) {
+        c.ret(uint32_t(kParamErr));
+        return;
+    }
+    for (int i = 0; i < 4; i++) imp->bounds[i] = c.mem.read<int16_t>(rect + uint32_t(i) * 2);
+    imp->boundsSet = true;
+    c.ret(0);
+}
+// ComponentResult GraphicsImportSetGWorld(GraphicsImportComponent, CGrafPtr, GDHandle): 0 is the current port
+B32_THUNK(_GraphicsImportSetGWorld) {
+    GuestAddr instance = c.args.ptr(), port = c.args.ptr();
+    std::lock_guard guard(importersLock);
+    Importer *imp = importerFor(instance);
+    if (!imp) {
+        c.ret(uint32_t(kParamErr));
+        return;
+    }
+    imp->port = port;
+    c.ret(0);
+}
+// ComponentResult GraphicsImportDraw(GraphicsImportComponent)
+B32_THUNK(_GraphicsImportDraw) {
+    GuestAddr instance = c.args.ptr();
+    std::lock_guard guard(importersLock);
+    Importer *imp = importerFor(instance);
+    b32::appkit::PortPixels px;
+    if (!imp || !decode(*imp) || !b32::appkit::portPixels(c.rt, imp->port ? imp->port : currentPort, px) ||
+        (px.depth != 32 && px.depth != 16)) {
+        log("GraphicsImportDraw: no image or no 16- or 32-bit port to draw it in");
+        c.ret(uint32_t(kParamErr));
+        return;
+    }
+    size_t width = size_t(px.right - px.left), height = size_t(px.bottom - px.top);
+    // Drawn premultiplied into a buffer the port's size, then copied over the port's pixels where the image is.
+    std::vector<uint8_t> argb(width * height * 4, 0);
+    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+    CGContextRef context = CGBitmapContextCreate(argb.data(), width, height, 8, width * 4, rgb,
+                                                 uint32_t(kCGImageAlphaPremultipliedFirst) | uint32_t(kCGBitmapByteOrder32Big));
+    CGColorSpaceRelease(rgb);
+    if (!context) {
+        c.ret(uint32_t(kParamErr));
+        return;
+    }
+    int top = imp->bounds[0] - px.top, left = imp->bounds[1] - px.left;
+    int bottom = imp->bounds[2] - px.top, right = imp->bounds[3] - px.left;
+    CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+    CGContextSetBlendMode(context, kCGBlendModeCopy);
+    CGContextDrawImage(context, CGRectMake(left, CGFloat(height) - bottom, right - left, bottom - top), imp->image);
+    CGContextRelease(context);
+    uint8_t *pixels = c.mem.ptr<uint8_t>(px.base);
+    for (int y = std::max(top, 0); y < std::min(bottom, int(height)); y++)
+        for (int x = std::max(left, 0); x < std::min(right, int(width)); x++) {
+            const uint8_t *s = &argb[(size_t(y) * width + size_t(x)) * 4];
+            uint8_t a = s[0], r = s[1], g = s[2], b = s[3];
+            if (a && a != 255) {
+                r = uint8_t(std::min(255, r * 255 / a));
+                g = uint8_t(std::min(255, g * 255 / a));
+                b = uint8_t(std::min(255, b * 255 / a));
+            }
+            if (px.depth == 32) {
+                uint8_t *d = pixels + size_t(y) * px.rowBytes + size_t(x) * 4;
+                d[0] = a, d[1] = r, d[2] = g, d[3] = b;
+            } else {
+                uint16_t v = uint16_t((r >> 3) << 10 | (g >> 3) << 5 | (b >> 3));
+                uint8_t *d = pixels + size_t(y) * px.rowBytes + size_t(x) * 2;
+                d[0] = uint8_t(v >> 8), d[1] = uint8_t(v);
+            }
+        }
+    c.ret(0);
+}

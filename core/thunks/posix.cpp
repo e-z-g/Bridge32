@@ -1139,6 +1139,25 @@ B32_THUNK(_wcsrtombs) {
 }
 // char *realpath(const char *path, char *resolved): resolved holds PATH_MAX
 // (1024) bytes, or is allocated when NULL.
+// int seteuid(uid_t) and setegid: already that user is fine; another is refused (EPERM) as for a normal program.
+B32_THUNK(_seteuid) {
+    uint32_t uid = c.args.u32();
+    if (uid == ::geteuid()) {
+        c.ret(0);
+        return;
+    }
+    setGuestErrno(c, EPERM);
+    c.ret(uint32_t(-1));
+}
+B32_THUNK(_setegid) {
+    uint32_t gid = c.args.u32();
+    if (gid == ::getegid()) {
+        c.ret(0);
+        return;
+    }
+    setGuestErrno(c, EPERM);
+    c.ret(uint32_t(-1));
+}
 static void thunk__realpath$DARWIN_EXTSN(::b32::Call &c);
 B32_THUNK(_realpath) { thunk__realpath$DARWIN_EXTSN(c); }
 B32_THUNK(_realpath$DARWIN_EXTSN) {

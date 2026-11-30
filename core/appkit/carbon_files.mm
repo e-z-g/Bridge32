@@ -859,6 +859,17 @@ B32_THUNK(_GetHandleSize) {
     c.ret(master ? c.heap.sizeOf(c.mem.read<uint32_t>(master)) : 0);
 }
 B32_THUNK(_DisposeHandle) {}
+// OSErr PtrToHand(const void *, Handle *out, long size): a new handle holding a copy of the bytes
+B32_THUNK(_PtrToHand) {
+    GuestAddr from = c.args.ptr(), out = c.args.ptr();
+    uint32_t size = c.args.u32();
+    GuestAddr master = c.heap.calloc(1, 4);
+    GuestAddr block = c.heap.calloc(1, size ? size : 1);
+    if (size && from) c.mem.copyIn(block, c.mem.ptr<char>(from), size);
+    c.mem.write<uint32_t>(master, block);
+    if (out) c.mem.write<uint32_t>(out, master);
+    c.ret(0);
+}
 // OSErr PtrAndHand(const void *, Handle, long size): the bytes added at the handle's end, the block moved to a
 // larger one.
 B32_THUNK(_PtrAndHand) {

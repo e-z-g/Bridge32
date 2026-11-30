@@ -103,6 +103,9 @@ int main(int argc, char **argv) {
         // test of a program that opens its data by relative paths.
         if (const char *cwd = getenv("B32_GUEST_CWD"))
             chdir(std::strcmp(cwd, "Resources") == 0 ? bundle.resourcePath.fileSystemRepresentation : cwd);
+        // No System V semaphores here (semget fails): Mono's io-layer (Unity 2.x) asks for them again for ever,
+        // or aborts, unless told to keep its handles in the process.
+        setenv("MONO_DISABLE_SHM", "1", 0);
         rt.load(path.fileSystemRepresentation);
         b32::log("loaded %s", path.fileSystemRepresentation);
 

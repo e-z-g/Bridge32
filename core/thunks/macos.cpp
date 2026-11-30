@@ -546,7 +546,7 @@ void unavailable(Call &c) {
 }  // namespace
 
 B32_THUNK(_ftok) { unavailable(c); }
-B32_THUNK(_semget) { unavailable(c); }
+B32_THUNK(_semget) { unavailable(c); }  // Mono (Unity 2.x) is told not to ask: MONO_DISABLE_SHM, in main.mm
 B32_THUNK(_semop) { unavailable(c); }
 B32_THUNK(_semctl) { unavailable(c); }
 B32_THUNK(_shm_open) { unavailable(c); }

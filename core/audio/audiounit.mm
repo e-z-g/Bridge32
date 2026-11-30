@@ -170,7 +170,18 @@ B32_THUNK(_FindNextComponent) {
     c.ret(found ? hostHandle(found) : 0);
 }
 B32_THUNK(_OpenAComponent) { thunk__AudioComponentInstanceNew(c); }
-B32_THUNK(_CloseComponent) { thunk__AudioComponentInstanceDispose(c); }
+namespace b32 {
+// Other kinds of component instance (QuickTime's graphics importers, in quickdraw.mm) are closed by whoever made
+// them: true when the hook knew the instance.
+bool (*closeComponentHook)(GuestAddr) = nullptr;
+}  // namespace b32
+B32_THUNK(_CloseComponent) {
+    if (b32::closeComponentHook && b32::closeComponentHook(c.cpu.arg(0))) {
+        c.ret(0);
+        return;
+    }
+    thunk__AudioComponentInstanceDispose(c);
+}
 // OSErr GetComponentInfo(Component, ComponentDescription *, Handle name, Handle info, Handle icon): the
 // description; the handles are left as they are.
 B32_THUNK(_GetComponentInfo) {

@@ -101,6 +101,10 @@ B32_THUNK(_OSSpinLockLock) {
 }
 B32_THUNK(_OSSpinLockTry) { c.ret(c.mem.atomicCompareExchange<uint32_t>(c.args.ptr(), 0, 1) ? 1 : 0); }
 B32_THUNK(_OSSpinLockUnlock) { c.mem.atomicStore<uint32_t>(c.args.ptr(), 0); }
+// The older names of the same spin lock (_spin_lock, _spin_unlock, _spin_lock_try: Spectre).
+B32_THUNK(__spin_lock) { thunk__OSSpinLockLock(c); }
+B32_THUNK(__spin_lock_try) { thunk__OSSpinLockTry(c); }
+B32_THUNK(__spin_unlock) { thunk__OSSpinLockUnlock(c); }
 
 // --- dyld's image list: the app, then the guest libraries -------------------------------------------
 

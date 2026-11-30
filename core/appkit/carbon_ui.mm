@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstring>
 #include <map>
+#include <thread>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -1260,6 +1261,100 @@ B32_THUNK(_GetWindowGroupOfClass) {
 // OSStatus ProcessHICommand(const HICommand *): no standard handler takes it (eventNotHandledErr).
 B32_THUNK(_ProcessHICommand) { c.ret(uint32_t(int32_t(-9874))); }
 B32_THUNK(_SetEventMask) {}  // which classic events are posted: all are
+// OSErr AEInstallEventHandler(AEEventClass, AEEventID, AEEventHandlerUPP, refcon, Boolean isSystem): Apple events
+// (open, quit, print) never reach a guest here, so a handler is accepted and never called; likewise removed.
+B32_THUNK(_AEInstallEventHandler) { c.ret(0); }
+B32_THUNK(_AERemoveEventHandler) { c.ret(0); }
+B32_THUNK(_DeleteMenu) { c.args.u32(); }  // a menu the Mac menu bar never showed
+B32_THUNK(_YieldToAnyThread) { std::this_thread::yield(); c.ret(0); }
+// OSErr StandardAlert(AlertType, ConstStr255Param error, ConstStr255Param explanation, const AlertStdAlertParamRec *,
+// DialogItemIndex *hit): shown as an NSAlert on the main thread (B32_AUTO_OK answers it), item 1 answered.
+B32_THUNK(_StandardAlert) {
+    c.args.u32();
+    GuestAddr errorText = c.args.ptr(), explanationText = c.args.ptr();
+    c.args.ptr();
+    GuestAddr hit = c.args.ptr();
+    auto pstring = [&](GuestAddr p) -> NSString * {
+        if (!p) return @"";
+        return [[[NSString alloc] initWithBytes:c.mem.ptr<char>(p + 1) length:c.mem.read<uint8_t>(p)
+                                       encoding:NSMacOSRomanStringEncoding] autorelease] ?: @"";
+    };
+    NSString *title = pstring(errorText), *text = pstring(explanationText);
+    log("StandardAlert: %s / %s", title.UTF8String, text.UTF8String);
+    runOnMainThread(^{
+        NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+        alert.messageText = title;
+        alert.informativeText = text;
+        [alert runModal];
+    });
+    if (hit) c.mem.write<int16_t>(hit, 1);
+    c.ret(0);
+}
+// Printing: a session, page format and settings can be made (tokens), with no printer behind them.
+namespace {
+GuestAddr printToken(Call &c) { return c.heap.calloc(1, 16); }
+}  // namespace
+B32_THUNK(_PMCreateSession) {
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, printToken(c));
+    c.ret(0);
+}
+B32_THUNK(_PMCreatePageFormat) {
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, printToken(c));
+    c.ret(0);
+}
+B32_THUNK(_PMCreatePrintSettings) {
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, printToken(c));
+    c.ret(0);
+}
+B32_THUNK(_PMSessionDefaultPageFormat) { c.ret(0); }
+B32_THUNK(_PMSessionDefaultPrintSettings) { c.ret(0); }
+B32_THUNK(_PMRelease) { c.ret(0); }
+// OSStatus PMSessionValidatePageFormat / PMSessionValidatePrintSettings(PMPrintSession, object, Boolean *changed):
+// nothing to change
+B32_THUNK(_PMSessionValidatePageFormat) {
+    c.args.ptr();
+    c.args.ptr();
+    if (GuestAddr changed = c.args.ptr()) c.mem.write<uint8_t>(changed, 0);
+    c.ret(0);
+}
+B32_THUNK(_PMSessionValidatePrintSettings) {
+    c.args.ptr();
+    c.args.ptr();
+    if (GuestAddr changed = c.args.ptr()) c.mem.write<uint8_t>(changed, 0);
+    c.ret(0);
+}
+// OSStatus PMSessionGetCurrentPrinter(PMPrintSession, PMPrinter *) and PMGetPageFormatPaper(PMPageFormat,
+// PMPaper *): tokens; a printer's and a paper's names (PMPrinterGetName returns the string, PMPaperGetName
+// writes it) say there is none.
+B32_THUNK(_PMSessionGetCurrentPrinter) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, printToken(c));
+    c.ret(0);
+}
+B32_THUNK(_PMGetPageFormatPaper) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, printToken(c));
+    c.ret(0);
+}
+B32_THUNK(_PMPrinterGetName) { c.args.ptr(); c.ret(bridge(c).toGuest(@"No printer")); }
+B32_THUNK(_PMPaperGetName) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, bridge(c).toGuest(@"US Letter"));
+    c.ret(0);
+}
+// void HiliteWindow(WindowRef, Boolean): the host draws a window's frame active or not
+B32_THUNK(_HiliteWindow) { c.args.ptr(); c.args.u32(); }
+// OSStatus PMServerCreatePrinterList(PMServer, CFArrayRef *): there are none (kPMNoPrinter's -30872 is not an
+// error a caller expects here, so an empty list).
+B32_THUNK(_PMServerCreatePrinterList) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, bridge(c).toGuest([[NSArray alloc] init]));
+    c.ret(0);
+}
 B32_THUNK(_SetWindowGroupLevel) { c.ret(0); }
 B32_THUNK(_ReleaseWindowGroup) { c.ret(0); }
 B32_THUNK(_IsWindowContainedInGroup) { c.ret(0); }
@@ -1410,6 +1505,10 @@ B32_THUNK(_GetControlPopupMenuHandle) {
 B32_IDENTITY_UPP(_NewControlActionUPP)
 B32_IDENTITY_UPP(_NewControlUserPaneDrawUPP)
 B32_IDENTITY_UPP(_NewEventHandlerUPP)
+B32_IDENTITY_UPP(_NewAEEventHandlerUPP)
+B32_IDENTITY_UPP(_NewDataBrowserItemDataUPP)
+B32_IDENTITY_UPP(_NewDataBrowserItemNotificationUPP)
+B32_IDENTITY_UPP(_NewDataBrowserDrawItemUPP)
 B32_IDENTITY_UPP(_NewDeviceLoopDrawingUPP)
 B32_IDENTITY_UPP(_NewDragReceiveHandlerUPP)
 B32_IDENTITY_UPP(_NewDragTrackingHandlerUPP)
@@ -1741,6 +1840,23 @@ B32_THUNK(_WaitNextEvent) {
     GuestAddr record = c.args.ptr();
     uint32_t ticks = c.args.u32();
     PumpedEvent event = pumpOne(ticks / 60.0);
+    if (event.mouse) releaseEvent(c.rt, event.mouse);
+    NSPoint where = event.valid ? event.where : globalMouse();
+    if (record) {
+        c.mem.write<int16_t>(record, event.valid ? event.what : 0);
+        c.mem.write<uint32_t>(record + 2, event.message);
+        c.mem.write<uint32_t>(record + 6, uint32_t(NSProcessInfo.processInfo.systemUptime * 60));
+        c.mem.write<int16_t>(record + 10, int16_t(where.y));
+        c.mem.write<int16_t>(record + 12, int16_t(where.x));
+        c.mem.write<uint16_t>(record + 14, event.modifiers);
+    }
+    c.ret(event.valid ? 1 : 0);
+}
+// Boolean GetNextEvent(EventMask, EventRecord *): WaitNextEvent without waiting
+B32_THUNK(_GetNextEvent) {
+    c.args.u32();  // every event is asked for
+    GuestAddr record = c.args.ptr();
+    PumpedEvent event = pumpOne(0);
     if (event.mouse) releaseEvent(c.rt, event.mouse);
     NSPoint where = event.valid ? event.where : globalMouse();
     if (record) {

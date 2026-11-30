@@ -14,6 +14,7 @@
 #include <dlfcn.h>
 #include <objc/runtime.h>
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 #include <unordered_map>
@@ -110,6 +111,7 @@ constexpr CFunction kCoreFoundation[] = {
     {"CFURLCopyAbsoluteURL", "o:o"}, {"CFURLCreateWithFileSystemPathRelativeToBase", "o:oozuo"},
     {"CFBundleCopyExecutableURL", "o:o"}, {"CFBundleCopyResourceURLsOfType", "o:ooo"},
     {"CFBundleCopyResourceURLForLocalization", "o:ooooo"},
+    {"CFBundleCopyBundleLocalizations", "o:o"},
     {"CFBundleCopyResourceURLsOfTypeForLocalization", "o:oooo"},
     {"CFPreferencesCopyValue", "o:oooo"}, {"CFTimeZoneCreateWithName", "o:oou"},
     {"CFRunLoopAddCommonMode", "v:oo"}, {"CFPropertyListCreateXMLData", "o:oo"}, {"CFShow", "v:o"},
@@ -724,6 +726,25 @@ B32_THUNK(_CFArrayApplyFunction) {
     GuestAddr applier = c.args.ptr(), context = c.args.ptr();
     for (CFIndex i = location; i < location + length; i++)
         c.cpu.call(applier, {guestValue(c, rawFlags((id)array) & kRawValues, CFArrayGetValueAtIndex(array, i)), context});
+}
+
+// void CFArraySortValues(CFMutableArrayRef, CFRange, CFComparatorFunction, void *context): sorted on the host,
+// each pair compared by the guest's function (a CFComparisonResult: -1, 0, 1).
+B32_THUNK(_CFArraySortValues) {
+    auto array = (CFMutableArrayRef)bridge(c).toHost(c.args.ptr());
+    CFIndex location = c.args.i32(), length = c.args.i32();
+    GuestAddr comparator = c.args.ptr(), context = c.args.ptr();
+    if (!array || !comparator || length < 2) return;
+    bool raw = rawFlags((id)array) & kRawValues;
+    std::vector<std::pair<GuestAddr, const void *>> items;
+    for (CFIndex i = location; i < location + length; i++) {
+        const void *value = CFArrayGetValueAtIndex(array, i);
+        items.emplace_back(guestValue(c, raw, value), value);
+    }
+    std::stable_sort(items.begin(), items.end(), [&](const auto &a, const auto &b) {
+        return int32_t(c.cpu.call(comparator, {a.first, b.first, context})) < 0;
+    });
+    for (CFIndex i = 0; i < length; i++) CFArraySetValueAtIndex(array, location + i, items[size_t(i)].second);
 }
 
 // CFUUIDBytes is 16 bytes: four words in, through r0 out.

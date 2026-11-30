@@ -1166,3 +1166,29 @@ B32_DATA(_NSZeroPoint, 8) {}
 B32_DATA(_NSZeroSize, 8) {}
 B32_DATA(_NSZeroRect, 16) {}
 B32_DATA(_kCFTypeArrayCallBacks, 20) {}
+// Boolean IOBluetoothLocalDeviceAvailable(void): no Bluetooth for a guest (a game's Wii remote support stays off)
+B32_THUNK(_IOBluetoothLocalDeviceAvailable) { c.ret(0); }
+
+// QTKit's video capture (gone from the host with QTKit): a game that looks for a camera finds none, so
+// +[QTCaptureDevice defaultInputDeviceWithMediaType:] is nil and the other classes are never made.
+@interface B32Compat_QTCaptureDevice : NSObject
+@end
+@implementation B32Compat_QTCaptureDevice
++ (id)defaultInputDeviceWithMediaType:(NSString *)type { return nil; }
++ (NSArray *)inputDevicesWithMediaType:(NSString *)type { return @[]; }
++ (NSArray *)inputDevices { return @[]; }
+@end
+@interface B32Compat_QTCaptureDeviceInput : NSObject
+@end
+@implementation B32Compat_QTCaptureDeviceInput
+@end
+@interface B32Compat_QTCaptureSession : NSObject
+@end
+@implementation B32Compat_QTCaptureSession
+@end
+@interface B32Compat_QTCaptureVideoPreviewOutput : NSObject
+@end
+@implementation B32Compat_QTCaptureVideoPreviewOutput
+@end
+B32_DATA(_QTMediaTypeVideo, 4) { rt.mem().write<uint32_t>(addr, rt.bridge().toGuest(@"vide")); }
+B32_DATA(_QTMediaTypeMuxed, 4) { rt.mem().write<uint32_t>(addr, rt.bridge().toGuest(@"muxx")); }
