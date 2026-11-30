@@ -182,6 +182,10 @@ B32_THUNK(_getsectbynamefromheader) {
     const char *segment = c.mem.cstr(c.args.ptr());
     const char *name = c.mem.cstr(c.args.ptr());
     GuestAddr s = findSection(c, header, segment, name);
+    // A section smaller than a pointer is not found. It can hold no pointer, and old garbage collectors (Unity 2.x's
+    // Mono) round a root's ends inward to whole words, which turns libunwind's one-byte __bss at an odd address into
+    // a range running backwards, scanned as a huge one into unmapped memory.
+    if (s && c.mem.read<uint32_t>(s + 36) < 4) s = 0;
     static const bool trace = getenv("B32_TRACE_GC") != nullptr;
     if (trace && s)
         log("getsectbynamefromheader(0x%08x, %s, %s): addr 0x%08x size 0x%x", header, segment, name, c.mem.read<uint32_t>(s + 32),

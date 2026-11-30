@@ -386,7 +386,7 @@ B32_THUNK(_FSGetCatalogInfoBulk) {
 
 // OSErr FindFolder(vRefNum, folderType, createFolder, short *foundVRefNum, long *foundDirID)
 B32_THUNK(_FindFolder) {
-    c.args.u32();
+    int16_t domain = int16_t(c.args.u32());
     uint32_t type = c.args.u32();
     bool create = c.args.u32() & 0xff;
     GuestAddr vref = c.args.ptr(), dir = c.args.ptr();
@@ -402,6 +402,13 @@ B32_THUNK(_FindFolder) {
     NSString *path = NSSearchPathForDirectoriesInDomains(which, NSUserDomainMask, YES).firstObject;
     if (type == 'pref') path = [path stringByAppendingPathComponent:@"Preferences"];
     if (type == 'temp' || type == 'flnt') path = NSTemporaryDirectory();
+    // kFrameworksFolderType, by domain: the system's (kSystemDomain, and kOnAppropriateDisk), the local, or the
+    // user's. Unity 2.x's players find OpenAL.framework this way, and without it never opened their sound.
+    if (type == 'fram') {
+        path = domain == -32765 ? @"/Library/Frameworks"
+               : domain == -32763 ? [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Frameworks"]
+                                  : @"/System/Library/Frameworks";
+    }
     if (create) [NSFileManager.defaultManager createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil];
     // A folder that isn't there, and wasn't asked for, isn't found.
     if (!isDirectory(path.fileSystemRepresentation)) {
