@@ -80,9 +80,23 @@ std::string resolve(int32_t dir, const std::string &name) {
     } else if (!rest.empty() && rest[0] == ':') {
         rest = rest.substr(1);
     }
-    std::replace(rest.begin(), rest.end(), ':', '/');
-    if (rest.empty()) return base;
-    return (base == "/" ? "" : base) + "/" + rest;
+    // Each further colon in a row goes up a folder ("::Resources:DataFiles" from Contents/MacOS is
+    // Contents/Resources/DataFiles: Nanosaur 2); a colon at the end only marks a folder.
+    std::string path = base == "/" ? "" : base;
+    size_t start = 0;
+    while (start <= rest.size()) {
+        size_t colon = rest.find(':', start);
+        std::string part = rest.substr(start, colon == std::string::npos ? std::string::npos : colon - start);
+        if (!part.empty()) {
+            path += "/" + part;
+        } else if (colon != std::string::npos) {
+            size_t slash = path.find_last_of('/');
+            path = slash == std::string::npos ? "" : path.substr(0, slash);
+        }
+        if (colon == std::string::npos) break;
+        start = colon + 1;
+    }
+    return path.empty() ? "/" : path;
 }
 bool exists(const std::string &path) {
     struct stat st;
@@ -103,6 +117,12 @@ void writeSpec(Call &c, GuestAddr spec, const std::string &path) {
 std::string specPath(Call &c, GuestAddr spec) {
     return resolve(c.mem.read<int32_t>(spec + kSpecParent), pascalString(c, spec + kSpecName));
 }
+
+}  // namespace
+namespace b32::appkit {
+std::string specFilePath(Call &c, GuestAddr spec) { return specPath(c, spec); }
+}  // namespace b32::appkit
+namespace {
 
 int32_t errnoStatus() { return errno == ENOENT ? kFnfErr : errno == EEXIST ? kDupFNErr : kIoErr; }
 
@@ -204,8 +224,42 @@ B32_THUNK(_PBGetCatInfoSync) {
 }
 
 namespace {
-// A directory ID within a volume: 2 (or 0) is that volume's root.
+// The default volume and directory HSetVol (or PBHSetVol) sets, as the pair the caller gave:
+// the ids are this file's (idForPath), which FSGetCatalogInfo below hands out,
+// so what went in comes back out.
+std::mutex defaultDirLock;
+int16_t defaultDirVolume = -1;
+int32_t defaultDirId = kRootDir;
+std::string defaultDirName;
+bool defaultDirSet = false;
+
+// Before a program sets a default directory, Mac OS X's is the folder of a bundled program's executable
+// (Contents/MacOS), which programs reach their Resources from as "::Resources" (Nanosaur 2). Here that is
+// the wrapped bundle's B32Guest/MacOS.
+int32_t programFolderId() {
+    std::string folder = std::string(NSBundle.mainBundle.bundlePath.fileSystemRepresentation) + "/Contents/B32Guest/MacOS";
+    return isDirectory(folder) ? idForPath(folder) : kRootDir;
+}
+
+// Whether a directory ID is one of this file's (idForPath), which is all a program can have been given.
+bool knownDirectory(int32_t dir) { return dir == 0 || (dir >= kRootParent && size_t(dir) < directories.size()); }
+
+void setDefaultDirectory(int16_t volume, int32_t dir) {
+    std::lock_guard guard(defaultDirLock);
+    defaultDirVolume = volume;
+    defaultDirId = dir;
+    defaultDirSet = true;
+    std::string path = pathForId(dir);
+    defaultDirName = path == "/" ? std::string() : leafOf(path);
+}
+
+// A directory ID within a volume: 2 (or 0) is that volume's root. Volume 0 and directory 0 name the
+// default directory, once a program has set one (Nanosaur 2 opens "::Resources:DataFiles" from it).
 int32_t directoryOn(int16_t volume, int32_t dir) {
+    if (volume == 0 && dir == 0) {
+        std::lock_guard guard(defaultDirLock);
+        return defaultDirSet ? defaultDirId : programFolderId();
+    }
     if ((dir != kRootDir && dir != 0) || volume >= 0) return dir;
     std::vector<Volume> volumes = mountedVolumes();
     int position = positionOf(volumes, 0, volume);
@@ -505,25 +559,62 @@ B32_THUNK(_SetEOF) {
     int fd = int16_t(c.args.u32());
     c.ret(uint32_t(::ftruncate(fd, c.args.i32()) == 0 ? kNoErr : kIoErr));
 }
-// The default volume and directory HSetVol sets, as the pair the caller gave:
-// the ids are this file's (idForPath), which FSGetCatalogInfo below hands out,
-// so what went in comes back out.
-std::mutex defaultDirLock;
-int16_t defaultDirVolume = -1;
-int32_t defaultDirId = kRootDir;
-std::string defaultDirName;
 // OSErr HSetVol(ConstStr255Param name, short vRefNum, long dirID)
 B32_THUNK(_HSetVol) {
     c.args.ptr();
     int16_t volume = c.args.i32();
     int32_t dir = c.args.i32();
-    {
-        std::lock_guard guard(defaultDirLock);
-        defaultDirVolume = volume;
-        defaultDirId = dir;
-        std::string path = pathForId(dir);
-        defaultDirName = path == "/" ? std::string() : leafOf(path);
+    if (!knownDirectory(dir)) return c.ret(uint32_t(kDirNFErr));
+    setDefaultDirectory(volume, dir);
+    c.ret(0);
+}
+// OSErr PBHSetVolSync(WDPBPtr): HSetVol in a parameter block, ioNamePtr 18, ioVRefNum 22, ioWDDirID 48.
+// A directory it never handed out is refused, as the File Manager refused it: Nanosaur 2 passes the
+// address of its FSSpec's parID rather than the parID, so its default directory stays the program's folder.
+B32_THUNK(_PBHSetVolSync) {
+    GuestAddr pb = c.args.ptr();
+    int32_t dir = c.mem.read<int32_t>(pb + 48);
+    int32_t result = knownDirectory(dir) ? kNoErr : kDirNFErr;
+    if (result == kNoErr) setDefaultDirectory(c.mem.read<int16_t>(pb + 22), dir);
+    c.mem.write<int16_t>(pb + 16, int16_t(result));
+    c.ret(uint32_t(result));
+}
+// OSErr DirCreate(short vRefNum, long parentDirID, ConstStr255Param name, long *createdDirID)
+B32_THUNK(_DirCreate) {
+    int16_t volume = int16_t(c.args.u32());
+    int32_t parent = directoryOn(volume, c.args.i32());
+    std::string path = resolve(parent, pascalString(c, c.args.ptr()));
+    GuestAddr out = c.args.ptr();
+    int result = ::mkdir(path.c_str(), 0755) == 0 ? kNoErr : errnoStatus();
+    if (result == kNoErr && out) c.mem.write<int32_t>(out, idForPath(path));
+    c.ret(uint32_t(result));
+}
+// OSErr GetProcessInformation(const ProcessSerialNumber *, ProcessInfoRec *): this process, whatever the
+// number. ProcessInfoRec (68k-aligned): processInfoLength 0, processName 4 (a Str31, or NULL),
+// processNumber 8, processType 16, processSignature 20, processMode 24, processLocation 28, processSize 32,
+// processFreeMem 36, processLauncher 40, processLaunchDate 48, processActiveTime 52, processAppSpec 56 (an
+// FSSpec, or NULL): the program file, as Mac OS X gave it for a bundled program (Nanosaur 2 makes its
+// folder the default directory and finds its data from there).
+B32_THUNK(_GetProcessInformation) {
+    c.args.ptr();
+    GuestAddr info = c.args.ptr();
+    std::string program = c.rt.imageAt(0).path;
+    if (GuestAddr name = c.mem.read<uint32_t>(info + 4)) {
+        NSString *display = NSBundle.mainBundle.infoDictionary[@"CFBundleName"] ?: @(leafOf(program).c_str());
+        writePascal(c, name, display.UTF8String ?: "", 31);
     }
+    c.mem.write<uint32_t>(info + 8, 0);
+    c.mem.write<uint32_t>(info + 12, 2);
+    c.mem.write<uint32_t>(info + 16, 'APPL');
+    NSString *signature = NSBundle.mainBundle.infoDictionary[@"CFBundleSignature"];
+    uint32_t creator = '????';
+    if (signature.length == 4) {
+        const char *s = signature.UTF8String;
+        creator = uint32_t(uint8_t(s[0])) << 24 | uint32_t(uint8_t(s[1])) << 16 | uint32_t(uint8_t(s[2])) << 8 | uint8_t(s[3]);
+    }
+    c.mem.write<uint32_t>(info + 20, creator);
+    for (uint32_t offset = 24; offset < 56; offset += 4) c.mem.write<uint32_t>(info + offset, 0);
+    if (GuestAddr spec = c.mem.read<uint32_t>(info + 56)) writeSpec(c, spec, program);
     c.ret(0);
 }
 // OSErr HGetVol(StringPtr name, short *vRefNum, long *dirID)
@@ -531,9 +622,11 @@ B32_THUNK(_HGetVol) {
     GuestAddr name = c.args.ptr(), volume = c.args.ptr(), dir = c.args.ptr();
     {
         std::lock_guard guard(defaultDirLock);
-        if (name) writePascal(c, name, defaultDirName);
-        if (volume) c.mem.write<int16_t>(volume, defaultDirVolume);
-        if (dir) c.mem.write<int32_t>(dir, defaultDirId);
+        int32_t id = defaultDirSet ? defaultDirId : programFolderId();
+        std::string path = pathForId(id);
+        if (name) writePascal(c, name, defaultDirSet ? defaultDirName : path == "/" ? std::string() : leafOf(path));
+        if (volume) c.mem.write<int16_t>(volume, defaultDirSet ? defaultDirVolume : kVolume);
+        if (dir) c.mem.write<int32_t>(dir, id);
     }
     c.ret(0);
 }
@@ -819,10 +912,10 @@ GuestAddr toGuestHandle(Call &c, Handle host) {
 }
 }  // namespace
 
-// ResFileRefNum FSOpenResFile(const FSRef *, SInt8 permission)
-B32_THUNK(_FSOpenResFile) {
-    const FSRef *ref = fsRef(c, c.args.ptr());
-    SInt8 permission = SInt8(c.args.u32());
+namespace {
+// A file's resource fork, opened by the host's Resource Manager: the wrapped copy's plain-file copy of it
+// when the file is in the bundle, else the file's own.
+ResFileRefNum openResFile(const FSRef *ref, SInt8 permission) {
     UInt8 path[1024];
     ResFileRefNum number = -1;
     if (FSRefMakePath(ref, path, sizeof path) == noErr) {
@@ -836,7 +929,88 @@ B32_THUNK(_FSOpenResFile) {
             number = FSOpenResFile(ref, permission);
         }
     }
+    return number;
+}
+}  // namespace
+// OSErr ResolveAlias(const FSSpec *fromFile, AliasHandle, FSSpec *target, Boolean *wasChanged): by the record's
+// relative part, since the folders it names were the maker's. An AliasRecord (version 2, big-endian; read from
+// Nanosaur 2's skeletons): target name a Str63 at 50, nlvlFrom at 130 (levels up from fromFile to the folder
+// both share) and nlvlTo at 132 (levels down from there to the target), then tagged data from 150, tag 0 the
+// target's folder's name. The target is looked for under the shared folder, through that folder name where it
+// is one level below, else at the depth nlvlTo says; with no fromFile, at the record's POSIX path (tag 18).
+B32_THUNK(_ResolveAlias) {
+    GuestAddr from = c.args.ptr(), handle = c.args.ptr(), target = c.args.ptr(), changed = c.args.ptr();
+    GuestAddr alias = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (changed) c.mem.write<uint8_t>(changed, 0);
+    if (!alias || !target) return c.ret(uint32_t(kParamErr));
+    auto be16 = [&](uint32_t at) { return uint16_t(c.mem.read<uint8_t>(alias + at) << 8 | c.mem.read<uint8_t>(alias + at + 1)); };
+    uint16_t size = be16(4);
+    std::string name = macRomanToUtf8(c.mem.ptr<char>(alias + 51), std::min<uint8_t>(c.mem.read<uint8_t>(alias + 50), 63));
+    int up = be16(130), down = be16(132);
+    std::string folderName, posixPath;
+    for (uint32_t at = 150; at + 4 <= size;) {
+        int16_t tag = int16_t(be16(at));
+        uint16_t length = be16(at + 2);
+        if (tag == -1) break;
+        std::string value(c.mem.ptr<char>(alias + at + 4), length);
+        if (tag == 0) folderName = macRomanToUtf8(value.data(), value.size());
+        if (tag == 18) posixPath = value;
+        at += 4 + length + (length & 1);
+    }
+    std::string found;
+    if (from && up >= 1 && up != 0xffff) {
+        std::string base = parentOf(specPath(c, from));
+        for (int i = 1; i < up; i++) base = parentOf(base);
+        if (down <= 1) {
+            found = base + "/" + name;
+        } else if (down == 2 && !folderName.empty() && exists(base + "/" + folderName + "/" + name)) {
+            found = base + "/" + folderName + "/" + name;
+        } else {
+            NSDirectoryEnumerator *walk = [NSFileManager.defaultManager enumeratorAtPath:@(base.c_str())];
+            for (NSString *relative in walk) {
+                if (walk.level > down) [walk skipDescendants];
+                if ([relative.lastPathComponent isEqualToString:@(name.c_str())] && walk.level == down) {
+                    found = base + "/" + relative.fileSystemRepresentation;
+                    break;
+                }
+            }
+        }
+    } else if (!posixPath.empty()) {
+        found = posixPath;
+    }
+    if (found.empty() || !exists(found)) {
+        log("ResolveAlias: %s not found", name.c_str());
+        return c.ret(uint32_t(kFnfErr));
+    }
+    writeSpec(c, target, found);
+    c.ret(0);
+}
+// ResFileRefNum FSOpenResFile(const FSRef *, SInt8 permission)
+B32_THUNK(_FSOpenResFile) {
+    const FSRef *ref = fsRef(c, c.args.ptr());
+    SInt8 permission = SInt8(c.args.u32());
+    c.ret(uint32_t(int32_t(openResFile(ref, permission))));
+}
+// ResFileRefNum FSpOpenResFile(const FSSpec *, SInt8 permission) (Nanosaur 2's skeletons and terrain)
+B32_THUNK(_FSpOpenResFile) {
+    std::string path = specPath(c, c.args.ptr());
+    SInt8 permission = SInt8(c.args.u32());
+    FSRef ref;
+    ResFileRefNum number = -1;
+    if (FSPathMakeRef(reinterpret_cast<const UInt8 *>(path.c_str()), &ref, nullptr) == noErr) number = openResFile(&ref, permission);
+    if (number == -1) log("FSpOpenResFile(%s): not opened", path.c_str());
     c.ret(uint32_t(int32_t(number)));
+}
+B32_THUNK(_Count1Resources) { c.ret(uint32_t(Count1Resources(ResType(c.args.u32())))); }
+B32_THUNK(_CountResources) { c.ret(uint32_t(CountResources(ResType(c.args.u32())))); }
+// void DetachResource(Handle): the guest's copy becomes its own; a later Get makes a new one.
+B32_THUNK(_DetachResource) {
+    GuestAddr guest = c.args.ptr();
+    for (auto it = guestHandles.begin(); it != guestHandles.end(); ++it)
+        if (it->second == guest) {
+            guestHandles.erase(it);
+            break;
+        }
 }
 B32_THUNK(_UseResFile) { UseResFile(ResFileRefNum(int16_t(c.args.u32()))); }
 B32_THUNK(_CurResFile) { c.ret(uint32_t(int32_t(CurResFile()))); }
@@ -853,6 +1027,30 @@ B32_THUNK(_Get1Resource) {
 B32_THUNK(_LoadResource) {}
 B32_THUNK(_ReleaseResource) {}
 B32_THUNK(_HLock) {}
+B32_THUNK(_HLockHi) {}
+B32_THUNK(_HNoPurge) {}
+// OSErr GetSoundHeaderOffset(SndListHandle, long *offset): where a 'snd ' resource's sound header starts, from
+// its first sound or buffer command that points into the resource (big-endian, as stored). Format 1 has a
+// count of modifiers (6 bytes each) before the commands, format 2 a reference count.
+B32_THUNK(_GetSoundHeaderOffset) {
+    GuestAddr handle = c.args.ptr(), out = c.args.ptr();
+    GuestAddr bytes = handle ? c.mem.read<uint32_t>(handle) : 0;
+    auto be16 = [&](uint32_t at) { return uint16_t(c.mem.read<uint8_t>(bytes + at) << 8 | c.mem.read<uint8_t>(bytes + at + 1)); };
+    auto be32 = [&](uint32_t at) { return uint32_t(be16(at)) << 16 | be16(at + 2); };
+    if (!bytes) return c.ret(uint32_t(-50));
+    uint16_t format = be16(0);
+    uint32_t at = format == 1 ? 4 + 6 * be16(2) : 4;
+    uint16_t commands = be16(at);
+    at += 2;
+    for (uint16_t i = 0; i < commands; i++, at += 8) {
+        uint16_t cmd = be16(at);
+        if ((cmd & 0x8000) && ((cmd & 0x7fff) == 80 || (cmd & 0x7fff) == 81)) {  // soundCmd, bufferCmd
+            if (out) c.mem.write<int32_t>(out, int32_t(be32(at + 4)));
+            return c.ret(0);
+        }
+    }
+    c.ret(uint32_t(-206));  // badFormat
+}
 B32_THUNK(_HUnlock) {}
 B32_THUNK(_GetHandleSize) {
     GuestAddr master = c.args.ptr();
@@ -893,6 +1091,15 @@ B32_THUNK(_NewHandle) {
     uint32_t size = c.args.u32();
     GuestAddr master = c.heap.calloc(1, 4);
     c.mem.write<uint32_t>(master, c.heap.calloc(1, size ? size : 1));
+    c.ret(master);
+}
+// Handle TempNewHandle(Size, OSErr *): an ordinary handle; there's no separate temporary memory.
+B32_THUNK(_TempNewHandle) {
+    uint32_t size = c.args.u32();
+    GuestAddr err = c.args.ptr();
+    GuestAddr master = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(master, c.heap.calloc(1, size ? size : 1));
+    if (err) c.mem.write<int16_t>(err, 0);
     c.ret(master);
 }
 B32_THUNK(_NewHandleClear) {

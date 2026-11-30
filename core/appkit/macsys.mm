@@ -62,7 +62,6 @@ const CFunction kDisplays[] = {
     {"CGDisplayShowCursor", "i:u"},
     {"CGCursorIsVisible", "u:"},
     {"CFRunLoopRunInMode", "i:odu"},
-    {"CFUUIDGetConstantUUIDWithBytes", "o:puuuuuuuuuuuuuuuu"},
 };
 
 // Not available any more; SDL only used it to name the pixel format.
@@ -573,7 +572,6 @@ constexpr uint32_t kIOReturnFailure = 0xE00002BC;
 
 B32_DATA(_kIOMasterPortDefault, 4) {}
 B32_NOTHING(_IOServiceGetMatchingService)
-B32_IOKIT_ERROR(_IORegistryEntryCreateCFProperties)
 
 // The registry entries a guest sees for a disc: the IOCDMedia that is its whole media, and
 // the IOMedia of each volume mounted from it. A handle is minted far above the mach ports
@@ -653,6 +651,193 @@ B32_THUNK(_CGDisplayIOServicePort) {
     c.ret(entry);
 }
 
+// --- Bridge32's HID keyboard -----------------------------------------------------------------------------
+// The one HID device a guest finds: a keyboard, with an element per key (usage page 7), whose cookie is its
+// usage plus 0x100. Its IOCFPlugIn and IOHIDDeviceInterface are COM objects in guest memory, a pointer to a
+// table of stubs, which IOHIDLibObsolete.h lays out (the IUnknown part first: a reserved word, QueryInterface,
+// AddRef, Release). getElementValue answers from the keys GetKeys reports; the rest succeed doing nothing,
+// or say unsupported. Queues aren't given.
+namespace {
+// HID usage (keyboard page) -> Mac virtual key code, matched by name between IOHIDUsageTables.h and
+// HIToolbox's Events.h (10.6 SDK); 0xff: no key on a Mac keyboard.
+const uint8_t kHidToMacKey[0xe8] = {
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x0b, 0x08, 0x02, 0x0e, 0x03, 0x05, 0x04,
+    0x22, 0x26, 0x28, 0x25, 0x2e, 0x2d, 0x1f, 0x23, 0x0c, 0x0f, 0x01, 0x11,
+    0x20, 0x09, 0x0d, 0x07, 0x10, 0x06, 0x12, 0x13, 0x14, 0x15, 0x17, 0x16,
+    0x1a, 0x1c, 0x19, 0x1d, 0x24, 0x35, 0x33, 0x30, 0x31, 0x1b, 0x18, 0x21,
+    0x1e, 0x2a, 0xff, 0x29, 0x27, 0x32, 0x2b, 0x2f, 0x2c, 0x39, 0x7a, 0x78,
+    0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6d, 0x67, 0x6f, 0xff, 0xff,
+    0xff, 0xff, 0x73, 0x74, 0x75, 0x77, 0x79, 0x7c, 0x7b, 0x7d, 0x7e, 0x47,
+    0x4b, 0x43, 0x4e, 0x45, 0x4c, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
+    0x5b, 0x5c, 0x52, 0x41, 0x0a, 0xff, 0xff, 0x51, 0x69, 0x6b, 0x71, 0x6a,
+    0x40, 0x4f, 0x50, 0x5a, 0xff, 0xff, 0xff, 0xff, 0xff, 0x72, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x4a, 0x48, 0x49, 0xff, 0xff,
+    0xff, 0x5f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0x24, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3b, 0x38, 0x3a, 0x37,
+    0x3e, 0x3c, 0x3d, 0xff,
+};
+// The keys' names, for a game's controls screen (Events.h's kVK_ names without their ANSI_ prefix).
+const char *const kHidKeyNames[0xe8] = {
+    nullptr, nullptr, nullptr, nullptr, "A", "B", "C", "D",
+    "E", "F", "G", "H", "I", "J", "K", "L",
+    "M", "N", "O", "P", "Q", "R", "S", "T",
+    "U", "V", "W", "X", "Y", "Z", "1", "2",
+    "3", "4", "5", "6", "7", "8", "9", "0",
+    "Return", "Escape", "Delete", "Tab", "Space", "-", "=", "[",
+    "]", "\\", nullptr, ";", "'", "`", ",", ".",
+    "/", "CapsLock", "F1", "F2", "F3", "F4", "F5", "F6",
+    "F7", "F8", "F9", "F10", "F11", "F12", nullptr, nullptr,
+    nullptr, nullptr, "Home", "PageUp", "ForwardDelete", "End", "PageDown", "RightArrow",
+    "LeftArrow", "DownArrow", "UpArrow", "KeypadClear", "KeypadDivide", "KeypadMultiply", "KeypadMinus", "KeypadPlus",
+    "KeypadEnter", "Keypad1", "Keypad2", "Keypad3", "Keypad4", "Keypad5", "Keypad6", "Keypad7",
+    "Keypad8", "Keypad9", "Keypad0", "KeypadDecimal", "Section", nullptr, nullptr, "KeypadEquals",
+    "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20",
+    nullptr, nullptr, nullptr, nullptr, nullptr, "Help", nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "Mute",
+    "VolumeUp", "VolumeDown", nullptr, nullptr, nullptr, "KeypadComma", nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "Return", nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    "Control", "Shift", "Option", "Command", "RightControl", "RightShift", "RightOption", nullptr,
+};
+constexpr uint32_t kCookieBase = 0x100;
+constexpr int32_t kUnsupported = int32_t(0xe00002c7);  // kIOReturnUnsupported
+
+uint32_t virtualKeyboard() {
+    static uint32_t handle = mintFake("IOHIDDevice", "", 0);
+    return handle;
+}
+NSDictionary *keyboardProperties() {
+    static NSDictionary *properties = [] {
+        NSMutableArray *keys = [NSMutableArray array];
+        for (uint32_t usage = 4; usage < 0xe8; usage++) {
+            if (kHidToMacKey[usage] == 0xff) continue;
+            [keys addObject:@{@"ElementCookie": @(kCookieBase + usage), @"Type": @2 /* input button */,
+                              @"UsagePage": @7, @"Usage": @(usage), @"Min": @0, @"Max": @1, @"ScaledMin": @0,
+                              @"ScaledMax": @1, @"Size": @1, @"Name": @(kHidKeyNames[usage] ?: "Key")}];
+        }
+        NSDictionary *collection = @{@"ElementCookie": @1, @"Type": @513 /* collection */, @"UsagePage": @1,
+                                     @"Usage": @6, @"Min": @0, @"Max": @0, @"ScaledMin": @0, @"ScaledMax": @0,
+                                     @"Name": @"Keyboard", @"Elements": keys};
+        return [@{@"Product": @"Bridge32 Keyboard", @"Manufacturer": @"Bridge32", @"VendorID": @0x05ac,
+                  @"ProductID": @0x0221, @"LocationID": @0x1d100000, @"PrimaryUsagePage": @1, @"PrimaryUsage": @6,
+                  @"Transport": @"USB", @"Elements": @[collection]} retain];
+    }();
+    return properties;
+}
+// A COM object: a guest word holding the address of a table of stubs named "_b32hid<suffix>_<method>".
+GuestAddr makeComObject(Call &c, const char *const *methods, size_t count) {
+    GuestAddr table = c.heap.calloc(uint32_t(count), 4);
+    for (size_t i = 0; i < count; i++)
+        if (methods[i]) c.mem.write<uint32_t>(table + uint32_t(i) * 4, c.rt.thunks().stubFor(methods[i]));
+    GuestAddr object = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(object, table);
+    return object;
+}
+GuestAddr keyboardDevice(Call &c) {
+    static GuestAddr device = 0;
+    if (!device) {
+        static const char *const kDevice[] = {
+            nullptr, "_b32hid_QueryInterface", "_b32hid_AddRef", "_b32hid_Release",
+            "_b32hid_unsupported", "_b32hid_null", "_b32hid_unsupported", "_b32hid_null",  // async source, port
+            "_b32hid_success", "_b32hid_success", "_b32hid_success",                     // open, close, setRemovalCallback
+            "_b32hid_getElementValue", "_b32hid_unsupported", "_b32hid_getElementValue",   // get, set, query
+            "_b32hid_success", "_b32hid_success",                                          // start, stop all queues
+            "_b32hid_null", "_b32hid_null",                                                // allocQueue, allocOutputTransaction
+            "_b32hid_unsupported", "_b32hid_unsupported", "_b32hid_unsupported", "_b32hid_unsupported",
+        };
+        device = makeComObject(c, kDevice, sizeof kDevice / sizeof *kDevice);
+    }
+    return device;
+}
+GuestAddr keyboardPlugIn(Call &c) {
+    static GuestAddr plugIn = 0;
+    if (!plugIn) {
+        // IOCFPlugInInterface: IUnknown, then version and revision (two UInt16 in one word), Probe, Start, Stop.
+        static const char *const kPlugIn[] = {nullptr, "_b32hid_QueryInterface", "_b32hid_AddRef", "_b32hid_Release",
+                                             nullptr, "_b32hid_success", "_b32hid_success", "_b32hid_success"};
+        plugIn = makeComObject(c, kPlugIn, sizeof kPlugIn / sizeof *kPlugIn);
+        GuestAddr table = c.mem.read<uint32_t>(plugIn);
+        c.mem.write<uint16_t>(table + 16, 1);
+    }
+    return plugIn;
+}
+}  // namespace
+
+// HRESULT QueryInterface(void *self, REFIID iid (16 bytes by value), LPVOID *ppv): the device interface,
+// whichever was asked for (the plug-in is only ever asked for it).
+B32_THUNK(_b32hid_QueryInterface) {
+    c.args.ptr();
+    for (int i = 0; i < 4; i++) c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, keyboardDevice(c));
+    c.ret(0);
+}
+B32_THUNK(_b32hid_AddRef) { c.ret(1); }
+B32_THUNK(_b32hid_Release) { c.ret(1); }
+B32_THUNK(_b32hid_success) { c.ret(0); }
+B32_THUNK(_b32hid_null) { c.ret(0); }
+B32_THUNK(_b32hid_unsupported) { c.ret(uint32_t(kUnsupported)); }
+// IOReturn getElementValue(void *self, IOHIDElementCookie, IOHIDEventStruct *): type 0, cookie 4, value 8,
+// timestamp 12, longValueSize 20, longValue 24 (28 bytes in i386).
+B32_THUNK(_b32hid_getElementValue) {
+    c.args.ptr();
+    uint32_t cookie = c.args.u32();
+    GuestAddr event = c.args.ptr();
+    uint32_t usage = cookie - kCookieBase;
+    if (!event || cookie < kCookieBase || usage >= sizeof kHidToMacKey || kHidToMacKey[usage] == 0xff) {
+        c.ret(uint32_t(kUnsupported));
+        return;
+    }
+    uint64_t now = mach_absolute_time();
+    c.mem.write<uint32_t>(event, 2);
+    c.mem.write<uint32_t>(event + 4, cookie);
+    c.mem.write<int32_t>(event + 8, b32::appkit::keyIsDown(kHidToMacKey[usage]) ? 1 : 0);
+    c.mem.write<uint32_t>(event + 12, uint32_t(now));  // UnsignedWide: lo first on a little-endian Mac
+    c.mem.write<uint32_t>(event + 16, uint32_t(now >> 32));
+    c.mem.write<uint32_t>(event + 20, 0);
+    c.mem.write<uint32_t>(event + 24, 0);
+    c.ret(0);
+}
+// CFUUIDRef CFUUIDGetConstantUUIDWithBytes(CFAllocatorRef, UInt8 byte0, ..., UInt8 byte15): called directly,
+// since arm64 packs byte arguments past the eighth one to a byte each on the stack, which the table's words
+// didn't (CoreFoundation trapped in its allocator: Nanosaur 2's HID interface IDs). A constant, not owned.
+B32_THUNK(_CFUUIDGetConstantUUIDWithBytes) {
+    c.args.ptr();
+    UInt8 b[16];
+    for (UInt8 &byte : b) byte = UInt8(c.args.u32());
+    CFUUIDRef uuid = CFUUIDGetConstantUUIDWithBytes(nullptr, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8],
+                                                    b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    c.ret(uuid ? bridge(c).toGuest((id)uuid) : 0);
+}
+// kern_return_t IORegistryEntryCreateCFProperties(entry, CFMutableDictionaryRef *, allocator, options): the
+// keyboard's; no other entry's are read.
+B32_THUNK(_IORegistryEntryCreateCFProperties) {
+    uint32_t entry = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (entry && entry == virtualKeyboard()) {
+        if (out) c.mem.write<uint32_t>(out, bridge(c).toGuest([keyboardProperties() mutableCopy]));
+        c.ret(kIOReturnSuccess);
+        return;
+    }
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(kIOReturnUnsupported));
+}
+
 // CFMutableDictionaryRef IOServiceMatching(const char *className): a real dictionary, which
 // IOServiceGetMatchingServices answers.
 B32_THUNK(_IOServiceMatching) {
@@ -713,6 +898,9 @@ B32_THUNK(_IOServiceGetMatchingServices) {
         else entries.push_back(entry);
     }
     IOObjectRelease(iterator);
+    // In their place, one keyboard of Bridge32's own, whose device interface answers from the keys GetKeys
+    // reports (Nanosaur 2 won't start without a HID keyboard, and reads its controls through it).
+    if (hid) entries.push_back(virtualKeyboard());
     bool optical = provider && (CFStringCompare(provider, CFSTR("IOCDMedia"), 0) == 0 ||
                                 CFStringCompare(provider, CFSTR("IODVDMedia"), 0) == 0 ||
                                 CFStringCompare(provider, CFSTR("IOBDMedia"), 0) == 0);
@@ -886,6 +1074,11 @@ B32_THUNK(_IORegistryEntryCreateCFProperty) {
     uint32_t options = c.args.u32();
     if (FakeEntry fake = fakeEntry(entry); fake.cls) {
         id value = nil;
+        if (!strcmp(fake.cls, "IOHIDDevice")) {
+            value = [keyboardProperties()[key] retain];
+            c.ret(value ? bridge(c).toGuest(value) : 0);
+            return;
+        }
         if (!strcmp(fake.cls, "IOFramebuffer")) {
             if ([key isEqualToString:@"IOFBMemorySize"]) value = [[NSNumber alloc] initWithUnsignedInt:framebufferMemory()];
             c.ret(value ? bridge(c).toGuest(value) : 0);
@@ -991,8 +1184,15 @@ B32_THUNK(_IOServiceAddInterestNotification) {
 // kern_return_t IOCreatePlugInInterfaceForService(io_service_t, CFUUIDRef pluginType, CFUUIDRef interfaceType,
 //     IOCFPlugInInterface ***theInterface, SInt32 *theScore)
 B32_THUNK(_IOCreatePlugInInterfaceForService) {
-    for (int i = 0; i < 3; i++) c.args.u32();
+    uint32_t service = c.args.u32();
+    c.args.u32(), c.args.u32();
     GuestAddr out = c.args.ptr(), score = c.args.ptr();
+    if (service && service == virtualKeyboard()) {
+        if (out) c.mem.write<uint32_t>(out, keyboardPlugIn(c));
+        if (score) c.mem.write<int32_t>(score, 0);
+        c.ret(kIOReturnSuccess);
+        return;
+    }
     if (out) c.mem.write<uint32_t>(out, 0);
     if (score) c.mem.write<int32_t>(score, 0);
     c.ret(uint32_t(kIOReturnUnsupported));

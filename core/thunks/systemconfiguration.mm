@@ -50,3 +50,12 @@ B32_THUNK(_CNCopyCurrentNetworkInfo) { c.ret(0); }
 // the guest gets no session with configd, as a sandboxed process doesn't.
 B32_THUNK(_SCDynamicStoreCreate) { c.ret(0); }
 B32_THUNK(_SCDynamicStoreCopyValue) { c.ret(0); }
+
+// Boolean SCNetworkCheckReachabilityByName(const char *nodename, SCNetworkConnectionFlags *flags): answered,
+// with no flags (not reachable), so a game's update check (Nanosaur 2's) goes on without the network.
+B32_THUNK(_SCNetworkCheckReachabilityByName) {
+    c.args.ptr();
+    GuestAddr flags = c.args.ptr();
+    if (flags) c.mem.write<uint32_t>(flags, 0);
+    c.ret(1);
+}

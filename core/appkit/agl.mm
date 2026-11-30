@@ -466,3 +466,16 @@ B32_THUNK(_aglDescribeRenderer) {
     if (out) c.mem.write<int32_t>(out, value);
     c.ret(1);
 }
+
+// GLboolean aglUseFont(AGLContext, GLint fontID, Style face, GLint size, GLint first, GLint count, GLint base):
+// display lists of a font's glyphs, which only Nanosaur 2's debug text draws (glCallLists). The lists are made
+// empty, so that text isn't shown; the call succeeds, as the game stops when it fails.
+B32_THUNK(_aglUseFont) {
+    for (int i = 0; i < 4; i++) c.args.u32();
+    GLint count = c.args.i32(), base = c.args.i32();
+    for (GLint i = 0; i < count; i++) {
+        glNewList(GLuint(base + i), GL_COMPILE);
+        glEndList();
+    }
+    c.ret(1);
+}

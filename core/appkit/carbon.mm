@@ -714,6 +714,25 @@ B32_THUNK(_SecondsToDate) {
                                int16_t(t.tm_min), int16_t(t.tm_sec), int16_t(t.tm_wday + 1)};
     c.mem.writeArray<int16_t>(c.args.ptr(), fields, 7);
 }
+// void DateToSeconds(const DateTimeRec *, unsigned long *seconds): year, month, day, hour, minute, second as
+// shorts, back to seconds since 1904 (local, as the record is).
+B32_THUNK(_DateToSeconds) {
+    GuestAddr in = c.args.ptr(), out = c.args.ptr();
+    struct tm t = {};
+    t.tm_year = c.mem.read<int16_t>(in) - 1900;
+    t.tm_mon = c.mem.read<int16_t>(in + 2) - 1;
+    t.tm_mday = c.mem.read<int16_t>(in + 4);
+    t.tm_hour = c.mem.read<int16_t>(in + 6);
+    t.tm_min = c.mem.read<int16_t>(in + 8);
+    t.tm_sec = c.mem.read<int16_t>(in + 10);
+    if (out) c.mem.write<uint32_t>(out, uint32_t(int64_t(timegm(&t)) + kSecondsFrom1904To1970));
+}
+// void BlockMove(const void *src, void *dst, Size count): overlapping is allowed.
+B32_THUNK(_BlockMove) {
+    GuestAddr src = c.args.ptr(), dst = c.args.ptr();
+    int32_t count = c.args.i32();
+    if (count > 0) std::memmove(c.mem.ptr<void>(dst), c.mem.ptr<void>(src), size_t(count));
+}
 // void LongSecondsToDate(const LongDateTime *seconds (64 bits), LongDateRec *): era, year, month, day, hour,
 // minute, second, day of week, day of year, week of year, pm, and three reserved, as shorts.
 B32_THUNK(_LongSecondsToDate) {
@@ -836,7 +855,29 @@ B32_THUNK(_KeyTranslate) {
 B32_THUNK(_SetQDGlobalsRandomSeed) {}
 B32_THUNK(_RegisterEventHotKey) { c.ret(0); }
 B32_THUNK(__ZSt15set_new_handlerPFvvE) { c.ret(0); }
-B32_THUNK(_GetCurrentProcess) { c.ret(0); }
+// OSErr GetCurrentProcess(ProcessSerialNumber *): {0, kCurrentProcess}, which the Process Manager calls here
+// take as this process.
+B32_THUNK(_GetCurrentProcess) {
+    if (GuestAddr psn = c.args.ptr()) {
+        c.mem.write<uint32_t>(psn, 0);
+        c.mem.write<uint32_t>(psn + 4, 2);
+    }
+    c.ret(0);
+}
+// OSErr GetNextProcess(ProcessSerialNumber *): the process list is this process alone, {0, kCurrentProcess},
+// then procNotFound (Nanosaur 2 walks it looking for Little Snitch).
+B32_THUNK(_GetNextProcess) {
+    GuestAddr psn = c.args.ptr();
+    if (!psn) return c.ret(uint32_t(-50));
+    uint32_t high = c.mem.read<uint32_t>(psn), low = c.mem.read<uint32_t>(psn + 4);
+    if (high == 0 && low == 0) {
+        c.mem.write<uint32_t>(psn + 4, 2);
+        return c.ret(0);
+    }
+    c.mem.write<uint32_t>(psn, 0);
+    c.mem.write<uint32_t>(psn + 4, 0);
+    c.ret(uint32_t(-600));  // procNotFound
+}
 // OSStatus GetProcessBundleLocation(const ProcessSerialNumber *, FSRef *): this application's bundle
 B32_THUNK(_GetProcessBundleLocation) {
     c.args.ptr();
@@ -868,7 +909,6 @@ B32_THUNK(_SameProcess) {
 }
 B32_THUNK(_GetFrontProcess) { c.ret(0); }
 B32_THUNK(_SetFrontProcess) { c.ret(0); }
-B32_THUNK(_GetProcessInformation) { c.ret(uint32_t(-600)); }  // procNotFound
 // CoreGraphics Services' private process calls, which SDL 1.2's SDLMain uses
 // to bring an app started outside a bundle to the front. The shell is already
 // a foreground app, so each succeeds without doing anything.

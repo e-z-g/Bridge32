@@ -994,6 +994,33 @@ const bool importerHookSet = [] {
     return true;
 }();
 
+// Premultiplied ARGB, drawn the destination's size, copied into its pixels where the image is: 32-bit in the
+// PixMap's byte order ('BGRA', 'RGBA', 'ABGR', else ARGB), or 16-bit 555 big-endian.
+void writePixels(const std::vector<uint8_t> &argb, size_t width, size_t height, uint8_t *pixels, uint32_t rowBytes,
+                 int depth, uint32_t order, int top, int left, int bottom, int right) {
+    for (int y = std::max(top, 0); y < std::min(bottom, int(height)); y++)
+        for (int x = std::max(left, 0); x < std::min(right, int(width)); x++) {
+            const uint8_t *s = &argb[(size_t(y) * width + size_t(x)) * 4];
+            uint8_t a = s[0], r = s[1], g = s[2], b = s[3];
+            if (a && a != 255) {
+                r = uint8_t(std::min(255, r * 255 / a));
+                g = uint8_t(std::min(255, g * 255 / a));
+                b = uint8_t(std::min(255, b * 255 / a));
+            }
+            if (depth == 32) {
+                uint8_t *d = pixels + size_t(y) * rowBytes + size_t(x) * 4;
+                if (order == 'BGRA') d[0] = b, d[1] = g, d[2] = r, d[3] = a;
+                else if (order == 'RGBA') d[0] = r, d[1] = g, d[2] = b, d[3] = a;
+                else if (order == 'ABGR') d[0] = a, d[1] = b, d[2] = g, d[3] = r;
+                else d[0] = a, d[1] = r, d[2] = g, d[3] = b;
+            } else {
+                uint16_t v = uint16_t((r >> 3) << 10 | (g >> 3) << 5 | (b >> 3));
+                uint8_t *d = pixels + size_t(y) * rowBytes + size_t(x) * 2;
+                d[0] = uint8_t(v >> 8), d[1] = uint8_t(v);
+            }
+        }
+}
+
 constexpr uint32_t kGraphicsImporterType = 'grip';
 constexpr int32_t kNoComponentErr = -2000;  // invalidComponentID
 constexpr int32_t kParamErr = -50;
@@ -1034,6 +1061,26 @@ B32_THUNK(_GetGraphicsImporterForDataRef) {
     }
     if (!data) {
         log("GetGraphicsImporterForDataRef: nothing read from a '%.4s' reference", (char *)&refType);
+        if (out) c.mem.write<uint32_t>(out, 0);
+        c.ret(uint32_t(kNoComponentErr));
+        return;
+    }
+    GuestAddr instance = newImporter(c);
+    {
+        std::lock_guard guard(importersLock);
+        setData(*importerFor(instance), data);
+    }
+    if (out) c.mem.write<uint32_t>(out, instance);
+    c.ret(0);
+}
+// OSErr GetGraphicsImporterForFile(const FSSpec *, ComponentInstance *): the file's bytes, as a handle data
+// reference's (Nanosaur 2's pictures).
+B32_THUNK(_GetGraphicsImporterForFile) {
+    std::string path = b32::appkit::specFilePath(c, c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    NSData *data = [NSData dataWithContentsOfFile:@(path.c_str())];
+    if (!data) {
+        log("GetGraphicsImporterForFile(%s): not read", path.c_str());
         if (out) c.mem.write<uint32_t>(out, 0);
         c.ret(uint32_t(kNoComponentErr));
         return;
@@ -1185,31 +1232,59 @@ B32_THUNK(_GraphicsImportDraw) {
     CGContextSetBlendMode(context, kCGBlendModeCopy);
     CGContextDrawImage(context, CGRectMake(left, CGFloat(height) - bottom, right - left, bottom - top), imp->image);
     CGContextRelease(context);
-    uint8_t *pixels = c.mem.ptr<uint8_t>(px.base);
     // The PixMap's pixelFormat (38): QTNewGWorldFromPtr's 'BGRA', 'RGBA' or 'ABGR'; anything else is ARGB.
     GuestAddr port = imp->port ? imp->port : currentPort;
     GuestAddr pixmapHandle = c.mem.read<uint32_t>(port + 4);
     uint32_t order = pixmapHandle ? c.mem.read<uint32_t>(c.mem.read<uint32_t>(pixmapHandle) + 38) : 0;
-    for (int y = std::max(top, 0); y < std::min(bottom, int(height)); y++)
-        for (int x = std::max(left, 0); x < std::min(right, int(width)); x++) {
-            const uint8_t *s = &argb[(size_t(y) * width + size_t(x)) * 4];
-            uint8_t a = s[0], r = s[1], g = s[2], b = s[3];
-            if (a && a != 255) {
-                r = uint8_t(std::min(255, r * 255 / a));
-                g = uint8_t(std::min(255, g * 255 / a));
-                b = uint8_t(std::min(255, b * 255 / a));
-            }
-            if (px.depth == 32) {
-                uint8_t *d = pixels + size_t(y) * px.rowBytes + size_t(x) * 4;
-                if (order == 'BGRA') d[0] = b, d[1] = g, d[2] = r, d[3] = a;
-                else if (order == 'RGBA') d[0] = r, d[1] = g, d[2] = b, d[3] = a;
-                else if (order == 'ABGR') d[0] = a, d[1] = b, d[2] = g, d[3] = r;
-                else d[0] = a, d[1] = r, d[2] = g, d[3] = b;
-            } else {
-                uint16_t v = uint16_t((r >> 3) << 10 | (g >> 3) << 5 | (b >> 3));
-                uint8_t *d = pixels + size_t(y) * px.rowBytes + size_t(x) * 2;
-                d[0] = uint8_t(v >> 8), d[1] = uint8_t(v);
-            }
-        }
+    writePixels(argb, width, height, c.mem.ptr<uint8_t>(px.base), px.rowBytes, px.depth, order, top, left, bottom, right);
     c.ret(0);
 }
+// OSErr DecompressImage(Ptr data, ImageDescriptionHandle, PixMapHandle dst, const Rect *srcRect, const Rect *dstRect,
+// short mode, RgnHandle mask): JPEG (or any image ImageIO reads) into a PixMap, scaled to dstRect (or the
+// PixMap's bounds). ImageDescription: cType 4, width 32, height 34, dataSize 44; PixMap: baseAddr 0, rowBytes 4
+// (flag bits above 0x3fff), bounds 6, pixelSize 32, pixelFormat 38. Nanosaur 2's model and terrain textures.
+B32_THUNK(_DecompressImage) {
+    GuestAddr data = c.args.ptr(), descHandle = c.args.ptr(), pmHandle = c.args.ptr();
+    c.args.ptr();
+    GuestAddr dstRect = c.args.ptr();
+    GuestAddr desc = descHandle ? c.mem.read<uint32_t>(descHandle) : 0;
+    GuestAddr pm = pmHandle ? c.mem.read<uint32_t>(pmHandle) : 0;
+    if (!data || !desc || !pm) return c.ret(uint32_t(kParamErr));
+    uint32_t size = c.mem.read<uint32_t>(desc + 44);
+    if (!size) size = c.heap.sizeOf(data);
+    NSData *bytes = [NSData dataWithBytesNoCopy:c.mem.ptr<char>(data) length:size freeWhenDone:NO];
+    CGImageSourceRef source = CGImageSourceCreateWithData((CFDataRef)bytes, nullptr);
+    CGImageRef image = source ? CGImageSourceCreateImageAtIndex(source, 0, nullptr) : nullptr;
+    if (source) CFRelease(source);
+    int depth = c.mem.read<int16_t>(pm + 32);
+    if (!image || (depth != 32 && depth != 16)) {
+        log("DecompressImage: '%.4s' not decoded, or a %d-bit destination", c.mem.ptr<char>(desc + 4), depth);
+        if (image) CGImageRelease(image);
+        return c.ret(uint32_t(-8960));  // codecErr
+    }
+    int pmTop = c.mem.read<int16_t>(pm + 6), pmLeft = c.mem.read<int16_t>(pm + 8);
+    int pmBottom = c.mem.read<int16_t>(pm + 10), pmRight = c.mem.read<int16_t>(pm + 12);
+    size_t width = size_t(pmRight - pmLeft), height = size_t(pmBottom - pmTop);
+    int top = 0, left = 0, bottom = int(height), right = int(width);
+    if (dstRect) {
+        top = c.mem.read<int16_t>(dstRect) - pmTop, left = c.mem.read<int16_t>(dstRect + 2) - pmLeft;
+        bottom = c.mem.read<int16_t>(dstRect + 4) - pmTop, right = c.mem.read<int16_t>(dstRect + 6) - pmLeft;
+    }
+    std::vector<uint8_t> argb(width * height * 4, 0);
+    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+    CGContextRef context = CGBitmapContextCreate(argb.data(), width, height, 8, width * 4, rgb,
+                                                 uint32_t(kCGImageAlphaPremultipliedFirst) | uint32_t(kCGBitmapByteOrder32Big));
+    CGColorSpaceRelease(rgb);
+    if (context) {
+        CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+        CGContextSetBlendMode(context, kCGBlendModeCopy);
+        CGContextDrawImage(context, CGRectMake(left, CGFloat(height) - bottom, right - left, bottom - top), image);
+        CGContextRelease(context);
+    }
+    CGImageRelease(image);
+    uint32_t rowBytes = c.mem.read<uint16_t>(pm + 4) & 0x3fff;
+    writePixels(argb, width, height, c.mem.ptr<uint8_t>(c.mem.read<uint32_t>(pm)), rowBytes, depth,
+                c.mem.read<uint32_t>(pm + 38), top, left, bottom, right);
+    c.ret(0);
+}
+B32_THUNK(_GraphicsImportSetQuality) { c.ret(0); }

@@ -913,10 +913,23 @@ using b32::appkit::ensureCarbonApplication;
 
 // --- nib references ------------------------------------------------------------------------
 
+namespace {
+void createNibReference(b32::Call &c, NSString *name, GuestAddr out);
+}
 // OSStatus CreateNibReference(CFStringRef name, IBNibRef *out)
 B32_THUNK(_CreateNibReference) {
     NSString *name = object(c);
-    GuestAddr out = c.args.ptr();
+    createNibReference(c, name, c.args.ptr());
+}
+// OSStatus CreateNibReferenceWithCFBundle(CFBundleRef bundle, CFStringRef name, IBNibRef *out): the guest's
+// bundle is the main bundle (Nanosaur 2 passes CFBundleGetMainBundle()).
+B32_THUNK(_CreateNibReferenceWithCFBundle) {
+    c.args.ptr();
+    NSString *name = object(c);
+    createNibReference(c, name, c.args.ptr());
+}
+namespace {
+void createNibReference(b32::Call &c, NSString *name, GuestAddr out) {
     // Localized, so it's found under English.lproj; the nib is a folder.
     NSString *nib = [NSBundle.mainBundle pathForResource:name ofType:@"nib"];
     NSString *path = [nib stringByAppendingPathComponent:@"objects.xib"];
@@ -937,6 +950,7 @@ B32_THUNK(_CreateNibReference) {
     c.mem.write<uint32_t>(out, handle);
     c.ret(0);
 }
+}  // namespace
 B32_THUNK(_DisposeNibReference) {
     GuestAddr handle = c.args.ptr();
     [nibs[handle] release];
@@ -1642,6 +1656,36 @@ B32_THUNK(_AppendMenuItemTextWithCFString) {
     }
     c.ret(0);
 }
+// void AppendMenu(MenuRef, ConstStr255Param data): Mac Roman items separated by ';' or a return. Of the
+// metacharacters, '(' first disables an item; '^', '!', '<' and '/' and the character after each (icon,
+// mark, style, key) are left out. Nanosaur 2 fills its screen-size pop-up this way.
+B32_THUNK(_AppendMenu) {
+    CMenu *menu = menuOf(c.args.ptr());
+    GuestAddr data = c.args.ptr();
+    if (!menu || !data) return;
+    uint8_t length = c.mem.read<uint8_t>(data);
+    std::string bytes(c.mem.ptr<char>(data + 1), length);
+    size_t start = 0;
+    while (start <= bytes.size()) {
+        size_t end = bytes.find_first_of(";\r", start);
+        std::string raw = bytes.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        bool disabled = false;
+        std::string text;
+        for (size_t i = 0; i < raw.size(); i++) {
+            char ch = raw[i];
+            if (ch == '(' && text.empty()) disabled = true;
+            else if (ch == '^' || ch == '!' || ch == '<' || ch == '/') i++;
+            else text += ch;
+        }
+        NSString *title = [[[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSMacOSRomanStringEncoding] autorelease];
+        NSMenuItem *item = text == "-" ? [NSMenuItem separatorItem]
+                                       : [[[NSMenuItem alloc] initWithTitle:title ?: @"" action:nil keyEquivalent:@""] autorelease];
+        if (disabled) item.enabled = NO;
+        [menu->menu addItem:item];
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+}
 B32_THUNK(_CheckMenuItem) {
     NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
     item.state = (c.args.u32() & 0xff) ? NSControlStateValueOn : NSControlStateValueOff;
@@ -2088,6 +2132,12 @@ B32_THUNK(_GetKeys) {
     watchKeysForGetKeys();
     c.mem.copyIn(c.args.ptr(), keyState, sizeof keyState);
 }
+namespace b32::appkit {
+bool keyIsDown(unsigned short code) {
+    watchKeysForGetKeys();
+    return code < 128 && ((keyState[code >> 3] >> (code & 7)) & 1);
+}
+}  // namespace b32::appkit
 // void GetMouse(Point *) (local to the current port), GetGlobalMouse.
 B32_THUNK(_GetGlobalMouse) {
     GuestAddr out = c.args.ptr();

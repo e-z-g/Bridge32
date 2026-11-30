@@ -1,6 +1,7 @@
 // What the pieces of the Carbon layer share. Carbon's UI has no 64-bit host, so
 // core/appkit/carbon_ui.mm rebuilds the part old games use on AppKit.
 #pragma once
+#include <string>
 
 #include "core/mem/GuestMemory.h"
 
@@ -12,6 +13,7 @@
 namespace b32 {
 
 class Runtime;
+struct Call;
 
 namespace appkit {
 
@@ -29,6 +31,10 @@ NSView *carbonViewForPort(GuestAddr port);
 // The pointer of a scripted test run (B32_CLICKS, appkit.mm): where it is on the screen, from the top left of the
 // main display, and whether its button is down. False when no script is running, for the real mouse.
 bool scriptedPointer(double &x, double &y, bool &down);
+// Whether a key (a Mac virtual key code) is down now, as GetKeys reports it (the HID keyboard in macsys.mm).
+bool keyIsDown(unsigned short code);
+// The path of a guest FSSpec, as the File Manager calls here resolve it (carbon_files.mm).
+std::string specFilePath(b32::Call &c, GuestAddr spec);
 // The same pointer in the frontmost window's content, from its top left, as B32_CLICKS gives it.
 bool scriptedContentPoint(double &x, double &y);
 // With B32_ASSUME_ACTIVE, once: every window of the application, hidden ones too, is announced as having become key
