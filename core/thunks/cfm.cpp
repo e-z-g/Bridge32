@@ -6,6 +6,7 @@
 #include "core/Runtime.h"
 
 #include <string>
+#include <vector>
 
 using namespace b32;
 
@@ -56,3 +57,20 @@ B32_THUNK(_SndSoundManagerVersion) {
     StructResult out(c, 4);
     c.mem.write<uint32_t>(out, 0x03600000);
 }
+
+// long CallUniversalProc(UniversalProcPtr, ProcInfoType, ...): on PowerPC a routine descriptor is the procedure
+// itself (NewRoutineDescriptor), so it is called with the arguments that follow, up to eight words.
+B32_THUNK(_CallUniversalProc) {
+    GuestAddr proc = c.args.ptr();
+    c.args.u32();
+    std::vector<uint32_t> words;
+    for (int i = 0; i < 8; i++) words.push_back(c.args.u32());
+    c.ret(proc ? uint32_t(c.cpu.call(proc, words)) : 0);
+}
+// Boolean NavServicesCanRun(void): Navigation Services' dialogs aren't here.
+B32_THUNK(_NavServicesCanRun) { c.ret(0); }
+// InputSprocket: not here, so a program falls back to the keyboard and mouse. OSStatus ISpInit(...), and the
+// element calls a program makes before it.
+B32_THUNK(_ISpInit) { c.ret(uint32_t(int32_t(-30440))); }  // kISpInternalErr
+B32_THUNK(_ISpElement_NewVirtualFromNeeds) { c.ret(uint32_t(int32_t(-30440))); }
+B32_THUNK(_ISpElementList_New) { c.ret(uint32_t(int32_t(-30440))); }

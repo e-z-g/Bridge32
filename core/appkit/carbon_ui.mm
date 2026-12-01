@@ -88,6 +88,7 @@ struct CWindow {
     NSView *content;
     std::vector<CControl *> controls;
     GuestAddr refcon;
+    bool dialog = false;  // a Dialog Manager window: its items are views, not the screen's pixels
 };
 struct CEvent {
     uint32_t cls, kind;
@@ -511,11 +512,16 @@ NSWindowStyleMask styleFor(NSXMLElement *e) {
     return style;
 }
 
+// A window's handle is big enough for a classic DialogRecord (170 bytes), whose WindowRecord fields a classic
+// (InterfaceLib) program reads directly: windowKind 108, visible 110, hilited 111, nextWindow 144, refCon 152.
+// linkWindows keeps those as the windows are; the port at the start is Bridge32's own (quickdraw.mm).
+constexpr uint32_t kWindowRecordSize = 172, kWindowKind = 108, kWindowVisible = 110, kWindowHilited = 111,
+                   kNextWindow = 144, kWindowRefCon = 152;
 CWindow *registerWindow(Call &c, NSWindow *ns) {
     auto *window = new CWindow{};
     // A window is a port: its handle holds a CGrafPort (quickdraw.mm's layout),
     // drawing on the screen's pixmap, with the content bounds for a portRect.
-    window->handle = c.heap.calloc(1, 128);
+    window->handle = c.heap.calloc(1, kWindowRecordSize);
     c.mem.write<uint32_t>(window->handle + 4, b32::appkit::screenPixMap(c.rt));
     CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
     NSRect content = [ns contentRectForFrameRect:ns.frame];
@@ -532,6 +538,30 @@ CWindow *registerWindow(Call &c, NSWindow *ns) {
     ns.releasedWhenClosed = NO;
     windows[window->handle] = window;
     return window;
+}
+
+// The window list as AppKit orders the windows, front first and hidden ones last, written into the WindowRecords;
+// the first window's handle, 0 if none.
+std::unordered_map<GuestAddr, int16_t> windowKinds;
+GuestAddr linkWindows(Call &c) {
+    NSArray<NSWindow *> *ordered = NSApp.orderedWindows;
+    std::vector<std::pair<NSUInteger, CWindow *>> list;
+    for (auto &[handle, w] : windows) {
+        NSUInteger at = [ordered indexOfObject:w->window];
+        list.push_back({at == NSNotFound ? NSUIntegerMax : at, w});
+    }
+    std::sort(list.begin(), list.end(), [](auto &a, auto &b) { return a.first != b.first ? a.first < b.first : a.second->handle < b.second->handle; });
+    NSWindow *key = NSApp.keyWindow;
+    for (size_t i = 0; i < list.size(); i++) {
+        CWindow *w = list[i].second;
+        auto kind = windowKinds.find(w->handle);
+        c.mem.write<int16_t>(w->handle + kWindowKind, kind != windowKinds.end() ? kind->second : w->dialog ? 2 : 8);
+        c.mem.write<uint8_t>(w->handle + kWindowVisible, w->window.visible ? 0xFF : 0);
+        c.mem.write<uint8_t>(w->handle + kWindowHilited, w->window == key ? 0xFF : 0);
+        c.mem.write<uint32_t>(w->handle + kNextWindow, i + 1 < list.size() ? list[i + 1].second->handle : 0);
+        c.mem.write<uint32_t>(w->handle + kWindowRefCon, w->refcon);
+    }
+    return list.empty() ? 0 : list.front().second->handle;
 }
 
 // A Carbon window's port draws on the screen's PixMap at the window's place (its portRect, in screen
@@ -597,7 +627,10 @@ bool showCarbonWindowPort(Runtime &rt, GuestAddr port) {
     return true;
 }
 void showCarbonWindows(Runtime &rt) {
-    for (auto &[handle, w] : windows) showWindowPixels(rt, w);
+    // A dialog's items are AppKit views, drawn by AppKit: the screen's pixels under it, which nothing drew,
+    // would hide them (the frame's refresh is for windows a program draws into).
+    for (auto &[handle, w] : windows)
+        if (!w->dialog) showWindowPixels(rt, w);
 }
 }  // namespace b32::appkit
 namespace {
@@ -881,7 +914,7 @@ GuestAddr windowRefForCocoaWindow(Runtime &rt, NSWindow *ns) {
         if (w->window == ns) return handle;
     auto *window = new CWindow{};
     // A port like registerWindow's, without taking over the content view or the delegate.
-    window->handle = rt.heap().calloc(1, 128);
+    window->handle = rt.heap().calloc(1, kWindowRecordSize);
     rt.mem().write<uint32_t>(window->handle + 4, b32::appkit::screenPixMap(rt));
     CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
     NSRect content = [ns contentRectForFrameRect:ns.frame];
@@ -1207,12 +1240,15 @@ B32_THUNK(_DisposeWindow) {
         }
         windows.erase(handle);
     }
+    linkWindows(c);
 }
 B32_THUNK(_ShowWindow) {
     if (CWindow *w = windowOf(c.args.ptr())) [w->window makeKeyAndOrderFront:nil];
+    linkWindows(c);
 }
 B32_THUNK(_HideWindow) {
     if (CWindow *w = windowOf(c.args.ptr())) [w->window orderOut:nil];
+    linkWindows(c);
 }
 B32_THUNK(_SelectWindow) {
     if (CWindow *w = windowOf(c.args.ptr())) [w->window makeKeyAndOrderFront:nil];
@@ -1240,7 +1276,6 @@ B32_THUNK(_GetWindowPortBounds) {
     for (int i = 0; i < 8; i++) c.mem.write<uint8_t>(w->handle + 18 + i, c.mem.read<uint8_t>(out + i));
 }
 // short GetWindowKind(WindowRef) / void SetWindowKind(WindowRef, short)
-std::unordered_map<GuestAddr, int16_t> windowKinds;
 B32_THUNK(_GetWindowKind) {
     CWindow *w = windowOf(c.args.ptr());
     auto it = w ? windowKinds.find(w->handle) : windowKinds.end();
@@ -1252,7 +1287,10 @@ B32_THUNK(_SetWindowKind) {
     if (windowOf(window)) windowKinds[window] = kind;
 }
 // WindowRef FrontWindow(void): the key window, or the front of what's visible.
+// WindowRef LMGetWindowList(void): the first window of the list linkWindows keeps.
+B32_THUNK(_LMGetWindowList) { c.ret(linkWindows(c)); }
 B32_THUNK(_FrontWindow) {
+    linkWindows(c);
     CWindow *front = nullptr;
     for (auto &[handle, window] : windows) {
         if (!window->window.visible) continue;
@@ -1263,7 +1301,10 @@ B32_THUNK(_FrontWindow) {
 B32_THUNK(_SetWRefCon) {
     CWindow *w = windowOf(c.args.ptr());
     uint32_t value = c.args.u32();
-    if (w) w->refcon = value;
+    if (w) {
+        w->refcon = value;
+        c.mem.write<uint32_t>(w->handle + kWindowRefCon, value);
+    }
 }
 B32_THUNK(_GetWRefCon) {
     CWindow *w = windowOf(c.args.ptr());
@@ -1847,6 +1888,7 @@ B32_THUNK(_NewMenu) {
 }
 B32_THUNK(_InsertMenu) {}
 B32_THUNK(_DrawMenuBar) {}
+B32_THUNK(_ClearMenuBar) {}
 B32_THUNK(_DisableItem) {}
 B32_THUNK(_EnableItem) {}
 // MenuRef GetMenu(short id): the classic Menu Manager's menus aren't shown (a game's full-screen window hides the
@@ -2080,6 +2122,24 @@ B32_THUNK(_GetNextEvent) {
         c.mem.write<uint16_t>(record + 14, event.modifiers);
     }
     c.ret(event.valid ? 1 : 0);
+}
+namespace { uint32_t pressedButtons(); }
+// Boolean EventAvail(EventMask, EventRecord *): whether an event waits, without taking it. Nothing is looked at
+// ahead here: a null event with where the pointer is and the keys held, which is what a program polling for
+// the mouse or a modifier reads.
+B32_THUNK(_EventAvail) {
+    c.args.u32();
+    GuestAddr record = c.args.ptr();
+    NSPoint where = globalMouse();
+    if (record) {
+        c.mem.write<int16_t>(record, 0);
+        c.mem.write<uint32_t>(record + 2, 0);
+        c.mem.write<uint32_t>(record + 6, uint32_t(NSProcessInfo.processInfo.systemUptime * 60));
+        c.mem.write<int16_t>(record + 10, int16_t(where.y));
+        c.mem.write<int16_t>(record + 12, int16_t(where.x));
+        c.mem.write<uint16_t>(record + 14, uint16_t(carbonModifiers(NSEvent.modifierFlags) | ((pressedButtons() & 1) ? 0 : 0x80)));
+    }
+    c.ret(0);
 }
 B32_THUNK(_FlushEvents) {}
 // OSStatus FlushEventQueue(EventQueueRef): what was waiting is dropped; Bridge32 queues no Carbon events of its own.
@@ -2569,6 +2629,7 @@ CDialog *makeDialog(Call &c, NSSize size, NSString *title, int16_t ditl, AlertIc
     ns.title = title ?: @"";
     [ns center];
     auto *d = new CDialog{registerWindow(c, ns)};
+    d->window->dialog = true;
     if (icon != kNoIcon) {
         static const OSType types[] = {0, kAlertStopIcon, kAlertNoteIcon, kAlertCautionIcon};
         NSImageView *image = [NSImageView imageViewWithImage:[NSWorkspace.sharedWorkspace iconForFileType:NSFileTypeForHFSTypeCode(types[icon])]];

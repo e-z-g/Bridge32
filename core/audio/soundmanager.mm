@@ -66,6 +66,7 @@ struct Channel {
     float volume = 1, pan = 0, rate = 1;
     dispatch_queue_t calls = dispatch_queue_create("b32.soundmanager", DISPATCH_QUEUE_SERIAL);
     GuestAddr scratch = 0;  // the SndCommand a callback gets
+    GuestAddr doubleHeader = 0;  // SndPlayDoubleBuffer's SndDoubleBufferHeader, while it plays
 };
 
 std::mutex channelsLock;
@@ -80,7 +81,10 @@ Channel *channelAt(GuestAddr guest) {
 struct Tag {
     Channel *channel;
     uint32_t generation;
+    int doubleBuffer = -1;  // SndPlayDoubleBuffer's buffer (0 or 1) this was, to be refilled once played
 };
+
+void refillDouble(Channel *ch, int index, uint32_t generation);
 
 void applyControls(Channel *ch) {
     if (!ch->queue) return;
@@ -100,8 +104,11 @@ void bufferDone(void *data, AudioQueueRef queue, AudioQueueBufferRef buffer) {
         current = tag->generation == ch->generation;
         if (current) ch->completed++;
     }
+    int index = tag->doubleBuffer;
+    uint32_t generation = tag->generation;
     delete tag;
     AudioQueueFreeBuffer(queue, buffer);
+    if (current && index >= 0) refillDouble(ch, index, generation);
     if (current) fireDue(ch);
 }
 
@@ -164,6 +171,9 @@ bool ensureQueue(Channel *ch, Format format) {
     return true;
 }
 
+OSErr enqueueSamples(Channel *ch, Format format, GuestAddr samples, uint32_t frames, uint32_t bits, bool bigEndian,
+                     bool unsignedSamples, int doubleBuffer);
+
 // bufferCmd: the header's samples, as 16-bit native integers, onto the channel's queue.
 OSErr playBuffer(Channel *ch, GuestAddr header) {
     GuestMemory &mem = memory();
@@ -202,6 +212,14 @@ OSErr playBuffer(Channel *ch, GuestAddr header) {
     } else {
         return kBadFormat;
     }
+    return enqueueSamples(ch, format, samples, frames, bits, bigEndian, unsignedSamples, -1);
+}
+
+// `frames` frames of samples at `samples` onto the channel's queue as 16-bit native integers; `doubleBuffer` is
+// SndPlayDoubleBuffer's buffer they came from, or -1.
+OSErr enqueueSamples(Channel *ch, Format format, GuestAddr samples, uint32_t frames, uint32_t bits, bool bigEndian,
+                     bool unsignedSamples, int doubleBuffer) {
+    GuestMemory &mem = memory();
     if (!format.channels || format.channels > 8 || !(bits == 8 || bits == 16) || format.rate <= 0) return kBadFormat;
     if (!frames) return noErr;
     std::lock_guard guard(ch->lock);
@@ -221,7 +239,7 @@ OSErr playBuffer(Channel *ch, GuestAddr header) {
             out[i] = int16_t((unsignedSamples ? int(raw[i]) - 128 : int(int8_t(raw[i]))) << 8);
     }
     buffer->mAudioDataByteSize = bytes;
-    buffer->mUserData = new Tag{ch, ch->generation};
+    buffer->mUserData = new Tag{ch, ch->generation, doubleBuffer};
     if (AudioQueueEnqueueBuffer(ch->queue, buffer, 0, nullptr) != noErr) {
         delete static_cast<Tag *>(buffer->mUserData);
         AudioQueueFreeBuffer(ch->queue, buffer);
@@ -229,6 +247,54 @@ OSErr playBuffer(Channel *ch, GuestAddr header) {
     }
     ch->enqueued++;
     return noErr;
+}
+
+// SndPlayDoubleBuffer. SndDoubleBufferHeader: dbhNumChannels 0, dbhSampleSize 2, dbhCompressionID 4,
+// dbhPacketSize 6, dbhSampleRate 8 (Fixed), dbhBufferPtr[2] 12 and 16, dbhDoubleBack 20. SndDoubleBuffer:
+// dbNumFrames 0, dbFlags 4 (dbBufferReady 1, dbLastBuffer 4), dbUserInfo 8, dbSoundData 16. A buffer the program
+// has marked ready is queued; once played, its ready flag is cleared and the program's doubleBack(chan, buffer)
+// called to fill it again, and it is queued again if marked ready (unless it was the last). Uncompressed only;
+// 8-bit samples offset binary, 16-bit in the guest's own order.
+constexpr uint32_t kDbBufferReady = 1, kDbLastBuffer = 4;
+
+OSErr queueDouble(Channel *ch, int index) {
+    GuestMemory &mem = memory();
+    GuestAddr header = ch->doubleHeader;
+    if (!header) return noErr;
+    GuestAddr buffer = mem.read<uint32_t>(header + 12 + 4 * index);
+    if (!buffer || !(mem.read<uint32_t>(buffer + 4) & kDbBufferReady)) return noErr;
+    Format format;
+    format.channels = uint32_t(mem.read<int16_t>(header));
+    format.rate = mem.read<uint32_t>(header + 8) / 65536.0;
+    uint32_t bits = uint32_t(mem.read<int16_t>(header + 2));
+    bool bigEndian = false;
+#if defined(B32_GUEST_BIG_ENDIAN)
+    bigEndian = bits == 16;
+#endif
+    return enqueueSamples(ch, format, buffer + 16, mem.read<uint32_t>(buffer), bits, bigEndian, bits == 8, index);
+}
+
+void refillDouble(Channel *ch, int index, uint32_t generation) {
+    dispatch_async(ch->calls, ^{
+        GuestMemory &mem = memory();
+        GuestAddr header;
+        {
+            std::lock_guard guard(ch->lock);
+            if (generation != ch->generation) return;
+            header = ch->doubleHeader;
+        }
+        if (!header) return;
+        GuestAddr buffer = mem.read<uint32_t>(header + 12 + 4 * index);
+        uint32_t flags = mem.read<uint32_t>(buffer + 4);
+        if (flags & kDbLastBuffer) return;
+        mem.write<uint32_t>(buffer + 4, flags & ~kDbBufferReady);
+        if (GuestAddr proc = mem.read<uint32_t>(header + 20)) Runtime::threadCpu().call(proc, {ch->guest, buffer});
+        {
+            std::lock_guard guard(ch->lock);
+            if (generation != ch->generation) return;
+        }
+        queueDouble(ch, index);
+    });
 }
 
 // What hasn't played is dropped; callbacks still to come don't come.
@@ -340,6 +406,10 @@ B32_THUNK(_SndDisposeChannel) {
         ch = it->second;
         channels.erase(it);
     }
+    {
+        std::lock_guard guard(ch->lock);
+        ch->doubleHeader = 0;
+    }
     silence(ch);
     dispatch_sync(ch->calls, ^{});  // a callback already on its way finishes first
     if (ch->queue) AudioQueueDispose(ch->queue, true);
@@ -381,5 +451,44 @@ B32_THUNK(_SndPlay) {
     if (!warned) log("Sound Manager: SndPlay of a 'snd ' resource isn't supported yet"), warned = true;
     c.ret(0);
 }
+// OSErr SndPlayDoubleBuffer(SndChannelPtr, SndDoubleBufferHeaderPtr): see queueDouble.
+B32_THUNK(_SndPlayDoubleBuffer) {
+    Channel *ch = channelAt(c.args.ptr());
+    GuestAddr header = c.args.ptr();
+    if (!ch) return c.ret(uint32_t(kBadChannel));
+    if (!header || c.mem.read<int16_t>(header + 4) != 0) return c.ret(uint32_t(kBadFormat));  // compressed
+    {
+        std::lock_guard guard(ch->lock);
+        ch->doubleHeader = header;
+    }
+    OSErr error = queueDouble(ch, 0);
+    if (error == noErr) error = queueDouble(ch, 1);
+    static const bool trace = getenv("B32_TRACE_SOUND") != nullptr;
+    if (trace) log("Sound Manager: SndPlayDoubleBuffer on 0x%08x: %d channels, %d bits, %.0f Hz -> %d", ch->guest,
+                   c.mem.read<int16_t>(header), c.mem.read<int16_t>(header + 2), c.mem.read<uint32_t>(header + 8) / 65536.0, error);
+    c.ret(uint32_t(int32_t(error)));
+}
+// OSErr SndGetInfo(SndChannelPtr, OSType selector, void *infoPtr): the output's rate ('srat', UnsignedFixed),
+// sample size ('ssiz') and channel count ('chav'); siUnknownInfoType for anything else.
+B32_THUNK(_SndGetInfo) {
+    c.args.ptr();
+    uint32_t selector = c.args.u32();
+    GuestAddr info = c.args.ptr();
+    if (!info) return c.ret(uint32_t(int32_t(-50)));
+    switch (selector) {
+    case 'srat': c.mem.write<uint32_t>(info, 44100u << 16); break;
+    case 'ssiz': c.mem.write<int16_t>(info, 16); break;
+    case 'chav': c.mem.write<int16_t>(info, 2); break;
+    default: return c.ret(uint32_t(int32_t(-231)));
+    }
+    c.ret(0);
+}
+// OSErr GetDefaultOutputVolume(long *level), SetDefaultOutputVolume(long level): the computer's own volume is
+// never touched; it is said to be full (0x0100 each side), and a new one is taken and ignored.
+B32_THUNK(_GetDefaultOutputVolume) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0x01000100);
+    c.ret(0);
+}
+B32_THUNK(_SetDefaultOutputVolume) { c.ret(0); }
 B32_THUNK(_NewSndCallBackUPP) { c.ret(c.args.ptr()); }
 B32_THUNK(_DisposeSndCallBackUPP) {}

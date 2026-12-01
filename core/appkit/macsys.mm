@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -1343,8 +1344,13 @@ B32_THUNK(_Gestalt) {
     case 'sys3': value = 8; break;
     case 'qtim': value = 0x07658000; break;  // QuickTime 7.6.5; its calls are thunks that fail softly
     case 'cbon': value = 0x0160; break;  // CarbonLib 1.6, as Mac OS X answered a CFM program (Bubble Trouble wants 1.0.4)
+    case 'qtrs': value = 1; break;           // QuickTime's features: its PowerPC library is present (bit 0)
+    case 'cpnt': value = 0x00030000; break;  // the Component Manager, as QuickTime 3 brought it (Cythera asks
+                                             // before it opens QuickTime Music's tune player)
+    case 'cpu ': value = 0x108; break;       // a G3 (gestaltCPU750): no AltiVec, which a program told G4 may use
     case 'cfrg': value = 1; break;       // the Code Fragment Manager is present
-    case 'thds': value = 1; break;       // the Thread Manager is present
+    case 'thds': value = 7; break;       // the Thread Manager is present (0), with specific-match support (1), and
+                                         // its PowerPC library, ThreadsLib (2), which a CFM program asks for
     case 'qd  ': value = 0x0230; break;  // 32-bit Color QuickDraw (CrossCards wants colour)
     case 'qdrw': value = 0xF; break;     // QuickDraw's features: colour, deep GWorlds, direct PixMaps, greyish text
     // The Sound Manager's attributes: 16-bit sound, double buffering, several channels, 16-bit audio support, the
@@ -1363,7 +1369,14 @@ B32_THUNK(_Gestalt) {
         else value = int32_t(selector == 'ram ' ? std::min<uint64_t>(bytes, uint64_t(2) << 30) : bytes);
         break;
     }
-    default: break;
+    default: {
+        static std::mutex lock;
+        static std::set<uint32_t> told;
+        std::lock_guard guard(lock);
+        if (told.insert(selector).second)
+            log("Gestalt('%c%c%c%c'): not answered", char(selector >> 24), char(selector >> 16), char(selector >> 8), char(selector));
+        break;
+    }
     }
     if (out) c.mem.write<int32_t>(out, value < 0 ? 0 : value);
     c.ret(value < 0 ? uint32_t(-5551) : 0);  // gestaltUndefSelectorErr

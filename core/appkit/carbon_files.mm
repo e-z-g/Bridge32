@@ -612,8 +612,40 @@ B32_THUNK(_HOpenDF) {
     int permission = c.args.u32() & 0xff;
     GuestAddr out = c.args.ptr();
     int fd = openDataFork(path, permission);
+    static const bool trace = getenv("B32_TRACE_FILES") != nullptr;
+    if (trace) log("HOpenDF(%s, %d) -> %d", path.c_str(), permission, fd);
     if (fd < 0) return c.ret(uint32_t(fd));
     if (out) c.mem.write<int16_t>(out, int16_t(fd));
+    c.ret(0);
+}
+// OSErr HOpen(...): HOpenDF's arguments; the data fork.
+B32_THUNK(_HOpen) { thunk__HOpenDF(c); }
+// OSErr HGetFInfo(short vRefNum, long dirID, ConstStr255Param name, FInfo *), HSetFInfo(..., const FInfo *): the
+// first 16 bytes of the file's Finder info (fdType, fdCreator, fdFlags, fdLocation, fdFldr), as stored
+// (big-endian).
+B32_THUNK(_HGetFInfo) {
+    int16_t volume = int16_t(c.args.u32());
+    int32_t dir = directoryOn(volume, c.args.i32());
+    std::string path = resolve(dir, pascalString(c, c.args.ptr()));
+    GuestAddr out = c.args.ptr();
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return c.ret(uint32_t(kFnfErr));
+    uint8_t finder[32] = {};
+    getxattr(path.c_str(), "com.apple.FinderInfo", finder, sizeof finder, 0, 0);
+    if (out) c.mem.copyIn(out, finder, 16);
+    c.ret(0);
+}
+B32_THUNK(_HSetFInfo) {
+    int16_t volume = int16_t(c.args.u32());
+    int32_t dir = directoryOn(volume, c.args.i32());
+    std::string path = resolve(dir, pascalString(c, c.args.ptr()));
+    GuestAddr in = c.args.ptr();
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return c.ret(uint32_t(kFnfErr));
+    uint8_t finder[32] = {};
+    getxattr(path.c_str(), "com.apple.FinderInfo", finder, sizeof finder, 0, 0);
+    if (in) std::memcpy(finder, c.mem.ptr<uint8_t>(in), 16);
+    setxattr(path.c_str(), "com.apple.FinderInfo", finder, sizeof finder, 0, 0);
     c.ret(0);
 }
 // OSErr PBHOpenDFSync(HParmBlkPtr), PBHOpenSync(HParmBlkPtr): HOpenDF in a parameter block, ioNamePtr 18,
@@ -653,6 +685,23 @@ B32_THUNK(_PBHCreateSync) {
     if (fd >= 0) ::close(fd);
     c.mem.write<int16_t>(pb + 16, result);
     c.ret(uint32_t(int32_t(result)));
+}
+// OSErr HCreate(short vRefNum, long dirID, ConstStr255Param name, OSType creator, OSType fileType): a new empty file,
+// its type and creator in its Finder info (big-endian, as stored).
+B32_THUNK(_HCreate) {
+    int16_t volume = int16_t(c.args.u32());
+    int32_t dir = directoryOn(volume, c.args.i32());
+    std::string path = resolve(dir, pascalString(c, c.args.ptr()));
+    uint32_t creator = c.args.u32(), type = c.args.u32();
+    int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
+    static const bool trace = getenv("B32_TRACE_FILES") != nullptr;
+    if (trace) log("HCreate(%s) -> %d", path.c_str(), fd >= 0 ? 0 : errnoStatus());
+    if (fd < 0) return c.ret(uint32_t(errnoStatus()));
+    ::close(fd);
+    uint8_t finder[32] = {uint8_t(type >> 24), uint8_t(type >> 16), uint8_t(type >> 8), uint8_t(type),
+                          uint8_t(creator >> 24), uint8_t(creator >> 16), uint8_t(creator >> 8), uint8_t(creator)};
+    setxattr(path.c_str(), "com.apple.FinderInfo", finder, sizeof finder, 0, 0);
+    c.ret(0);
 }
 // OSErr FSpCreate(spec, creator, type, script)
 B32_THUNK(_FSpCreate) {
@@ -759,6 +808,33 @@ B32_THUNK(_PBReadAsync) {
         if (trace && completion) log("PBReadAsync 0x%08x completion returned", pb);
     });
 }
+// OSErr PBStatusSync(ParmBlkPtr) / PBControlSync(ParmBlkPtr): a driver's status and control calls (CntrlParam:
+// ioCRefNum 24, csCode 26, csParam 28). The one driver asked about is the screen's (its GDevice's gdRefNum),
+// for its gamma table: cscGetGamma (8) puts in the VDGammaRecord csParam points to a table that changes nothing, one channel of 256 one-byte entries
+// (GammaTbl: gVersion 0, gType 2, gFormulaSize 4, gChanCnt 6, gDataCnt 8, gDataWidth 10, the data from 12),
+// and cscSetGamma, like every other control call, is taken and ignored (fades to black don't darken the
+// window). Any other status call is statusErr.
+B32_THUNK(_PBStatusSync) {
+    GuestAddr pb = c.args.ptr();
+    int code = c.mem.read<int16_t>(pb + 26);
+    if (code == 8) {
+        static GuestAddr table = 0;
+        if (!table) {
+            table = c.rt.heap().calloc(1, 12 + 256);
+            c.mem.write<int16_t>(table + 6, 1);
+            c.mem.write<int16_t>(table + 8, 256);
+            c.mem.write<int16_t>(table + 10, 8);
+            for (int i = 0; i < 256; i++) c.mem.write<uint8_t>(table + 12 + i, uint8_t(i));
+        }
+        if (GuestAddr record = c.mem.read<uint32_t>(pb + 28)) c.mem.write<uint32_t>(record, table);  // VDGammaRecord.csGTable
+        finishParamBlock(c, pb, kNoErr);
+        return;
+    }
+    static const bool trace = getenv("B32_TRACE_FILES") != nullptr;
+    if (trace) log("PBStatusSync: csCode %d of driver %d: statusErr", code, c.mem.read<int16_t>(pb + 24));
+    finishParamBlock(c, pb, -18);
+}
+B32_THUNK(_PBControlSync) { finishParamBlock(c, c.args.ptr(), kNoErr); }
 // OSErr PBFlushVolSync(ParmBlkPtr): written data is the host's to flush.
 B32_THUNK(_PBFlushVolSync) { finishParamBlock(c, c.args.ptr(), kNoErr); }
 // OSErr PBGetFCBInfoSync(FCBPBPtr): an open file (ioRefNum 24; ioFCBIndx 28 must be 0) described: its name at
@@ -1197,6 +1273,48 @@ B32_THUNK(_FMDeactivateFonts) {
 namespace {
 std::unordered_map<Handle, GuestAddr> guestHandles;
 
+// The size a handle was made or set to: the heap rounds a block up, and a classic program reads GetHandleSize
+// as the data's length (a resource's, a string list's).
+std::mutex handleSizesLock;
+std::unordered_map<GuestAddr, uint32_t> handleSizes;  // by block
+void setBlockSize(GuestAddr block, uint32_t size) {
+    std::lock_guard guard(handleSizesLock);
+    handleSizes[block] = size;
+}
+uint32_t blockSize(Call &c, GuestAddr block) {
+    if (!block) return 0;
+    {
+        std::lock_guard guard(handleSizesLock);
+        if (auto it = handleSizes.find(block); it != handleSizes.end() && c.heap.sizeOf(block)) return it->second;
+    }
+    return c.heap.sizeOf(block);
+}
+// A new handle of `size` zeroed bytes.
+GuestAddr newGuestHandle(Call &c, uint32_t size) {
+    GuestAddr master = c.heap.calloc(1, 4), block = c.heap.calloc(1, size ? size : 1);
+    c.mem.write<uint32_t>(master, block);
+    setBlockSize(block, size);
+    return master;
+}
+// A guest Pascal string's bytes as they are (a resource's name is bytes, not text).
+void rawPascal(Call &c, GuestAddr p, Str255 out) {
+    out[0] = p ? c.mem.read<uint8_t>(p) : 0;
+    if (out[0]) std::memcpy(out + 1, c.mem.ptr<uint8_t>(p + 1), out[0]);
+}
+// The host resource a guest handle is a copy of, or nullptr.
+Handle hostHandleOf(GuestAddr guest) {
+    for (auto &[host, g] : guestHandles)
+        if (g == guest) return host;
+    return nullptr;
+}
+// The guest's bytes put back into the host's handle, for writing.
+void syncToHost(Call &c, Handle host, GuestAddr guest) {
+    GuestAddr block = c.mem.read<uint32_t>(guest);
+    uint32_t size = blockSize(c, block);
+    SetHandleSize(host, Size(size));
+    if (MemError() == noErr && size) std::memcpy(*host, c.mem.ptr<uint8_t>(block), size);
+}
+
 std::string forkPath(const std::string &path) {
     NSString *contents = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents"];
     NSString *full = @(path.c_str());
@@ -1216,6 +1334,7 @@ GuestAddr toGuestHandle(Call &c, Handle host) {
     GuestAddr bytes = c.heap.alloc(uint32_t(std::max<Size>(size, 1))), master = c.heap.calloc(1, 4);
     c.mem.copyIn(bytes, *host, size_t(size));
     c.mem.write<uint32_t>(master, bytes);
+    setBlockSize(bytes, uint32_t(size));
     guestHandles[host] = master;
     return master;
 }
@@ -1307,6 +1426,34 @@ B32_THUNK(_ResolveAlias) {
     writeSpec(c, target, found);
     c.ret(0);
 }
+// OSErr NewAlias(const FSSpec *fromFile, const FSSpec *target, AliasHandle *): a version 2 record (see ResolveAlias)
+// that names the target and holds its POSIX path (tag 18), its relative levels unknown (0xFFFF), so ResolveAlias
+// finds it by the path. Big-endian, as the record is on disk.
+B32_THUNK(_NewAlias) {
+    c.args.ptr();
+    std::string path = specPath(c, c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!out) return c.ret(uint32_t(kParamErr));
+    std::string name = path.substr(path.find_last_of('/') + 1);
+    uint32_t pathLength = uint32_t(path.size()), size = 150 + 4 + pathLength + (pathLength & 1) + 4;
+    std::vector<uint8_t> record(size, 0);
+    auto put16 = [&](uint32_t at, uint16_t v) { record[at] = uint8_t(v >> 8), record[at + 1] = uint8_t(v); };
+    put16(4, uint16_t(size));
+    put16(6, 2);
+    NSData *macName = [@(name.c_str()) dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
+    record[50] = uint8_t(std::min<NSUInteger>(macName.length, 63));
+    std::memcpy(&record[51], macName.bytes, record[50]);
+    put16(130, 0xFFFF);
+    put16(132, 0xFFFF);
+    put16(150, 18);
+    put16(152, uint16_t(pathLength));
+    std::memcpy(&record[154], path.data(), pathLength);
+    put16(154 + pathLength + (pathLength & 1), 0xFFFF);
+    GuestAddr handle = newGuestHandle(c, size);
+    c.mem.copyIn(c.mem.read<uint32_t>(handle), record.data(), size);
+    c.mem.write<uint32_t>(out, handle);
+    c.ret(0);
+}
 // ResFileRefNum FSOpenResFile(const FSRef *, SInt8 permission)
 B32_THUNK(_FSOpenResFile) {
     const FSRef *ref = fsRef(c, c.args.ptr());
@@ -1351,7 +1498,10 @@ B32_THUNK(_CloseResFile) {
     // copies made for them are forgotten, or a later resource would come back as an earlier file's copy
     // (Nanosaur 2's skeletons: Wormhole's 'Hedr' read as an earlier skeleton's, with more bones than it has).
     for (auto it = guestHandles.begin(); it != guestHandles.end();)
-        if (HomeResFile(it->first) == number) it = guestHandles.erase(it);
+        if (HomeResFile(it->first) == number) {
+            if (GetResAttrs(it->first) & resChanged) syncToHost(c, it->first, it->second);  // changed: written as the guest has it
+            it = guestHandles.erase(it);
+        }
         else ++it;
     CloseResFile(number);
 }
@@ -1399,6 +1549,110 @@ B32_THUNK(_Get1Resource) {
     uint32_t type = c.args.u32();
     c.ret(toGuestHandle(c, Get1Resource(type, ResID(int16_t(c.args.u32())))));
 }
+// Handle GetNamedResource(ResType, ConstStr255Param), Get1NamedResource(...)
+B32_THUNK(_GetNamedResource) {
+    uint32_t type = c.args.u32();
+    Str255 name;
+    rawPascal(c, c.args.ptr(), name);
+    c.ret(toGuestHandle(c, GetNamedResource(type, name)));
+}
+B32_THUNK(_Get1NamedResource) {
+    uint32_t type = c.args.u32();
+    Str255 name;
+    rawPascal(c, c.args.ptr(), name);
+    c.ret(toGuestHandle(c, Get1NamedResource(type, name)));
+}
+// short UniqueID(ResType), Unique1ID(ResType)
+B32_THUNK(_UniqueID) { c.ret(uint32_t(int32_t(UniqueID(ResType(c.args.u32()))))); }
+B32_THUNK(_Unique1ID) { c.ret(uint32_t(int32_t(Unique1ID(ResType(c.args.u32()))))); }
+B32_THUNK(_SetResLoad) { SetResLoad(Boolean(c.args.u32() & 0xff)); }
+// void AddResource(Handle, ResType, ResID, ConstStr255Param name): a host handle made from the guest's bytes is
+// added to the current file, and the guest's handle stands for it from then on.
+B32_THUNK(_AddResource) {
+    GuestAddr guest = c.args.ptr();
+    uint32_t type = c.args.u32();
+    ResID id = ResID(int16_t(c.args.u32()));
+    GuestAddr namePtr = c.args.ptr();
+    Str255 name;
+    rawPascal(c, namePtr, name);
+    if (!guest) return;
+    Handle host = NewHandle(0);
+    syncToHost(c, host, guest);
+    AddResource(host, type, id, name);
+    if (ResError() == noErr) guestHandles[host] = guest;
+    else DisposeHandle(host);
+}
+// void ChangedResource(Handle), WriteResource(Handle): the guest's bytes are put back into the host's resource
+// first, so what is written is what the program changed.
+B32_THUNK(_ChangedResource) {
+    GuestAddr guest = c.args.ptr();
+    if (Handle host = hostHandleOf(guest)) {
+        syncToHost(c, host, guest);
+        ChangedResource(host);
+    }
+}
+B32_THUNK(_WriteResource) {
+    GuestAddr guest = c.args.ptr();
+    if (Handle host = hostHandleOf(guest)) {
+        syncToHost(c, host, guest);
+        WriteResource(host);
+    }
+}
+// void RemoveResource(Handle): out of its file; the guest's copy becomes an ordinary handle.
+B32_THUNK(_RemoveResource) {
+    GuestAddr guest = c.args.ptr();
+    if (Handle host = hostHandleOf(guest)) {
+        RemoveResource(host);
+        if (ResError() == noErr) {
+            guestHandles.erase(host);
+            DisposeHandle(host);
+        }
+    }
+}
+// void UpdateResFile(short): the file's resources the guest holds are put back first.
+B32_THUNK(_UpdateResFile) {
+    ResFileRefNum number = ResFileRefNum(int16_t(c.args.u32()));
+    for (auto &[host, guest] : guestHandles)
+        if (HomeResFile(host) == number) syncToHost(c, host, guest);
+    UpdateResFile(number);
+}
+// void FSpCreateResFile(const FSSpec *, OSType creator, OSType type, ScriptCode): the file made if it isn't there,
+// with an empty resource map in its resource fork.
+B32_THUNK(_FSpCreateResFile) {
+    std::string path = specPath(c, c.args.ptr());
+    uint32_t creator = c.args.u32(), type = c.args.u32();
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT, 0644);
+    if (fd >= 0) close(fd);
+    FSRef ref;
+    if (FSPathMakeRef(reinterpret_cast<const UInt8 *>(path.c_str()), &ref, nullptr) != noErr) return;
+    HFSUniStr255 resourceFork;
+    FSGetResourceForkName(&resourceFork);
+    FSCreateResourceFork(&ref, resourceFork.length, resourceFork.unicode, 0);
+    FSCatalogInfo info;
+    if (FSGetCatalogInfo(&ref, kFSCatInfoFinderInfo, &info, nullptr, nullptr, nullptr) == noErr) {
+        auto *finder = reinterpret_cast<FileInfo *>(info.finderInfo);
+        finder->fileType = type;
+        finder->fileCreator = creator;
+        FSSetCatalogInfo(&ref, kFSCatInfoFinderInfo, &info);
+    }
+    static const bool trace = getenv("B32_TRACE_RESFILES") != nullptr;
+    if (trace) log("FSpCreateResFile(%s)", path.c_str());
+}
+// short HOpenResFile(short vRefNum, long dirID, ConstStr255Param name, SInt8 permission)
+B32_THUNK(_HOpenResFile) {
+    int16_t volume = int16_t(c.args.u32());
+    int32_t dir = directoryOn(volume, c.args.i32());
+    std::string path = resolve(dir, pascalString(c, c.args.ptr()));
+    SInt8 permission = SInt8(c.args.u32());
+    FSRef ref;
+    ResFileRefNum number = -1;
+    if (FSPathMakeRef(reinterpret_cast<const UInt8 *>(path.c_str()), &ref, nullptr) == noErr) number = openResFile(&ref, permission);
+    static const bool trace = getenv("B32_TRACE_RESFILES") != nullptr;
+    if (number == -1) log("HOpenResFile(%s): not opened", path.c_str());
+    else if (trace) log("HOpenResFile(%s) -> %d", path.c_str(), number);
+    c.ret(uint32_t(int32_t(number)));
+}
+B32_THUNK(_HPurge) {}
 B32_THUNK(_LoadResource) {}
 B32_THUNK(_ReleaseResource) {}
 B32_THUNK(_HLock) {}
@@ -1427,6 +1681,20 @@ B32_THUNK(_GetSoundHeaderOffset) {
     c.ret(uint32_t(-206));  // badFormat
 }
 B32_THUNK(_HUnlock) {}
+// THz GetZone(void), SetZone(THz), InitZone(...), ApplicationZone(void), SystemZone(void): there is one heap, so
+// every zone is the same token zone and making one or switching to one changes nothing.
+namespace {
+GuestAddr tokenZone(Call &c) {
+    static GuestAddr zone = 0;
+    if (!zone) zone = c.heap.calloc(1, 64);  // a Zone header's size, read by nobody
+    return zone;
+}
+}  // namespace
+B32_THUNK(_GetZone) { c.ret(tokenZone(c)); }
+B32_THUNK(_ApplicationZone) { c.ret(tokenZone(c)); }
+B32_THUNK(_SystemZone) { c.ret(tokenZone(c)); }
+B32_THUNK(_SetZone) { c.args.ptr(); }
+B32_THUNK(_InitZone) {}
 // void MoreMasters(void): master pointers are made as handles are.
 B32_THUNK(_MoreMasters) {}
 // void SetGrowZone(GrowZoneUPP): the heap never runs short here, so the routine is never called.
@@ -1454,7 +1722,29 @@ B32_THUNK(_TempHUnlock) {
 }
 B32_THUNK(_GetHandleSize) {
     GuestAddr master = c.args.ptr();
-    c.ret(master ? c.heap.sizeOf(c.mem.read<uint32_t>(master)) : 0);
+    c.ret(master ? blockSize(c, c.mem.read<uint32_t>(master)) : 0);
+}
+B32_THUNK(_InlineGetHandleSize) {
+    GuestAddr master = c.args.ptr();
+    c.ret(master ? blockSize(c, c.mem.read<uint32_t>(master)) : 0);
+}
+// void SetHandleSize(Handle, Size): the bytes kept up to the smaller size, the rest zeroed, in a new block.
+B32_THUNK(_SetHandleSize) {
+    GuestAddr master = c.args.ptr();
+    uint32_t size = c.args.u32();
+    if (!master) return;
+    GuestAddr old = c.mem.read<uint32_t>(master);
+    uint32_t had = blockSize(c, old);
+    if (old && size <= c.heap.sizeOf(old)) {  // fits where it is
+        if (size > had) std::memset(c.mem.ptr<uint8_t>(old + had), 0, size - had);
+        setBlockSize(old, size);
+        return;
+    }
+    GuestAddr block = c.heap.calloc(1, size ? size : 1);
+    if (old && had) c.mem.copyIn(block, c.mem.ptr<char>(old), std::min(had, size));
+    c.mem.write<uint32_t>(master, block);
+    setBlockSize(block, size);
+    if (old) c.heap.free(old);
 }
 B32_THUNK(_DisposeHandle) {}
 // long Munger(Handle h, long offset, const void *ptr1, long len1, const void *ptr2, long len2): from offset, finds
@@ -1469,7 +1759,7 @@ B32_THUNK(_Munger) {
     GuestAddr p2 = c.args.ptr();
     int32_t len2 = c.args.i32();
     GuestAddr block = master ? c.mem.read<uint32_t>(master) : 0;
-    int32_t size = block ? int32_t(c.heap.sizeOf(block)) : 0;
+    int32_t size = int32_t(blockSize(c, block));
     if (!block || offset < 0 || offset > size) return c.ret(uint32_t(-1));
     const uint8_t *data = c.mem.ptr<uint8_t>(block);
     int32_t at = offset, found = len1;
@@ -1496,6 +1786,7 @@ B32_THUNK(_Munger) {
     GuestAddr fresh = c.heap.calloc(1, bytes.empty() ? 1 : uint32_t(bytes.size()));
     if (!bytes.empty()) c.mem.copyIn(fresh, bytes.data(), bytes.size());
     c.mem.write<uint32_t>(master, fresh);
+    setBlockSize(fresh, uint32_t(bytes.size()));
     c.heap.free(block);
     c.ret(uint32_t(at + len2));
 }
@@ -1503,10 +1794,8 @@ B32_THUNK(_Munger) {
 B32_THUNK(_PtrToHand) {
     GuestAddr from = c.args.ptr(), out = c.args.ptr();
     uint32_t size = c.args.u32();
-    GuestAddr master = c.heap.calloc(1, 4);
-    GuestAddr block = c.heap.calloc(1, size ? size : 1);
-    if (size && from) c.mem.copyIn(block, c.mem.ptr<char>(from), size);
-    c.mem.write<uint32_t>(master, block);
+    GuestAddr master = newGuestHandle(c, size);
+    if (size && from) c.mem.copyIn(c.mem.read<uint32_t>(master), c.mem.ptr<char>(from), size);
     if (out) c.mem.write<uint32_t>(out, master);
     c.ret(0);
 }
@@ -1520,37 +1809,39 @@ B32_THUNK(_PtrAndHand) {
         return;
     }
     GuestAddr old = c.mem.read<uint32_t>(master);
-    uint32_t had = old ? c.heap.sizeOf(old) : 0;
+    uint32_t had = blockSize(c, old);
     GuestAddr block = c.heap.calloc(1, had + size ? had + size : 1);
     if (had) c.mem.copyIn(block, c.mem.ptr<char>(old), had);
     if (size) c.mem.copyIn(block + had, c.mem.ptr<char>(from), size);
     c.mem.write<uint32_t>(master, block);
+    setBlockSize(block, had + size);
     if (old) c.heap.free(old);
     c.ret(0);
 }
 // Handle NewHandle(Size), NewHandleClear(Size): a master pointer to a zeroed block of that size on the guest heap.
 B32_THUNK(_NewHandle) {
     uint32_t size = c.args.u32();
-    GuestAddr master = c.heap.calloc(1, 4);
-    c.mem.write<uint32_t>(master, c.heap.calloc(1, size ? size : 1));
-    c.ret(master);
+    c.ret(newGuestHandle(c, size));
 }
 // Handle TempNewHandle(Size, OSErr *): an ordinary handle; there's no separate temporary memory.
 B32_THUNK(_TempNewHandle) {
     uint32_t size = c.args.u32();
     GuestAddr err = c.args.ptr();
-    GuestAddr master = c.heap.calloc(1, 4);
-    c.mem.write<uint32_t>(master, c.heap.calloc(1, size ? size : 1));
+    GuestAddr master = newGuestHandle(c, size);
     if (err) c.mem.write<int16_t>(err, 0);
     c.ret(master);
 }
 B32_THUNK(_NewHandleClear) {
     uint32_t size = c.args.u32();
-    GuestAddr master = c.heap.calloc(1, 4);
-    c.mem.write<uint32_t>(master, c.heap.calloc(1, size ? size : 1));
-    c.ret(master);
+    c.ret(newGuestHandle(c, size));
 }
 // void GetIndString(Str255 out, resID, index): the index'th Pascal string of a 'STR#' resource.
+// PicHandle GetPicture(short id): the 'PICT' resource of that id. PaletteHandle GetNewPalette(short id): the
+// 'pltt' resource, as a palette is only handed back to SetPalette here.
+B32_THUNK(_GetPicture) { c.ret(toGuestHandle(c, GetResource('PICT', ResID(int16_t(c.args.u32()))))); }
+B32_THUNK(_GetNewPalette) { c.ret(toGuestHandle(c, GetResource('pltt', ResID(int16_t(c.args.u32()))))); }
+// StringHandle GetString(short id): the 'STR ' resource of that id.
+B32_THUNK(_GetString) { c.ret(toGuestHandle(c, GetResource('STR ', ResID(int16_t(c.args.u32()))))); }
 B32_THUNK(_GetIndString) {
     GuestAddr out = c.args.ptr();
     ResID id = ResID(int16_t(c.args.u32()));

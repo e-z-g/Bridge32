@@ -93,7 +93,9 @@ GuestAddr screenDeviceHandle(Runtime &rt) {
     GuestAddr device = rt.heap().calloc(1, 64);
     rt.mem().write<uint32_t>(deviceHandle, device);
     rt.mem().write<int16_t>(device + 4, 2);  // directScreen
-    rt.mem().write<int16_t>(device + 20, 0x0004);
+    // gdFlags: the attribute bits TestDeviceAttribute reads: gdDevType (colour) 0, mainScreen 11, allInit 12,
+    // screenDevice 13, screenActive 15 (noDriver, 14, left clear: the device has a driver, the gamma calls below).
+    rt.mem().write<int16_t>(device + 20, int16_t(0xB801));
     rt.mem().write<uint32_t>(device + 22, pixmapHandle);
     writeRect(rt, device + 34, 0, 0, height, width);
     return deviceHandle;
@@ -299,6 +301,12 @@ B32_THUNK(_ActivatePalette) {}
 B32_THUNK(_GetQDGlobalsThePort) { c.ret(currentPort); }
 // short GetMBarHeight(void): Mac OS X's menu bar, 22 pixels.
 B32_THUNK(_GetMBarHeight) { c.ret(22); }
+// void LMSetMBarHeight(short): a program hiding the menu bar (0) and showing it again; the Mac's own stays.
+B32_THUNK(_LMSetMBarHeight) { c.args.u32(); }
+// void CalcVisBehind(WindowRef, RgnHandle), PaintBehind(WindowRef, RgnHandle): the Window Manager's redrawing after
+// the gray region changed; AppKit draws its own windows.
+B32_THUNK(_CalcVisBehind) {}
+B32_THUNK(_PaintBehind) {}
 // short HasDepth(GDHandle, short depth, short whichFlags, short flags): the screen can show 1 to 32 bits.
 B32_THUNK(_HasDepth) {
     c.args.ptr();
@@ -314,6 +322,26 @@ B32_THUNK(_GetCCursor) {
     c.mem.write<uint32_t>(handle, c.heap.calloc(1, 96));
     c.ret(handle);
 }
+// void GetCWMgrPort(CGrafPtr *), GetWMgrPort(GrafPtr *): the Window Manager's port, the whole screen (the screen's
+// PixMap and its bounds), made the first time it is asked for.
+namespace {
+GuestAddr windowManagerPort(Runtime &rt) {
+    static GuestAddr port = 0;
+    if (port) return port;
+    b32::appkit::screenFramebuffer(rt);
+    GuestAddr pixmap = b32::appkit::screenPixMap(rt);
+    GuestAddr bounds = rt.heap().calloc(1, 8);
+    copyRect(rt, bounds, rt.mem().read<uint32_t>(pixmap) + 6);
+    port = newWorldPort(rt, pixmap, bounds);
+    return port;
+}
+}  // namespace
+B32_THUNK(_GetCWMgrPort) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, windowManagerPort(c.rt));
+}
+B32_THUNK(_GetWMgrPort) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, windowManagerPort(c.rt));
+}
 // GDHandle GetMaxDevice(const Rect *): the deepest device over the rect, the screen's (the only one here).
 B32_THUNK(_GetMaxDevice) {
     c.args.ptr();
@@ -321,6 +349,13 @@ B32_THUNK(_GetMaxDevice) {
 }
 // GDHandle GetDeviceList(void): the first device, the screen's (the only one here).
 B32_THUNK(_GetDeviceList) { c.ret(screenDeviceHandle(c.rt)); }
+// Boolean TestDeviceAttribute(GDHandle, short attribute): that bit of gdFlags.
+B32_THUNK(_TestDeviceAttribute) {
+    GuestAddr handle = c.args.ptr();
+    int attribute = int16_t(c.args.u32());
+    GuestAddr device = handle ? c.mem.read<uint32_t>(handle) : 0;
+    c.ret(device && attribute >= 0 && attribute < 16 ? (c.mem.read<uint16_t>(device + 20) >> attribute) & 1 : 0);
+}
 // GDHandle GetNextDevice(GDHandle)
 B32_THUNK(_GetNextDevice) { c.args.ptr(); c.ret(0); }
 // GDHandle GetGDevice(void)
@@ -512,7 +547,16 @@ B32_THUNK(_EraseRect) {
 }
 // PicHandle GetPicture(short id): none. The host has nothing left that reads a 'PICT', so a
 // splash screen drawn from one is skipped, as a game does when the resource is missing.
-B32_THUNK(_GetPicture) { c.ret(0); }
+// void SetEntries(short start, short count, CSpecArray): the screen's colour table changed; the screen here has
+// direct colour, so there is no table to change.
+B32_THUNK(_SetEntries) {}
+// void RestoreDeviceClut(GDHandle): the colour table put back; there is none to put back.
+B32_THUNK(_RestoreDeviceClut) {}
+// void PortChanged(GrafPtr): the port's fields were changed by the program; they are read when used.
+B32_THUNK(_PortChanged) {}
+// void OpenPort(GrafPtr): a classic port made current; the port's fields are the program's.
+B32_THUNK(_OpenPort) { b32::appkit::currentPort = c.args.ptr(); }
+// GetPicture is carbon_files.mm's (a 'PICT' resource); a picture isn't drawn yet.
 B32_THUNK(_DrawPicture) { c.args.ptr(); }
 B32_THUNK(_KillPicture) { c.args.ptr(); }
 // The rest paint nothing: the guest's own blitter or OpenGL puts the pixels up.
@@ -802,6 +846,9 @@ B32_THUNK(_RectRgn) {
 B32_THUNK(_OpenRgn) {}
 B32_THUNK(_CloseRgn) { setRectRegion(c, c.args.ptr(), 0, 0, 0, 0); }
 // RgnHandle GetGrayRgn(void): the desktop, the screen below the menu bar (22 pixels: GetMBarHeight).
+// RgnHandle LMGetGrayRgn(void): the same region; a program that hides the menu bar adds its strip to it.
+static void thunk__GetGrayRgn(::b32::Call &c);
+B32_THUNK(_LMGetGrayRgn) { thunk__GetGrayRgn(c); }
 B32_THUNK(_GetGrayRgn) {
     static GuestAddr gray = 0;
     if (!gray) {
@@ -1082,6 +1129,8 @@ B32_THUNK(_DisposeDMDisplayModeListIteratorUPP) { c.args.ptr(); }
 
 namespace b32 {
 bool (*closeComponentHook)(GuestAddr) = nullptr;  // audiounit.mm's CloseComponent asks it first
+GuestAddr openMusicComponent(Runtime &rt, uint32_t type);  // qtmusic.mm: tune players and note allocators
+bool closeMusicComponent(GuestAddr instance);
 }
 
 namespace {
@@ -1140,7 +1189,7 @@ const bool importerHookSet = [] {
         std::lock_guard guard(importersLock);
         if (dataHandlers.erase(instance)) return true;
         Importer *imp = importerFor(instance);
-        if (!imp) return false;
+        if (!imp) return b32::closeMusicComponent(instance);
         [imp->data release];
         if (imp->image) CGImageRelease(imp->image);
         importers.erase(instance);
@@ -1183,9 +1232,10 @@ constexpr int32_t kParamErr = -50;
 }  // namespace
 
 // ComponentInstance OpenDefaultComponent(OSType type, OSType subType): a graphics importer for any image type
-// ImageIO reads; no other kind here.
+// ImageIO reads, and QuickTime Music's tune player and note allocator (qtmusic.mm); no other kind here.
 B32_THUNK(_OpenDefaultComponent) {
     uint32_t type = c.args.u32(), subtype = c.args.u32();
+    if (GuestAddr music = b32::openMusicComponent(c.rt, type)) return c.ret(music);
     if (type != kGraphicsImporterType) {
         log("OpenDefaultComponent: no '%.4s' '%.4s' component", (char *)&type, (char *)&subtype);
         c.ret(0);
@@ -1193,6 +1243,14 @@ B32_THUNK(_OpenDefaultComponent) {
     }
     c.ret(newImporter(c));
 }
+#if defined(B32_GUEST_PPC)
+// OSErr CloseComponent(ComponentInstance): audiounit.mm has it for i386 (it closes AudioUnits as well).
+B32_THUNK(_CloseComponent) {
+    GuestAddr instance = c.args.ptr();
+    if (b32::closeComponentHook) b32::closeComponentHook(instance);
+    c.ret(0);
+}
+#endif
 // OSErr GetGraphicsImporterForDataRef(Handle dataRef, OSType dataRefType, ComponentInstance *): a handle data
 // reference ('hndl', a handle that holds the handle of the bytes) or a URL one ('url ', a C string).
 B32_THUNK(_GetGraphicsImporterForDataRef) {

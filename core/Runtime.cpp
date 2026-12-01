@@ -522,28 +522,39 @@ const PefFragment *Runtime::pefLibrary(const std::string &name) {
     if (auto it = pefLibraries_.find(name); it != pefLibraries_.end()) return &it->second;
     std::vector<std::string> dirs = {mainDir_};
     dirs.insert(dirs.end(), guestLibraryDirs_.begin(), guestLibraryDirs_.end());
-    // By file name first; else by the fragment name in a 'cfrg' resource, read from the file's resource fork or the
-    // wrapped copy's plain-file copy of it (B32Guest/Forks, beside MacOS).
-    auto byFragmentName = [&](const std::string &dir) -> std::string {
+    // A fragment already on its way in (its own imports name it) is left alone here.
+    static thread_local std::vector<std::string> loading;
+    if (std::find(loading.begin(), loading.end(), name) != loading.end()) return nullptr;
+    // By file name first; else by a library member of that name in a file's 'cfrg' resource, read from the file's
+    // resource fork or the wrapped copy's plain-file copy of it (B32Guest/Forks, beside MacOS), loaded from where in
+    // the data fork the member says (never an application member: a program isn't its own library).
+    struct Found {
+        std::string file;
+        uint32_t offset = 0, length = 0;
+    };
+    auto byFragmentName = [&](const std::string &dir) -> Found {
+        Found found;
         DIR *d = opendir(dir.c_str());
-        if (!d) return {};
-        std::string found;
+        if (!d) return found;
         while (dirent *e = readdir(d)) {
             std::string file = dir + "/" + e->d_name;
-            if (e->d_name[0] == '.' || !PefLoader::isPef(file)) continue;
+            if (e->d_name[0] == '.' || !PefLoader::isPef(file) || file == image_.path) continue;
             std::string forks = dir.substr(0, dir.rfind('/')) + "/Forks/" + dir.substr(dir.rfind('/') + 1) + "/" + e->d_name;
             for (const std::string &fork : {forks, file + "/..namedfork/rsrc"})
-                for (const std::string &fragment : PefLoader::fragmentNames(fork))
-                    if (fragment == name && found.empty()) found = file;
+                for (const PefLoader::Member &member : PefLoader::fragmentMembers(fork))
+                    if (member.name == name && member.usage != 1 && found.file.empty()) found = {file, member.offset, member.length};
         }
         closedir(d);
         return found;
     };
     for (const std::string &dir : dirs) {
-        std::string file = dir + "/" + name;
-        if (access(file.c_str(), R_OK) != 0 || !PefLoader::isPef(file)) file = byFragmentName(dir);
-        if (file.empty()) continue;
-        PefFragment fragment = makePefLoader().load(file);
+        Found found{dir + "/" + name};
+        if (access(found.file.c_str(), R_OK) != 0 || !PefLoader::isPef(found.file)) found = byFragmentName(dir);
+        if (found.file.empty()) continue;
+        std::string file = found.file;
+        loading.push_back(name);
+        PefFragment fragment = makePefLoader().load(file, found.offset, found.length);
+        loading.pop_back();
         for (const auto &range : fragment.code) PowerCpu::addCfmCode(range.addr, range.size);
         if (fragment.init) pefInits_.push_back({fragment.init, file});
         return &(pefLibraries_[name] = std::move(fragment));
@@ -583,6 +594,7 @@ GuestAddr Runtime::cfmSymbol(uint32_t connection, const std::string &symbol, int
 
 void Runtime::loadPef(const std::string &path) {
     pef_ = true;
+    image_.path = path;  // known while its imports are resolved (pefLibrary skips the program's own file)
     PefFragment program = makePefLoader().load(path);
     for (const auto &range : program.code) PowerCpu::addCfmCode(range.addr, range.size);
     if (program.init) pefInits_.push_back({program.init, path});

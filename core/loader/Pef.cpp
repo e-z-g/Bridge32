@@ -215,8 +215,8 @@ std::vector<std::string> PefLoader::importedLibraries(const std::string &path) {
     return names;
 }
 
-std::vector<std::string> PefLoader::fragmentNames(const std::string &resourceForkPath) {
-    std::vector<std::string> names;
+std::vector<PefLoader::Member> PefLoader::fragmentMembers(const std::string &resourceForkPath) {
+    std::vector<Member> names;
     std::ifstream in(resourceForkPath, std::ios::binary);
     if (!in) return names;
     std::vector<uint8_t> fork{std::istreambuf_iterator<char>(in), {}};
@@ -235,13 +235,15 @@ std::vector<std::string> PefLoader::fragmentNames(const std::string &resourceFor
         if (u32(entry) != 0x63667267) continue;  // 'cfrg'
         size_t refs = typeList + u16(entry + 6);
         uint32_t data = dataAt + (u32(refs + 4) & 0xFFFFFF) + 4;
-        // cfrg 0: a 32-byte header, the member count at 28, then members of memberSize (at 40), name at 42.
+        // cfrg 0: a 32-byte header, the member count at 28, then members (CFragResourceMember): usage 22, where 23,
+        // offset 24, length 28, memberSize 40, name 42 (a Pascal string).
         uint32_t count = u32(data + 28);
         size_t member = data + 32;
         for (uint32_t m = 0; m < count && m < 64 && member + 43 <= fork.size(); m++) {
             uint8_t length = fork[member + 42];
             if (member + 43 + length > fork.size()) break;
-            names.emplace_back(reinterpret_cast<const char *>(fork.data() + member + 43), length);
+            names.push_back({std::string(reinterpret_cast<const char *>(fork.data() + member + 43), length), fork[member + 22],
+                             u32(member + 24), u32(member + 28)});
             uint16_t size = u16(member + 40);
             if (!size) break;
             member += size;
@@ -250,8 +252,13 @@ std::vector<std::string> PefLoader::fragmentNames(const std::string &resourceFor
     return names;
 }
 
-PefFragment PefLoader::load(const std::string &path) {
+PefFragment PefLoader::load(const std::string &path, uint32_t offset, uint32_t length) {
     std::vector<uint8_t> data = readFile(path);
+    if (offset || length) {  // a container inside the file: its bytes alone, as if they were the file
+        if (offset >= data.size()) fatal("PEF member at 0x%x past the end of %s", offset, path.c_str());
+        size_t end = length ? std::min<size_t>(data.size(), size_t(offset) + length) : data.size();
+        data = std::vector<uint8_t>(data.begin() + offset, data.begin() + long(end));
+    }
     Reader r{data};
     if (data.size() < kSectionHeaders || std::memcmp(data.data(), "Joy!peffpwpc", 12) != 0)
         fatal("%s is not a PowerPC PEF container", path.c_str());

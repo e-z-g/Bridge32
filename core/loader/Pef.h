@@ -46,11 +46,19 @@ public:
     static bool isPef(const std::string &path);
     // The names of the libraries a container imports, read without loading it.
     static std::vector<std::string> importedLibraries(const std::string &path);
-    // The fragment names in a resource fork's 'cfrg' resource (the names programs import a library by, which may
-    // differ from its file's: StarCraft's "Storm (Carbon)" is "StormCarbon"); empty if it has none.
-    static std::vector<std::string> fragmentNames(const std::string &resourceForkPath);
+    // The members of a resource fork's 'cfrg' resource: the names programs import a fragment by, which may differ
+    // from its file's (StarCraft's "Storm (Carbon)" is "StormCarbon"), its usage (0 an import library, 1 an
+    // application, 3 and 4 stub libraries) and where in the data fork it is (offset, length; 0 to the end). A file
+    // may hold several: Cythera carries a "ControlStripLib" after its own fragment. Empty if it has none.
+    struct Member {
+        std::string name;
+        int usage;
+        uint32_t offset, length;
+    };
+    static std::vector<Member> fragmentMembers(const std::string &resourceForkPath);
 
-    PefFragment load(const std::string &path);
+    // Loads the container at `offset` in the file (0: the file is the container).
+    PefFragment load(const std::string &path, uint32_t offset = 0, uint32_t length = 0);
 
 private:
     GuestMemory &mem_;

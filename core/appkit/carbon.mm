@@ -790,6 +790,7 @@ uint32_t trapAddress(uint16_t trap) { return (trap & 0x3FF) == 0x09F ? 0xFFFE000
 B32_THUNK(_GetToolTrapAddress) { c.ret(trapAddress(uint16_t(c.args.u32()))); }
 B32_THUNK(_GetOSTrapAddress) { c.ret(trapAddress(uint16_t(c.args.u32()))); }
 B32_THUNK(_NGetTrapAddress) { c.ret(trapAddress(uint16_t(c.args.u32()))); }
+B32_THUNK(_GetToolboxTrapAddress) { c.ret(trapAddress(uint16_t(c.args.u32()))); }
 // void UppercaseText(Ptr, short length, ScriptCode): in place, ASCII and Mac Roman's accented letters as the
 // Roman script's uppercase tables would.
 B32_THUNK(_UppercaseText) {

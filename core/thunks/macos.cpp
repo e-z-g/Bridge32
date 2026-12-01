@@ -1237,6 +1237,9 @@ B32_THUNK(_NewThread) {
     c.ret(0);
 }
 // OSErr YieldToAnyThread(void), YieldToThread(ThreadID)
+// ThreadSchedulerTaskUPP SetThreadScheduler(ThreadSchedulerTaskUPP): the turns go round in order; a program's
+// scheduler isn't asked.
+B32_THUNK(_SetThreadScheduler) { c.ret(0); }
 B32_THUNK(_YieldToAnyThread) {
     static const bool trace = getenv("B32_TRACE_YIELD") != nullptr;
     if (trace && pthread_main_np()) {
