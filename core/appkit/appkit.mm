@@ -302,10 +302,10 @@ bool isWindowInstance(id receiver) { return !object_isClass(receiver) && [receiv
 bool isViewInstance(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSView class]]; }
 NSRect guestRect(OverrideCall &o) {
     NSRect rect;
-    rect.origin.x = o.args.f32();
-    rect.origin.y = o.args.f32();
-    rect.size.width = o.args.f32();
-    rect.size.height = o.args.f32();
+    rect.origin.x = o.args.structFloat();
+    rect.origin.y = o.args.structFloat();
+    rect.size.width = o.args.structFloat();
+    rect.size.height = o.args.structFloat();
     auto bad = [](CGFloat v) { return !std::isfinite(v) || std::fabs(v) > 100000; };
     if (bad(rect.origin.x) || bad(rect.origin.y) || bad(rect.size.width) || bad(rect.size.height) || rect.size.width < 0 ||
         rect.size.height < 0) {
@@ -445,8 +445,8 @@ bool isEventInEmulatedDisplay(id r) {
 B32_OVERRIDE_WHEN_SUPER(isWindow, "setContentSize:") {
     NSWindow *window = (NSWindow *)o.receiver;
     NSSize size;
-    size.width = o.args.f32();
-    size.height = o.args.f32();
+    size.width = o.args.structFloat();
+    size.height = o.args.structFloat();
     int width, height;
     if (b32::appkit::emulatedDisplaySize(width, height) && int(size.width) == width && int(size.height) == height &&
         (window.styleMask & NSWindowStyleMaskTitled) == 0) {
@@ -778,10 +778,10 @@ B32_OVERRIDE_WHEN(isBitmapRep, "bitmapData") { o.c.ret(planesFor(o)->planes[0]);
 // (cocos2d for Mac reads every fourth byte as a label's alpha: its text came out on black boxes).
 B32_OVERRIDE_WHEN(isBitmapRep, "initWithFocusedViewRect:") {
     NSRect rect;
-    rect.origin.x = o.args.f32();
-    rect.origin.y = o.args.f32();
-    rect.size.width = o.args.f32();
-    rect.size.height = o.args.f32();
+    rect.origin.x = o.args.structFloat();
+    rect.origin.y = o.args.structFloat();
+    rect.size.width = o.args.structFloat();
+    rect.size.height = o.args.structFloat();
     NSBitmapImageRep *backing = [[(NSBitmapImageRep *)o.receiver initWithFocusedViewRect:rect] autorelease];
     NSInteger w = std::max<NSInteger>(1, NSInteger(rect.size.width + 0.5)), h = std::max<NSInteger>(1, NSInteger(rect.size.height + 0.5));
     if (!backing) return o.c.ret(0);

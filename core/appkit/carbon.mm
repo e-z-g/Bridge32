@@ -664,9 +664,9 @@ B32_THUNK(_CGEventGetLocation) {
     c.mem.write<float>(out + 4, float(at.y));
 }
 // CGError CGGetDisplaysWithPoint(CGPoint, uint32_t max, CGDirectDisplayID *displays, uint32_t *count): the point
-// by value, two floats on i386.
+// by value, two floats in the argument words (on PowerPC too: a struct's members never travel in the float registers).
 B32_THUNK(_CGGetDisplaysWithPoint) {
-    float x = c.args.f32(), y = c.args.f32();
+    float x = c.args.structFloat(), y = c.args.structFloat();
     uint32_t max = c.args.u32();
     GuestAddr out = c.args.ptr(), countOut = c.args.ptr();
     CGDirectDisplayID ids[16];

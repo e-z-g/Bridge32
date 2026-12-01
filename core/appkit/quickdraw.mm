@@ -416,7 +416,13 @@ B32_THUNK(_FrameRect) { c.args.ptr(); }
 B32_THUNK(_InvalRect) { c.args.ptr(); }
 B32_THUNK(_ValidRect) { c.args.ptr(); }
 B32_THUNK(_ClipRect) { c.args.ptr(); }
-B32_THUNK(_QDFlushPortBuffer) { c.args.ptr(); c.args.ptr(); }
+// void QDFlushPortBuffer(CGrafPtr, RgnHandle): a view's port is shown (see CopyBits, below).
+void showViewPortIfAny(Runtime &rt, GuestAddr port);
+B32_THUNK(_QDFlushPortBuffer) {
+    GuestAddr port = c.args.ptr();
+    c.args.ptr();
+    showViewPortIfAny(c.rt, port);
+}
 B32_THUNK(_PenNormal) {}
 B32_THUNK(_PenSize) { c.args.i32(); c.args.i32(); }
 // The current port's colors: what text is drawn and a rect erased in.
@@ -1288,3 +1294,215 @@ B32_THUNK(_DecompressImage) {
     c.ret(0);
 }
 B32_THUNK(_GraphicsImportSetQuality) { c.ret(0); }
+
+// --- NSQuickDrawView's port and CopyBits ----------------------------------------------------------------------
+// A view's port (-[NSQuickDrawView qdPort]) has 32-bit pixels of the guest's own, the view's size, which the guest
+// draws into or CopyBits copies into (Allegro 4's windowed driver: Pyjamarama), shown as the view's layer after each
+// copy and QDFlushPortBuffer. Pixels are the guest's: 32-bit xRGB in the guest's byte order.
+
+#include "core/objc/Bridge.h"
+#include "core/objc/Dispatch.h"
+
+#include <objc/runtime.h>
+
+namespace {
+
+struct ViewPort {
+    NSView *view;
+    GuestAddr base;
+    uint32_t width, height, rowBytes;
+};
+std::mutex viewPortsLock;
+std::unordered_map<GuestAddr, ViewPort> viewPorts;        // port -> its view and pixels
+std::unordered_map<void *, GuestAddr> portOfView;          // NSView * -> port
+std::unordered_map<GuestAddr, std::atomic<bool> *> showPending;  // port -> a layer update already queued
+
+bool isQuickDrawView(id receiver) {
+    static Class quickDrawView = objc_getClass("NSQuickDrawView");
+    return quickDrawView && !object_isClass(receiver) && [receiver isKindOfClass:quickDrawView];
+}
+
+GuestAddr viewPortOf(Runtime &rt, NSView *view) {
+    std::lock_guard guard(viewPortsLock);
+    if (auto it = portOfView.find((__bridge void *)view); it != portOfView.end()) return it->second;
+    NSSize size = view.bounds.size;
+    if (size.width < 1 || size.height < 1) size = view.window.contentView.bounds.size;
+    uint32_t width = std::max<uint32_t>(1, uint32_t(size.width)), height = std::max<uint32_t>(1, uint32_t(size.height));
+    uint32_t rowBytes = width * 4;
+    GuestAddr base = rt.heap().calloc(height, rowBytes);
+    GuestAddr bounds = rt.heap().calloc(1, 8);
+    writeRect(rt, bounds, 0, 0, int16_t(height), int16_t(width));
+    GuestAddr port = newWorldPort(rt, newPixMapHandle(rt, base, rowBytes, bounds, 32), bounds);
+    viewPorts[port] = {view, base, width, height, rowBytes};
+    portOfView[(__bridge void *)view] = port;
+    showPending[port] = new std::atomic<bool>(false);
+    [view retain];
+    log("NSQuickDrawView port 0x%08x: %ux%u", port, width, height);
+    return port;
+}
+
+// The port whose pixels start at base, or 0.
+GuestAddr viewPortWithBase(GuestAddr base) {
+    std::lock_guard guard(viewPortsLock);
+    for (auto &[port, vp] : viewPorts)
+        if (vp.base == base) return port;
+    return 0;
+}
+
+// Puts a view port's pixels in its view, on the main thread; one update queued at a time.
+void showViewPort(Runtime &rt, GuestAddr port) {
+    ViewPort vp;
+    std::atomic<bool> *pending;
+    {
+        std::lock_guard guard(viewPortsLock);
+        auto it = viewPorts.find(port);
+        if (it == viewPorts.end()) return;
+        vp = it->second;
+        pending = showPending[port];
+    }
+    if (pending->exchange(true)) return;
+    GuestMemory *mem = &rt.mem();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        pending->store(false);
+        size_t bytes = size_t(vp.rowBytes) * vp.height;
+        CFDataRef data = CFDataCreate(nullptr, mem->ptr<UInt8>(vp.base), CFIndex(bytes));
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+#if defined(B32_GUEST_BIG_ENDIAN)
+        CGBitmapInfo info = kCGBitmapByteOrder32Big | CGBitmapInfo(kCGImageAlphaNoneSkipFirst);
+#else
+        CGBitmapInfo info = kCGBitmapByteOrder32Little | CGBitmapInfo(kCGImageAlphaNoneSkipFirst);
+#endif
+        CGImageRef image = CGImageCreate(vp.width, vp.height, 8, 32, vp.rowBytes, space, info, provider, nullptr, false,
+                                         kCGRenderingIntentDefault);
+        vp.view.wantsLayer = YES;
+        vp.view.layer.contentsGravity = kCAGravityResize;
+        vp.view.layer.magnificationFilter = kCAFilterNearest;
+        vp.view.layer.contents = (__bridge id)image;
+        CGImageRelease(image);
+        CGColorSpaceRelease(space);
+        CGDataProviderRelease(provider);
+        CFRelease(data);
+    });
+}
+
+// A BitMap or PixMap as CopyBits is given it: baseAddr 0, rowBytes 4 (top bit: a PixMap), bounds 6, and in a PixMap
+// pixelSize 32, pmTable 42.
+struct Bits {
+    GuestAddr base;
+    uint32_t rowBytes;
+    int16_t top, left, bottom, right;
+    int depth;
+    GuestAddr table;  // CTabHandle of an indexed PixMap
+};
+Bits readBits(GuestMemory &mem, GuestAddr map) {
+    Bits b{};
+    b.base = mem.read<uint32_t>(map);
+    uint16_t rb = mem.read<uint16_t>(map + 4);
+    b.rowBytes = rb & 0x3fff;
+    b.top = mem.read<int16_t>(map + 6);
+    b.left = mem.read<int16_t>(map + 8);
+    b.bottom = mem.read<int16_t>(map + 10);
+    b.right = mem.read<int16_t>(map + 12);
+    b.depth = (rb & 0x8000) ? mem.read<int16_t>(map + 32) : 1;
+    b.table = (rb & 0x8000) ? mem.read<uint32_t>(map + 42) : 0;
+    return b;
+}
+
+// One pixel as 0x00RRGGBB.
+uint32_t readPixel(GuestMemory &mem, const Bits &b, const uint32_t *palette, int x, int y) {
+    GuestAddr row = b.base + uint32_t(y - b.top) * b.rowBytes;
+    int dx = x - b.left;
+    switch (b.depth) {
+    case 32: return mem.read<uint32_t>(row + uint32_t(dx) * 4) & 0xFFFFFF;
+    case 16: {
+        uint16_t p = mem.read<uint16_t>(row + uint32_t(dx) * 2);
+        uint32_t r = (p >> 10) & 31, g = (p >> 5) & 31, bl = p & 31;
+        return (r << 19 | r << 14) & 0xFF0000 | (g << 11 | g << 6) & 0xFF00 | (bl << 3 | bl >> 2);
+    }
+    case 8: return palette[mem.read<uint8_t>(row + uint32_t(dx))];
+    case 1: return (mem.read<uint8_t>(row + uint32_t(dx) / 8) >> (7 - dx % 8)) & 1 ? 0 : 0xFFFFFF;
+    default: return 0;
+    }
+}
+void writePixel(GuestMemory &mem, const Bits &b, int x, int y, uint32_t rgb) {
+    GuestAddr row = b.base + uint32_t(y - b.top) * b.rowBytes;
+    int dx = x - b.left;
+    switch (b.depth) {
+    case 32: mem.write<uint32_t>(row + uint32_t(dx) * 4, rgb); break;
+    case 16:
+        mem.write<uint16_t>(row + uint32_t(dx) * 2,
+                            uint16_t((rgb >> 9 & 0x7C00) | (rgb >> 6 & 0x03E0) | (rgb >> 3 & 0x001F)));
+        break;
+    default: break;
+    }
+}
+
+}  // namespace
+
+B32_OVERRIDE_WHEN(isQuickDrawView, "qdPort") { o.c.ret(viewPortOf(o.c.rt, (NSView *)o.receiver)); }
+
+// OSErr LockPortBits(GrafPtr), UnlockPortBits(GrafPtr): the pixels never move.
+B32_THUNK(_LockPortBits) { c.args.ptr(); c.ret(0); }
+B32_THUNK(_UnlockPortBits) { c.args.ptr(); c.ret(0); }
+// const BitMap *GetPortBitMapForCopyBits(CGrafPtr): the port's PixMap itself.
+B32_THUNK(_GetPortBitMapForCopyBits) { c.ret(c.mem.read<uint32_t>(c.mem.read<uint32_t>(c.args.ptr() + 4))); }
+// Boolean QDDone(GrafPtr): drawing here is done when the call returns.
+B32_THUNK(_QDDone) { c.args.ptr(); c.ret(1); }
+
+// void CopyBits(const BitMap *src, const BitMap *dst, const Rect *srcRect, const Rect *dstRect, short mode,
+// RgnHandle mask): a plain copy, scaled to the destination rect, between 1-, 8- (through the colour table), 16- and
+// 32-bit maps; the mode and mask are left out. Into a view's port, the view is shown afterwards.
+B32_THUNK(_CopyBits) {
+    GuestAddr srcMap = c.args.ptr(), dstMap = c.args.ptr(), srcRect = c.args.ptr(), dstRect = c.args.ptr();
+    c.args.i32();
+    c.args.ptr();
+    Bits src = readBits(c.mem, srcMap), dst = readBits(c.mem, dstMap);
+    auto rectAt = [&](GuestAddr r, int16_t v[4]) {
+        for (int i = 0; i < 4; i++) v[i] = c.mem.read<int16_t>(r + uint32_t(i) * 2);
+    };
+    int16_t s[4], d[4];  // top, left, bottom, right
+    rectAt(srcRect, s);
+    rectAt(dstRect, d);
+    int sw = s[3] - s[1], sh = s[2] - s[0], dw = d[3] - d[1], dh = d[2] - d[0];
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || !src.base || !dst.base) return;
+    uint32_t palette[256] = {};
+    if (src.depth == 8 && src.table) {
+        GuestAddr table = c.mem.read<uint32_t>(src.table);
+        int count = std::min(255, int(c.mem.read<int16_t>(table + 6))) + 1;
+        for (int i = 0; i < count; i++) {
+            GuestAddr spec = table + 8 + uint32_t(i) * 8;
+            int index = c.mem.read<int16_t>(spec) & 0xFF;
+            palette[index] = uint32_t(c.mem.read<uint16_t>(spec + 2) >> 8) << 16 |
+                             uint32_t(c.mem.read<uint16_t>(spec + 4) >> 8) << 8 | (c.mem.read<uint16_t>(spec + 6) >> 8);
+        }
+    }
+    bool sameSize = sw == dw && sh == dh;
+    for (int y = d[0]; y < d[2]; y++) {
+        if (y < dst.top || y >= dst.bottom) continue;
+        int sy = s[0] + (sameSize ? y - d[0] : (y - d[0]) * sh / dh);
+        if (sy < src.top || sy >= src.bottom) continue;
+        if (sameSize && src.depth == dst.depth && src.depth >= 8) {
+            // A row at a time: the bytes as they are.
+            int x0 = std::max<int>(d[1], dst.left), x1 = std::min<int>(d[3], dst.right);
+            int sx0 = s[1] + (x0 - d[1]);
+            int lo = std::max(sx0, int(src.left)), shift = lo - sx0;
+            int n = std::min(x1 - x0 - shift, int(src.right) - lo);
+            if (n <= 0) continue;
+            uint32_t bpp = uint32_t(src.depth) / 8;
+            std::memmove(c.mem.ptr<uint8_t>(dst.base + uint32_t(y - dst.top) * dst.rowBytes + uint32_t(x0 + shift - dst.left) * bpp),
+                         c.mem.ptr<uint8_t>(src.base + uint32_t(sy - src.top) * src.rowBytes + uint32_t(lo - src.left) * bpp),
+                         size_t(n) * bpp);
+            continue;
+        }
+        for (int x = d[1]; x < d[3]; x++) {
+            if (x < dst.left || x >= dst.right) continue;
+            int sx = s[1] + (sameSize ? x - d[1] : (x - d[1]) * sw / dw);
+            if (sx < src.left || sx >= src.right) continue;
+            writePixel(c.mem, dst, x, y, readPixel(c.mem, src, palette, sx, sy));
+        }
+    }
+    if (GuestAddr port = viewPortWithBase(dst.base)) showViewPort(c.rt, port);
+}
+
+void showViewPortIfAny(Runtime &rt, GuestAddr port) { showViewPort(rt, port); }
