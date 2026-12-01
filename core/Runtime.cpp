@@ -148,7 +148,11 @@ uint32_t Runtime::runThread(uint32_t slot, GuestAddr fn, GuestAddr arg) {
     return result;
 }
 
-Runtime::~Runtime() = default;
+Runtime::~Runtime() {
+    // The clock thread writes guest memory, which goes with mem_.
+    commClockStop_ = true;
+    if (commClock_.joinable()) commClock_.join();
+}
 
 GuestAddr Runtime::dataSymbol(const std::string &symbol) {
     if (auto it = data_.find(symbol); it != data_.end()) return it->second;
@@ -527,12 +531,12 @@ int Runtime::run(const std::vector<std::string> &argv, const std::vector<std::st
         mem_->write<uint64_t>(kCommPage + 0x38, uint64_t(512) << 20);       // _COMM_PAGE_MEMORY_SIZE
         mem_->write<uint64_t>(kCommPage + 0x80, mach_absolute_time());      // _COMM_PAGE_APPROX_TIME
         mem_->write<uint8_t>(kCommPage + 0x88, 1);                           // ..._SUPPORTED
-        std::thread([mem = mem_.get()] {
-            for (;;) {
+        commClock_ = std::thread([this, mem = mem_.get()] {
+            while (!commClockStop_.load(std::memory_order_relaxed)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 mem->atomicStore<uint64_t>(kCommPage + 0x80, mach_absolute_time());
             }
-        }).detach();
+        });
     }
 #endif
     GuestAddr argvAddr, envpAddr, appleAddr;

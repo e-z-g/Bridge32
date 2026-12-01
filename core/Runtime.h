@@ -7,10 +7,12 @@
 #include "core/mem/GuestHeap.h"
 #include "core/thunks/Thunks.h"
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -123,6 +125,9 @@ private:
                                 GuestAddr *appleOut);
 
     std::unique_ptr<GuestMemory> mem_;
+    // Keeps the comm page's approximate time current; stopped and joined before mem_ goes.
+    std::thread commClock_;
+    std::atomic<bool> commClockStop_{false};
     std::unique_ptr<GuestHeap> heap_;
     std::unique_ptr<ThunkTable> thunks_;
     CpuFactory makeCpu_;
