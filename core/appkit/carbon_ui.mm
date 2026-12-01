@@ -544,12 +544,20 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
     addSubviews(c, doc, e, window, compositing ? frame.origin : origin, compositing);
 }
 
+// The window's buttons as its class allows them (the Window Manager reference, Window Attributes): a close and a
+// collapse box only on document (6), floating (5) and utility (8) windows, resizing also on movable modal (4) and
+// sheet (11) ones. A nib gives no class for a document window. Nanosaur 2's dialogs are movable modal: a close box
+// on its anaglyph calibration window closed it with its modal loop still running, and the Video Mode dialog behind
+// it took nothing more.
 NSWindowStyleMask styleFor(NSXMLElement *e) {
     NSWindowStyleMask style = NSWindowStyleMaskTitled;
     auto no = [&](NSString *key) { return [[childText(e, key) uppercaseString] isEqualToString:@"FALSE"]; };
-    if (!no(@"hasCloseBox")) style |= NSWindowStyleMaskClosable;
-    if (!no(@"hasCollapseBox")) style |= NSWindowStyleMaskMiniaturizable;
-    if (!no(@"isResizable")) style |= NSWindowStyleMaskResizable;
+    int windowClass = childText(e, @"carbonWindowClass") ? [childText(e, @"carbonWindowClass") intValue] : 6;
+    bool boxes = windowClass == 5 || windowClass == 6 || windowClass == 8;
+    bool resizable = boxes || windowClass == 4 || windowClass == 11;
+    if (boxes && !no(@"hasCloseBox")) style |= NSWindowStyleMaskClosable;
+    if (boxes && !no(@"hasCollapseBox")) style |= NSWindowStyleMaskMiniaturizable;
+    if (resizable && !no(@"isResizable")) style |= NSWindowStyleMaskResizable;
     return style;
 }
 
