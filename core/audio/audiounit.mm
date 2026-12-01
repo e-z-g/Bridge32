@@ -173,7 +173,7 @@ B32_THUNK(_OpenAComponent) { thunk__AudioComponentInstanceNew(c); }
 namespace b32 {
 // Other kinds of component instance (QuickTime's graphics importers, in quickdraw.mm) are closed by whoever made
 // them: true when the hook knew the instance.
-bool (*closeComponentHook)(GuestAddr) = nullptr;
+extern bool (*closeComponentHook)(GuestAddr);  // defined in quickdraw.mm, which the PowerPC build also has
 }  // namespace b32
 B32_THUNK(_CloseComponent) {
     if (b32::closeComponentHook && b32::closeComponentHook(c.cpu.arg(0))) {

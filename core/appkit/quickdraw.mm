@@ -926,7 +926,7 @@ B32_THUNK(_DisposeDMDisplayModeListIteratorUPP) { c.args.ptr(); }
 // with the image's alpha unpremultiplied (what QuickTime's copy mode leaves), 16-bit ones as xRGB 1555.
 
 namespace b32 {
-extern bool (*closeComponentHook)(GuestAddr);  // audiounit.mm's CloseComponent asks it first
+bool (*closeComponentHook)(GuestAddr) = nullptr;  // audiounit.mm's CloseComponent asks it first
 }
 
 namespace {
