@@ -4,6 +4,8 @@
 #include "Thunks.h"
 #include "core/Log.h"
 #include "core/Runtime.h"
+#include "core/arch/ppc/PowerCpu.h"
+#include "core/mem/Layout.h"
 
 #include <string>
 #include <vector>
@@ -58,14 +60,35 @@ B32_THUNK(_SndSoundManagerVersion) {
     c.mem.write<uint32_t>(out, 0x03600000);
 }
 
-// long CallUniversalProc(UniversalProcPtr, ProcInfoType, ...): on PowerPC a routine descriptor is the procedure
-// itself (NewRoutineDescriptor), so it is called with the arguments that follow, up to eight words.
+// long CallUniversalProc(UniversalProcPtr, ProcInfoType, ...). A UniversalProcPtr is one of two things here: a
+// PowerPC procedure (NewRoutineDescriptor gives the transition vector itself), called with the arguments that
+// follow, up to eight words; or, as on a PowerPC Mac where the Mixed Mode Manager ran it, 68K code. There is no 68K
+// processor here, so the 68K routines programs are known to run are recognised by their bytes and their effect
+// given: Cythera's sound mixer turns interrupts off and back on around its work by copying two to its stack (the
+// Cythera workspace's doc/functions/unnamed.md, sub_0B8D20 and sub_0B8D68): 40C0 007C 0700 4E75 (MOVE SR,D0;
+// ORI #$0700,SR; RTS), which gives back the status register as it was (0x2000: supervisor, no interrupts masked),
+// and 46C0 4E75 (MOVE D0,SR; RTS), which does nothing that can be seen here. Any other 68K routine is logged once
+// and given 0.
 B32_THUNK(_CallUniversalProc) {
     GuestAddr proc = c.args.ptr();
-    c.args.u32();
+    uint32_t procInfo = c.args.u32();
     std::vector<uint32_t> words;
     for (int i = 0; i < 8; i++) words.push_back(c.args.u32());
-    c.ret(proc ? uint32_t(c.cpu.call(proc, words)) : 0);
+    if (!proc) return c.ret(0);
+    uint32_t first = c.mem.read<uint32_t>(proc);
+    bool tvector = PowerCpu::isCfmCode(first) ||  // the program's code, or a thunk's stub
+                   (first >= layout::kStubBase && first < layout::kStubBase + layout::kStubRegionSize);
+    if (tvector) return c.ret(uint32_t(c.cpu.call(proc, words)));
+    uint16_t op0 = c.mem.read<uint16_t>(proc), op1 = c.mem.read<uint16_t>(proc + 2);
+    if (op0 == 0x40C0 && op1 == 0x007C && c.mem.read<uint16_t>(proc + 4) == 0x0700 && c.mem.read<uint16_t>(proc + 6) == 0x4E75)
+        return c.ret(0x2000);
+    if (op0 == 0x46C0 && op1 == 0x4E75) return c.ret(0);
+    static bool told = false;
+    if (!told) {
+        told = true;
+        log("CallUniversalProc: 68K code at 0x%08x (%04x %04x ...; procInfo 0x%x) not run", proc, op0, op1, procInfo);
+    }
+    c.ret(0);
 }
 // Boolean NavServicesCanRun(void): Navigation Services' dialogs aren't here.
 B32_THUNK(_NavServicesCanRun) { c.ret(0); }

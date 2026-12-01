@@ -586,16 +586,18 @@ B32_THUNK(_GetQDGlobalsArrow) {
 // Points: { short v, h }, a word on the stack when passed by value (v in its low half).
 // void AddPt(Point src, Point *dst), SubPt(Point src, Point *dst): dst plus or minus src.
 B32_THUNK(_AddPt) {
-    uint32_t src = c.args.u32();
+    int16_t v, h;
+    b32::appkit::splitPoint(c.args.u32(), v, h);
     GuestAddr dst = c.args.ptr();
-    c.mem.write<int16_t>(dst, int16_t(c.mem.read<int16_t>(dst) + int16_t(src)));
-    c.mem.write<int16_t>(dst + 2, int16_t(c.mem.read<int16_t>(dst + 2) + int16_t(src >> 16)));
+    c.mem.write<int16_t>(dst, int16_t(c.mem.read<int16_t>(dst) + v));
+    c.mem.write<int16_t>(dst + 2, int16_t(c.mem.read<int16_t>(dst + 2) + h));
 }
 B32_THUNK(_SubPt) {
-    uint32_t src = c.args.u32();
+    int16_t v, h;
+    b32::appkit::splitPoint(c.args.u32(), v, h);
     GuestAddr dst = c.args.ptr();
-    c.mem.write<int16_t>(dst, int16_t(c.mem.read<int16_t>(dst) - int16_t(src)));
-    c.mem.write<int16_t>(dst + 2, int16_t(c.mem.read<int16_t>(dst + 2) - int16_t(src >> 16)));
+    c.mem.write<int16_t>(dst, int16_t(c.mem.read<int16_t>(dst) - v));
+    c.mem.write<int16_t>(dst + 2, int16_t(c.mem.read<int16_t>(dst + 2) - h));
 }
 // Boolean EqualPt(Point, Point)
 B32_THUNK(_EqualPt) {
@@ -604,9 +606,9 @@ B32_THUNK(_EqualPt) {
 }
 // Boolean PtInRect(Point, const Rect *): on the top or left edge counts, the bottom or right doesn't.
 B32_THUNK(_PtInRect) {
-    uint32_t pt = c.args.u32();
+    int16_t v, h;
+    b32::appkit::splitPoint(c.args.u32(), v, h);
     GuestAddr rect = c.args.ptr();
-    int16_t v = int16_t(pt), h = int16_t(pt >> 16);
     c.ret(v >= c.mem.read<int16_t>(rect) && h >= c.mem.read<int16_t>(rect + 2) && v < c.mem.read<int16_t>(rect + 4) &&
           h < c.mem.read<int16_t>(rect + 6));
 }
@@ -617,8 +619,10 @@ B32_THUNK(_PinRect) {
     uint32_t pt = c.args.u32();
     int16_t top = c.mem.read<int16_t>(rect), left = c.mem.read<int16_t>(rect + 2);
     int16_t bottom = c.mem.read<int16_t>(rect + 4), right = c.mem.read<int16_t>(rect + 6);
-    int16_t v = std::max(top, std::min(int16_t(pt), int16_t(bottom - 1)));
-    int16_t h = std::max(left, std::min(int16_t(pt >> 16), int16_t(right - 1)));
+    int16_t pv, ph;
+    b32::appkit::splitPoint(pt, pv, ph);
+    int16_t v = std::max(top, std::min(pv, int16_t(bottom - 1)));
+    int16_t h = std::max(left, std::min(ph, int16_t(right - 1)));
     c.ret(uint32_t(uint16_t(v)) << 16 | uint16_t(h));
 }
 // void EraseRect(const Rect *): the current port's background color, in a GWorld's pixels.
@@ -956,7 +960,9 @@ B32_THUNK(_PtInRgn) {
     uint32_t pt = c.args.u32();
     GuestAddr region = regionOf(c, c.args.ptr());
     std::vector<uint8_t> record = regionRecord(c, region);
-    c.ret(region && b32_region_contains_point(record.data(), long(record.size()), int16_t(pt >> 16), int16_t(pt)) == 1);
+    int16_t v, h;
+    b32::appkit::splitPoint(pt, v, h);
+    c.ret(region && b32_region_contains_point(record.data(), long(record.size()), h, v) == 1);
 }
 // Boolean RectInRgn(const Rect *, RgnHandle): whether any of the rectangle is in the region.
 B32_THUNK(_RectInRgn) {

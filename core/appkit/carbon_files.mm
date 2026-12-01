@@ -6,6 +6,7 @@
 #include "core/Runtime.h"
 #include "core/thunks/Thunks.h"
 
+#import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #include <CoreServices/CoreServices.h>
 #include <CoreText/CoreText.h>
@@ -127,6 +128,61 @@ std::string specPath(Call &c, GuestAddr spec) {
 namespace b32::appkit {
 std::string specFilePath(Call &c, GuestAddr spec) { return specPath(c, spec); }
 }  // namespace b32::appkit
+
+// --- the Standard File Package -------------------------------------------------------------------
+// void StandardPutFile(ConstStr255Param prompt, ConstStr255Param defaultName, StandardFileReply *), StandardGetFile(
+// FileFilterUPP, short numTypes, ConstSFTypeListPtr, StandardFileReply *), StandardGetFilePreview(...): AppKit's save
+// and open panels. StandardFileReply: sfGood 0, sfReplacing 1, sfType 2, sfFile 6 (an FSSpec), sfScript 76,
+// sfFlags 78, sfIsFolder 80, sfIsVolume 81; 88 bytes. With B32_AUTO_OK (a test run with no one at the screen) the
+// save is answered with the default name in the program's own folder, and an open is cancelled.
+namespace {
+std::string programFolder() {
+    return [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents/B32Guest/MacOS"].fileSystemRepresentation;
+}
+void finishReply(Call &c, GuestAddr reply, const std::string &path, bool replacing) {
+    for (uint32_t i = 0; i < 88; i++) c.mem.write<uint8_t>(reply + i, 0);
+    if (path.empty()) return;
+    c.mem.write<uint8_t>(reply, 1);
+    c.mem.write<uint8_t>(reply + 1, replacing ? 1 : 0);
+    uint8_t finder[32] = {};
+    if (getxattr(path.c_str(), "com.apple.FinderInfo", finder, sizeof finder, 0, 0) >= 4) c.mem.copyIn(reply + 2, finder, 4);
+    writeSpec(c, reply + 6, path);
+}
+std::string runPanel(bool save, NSString *prompt, NSString *name) {
+    __block std::string chosen;
+    void (^work)(void) = ^{
+        NSSavePanel *panel = save ? [NSSavePanel savePanel] : [NSOpenPanel openPanel];
+        if (prompt.length) panel.message = prompt;
+        if (save && name.length) panel.nameFieldStringValue = name;
+        if ([panel runModal] == NSModalResponseOK && panel.URL) chosen = panel.URL.fileSystemRepresentation;
+    };
+    if (pthread_main_np()) work();
+    else dispatch_sync(dispatch_get_main_queue(), work);
+    return chosen;
+}
+}  // namespace
+B32_THUNK(_StandardPutFile) {
+    GuestAddr prompt = c.args.ptr(), defaultName = c.args.ptr(), reply = c.args.ptr();
+    if (!reply) return;
+    std::string name = pascalString(c, defaultName), path;
+    if (getenv("B32_AUTO_OK")) path = programFolder() + "/" + (name.empty() ? std::string("untitled") : name);
+    else path = runPanel(true, @(pascalString(c, prompt).c_str()), @(name.c_str()));
+    log("StandardPutFile: %s", path.empty() ? "cancelled" : path.c_str());
+    struct stat st{};
+    finishReply(c, reply, path, !path.empty() && ::stat(path.c_str(), &st) == 0);
+}
+B32_THUNK(_StandardGetFile) {
+    c.args.ptr();
+    c.args.u32();
+    c.args.ptr();
+    GuestAddr reply = c.args.ptr();
+    if (!reply) return;
+    std::string path = getenv("B32_AUTO_OK") ? std::string() : runPanel(false, nil, nil);
+    log("StandardGetFile: %s", path.empty() ? "cancelled" : path.c_str());
+    finishReply(c, reply, path, false);
+}
+// void StandardGetFilePreview(FileFilterUPP, short, ConstSFTypeListPtr, StandardFileReply *): as StandardGetFile.
+B32_THUNK(_StandardGetFilePreview) { thunk__StandardGetFile(c); }
 #if defined(B32_GUEST_PPC)
 void b32::pefFileSpec(Runtime &rt, Cpu &cpu, GuestAddr spec, const std::string &path) {
     Call c{rt, cpu, rt.mem(), rt.heap(), Args(cpu), "CFragInitBlock"};
@@ -1776,14 +1832,87 @@ B32_THUNK(_SetZone) { c.args.ptr(); }
 B32_THUNK(_InitZone) {}
 // OSErr FlushVol(ConstStr63Param, short vRefNum): written data is the host's to flush.
 B32_THUNK(_FlushVol) { c.ret(0); }
-// StringPtr PLstrcpy(StringPtr dst, ConstStr255Param src)
+// StdCLib's Pascal-string routines (MPW's PLStringFuncs.h), which Cythera finds at run time with FindSymbol
+// (the Cythera workspace's doc/functions/unnamed.md, sub_0BC7DC): PLstrcmp, PLstrncmp, PLstrcpy, PLstrncpy,
+// PLstrcat, PLstrncat, PLstrchr, PLstrrchr, PLstrpbrk, PLstrspn, PLstrstr, PLstrlen, PLpos. A Pascal string is a
+// length byte and that many bytes; positions PLpos gives count from 1, 0 for none; the char routines give a pointer
+// into the string or 0.
+namespace {
+std::string pstr(Call &c, GuestAddr p) { return p ? std::string(c.mem.ptr<char>(p + 1), c.mem.read<uint8_t>(p)) : std::string(); }
+void putPstr(Call &c, GuestAddr p, const std::string &s) {
+    uint8_t n = uint8_t(std::min<size_t>(s.size(), 255));
+    c.mem.write<uint8_t>(p, n);
+    if (n) c.mem.copyIn(p + 1, s.data(), n);
+}
+int compareBytes(const std::string &a, const std::string &b) {
+    int r = std::memcmp(a.data(), b.data(), std::min(a.size(), b.size()));
+    return r ? (r < 0 ? -1 : 1) : a.size() < b.size() ? -1 : a.size() > b.size() ? 1 : 0;
+}
+}  // namespace
 B32_THUNK(_PLstrcpy) {
     GuestAddr dst = c.args.ptr(), src = c.args.ptr();
-    if (dst && src) {
-        uint8_t n = c.mem.read<uint8_t>(src);
-        for (uint32_t i = 0; i <= n; i++) c.mem.write<uint8_t>(dst + i, c.mem.read<uint8_t>(src + i));
-    }
+    if (dst && src) putPstr(c, dst, pstr(c, src));
     c.ret(dst);
+}
+B32_THUNK(_PLstrncpy) {
+    GuestAddr dst = c.args.ptr(), src = c.args.ptr();
+    int16_t n = int16_t(c.args.u32());
+    if (dst && src) putPstr(c, dst, pstr(c, src).substr(0, size_t(std::max<int16_t>(n, 0))));
+    c.ret(dst);
+}
+B32_THUNK(_PLstrcat) {
+    GuestAddr dst = c.args.ptr(), src = c.args.ptr();
+    if (dst && src) putPstr(c, dst, pstr(c, dst) + pstr(c, src));
+    c.ret(dst);
+}
+B32_THUNK(_PLstrncat) {
+    GuestAddr dst = c.args.ptr(), src = c.args.ptr();
+    int16_t n = int16_t(c.args.u32());
+    if (dst && src) putPstr(c, dst, pstr(c, dst) + pstr(c, src).substr(0, size_t(std::max<int16_t>(n, 0))));
+    c.ret(dst);
+}
+B32_THUNK(_PLstrcmp) {
+    GuestAddr a = c.args.ptr(), b = c.args.ptr();
+    c.ret(uint32_t(int32_t(compareBytes(pstr(c, a), pstr(c, b)))));
+}
+B32_THUNK(_PLstrncmp) {
+    GuestAddr a = c.args.ptr(), b = c.args.ptr();
+    size_t n = size_t(std::max<int16_t>(int16_t(c.args.u32()), 0));
+    c.ret(uint32_t(int32_t(compareBytes(pstr(c, a).substr(0, n), pstr(c, b).substr(0, n)))));
+}
+B32_THUNK(_PLstrlen) { c.ret(uint32_t(pstr(c, c.args.ptr()).size())); }
+B32_THUNK(_PLstrchr) {
+    GuestAddr s = c.args.ptr();
+    char ch = char(c.args.u32() & 0xFF);
+    size_t at = pstr(c, s).find(ch);
+    c.ret(at == std::string::npos ? 0 : s + 1 + uint32_t(at));
+}
+B32_THUNK(_PLstrrchr) {
+    GuestAddr s = c.args.ptr();
+    char ch = char(c.args.u32() & 0xFF);
+    size_t at = pstr(c, s).rfind(ch);
+    c.ret(at == std::string::npos ? 0 : s + 1 + uint32_t(at));
+}
+B32_THUNK(_PLstrpbrk) {
+    GuestAddr s = c.args.ptr(), set = c.args.ptr();
+    size_t at = pstr(c, s).find_first_of(pstr(c, set));
+    c.ret(at == std::string::npos ? 0 : s + 1 + uint32_t(at));
+}
+B32_THUNK(_PLstrspn) {
+    GuestAddr s = c.args.ptr(), set = c.args.ptr();
+    std::string str = pstr(c, s);
+    size_t at = str.find_first_not_of(pstr(c, set));
+    c.ret(uint32_t(at == std::string::npos ? str.size() : at));
+}
+B32_THUNK(_PLstrstr) {
+    GuestAddr s = c.args.ptr(), sub = c.args.ptr();
+    size_t at = pstr(c, s).find(pstr(c, sub));
+    c.ret(at == std::string::npos ? 0 : s + 1 + uint32_t(at));
+}
+B32_THUNK(_PLpos) {
+    GuestAddr s = c.args.ptr(), sub = c.args.ptr();
+    size_t at = pstr(c, s).find(pstr(c, sub));
+    c.ret(at == std::string::npos ? 0 : uint32_t(at + 1));
 }
 // OSErr HandToHand(Handle *): the handle given back as a new one holding a copy of its bytes.
 B32_THUNK(_HandToHand) {

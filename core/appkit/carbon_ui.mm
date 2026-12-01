@@ -2662,11 +2662,8 @@ B32_THUNK(_GetCurrentKeyModifiers) { c.ret(carbonModifiers(NSEvent.modifierFlags
 B32_THUNK(_FindWindow) {
     uint32_t packed = c.args.u32();
     GuestAddr out = c.args.ptr();
-#if defined(B32_GUEST_BIG_ENDIAN)
-    int v = int16_t(packed >> 16), h = int16_t(packed);
-#else
-    int v = int16_t(packed), h = int16_t(packed >> 16);
-#endif
+    int16_t v, h;
+    b32::appkit::splitPoint(packed, v, h);
     if (out) c.mem.write<uint32_t>(out, 0);
     NSArray<NSWindow *> *ordered = NSApp.orderedWindows;
     CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
@@ -2698,9 +2695,17 @@ B32_THUNK(_GetSystemUIMode) {
     if (b) c.mem.write<uint32_t>(b, 0);
 }
 B32_THUNK(_SysBeep) { NSBeep(); }
-// Boolean StillDown(void), WaitMouseUp(void): whether the button is still held.
-B32_THUNK(_StillDown) { c.ret(pressedButtons() & 1); }
-B32_THUNK(_WaitMouseUp) { c.ret(pressedButtons() & 1); }
+// Boolean StillDown(void), WaitMouseUp(void): whether the button is still held. A program polls these in a loop
+// of its own while a button is pressed (Cythera's main menu); on the main thread the main queue gets a turn each
+// time, where a test run's scripted button-up waits.
+B32_THUNK(_StillDown) {
+    if (pthread_main_np()) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
+    c.ret(pressedButtons() & 1);
+}
+B32_THUNK(_WaitMouseUp) {
+    if (pthread_main_np()) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
+    c.ret(pressedButtons() & 1);
+}
 // void CalcMenuSize(MenuRef): AppKit sizes its menus.
 B32_THUNK(_CalcMenuSize) { c.args.ptr(); }
 B32_THUNK(_TickCount) { c.ret(uint32_t(NSProcessInfo.processInfo.systemUptime * 60)); }
@@ -3011,6 +3016,11 @@ B32_THUNK(_ModalDialog) {
     if (hit) c.mem.write<int16_t>(hit, item);
 }
 // void GetDialogItem(DialogRef, short item, short *type, Handle *handle, Rect *box)
+// DialogItemIndex CountDITL(DialogRef)
+B32_THUNK(_CountDITL) {
+    CDialog *d = dialogOf(c.args.ptr());
+    c.ret(d ? uint32_t(d->items.size()) : 0);
+}
 B32_THUNK(_GetDialogItem) {
     CDialog *d = dialogOf(c.args.ptr());
     DItem *item = itemOf(d, int16_t(c.args.u32()));

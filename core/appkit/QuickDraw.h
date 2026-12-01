@@ -19,6 +19,16 @@ namespace b32::appkit {
 // portRect 16, visRgn 24, clipRgn 28; 108 bytes in all.
 constexpr uint32_t kPortPixMap = 2, kPortVersion = 6, kPortRect = 16, kPortVisRgn = 24, kPortClipRgn = 28, kPortSize = 108;
 
+// A Point { v, h } passed by value comes as one word: in memory order on the guest's processor, so v is the high half
+// on PowerPC and the low half on i386.
+inline void splitPoint(uint32_t packed, int16_t &v, int16_t &h) {
+#if defined(B32_GUEST_BIG_ENDIAN)
+    v = int16_t(packed >> 16), h = int16_t(packed);
+#else
+    v = int16_t(packed), h = int16_t(packed >> 16);
+#endif
+}
+
 // An RGBColor: 16 bits a component.
 struct QDColor {
     uint16_t red = 0, green = 0, blue = 0;

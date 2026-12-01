@@ -62,14 +62,16 @@ bool isApplicationClass(id receiver) { return object_isClass(receiver) && [(Clas
 
 B32_DATA(_NSApp, 4) {}
 
-// B32_CLICKS="seconds:x,y seconds:x,y-x2,y2 seconds:kCODE ...": input for a test run with no one at the
+// B32_CLICKS="seconds:x,y seconds:x,y-x2,y2 seconds:@x,y seconds:kCODE ...": input for a test run with no one at the
 // screen, posted into the application's own event queue (nothing outside it is moved or pressed). A point is
 // in the frontmost window's content, from its top left, in points: a click there, or a drag between two
-// points over a quarter second; kCODE presses and lets go of the key with that virtual key code (36 Return,
+// points over a quarter second; @x,y is a click at a point of the screen, in whichever window is there; kCODE presses and lets go of the key with that virtual key code (36 Return,
 // kCODE*SECONDS holds it that long;
 // 49 Space, 53 Escape, 123-126 the arrows). Times count from the application's start.
 namespace {
+NSWindow *screenClickWindow = nil;  // set while a click given in screen coordinates (@x,y) is posted to its window
 NSWindow *inputWindow() {
+    if (screenClickWindow) return screenClickWindow;
     for (NSWindow *w in NSApp.orderedWindows)
         if (w.isVisible && w.contentView) return w;
     return NSApp.windows.firstObject;
@@ -143,6 +145,34 @@ void scheduleScriptedInput() {
                 log("scripted key %u for %.1f s", code, hold);
                 postKey(NSEventTypeKeyDown, code);
                 after(hold, ^{ postKey(NSEventTypeKeyUp, code); });
+            });
+            continue;
+        }
+        // @x,y: a click at that point of the screen (from the main display's top left), posted to the frontmost window
+        // of the application there, whichever is in front of the others: a program with several windows, which
+        // move about (Cythera's menu over its backdrop).
+        if ([what hasPrefix:@"@"]) {
+            NSArray<NSString *> *xy = [[what substringFromIndex:1] componentsSeparatedByString:@","];
+            if (xy.count != 2) continue;
+            CGPoint screenPoint = CGPointMake(xy[0].doubleValue, xy[1].doubleValue);
+            after(when, ^{
+                CGFloat height = NSScreen.screens.firstObject.frame.size.height;
+                NSPoint cocoa = NSMakePoint(screenPoint.x, height - screenPoint.y);
+                NSWindow *target = nil;
+                for (NSWindow *w in NSApp.orderedWindows)
+                    if (w.visible && NSPointInRect(cocoa, w.frame)) {
+                        target = w;
+                        break;
+                    }
+                if (!target) return;
+                NSRect content = [target contentRectForFrameRect:target.frame];
+                CGPoint local = CGPointMake(cocoa.x - content.origin.x, NSMaxY(content) - cocoa.y);
+                log("scripted click at screen %.0f,%.0f: '%s' at %.0f,%.0f", screenPoint.x, screenPoint.y, target.title.UTF8String, local.x, local.y);
+                screenClickWindow = target;
+                postMouse(NSEventTypeMouseMoved, local);
+                after(0.15, ^{ screenClickWindow = target; postMouse(NSEventTypeMouseMoved, local); });
+                after(0.3, ^{ screenClickWindow = target; postMouse(NSEventTypeLeftMouseDown, local); });
+                after(0.6, ^{ screenClickWindow = target; postMouse(NSEventTypeLeftMouseUp, local); screenClickWindow = nil; });
             });
             continue;
         }

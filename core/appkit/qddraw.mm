@@ -887,6 +887,13 @@ done:
 
 }  // namespace
 
+// For the List Manager (listmgr.mm): a rect of the current port erased or inverted, and text drawn at the pen.
+namespace b32::appkit {
+void qdEraseRect(Call &c, int top, int left, int bottom, int right) { drawShape(c, Verb::Erase, Shape::Rect, {top, left, bottom, right}); }
+void qdInvertRect(Call &c, int top, int left, int bottom, int right) { drawShape(c, Verb::Invert, Shape::Rect, {top, left, bottom, right}); }
+void qdDrawText(Call &c, const std::string &text) { drawTextAtPen(c, macRoman(text.data(), text.size())); }
+}  // namespace b32::appkit
+
 // --- the calls -------------------------------------------------------------------------------------
 
 // void PaintRect(const Rect *), FrameRect, EraseRect, InvertRect, FillRect(const Rect *, const Pattern *)
@@ -1533,3 +1540,13 @@ B32_THUNK(_GetGray) {
     c.ret(1);
 }
 B32_THUNK(_OpColor) { c.args.ptr(); }
+// void InsetRect(Rect *, short dh, short dv)
+B32_THUNK(_InsetRect) {
+    GuestAddr r = c.args.ptr();
+    int dh = int16_t(c.args.u32()), dv = int16_t(c.args.u32());
+    if (!r) return;
+    c.mem.write<int16_t>(r, int16_t(c.mem.read<int16_t>(r) + dv));
+    c.mem.write<int16_t>(r + 2, int16_t(c.mem.read<int16_t>(r + 2) + dh));
+    c.mem.write<int16_t>(r + 4, int16_t(c.mem.read<int16_t>(r + 4) - dv));
+    c.mem.write<int16_t>(r + 6, int16_t(c.mem.read<int16_t>(r + 6) - dh));
+}
