@@ -596,6 +596,13 @@ void Runtime::loadPef(const std::string &path) {
     pef_ = true;
     image_.path = path;  // known while its imports are resolved (pefLibrary skips the program's own file)
     PefFragment program = makePefLoader().load(path);
+    bool interfaceLib = false, carbonLib = false;
+    for (const std::string &library : program.libraries) {
+        interfaceLib = interfaceLib || library == "InterfaceLib";
+        carbonLib = carbonLib || library == "CarbonLib";
+    }
+    classicToolbox_ = interfaceLib && !carbonLib;
+    if (classicToolbox_) log("a classic program (InterfaceLib): the classic Toolbox's records are kept in its memory");
     for (const auto &range : program.code) PowerCpu::addCfmCode(range.addr, range.size);
     if (program.init) pefInits_.push_back({program.init, path});
     if (!program.main) fatal("%s has no main symbol", path.c_str());

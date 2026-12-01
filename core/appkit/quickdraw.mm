@@ -308,8 +308,20 @@ B32_THUNK(_GetMainDevice) { c.ret(screenDeviceHandle(c.rt)); }
 // QDGlobals): white -8, black -16, gray -24, ltGray -32, dkGray -40 (patterns of 8 bytes), arrow -108 (a Cursor, 68
 // bytes, left blank), screenBits -122 (a BitMap, 14 bytes: the screen's pixels, quickdraw.mm's framebuffer), randSeed
 // -126. thePort stays as the program set it until a SetPort.
+namespace {
+GuestAddr qdThePort = 0;  // the program's qd.thePort, InitGraf's argument
+}
+namespace b32::appkit {
+// The current port changed (SetPort, SetGWorld): kept here and in the program's qd.thePort, which a classic program
+// reads directly (Cythera copies to "the current port" through it).
+void setCurrentPort(Runtime &rt, GuestAddr port) {
+    currentPort = port;
+    if (qdThePort && port) rt.mem().write<uint32_t>(qdThePort, port);
+}
+}  // namespace b32::appkit
 B32_THUNK(_InitGraf) {
     GuestAddr port = c.args.ptr();
+    qdThePort = port;
     auto pattern = [&](int32_t at, uint8_t even, uint8_t odd) {
         for (uint32_t i = 0; i < 8; i++) c.mem.write<uint8_t>(port + uint32_t(at) + i, i % 2 ? odd : even);
     };
@@ -374,6 +386,10 @@ GuestAddr windowManagerPort(Runtime &rt) {
     return port;
 }
 }  // namespace
+namespace b32::appkit {
+GuestAddr wmgrPort(Runtime &rt) { return windowManagerPort(rt); }
+GuestAddr wmgrDrawingFor = 0;  // the window whose definition draws in the Window Manager port now (classic)
+}  // namespace b32::appkit
 B32_THUNK(_GetCWMgrPort) {
     if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, windowManagerPort(c.rt));
 }
@@ -421,7 +437,7 @@ B32_THUNK(_GetGWorld) {
 // void SetGWorld(CGrafPtr port, GDHandle device)
 B32_THUNK(_SetGWorld) {
     GuestAddr port = c.args.ptr(), device = c.args.ptr();
-    if (port) currentPort = port;
+    if (port) b32::appkit::setCurrentPort(c.rt, port);
     if (device) currentDevice = device;
 }
 // void GetPortBounds(CGrafPtr port, Rect *out): the port's own rect, where it
@@ -639,8 +655,6 @@ B32_THUNK(_PortChanged) {}
 B32_THUNK(_OpenPort) { b32::appkit::currentPort = c.args.ptr(); }
 // GetPicture is carbon_files.mm's (a 'PICT' resource); a picture isn't drawn yet.
 B32_THUNK(_KillPicture) { c.args.ptr(); }
-B32_THUNK(_InvalRect) { c.args.ptr(); }
-B32_THUNK(_ValidRect) { c.args.ptr(); }
 // void QDFlushPortBuffer(CGrafPtr, RgnHandle): a view's port is shown (see CopyBits, below).
 void showViewPortIfAny(Runtime &rt, GuestAddr port);
 B32_THUNK(_QDFlushPortBuffer) {

@@ -4,12 +4,14 @@
 
 #include "core/mem/GuestMemory.h"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <vector>
 
 namespace b32 {
 class Runtime;
+struct Call;
 }
 
 namespace b32::appkit {
@@ -64,8 +66,11 @@ struct PortState {
     int16_t penHidden = 0, textMode = 1;  // srcOr
     std::vector<uint8_t> clip;
     int16_t originH = 0, originV = 0;
+    GuestAddr backPixPat = 0;  // BackPixPat's: erasing paints with it
 };
 PortState portState(GuestAddr port);
+// SetPort's work: the current port, also written to the program's qd.thePort (quickdraw.mm).
+void setCurrentPort(Runtime &rt, GuestAddr port);
 // Changes a port's state under QuickDraw's lock.
 void editPortState(GuestAddr port, const std::function<void(PortState &)> &change);
 // Whether a port is one QuickDraw made with pixels of its own (a GWorld, or a port made by CreateNewPort).
@@ -74,5 +79,13 @@ bool isWorldPort(GuestAddr port);
 // coordinates at the window's place, and its portRect the content's size at the port's origin. False for any
 // other port.
 bool syncWindowPort(Runtime &rt, GuestAddr port);
+// The screen rects of the visible windows in front of a window's port (carbon_ui.mm).
+void windowsAbove(GuestAddr port, std::vector<std::array<int, 4>> &out);
+// The Window Manager port (GetWMgrPort's), and the window whose definition is drawing in it now: drawing there leaves
+// the windows in front of that one alone, as ClipAbove made it.
+GuestAddr wmgrPort(Runtime &rt);
+extern GuestAddr wmgrDrawingFor;
+// A classic window's update region added to, in its port's local coordinates (carbon_ui.mm).
+void classicInvalidate(Call &c, GuestAddr window, int top, int left, int bottom, int right);
 
 }  // namespace b32::appkit

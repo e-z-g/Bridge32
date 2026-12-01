@@ -126,12 +126,52 @@ bool UnicornPowerCpu::mapAround(GuestAddr addr) {
 }
 
 uint32_t UnicornPowerCpu::reg(int n) const {
+    if (!running_ && n >= 0 && n < kCached) {
+        if (!(valid_ & (1ull << n))) {
+            check(uc_reg_read(uc_, ucReg(n), &cache_[n]), "reg read");
+            valid_ |= 1ull << n;
+        }
+        return cache_[n];
+    }
     uint32_t value = 0;
     check(uc_reg_read(uc_, ucReg(n), &value), "reg read");
     return value;
 }
 
-void UnicornPowerCpu::setReg(int n, uint32_t value) { check(uc_reg_write(uc_, ucReg(n), &value), "reg write"); }
+void UnicornPowerCpu::setReg(int n, uint32_t value) {
+    if (!running_ && n >= 0 && n < kCached) {
+        cache_[n] = value;
+        valid_ |= 1ull << n;
+        dirty_ |= 1ull << n;
+        return;
+    }
+    check(uc_reg_write(uc_, ucReg(n), &value), "reg write");
+}
+
+// The registers a call into the host reads (the PC, r1 to r10, LR), in one batch.
+void UnicornPowerCpu::fillCache() const {
+    static const int wanted[] = {PowerCpu::PC, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, PowerCpu::LR};
+    constexpr int count = int(sizeof wanted / sizeof wanted[0]);
+    int ids[count];
+    void *values[count];
+    for (int i = 0; i < count; i++) ids[i] = ucReg(wanted[i]), values[i] = &cache_[wanted[i]];
+    check(uc_reg_read_batch(uc_, ids, values, count), "reg read batch");
+    valid_ = 0;
+    for (int n : wanted) valid_ |= 1ull << n;
+    dirty_ = 0;
+}
+
+// The registers written while the guest was stopped, back into the engine in one batch.
+void UnicornPowerCpu::flushCache() {
+    if (!dirty_) return;
+    int ids[kCached];
+    void *values[kCached];
+    int count = 0;
+    for (int n = 0; n < kCached; n++)
+        if (dirty_ & (1ull << n)) ids[count] = ucReg(n), values[count] = &cache_[n], count++;
+    check(uc_reg_write_batch(uc_, ids, values, count), "reg write batch");
+    dirty_ = 0;
+}
 
 double UnicornPowerCpu::fpr(int n) const {
     uint64_t bits = 0;
@@ -154,6 +194,7 @@ void UnicornPowerCpu::setVr(int n, const uint8_t in[16]) { check(uc_reg_write(uc
 // A saved state is a uc_context, kept alive until restored; the vector holds
 // its pointer.
 std::vector<uint8_t> UnicornPowerCpu::saveState() {
+    flushCache();
     uc_context *ctx = nullptr;
     check(uc_context_alloc(uc_, &ctx), "context alloc");
     check(uc_context_save(uc_, ctx), "context save");
@@ -165,8 +206,10 @@ std::vector<uint8_t> UnicornPowerCpu::saveState() {
 void UnicornPowerCpu::restoreState(const std::vector<uint8_t> &state) {
     uc_context *ctx = nullptr;
     std::memcpy(&ctx, state.data(), sizeof ctx);
+    flushCache();
     check(uc_context_restore(uc_, ctx), "context restore");
     uc_context_free(ctx);
+    valid_ = 0;
 }
 
 uint32_t UnicornPowerCpu::runUntilSvc() {
@@ -174,7 +217,12 @@ uint32_t UnicornPowerCpu::runUntilSvc() {
         fault_.reset();
         interrupt_ = -1;
         enterGuest();
-        uc_err err = uc_emu_start(uc_, reg(PC), 0, 0, 0);
+        uint32_t start = reg(PC);
+        flushCache();
+        running_ = true;
+        uc_err err = uc_emu_start(uc_, start, 0, 0, 0);
+        running_ = false;
+        fillCache();
         leaveGuest();
         uint32_t pc = reg(PC);
         switch (err) {

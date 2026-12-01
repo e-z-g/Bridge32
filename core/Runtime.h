@@ -44,6 +44,10 @@ void pefOpenProgramResources(Runtime &rt, const std::string &path);
 
 class Runtime {
 public:
+    // A classic Mac OS program (a CFM program importing InterfaceLib, not CarbonLib), which reads the Toolbox's
+    // records (windows, controls, dialogs) directly in its own memory: the classic Window, Control and Dialog
+    // Managers (classicui.mm, carbon_ui.mm) keep those records there for it.
+    bool classicToolbox() const { return classicToolbox_; }
     using CpuFactory = std::function<std::unique_ptr<Cpu>(GuestMemory &, Cpu::SvcHandler)>;
 
     explicit Runtime(CpuFactory makeCpu);
@@ -176,6 +180,7 @@ private:
     std::unordered_map<GuestAddr, GuestAddr> thisShims_;  // library constructor -> shim returning this
     GuestAddr nextLibraryBase_;
     bool sharedRegionReserved_ = false;  // split-segment libraries' addresses, taken from the heap
+    bool classicToolbox_ = false;
     std::unordered_map<std::string, GuestAddr> data_;
 #if defined(B32_GUEST_PPC)
     // A CFM program (a PEF container) and the fragments it imports from its own folder (core/loader/Pef.h).

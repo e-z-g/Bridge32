@@ -47,6 +47,17 @@ private:
     void mapPages(uint32_t first, uint32_t end);
     bool isPageMapped(uint32_t page) const { return mapped_[page / 8] & (1u << (page % 8)); }
 
+    // The integer and special registers (PowerCpu's numbering, 0-37) while the guest is stopped: each Unicorn register
+    // call saves and restores the JIT memory's write protection, which a thunk's several reads made the costliest part
+    // of a call into the host. So they are read in one batch when the guest stops, written back in one before it runs,
+    // and only touched one by one while it runs (from the engine's hooks).
+    static constexpr int kCached = 38;
+    mutable uint32_t cache_[kCached] = {};
+    mutable uint64_t valid_ = 0, dirty_ = 0;
+    bool running_ = false;
+    void fillCache() const;
+    void flushCache();
+
     uc_struct *uc_ = nullptr;
     std::vector<uint8_t> mapped_;  // one bit per host page mapped into this engine
     std::optional<Fault> fault_;
