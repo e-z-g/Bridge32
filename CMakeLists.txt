@@ -40,13 +40,16 @@ else()
         # so the first patch makes them real atomics. The second runs the ones
         # the host can't do atomically, rather than retrying them forever. The
         # next two are for speed: writes only take the slow path on pages
-        # with translated code, and the exit check is inline, once per block.
-        # The last is the PowerPC target's: a running time base, the AltiVec
+        # with translated code, and the exit check is inline, once per block;
+        # and on an arm64 host, SSE's scalar add, subtract, multiply and divide
+        # run on the host's FPU when softfloat would give the same answer (see
+        # the patch). The last is the PowerPC target's: a running time base, the AltiVec
         # registers, XER's carry, and a per-target helper name.
         set(B32_UNICORN_PATCHES unicorn-parallel:B32_CF_PARALLEL:qemu/include/exec/exec-all.h
                                 unicorn-step-atomic:B32_STEP_ATOMIC:qemu/accel/tcg/cpu-exec.c
                                 unicorn-fast-writes:B32_FAST_WRITES:qemu/accel/tcg/cputlb.c
-                                unicorn-inline-exit-check:B32_INLINE_EXIT_CHECK:qemu/include/exec/gen-icount.h)
+                                unicorn-inline-exit-check:B32_INLINE_EXIT_CHECK:qemu/include/exec/gen-icount.h
+                                unicorn-inline-fop:B32_FOP:qemu/include/tcg/tcg-opc.h)
         if(B32_GUEST_ARCH STREQUAL "ppc")
             list(APPEND B32_UNICORN_PATCHES unicorn-ppc:B32_PPC:qemu/target/ppc/timebase_helper.c)
         endif()
@@ -284,6 +287,12 @@ if(B32_HAVE_ENGINE AND B32_GUEST_ARCH STREQUAL "i386")
     set_tests_properties(run-threads PROPERTIES PASS_REGULAR_EXPRESSION "threads passed")
     add_test(NAME run-smc COMMAND b32-run "${B32_GUEST_DIR}/smc")
     set_tests_properties(run-smc PROPERTIES PASS_REGULAR_EXPRESSION "smc passed")
+    # The same hash with SSE arithmetic inline on the host FPU and all through softfloat.
+    add_test(NAME run-sse COMMAND b32-run "${B32_GUEST_DIR}/sse")
+    set_tests_properties(run-sse PROPERTIES PASS_REGULAR_EXPRESSION "sse hash 48FFCD3BE143F1C5\nsse passed")
+    add_test(NAME run-sse-softfloat COMMAND b32-run "${B32_GUEST_DIR}/sse")
+    set_tests_properties(run-sse-softfloat PROPERTIES ENVIRONMENT B32_NO_INLINE_FOP=1
+        PASS_REGULAR_EXPRESSION "sse hash 48FFCD3BE143F1C5\nsse passed")
     add_test(NAME run-fault COMMAND b32-run "${B32_GUEST_DIR}/fault")
     set_tests_properties(run-fault PROPERTIES PASS_REGULAR_EXPRESSION "fault passed")
     add_test(NAME run-cxx COMMAND b32-run "${B32_GUEST_DIR}/cxx")

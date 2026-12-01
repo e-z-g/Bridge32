@@ -1,0 +1,210 @@
+diff --git a/qemu/include/tcg/tcg-opc.h b/qemu/include/tcg/tcg-opc.h
+index 22033870..f272edf6 100644
+--- a/qemu/include/tcg/tcg-opc.h
++++ b/qemu/include/tcg/tcg-opc.h
+@@ -210,6 +210,11 @@ DEF(sub2_i64, 2, 4, 0, IMPL64 | IMPL(TCG_TARGET_HAS_sub2_i64))
+ DEF(mulu2_i64, 2, 2, 0, IMPL64 | IMPL(TCG_TARGET_HAS_mulu2_i64))
+ DEF(muls2_i64, 2, 2, 0, IMPL64 | IMPL(TCG_TARGET_HAS_muls2_i64))
+ DEF(muluh_i64, 1, 2, 0, IMPL64 | IMPL(TCG_TARGET_HAS_muluh_i64))
++/* B32_FOP: a host floating-point add, subtract, multiply or divide (the constant: 0, 1, 2, 3) of two
++ * float32 (i32) or float64 (i64) bit patterns, rounded to nearest, no flags; for the i386 target's SSE
++ * scalar arithmetic, which checks the operands' state and the result itself. */
++DEF(b32_fop_i32, 1, 2, 1, IMPL(TCG_TARGET_HAS_b32_fop))
++DEF(b32_fop_i64, 1, 2, 1, IMPL64 | IMPL(TCG_TARGET_HAS_b32_fop))
+ DEF(mulsh_i64, 1, 2, 0, IMPL64 | IMPL(TCG_TARGET_HAS_mulsh_i64))
+ 
+ #define TLADDR_ARGS  (TARGET_LONG_BITS <= TCG_TARGET_REG_BITS ? 1 : 2)
+diff --git a/qemu/include/tcg/tcg.h b/qemu/include/tcg/tcg.h
+index bbeb4b9a..382cbbe1 100644
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -32,6 +32,9 @@
+ #include "qemu/queue.h"
+ #include "tcg/tcg-mo.h"
+ #include "tcg-target.h"
++#ifndef TCG_TARGET_HAS_b32_fop
++#define TCG_TARGET_HAS_b32_fop 0
++#endif
+ #include "tcg-apple-jit.h"
+ #include "qemu/int128.h"
+ 
+diff --git a/qemu/target/i386/translate.c b/qemu/target/i386/translate.c
+index 8278774a..7a3961c9 100644
+--- a/qemu/target/i386/translate.c
++++ b/qemu/target/i386/translate.c
+@@ -3308,6 +3308,91 @@ static const struct SSEOpHelper_eppi sse_op_table7[256] = {
+     [0xdf] = AESNI_OP(aeskeygenassist),
+ };
+ 
++#if TCG_TARGET_HAS_b32_fop
++/*
++ * B32_FOP: addss, subss, mulss, divss and their sd forms done inline on the host's FPU, instead of a call to
++ * the helper for every one. Taken when the SSE status is the default (round to nearest, no flush to zero,
++ * no denormals-are-zero) and its inexact flag already set, which is when softfloat's own hardfloat path
++ * would use the host too: then a result that is a normal number is exactly softfloat's, with no flag to add.
++ * Anything else (the status, a zero, denormal, infinite or NaN result) goes to the helper as before, on
++ * the same operands. B32_NO_INLINE_FOP=1 turns it off, for comparisons.
++ */
++static bool gen_b32_sse_fop(DisasContext *s, int b, int b1, int op1_offset, int op2_offset,
++                            SSEFunc_0_epp fn)
++{
++    TCGContext *tcg_ctx = s->uc->tcg_ctx;
++    static int disabled = -1;
++    int kind;
++    TCGLabel *slow, *done;
++    TCGv_i64 status;
++
++    if (disabled < 0) {
++        const char *off = getenv("B32_NO_INLINE_FOP");
++        disabled = off && *off && *off != '0';
++    }
++    if (disabled || (b1 != 2 && b1 != 3)) {
++        return false;
++    }
++    switch (b) {
++    case 0x58: kind = 0; break;  /* add */
++    case 0x5c: kind = 1; break;  /* sub */
++    case 0x59: kind = 2; break;  /* mul */
++    case 0x5e: kind = 3; break;  /* div */
++    default: return false;
++    }
++    slow = gen_new_label(tcg_ctx);
++    done = gen_new_label(tcg_ctx);
++
++    /* float_status: rounding mode byte 1, exception flags byte 2 (inexact 0x20), flush_to_zero byte 4,
++     * flush_inputs_to_zero byte 5. */
++    status = tcg_temp_new_i64(tcg_ctx);
++    tcg_gen_ld_i64(tcg_ctx, status, tcg_ctx->cpu_env, offsetof(CPUX86State, sse_status));
++    tcg_gen_andi_i64(tcg_ctx, status, status, 0x0000FFFF0020FF00ULL);
++    tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_NE, status, 0x0000000000200000ULL, slow);
++    tcg_temp_free_i64(tcg_ctx, status);
++
++    if (b1 == 2) {
++        TCGv_i32 x = tcg_temp_new_i32(tcg_ctx), y = tcg_temp_new_i32(tcg_ctx);
++        TCGv_i32 r = tcg_temp_local_new_i32(tcg_ctx), e = tcg_temp_new_i32(tcg_ctx);
++        tcg_gen_ld_i32(tcg_ctx, x, tcg_ctx->cpu_env, op1_offset + offsetof(ZMMReg, ZMM_S(0)));
++        tcg_gen_ld_i32(tcg_ctx, y, tcg_ctx->cpu_env, op2_offset + offsetof(ZMMReg, ZMM_S(0)));
++        tcg_gen_op4i_i32(tcg_ctx, INDEX_op_b32_fop_i32, r, x, y, kind);
++        tcg_temp_free_i32(tcg_ctx, x);
++        tcg_temp_free_i32(tcg_ctx, y);
++        /* normal: biased exponent 1..254 */
++        tcg_gen_extract_i32(tcg_ctx, e, r, 23, 8);
++        tcg_gen_subi_i32(tcg_ctx, e, e, 1);
++        tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_GEU, e, 254, slow);
++        tcg_temp_free_i32(tcg_ctx, e);
++        tcg_gen_st_i32(tcg_ctx, r, tcg_ctx->cpu_env, op1_offset + offsetof(ZMMReg, ZMM_S(0)));
++        tcg_temp_free_i32(tcg_ctx, r);
++    } else {
++        TCGv_i64 x = tcg_temp_new_i64(tcg_ctx), y = tcg_temp_new_i64(tcg_ctx);
++        TCGv_i64 r = tcg_temp_local_new_i64(tcg_ctx), e = tcg_temp_new_i64(tcg_ctx);
++        tcg_gen_ld_i64(tcg_ctx, x, tcg_ctx->cpu_env, op1_offset + offsetof(ZMMReg, ZMM_D(0)));
++        tcg_gen_ld_i64(tcg_ctx, y, tcg_ctx->cpu_env, op2_offset + offsetof(ZMMReg, ZMM_D(0)));
++        tcg_gen_op4i_i64(tcg_ctx, INDEX_op_b32_fop_i64, r, x, y, kind);
++        tcg_temp_free_i64(tcg_ctx, x);
++        tcg_temp_free_i64(tcg_ctx, y);
++        /* normal: biased exponent 1..2046 */
++        tcg_gen_extract_i64(tcg_ctx, e, r, 52, 11);
++        tcg_gen_subi_i64(tcg_ctx, e, e, 1);
++        tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_GEU, e, 2046, slow);
++        tcg_temp_free_i64(tcg_ctx, e);
++        tcg_gen_st_i64(tcg_ctx, r, tcg_ctx->cpu_env, op1_offset + offsetof(ZMMReg, ZMM_D(0)));
++        tcg_temp_free_i64(tcg_ctx, r);
++    }
++    tcg_gen_br(tcg_ctx, done);
++
++    gen_set_label(tcg_ctx, slow);
++    tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
++    tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op2_offset);
++    fn(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1);
++    gen_set_label(tcg_ctx, done);
++    return true;
++}
++#endif
++
+ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+                     target_ulong pc_start, int rex_r)
+ {
+@@ -4763,6 +4848,11 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+             sse_fn_eppt(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1, s->A0);
+             break;
+         default:
++#if TCG_TARGET_HAS_b32_fop
++            if (is_xmm && gen_b32_sse_fop(s, b, b1, op1_offset, op2_offset, sse_fn_epp)) {
++                break;
++            }
++#endif
+             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
+             tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op2_offset);
+             sse_fn_epp(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1);
+diff --git a/qemu/tcg/aarch64/tcg-target.h b/qemu/tcg/aarch64/tcg-target.h
+index 13993a70..743702f2 100644
+--- a/qemu/tcg/aarch64/tcg-target.h
++++ b/qemu/tcg/aarch64/tcg-target.h
+@@ -115,6 +115,7 @@ typedef enum {
+ #define TCG_TARGET_HAS_clz_i64          1
+ #define TCG_TARGET_HAS_ctz_i64          1
+ #define TCG_TARGET_HAS_ctpop_i64        0
++#define TCG_TARGET_HAS_b32_fop          1  /* B32_FOP: host float ops in V30/V31 */
+ #define TCG_TARGET_HAS_deposit_i64      1
+ #define TCG_TARGET_HAS_extract_i64      1
+ #define TCG_TARGET_HAS_sextract_i64     1
+diff --git a/qemu/tcg/aarch64/tcg-target.inc.c b/qemu/tcg/aarch64/tcg-target.inc.c
+index 50c9e595..d1588966 100644
+--- a/qemu/tcg/aarch64/tcg-target.inc.c
++++ b/qemu/tcg/aarch64/tcg-target.inc.c
+@@ -1883,6 +1883,21 @@ static void tcg_out_op(TCGContext *s, TCGOpcode opc,
+ #define REG0(I)  (const_args[I] ? TCG_REG_XZR : (TCGReg)args[I])
+ 
+     switch (opc) {
++    case INDEX_op_b32_fop_i32:
++    case INDEX_op_b32_fop_i64: {
++        /* B32_FOP: fmov the operands into V30 and V31, the operation in V30, fmov the result back.
++         * Encodings checked with the assembler: fmov s/d from w/x 0x1E270000/0x9E670000, back
++         * 0x1E260000/0x9E660000; fadd, fsub, fmul, fdiv 0x1E202800, 0x1E203800, 0x1E200800,
++         * 0x1E201800, plus 0x00400000 for double precision. */
++        static const uint32_t ops[4] = { 0x1E202800, 0x1E203800, 0x1E200800, 0x1E201800 };
++        bool dbl = opc == INDEX_op_b32_fop_i64;
++        uint32_t to_fp = dbl ? 0x9E670000 : 0x1E270000, from_fp = dbl ? 0x9E660000 : 0x1E260000;
++        tcg_out32(s, to_fp | ((uint32_t)a1 << 5) | 30);
++        tcg_out32(s, to_fp | ((uint32_t)a2 << 5) | 31);
++        tcg_out32(s, ops[args[3] & 3] | (dbl ? 0x00400000 : 0) | (31u << 16) | (30u << 5) | 30);
++        tcg_out32(s, from_fp | (30u << 5) | (uint32_t)a0);
++        break;
++    }
+     case INDEX_op_exit_tb:
+         /* Reuse the zeroing that exists for goto_ptr.  */
+         if (a0 == 0) {
+@@ -2693,6 +2708,10 @@ static const TCGTargetOpDef *tcg_target_op_def(TCGOpcode op)
+     case INDEX_op_ctz_i64:
+         return &r_r_rAL;
+ 
++    case INDEX_op_b32_fop_i32:
++    case INDEX_op_b32_fop_i64:
++        return &r_r_r;
++
+     case INDEX_op_brcond_i32:
+     case INDEX_op_brcond_i64:
+         return &r_rA;
+@@ -2802,6 +2821,7 @@ static void tcg_target_init(TCGContext *s)
+     tcg_regset_set_reg(s->reserved_regs, TCG_REG_TMP);
+     tcg_regset_set_reg(s->reserved_regs, TCG_REG_X18); /* platform register */
+     tcg_regset_set_reg(s->reserved_regs, TCG_VEC_TMP);
++    tcg_regset_set_reg(s->reserved_regs, TCG_REG_V30);  /* B32_FOP's second operand */
+ }
+ 
+ /* Saving pairs: (X19, X20) .. (X27, X28), (X29(fp), X30(lr)).  */
+diff --git a/qemu/tcg/tcg.c b/qemu/tcg/tcg.c
+index bc62051f..5986a4b9 100644
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -1359,6 +1359,10 @@ bool tcg_op_supported(TCGOpcode op)
+         return TCG_TARGET_HAS_ctz_i64;
+     case INDEX_op_ctpop_i64:
+         return TCG_TARGET_HAS_ctpop_i64;
++    case INDEX_op_b32_fop_i32:
++        return TCG_TARGET_HAS_b32_fop;
++    case INDEX_op_b32_fop_i64:
++        return TCG_TARGET_REG_BITS == 64 && TCG_TARGET_HAS_b32_fop;
+     case INDEX_op_add2_i64:
+         return TCG_TARGET_HAS_add2_i64;
+     case INDEX_op_sub2_i64:
