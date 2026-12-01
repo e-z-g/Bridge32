@@ -1157,9 +1157,21 @@ bool mayRun(uint32_t id) {
     return it != managed.end() && it->second->ready && !it->second->disposed;
 }
 // Waits for the turn and takes it (with the lock held).
+// Waits on the turn's condition. The application's own thread keeps doing the work queued for it meanwhile, every
+// 5 ms: another thread holding the turn may be waiting on that (Cythera's game thread makes its windows, which
+// AppKit makes only on the main thread).
+template <typename Pred> void waitForTurn(std::unique_lock<std::mutex> &guard, Pred pred) {
+    if (!pthread_main_np()) return turnChanged.wait(guard, pred);
+    while (!pred()) {
+        if (turnChanged.wait_for(guard, std::chrono::milliseconds(5), pred)) return;
+        guard.unlock();
+        runMainThreadWork();
+        guard.lock();
+    }
+}
 void takeTurn(std::unique_lock<std::mutex> &guard, uint32_t id) {
     turnWaiters++;
-    turnChanged.wait(guard, [&] { return turnHolder == 0 && mayRun(id); });
+    waitForTurn(guard, [&] { return turnHolder == 0 && mayRun(id); });
     turnWaiters--;
     turnHolder = id;
     turnsGiven++;
@@ -1179,7 +1191,7 @@ void yieldHere() {
         if (turnsTaken && turnHolder == id) {
             uint64_t before = turnsGiven;
             giveTurn(id);
-            turnChanged.wait(guard, [&] { return turnsGiven != before || turnWaiters == 0; });
+            waitForTurn(guard, [&] { return turnsGiven != before || turnWaiters == 0; });
             takeTurn(guard, id);
         } else {
             guard.unlock();
