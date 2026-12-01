@@ -56,7 +56,7 @@ constexpr uint32_t kMouseDeltaParam = fourCC("mdta"), kWindowMouseLocationParam 
                    kMouseChordParam = fourCC("chor"), kWheelAxisParam = fourCC("mwax"), kWheelDeltaParam = fourCC("mwdl");
 constexpr uint32_t kTypeHIPoint = fourCC("hipt"), kTypeQDPoint = fourCC("QDpt");
 
-enum class Kind { Button, CheckBox, StaticText, EditText, Popup, Box, Separator, Bar, Arrows, Pane, Image };
+enum class Kind { Button, CheckBox, StaticText, EditText, Popup, Box, Separator, Bar, Arrows, Pane, Image, RadioGroup };
 
 struct Handler {
     GuestAddr function, user, ref;
@@ -225,6 +225,13 @@ void deliverKey(NSView *view, NSEvent *event, uint32_t kind);
     CControl *control = it->second;
     if (control->action) Runtime::threadCpu().call(control->action, {control->handle, 0});
     if (control->command) sendCommand(runtime(), control->command, control->target);
+}
+// A radio button of a radio group: the group is the control (its value the button's number, from 1).
+- (void)radioFired:(NSButton *)sender {
+    for (NSButton *other in sender.superview.subviews)
+        if ([other isKindOfClass:[NSButton class]] && other != sender) other.state = NSControlStateValueOff;
+    sender.state = NSControlStateValueOn;
+    [self fire:sender.superview];
 }
 - (void)menuFired:(NSMenuItem *)item {
     sendCommand(runtime(), uint32_t(item.tag), applicationTarget);
@@ -424,6 +431,37 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
             for (NSMenuItem *item in menu->menu.itemArray) { item.action = @selector(fire:); item.target = popup; item.action = nil; }
         }
         view = popup;
+    } else if ([cls isEqualToString:@"IBCarbonRadioGroup"]) {
+        // One view holding a radio button per title, in rows (numRows, numColumns) with intercellHeight between,
+        // as the Carbon group lays out its cells. Its value is the chosen button's number from 1; 0 is none.
+        control->kind = Kind::RadioGroup;
+        control->maximum = 0;
+        NSMutableArray<NSString *> *titles = [NSMutableArray array];
+        for (NSXMLElement *entry in child(e, @"radioTitles").children)
+            if ([entry isKindOfClass:[NSXMLElement class]]) [titles addObject:entry.stringValue ?: @""];
+        control->maximum = int32_t(titles.count);
+        NSInteger columns = std::max(1, [childText(e, @"numColumns") intValue]);
+        NSInteger rows = childText(e, @"numRows") ? std::max(1, [childText(e, @"numRows") intValue])
+                                                  : (NSInteger(titles.count) + columns - 1) / columns;
+        CGFloat gapY = [childText(e, @"intercellHeight") doubleValue], gapX = [childText(e, @"intercellWidth") doubleValue];
+        CGFloat cellH = rows ? (frame.size.height - gapY * (rows - 1)) / rows : frame.size.height;
+        CGFloat cellW = (frame.size.width - gapX * (columns - 1)) / columns;
+        NSView *group = [[NSView alloc] initWithFrame:frame];
+        for (NSUInteger i = 0; i < titles.count; i++) {
+            NSInteger row = NSInteger(i) % rows, column = NSInteger(i) / rows;
+            NSButton *radio = [NSButton radioButtonWithTitle:titles[i] target:responder() action:@selector(radioFired:)];
+            if (isSmall) {
+                radio.controlSize = NSControlSizeSmall;
+                radio.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+            }
+            // The group's own view isn't flipped: rows count down from its top.
+            radio.frame = NSMakeRect(column * (cellW + gapX), frame.size.height - (row + 1) * cellH - row * gapY, cellW, cellH);
+            [group addSubview:radio];
+        }
+        view = group;
+        control->view = view;
+        if (control->value >= 1 && control->value <= control->maximum)
+            ((NSButton *)group.subviews[NSUInteger(control->value - 1)]).state = NSControlStateValueOn;
     } else if ([cls isEqualToString:@"IBCarbonGroupBox"]) {
         control->kind = Kind::Box;
         NSBox *box = [[NSBox alloc] initWithFrame:frame];
@@ -1402,6 +1440,13 @@ void refreshValue(CControl *control) {
     case Kind::CheckBox: control->value = ((NSButton *)control->view).state == NSControlStateValueOn; break;
     case Kind::Popup: control->value = int32_t(((NSPopUpButton *)control->view).indexOfSelectedItem) + 1; break;
     case Kind::Arrows: control->value = ((NSStepper *)control->view).intValue; break;
+    case Kind::RadioGroup: {
+        control->value = 0;
+        NSArray<NSView *> *buttons = ((NSView *)control->view).subviews;
+        for (NSUInteger i = 0; i < buttons.count; i++)
+            if (((NSButton *)buttons[i]).state == NSControlStateValueOn) control->value = int32_t(i + 1);
+        break;
+    }
     default: break;
     }
 }
@@ -1414,6 +1459,12 @@ void applyValue(CControl *control) {
         break;
     case Kind::Arrows: ((NSStepper *)control->view).intValue = control->value; break;
     case Kind::Bar: ((NSProgressIndicator *)control->view).doubleValue = control->value; break;
+    case Kind::RadioGroup: {
+        NSArray<NSView *> *buttons = ((NSView *)control->view).subviews;
+        for (NSUInteger i = 0; i < buttons.count; i++)
+            ((NSButton *)buttons[i]).state = int32_t(i + 1) == control->value ? NSControlStateValueOn : NSControlStateValueOff;
+        break;
+    }
     default: break;
     }
 }
