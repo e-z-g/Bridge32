@@ -1,19 +1,29 @@
-// Ghost cancellation for red and blue anaglyph frames.
+// Calibration and ghost cancellation for red and blue anaglyph frames.
 //
 // A game drawing for red and blue glasses (Nanosaur 2's anaglyph B&W mode) draws the left eye's picture through a
 // red-only colour mask and the right eye's through a blue-only one, so the frame it presents holds the two pictures
-// apart: the left in red, the right in blue. Each filter lets a little of the other colour through, and each eye sees
-// a faint copy of the other's picture (a ghost). Before such a frame is shown, this pass changes it so that what each
-// eye gets through its filter is nearer its own picture alone: with a share a of the blue light reaching the eye behind
-// the red filter and a share b of the red reaching the eye behind the blue one, the eyes see
-//     left = L' + a R'        right = R' + b L'
-// and the pass solves for the L' and R' that make those the pictures drawn, in linear light (the pixels' values taken
-// as a 2.2 power). Light can't be taken away below black, so black is lifted first, by the larger share, enough that
-// no result is below zero: the price is some contrast. Green is left as it is.
+// apart: the left in red, the right in blue. Before such a frame is shown, this pass changes it:
 //
-// The two shares are the app's defaults B32AnaglyphGhostBlue (a) and B32AnaglyphGhostRed (b), 0 to 0.5; with both 0
-// nothing changes. B32_ANAGLYPH_TUNE=1 shows a small panel with a slider for each, which saves them, to tune while
-// wearing the glasses. Frames drawn without both masks (any other mode) are left alone.
+// - Each eye's brightness. The eye behind the red filter and the eye behind the blue one see different primaries
+//   through different filters, and one picture usually looks brighter; each channel is scaled (in linear light) by a
+//   gain of at most 1 to even them.
+// - Ghosts. Each filter lets a little of the other colour through, and each eye sees a faint copy of the other's
+//   picture. With a share a of the blue light reaching the eye behind the red filter and a share b of the red reaching
+//   the eye behind the blue one, the eyes see
+//       left = L' + a R'        right = R' + b L'
+//   and the pass solves for the L' and R' that make those the pictures meant, in linear light (the pixels' values taken
+//   as a 2.2 power). Light can't be taken away below black, so black is lifted first, by the larger share, enough that
+//   no result is below zero: the price is some contrast.
+// - A test pattern, shown in place of the game's picture while calibrating: a circle only the red-filter eye should
+//   see, a square only the blue-filter eye should see, and grey bars both see, for comparing the eyes' brightness.
+//
+// Green is left as it is. The settings are the app's defaults B32AnaglyphGainRed and B32AnaglyphGainBlue (0.2 to 1,
+// 1 when not set) and B32AnaglyphGhostBlue (a) and B32AnaglyphGhostRed (b) (0 to 0.5, 0 when not set); at those
+// values nothing changes. B32_ANAGLYPH_TUNE=1 shows a panel to set them while wearing the glasses, with the pattern's
+// switch and the steps (B32_ANAGLYPH_PATTERN=1 starts with the pattern on). Frames drawn without both masks (any other mode) are left alone.
+//
+// The game's own levels are applied before this (Nanosaur 2 bakes its Red and Blue Level into the textures as they
+// load), so the pattern, which they don't touch, matches play when they are at their highest.
 
 #include "core/Log.h"
 #include "core/thunks/Thunks.h"
@@ -23,80 +33,124 @@
 #include <OpenGL/gl.h>
 #include <OpenGL/glext.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 
 using namespace b32;
 
 namespace {
-std::atomic<float> ghostBlue{-1}, ghostRed{-1};  // a and b above; -1 until read from the defaults
-bool sawRedOnly = false, sawBlueOnly = false;    // in the frame being drawn
-NSString *const kBlueKey = @"B32AnaglyphGhostBlue", *const kRedKey = @"B32AnaglyphGhostRed";
-
-void readShares() {
-    if (ghostBlue.load() >= 0) return;
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    ghostBlue = float(std::clamp([defaults doubleForKey:kBlueKey], 0.0, 0.5));
-    ghostRed = float(std::clamp([defaults doubleForKey:kRedKey], 0.0, 0.5));
-}
+struct Setting {
+    NSString *key;
+    float fallback, low, high;
+    std::atomic<float> value{-1};  // -1 until read from the defaults
+    float get() {
+        if (value.load() < 0) {
+            id stored = [NSUserDefaults.standardUserDefaults objectForKey:key];
+            value = stored ? std::clamp(float([stored doubleValue]), low, high) : fallback;
+        }
+        return value;
+    }
+    void set(float v) {
+        value = std::clamp(v, low, high);
+        [NSUserDefaults.standardUserDefaults setDouble:value forKey:key];
+    }
+};
+Setting gainRed{@"B32AnaglyphGainRed", 1, 0.2f, 1}, gainBlue{@"B32AnaglyphGainBlue", 1, 0.2f, 1};
+Setting ghostBlue{@"B32AnaglyphGhostBlue", 0, 0, 0.5f}, ghostRed{@"B32AnaglyphGhostRed", 0, 0, 0.5f};
+std::atomic<bool> showPattern{getenv("B32_ANAGLYPH_PATTERN") != nullptr};  // B32_ANAGLYPH_PATTERN=1: on from the start
+bool sawRedOnly = false, sawBlueOnly = false;  // in the frame being drawn
 }  // namespace
 
-// The tuning panel: a slider for each share, its value beside it, saved as it moves. It floats above the game and
-// never takes the keyboard.
+// The calibration panel. It floats above the game and never takes the keyboard.
 @interface B32AnaglyphPanel : NSObject
 @property(retain) NSPanel *panel;
-@property(retain) NSTextField *blueValue, *redValue;
+@property(retain) NSMutableArray<NSSlider *> *sliders;
+@property(retain) NSMutableArray<NSTextField *> *values;
+@property(retain) NSButton *patternBox;
 @end
 @implementation B32AnaglyphPanel
-- (NSTextField *)label:(NSString *)text at:(NSRect)frame {
-    NSTextField *label = [NSTextField labelWithString:text];
+- (NSTextField *)text:(NSString *)string at:(NSRect)frame small:(BOOL)small {
+    NSTextField *label = [NSTextField wrappingLabelWithString:string];
     label.frame = frame;
+    if (small) label.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
     [self.panel.contentView addSubview:label];
     return label;
 }
-- (NSSlider *)sliderAt:(CGFloat)y value:(float)value action:(SEL)action {
-    NSSlider *slider = [NSSlider sliderWithValue:value * 100 minValue:0 maxValue:50 target:self action:action];
-    slider.frame = NSMakeRect(16, y, 250, 24);
+// A row: its label, its slider (in percent) and the value beside it; tag is the setting's number.
+- (void)row:(NSString *)title y:(CGFloat)y tag:(NSInteger)tag setting:(Setting &)s {
+    [self text:title at:NSMakeRect(16, y + 24, 380, 18) small:NO];
+    NSSlider *slider = [NSSlider sliderWithValue:s.get() * 100 minValue:s.low * 100 maxValue:s.high * 100 target:self
+                                          action:@selector(moved:)];
+    slider.frame = NSMakeRect(16, y, 320, 24);
     slider.continuous = YES;
+    slider.tag = tag;
     [self.panel.contentView addSubview:slider];
-    return slider;
+    [self.sliders addObject:slider];
+    [self.values addObject:[self text:@"" at:NSMakeRect(344, y + 3, 56, 18) small:NO]];
+}
+- (Setting &)setting:(NSInteger)tag {
+    switch (tag) {
+    case 0: return gainRed;
+    case 1: return gainBlue;
+    case 2: return ghostBlue;
+    default: return ghostRed;
+    }
 }
 - (void)show {
-    self.panel = [[[NSPanel alloc] initWithContentRect:NSMakeRect(40, 40, 340, 170)
+    self.sliders = [NSMutableArray array];
+    self.values = [NSMutableArray array];
+    self.panel = [[[NSPanel alloc] initWithContentRect:NSMakeRect(40, 40, 420, 480)
                                              styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskUtilityWindow |
                                                        NSWindowStyleMaskNonactivatingPanel
                                                backing:NSBackingStoreBuffered
                                                  defer:NO] autorelease];
-    self.panel.title = @"Anaglyph ghosts";
+    self.panel.title = @"Anaglyph B&W calibration";
     self.panel.level = NSStatusWindowLevel;
     self.panel.becomesKeyOnlyIfNeeded = YES;
     self.panel.hidesOnDeactivate = NO;
-    [self label:@"Blue seen through the red filter" at:NSMakeRect(16, 140, 300, 18)];
-    [self sliderAt:114 value:ghostBlue action:@selector(blueMoved:)];
-    self.blueValue = [self label:@"" at:NSMakeRect(274, 116, 60, 18)];
-    [self label:@"Red seen through the blue filter" at:NSMakeRect(16, 84, 300, 18)];
-    [self sliderAt:58 value:ghostRed action:@selector(redMoved:)];
-    self.redValue = [self label:@"" at:NSMakeRect(274, 60, 60, 18)];
-    NSTextField *note = [NSTextField wrappingLabelWithString:@"Close one eye at a time: move each slider until the faint "
-                                                               @"copy of the other eye's picture is gone."];
-    note.frame = NSMakeRect(16, 8, 310, 44);
-    note.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
-    [self.panel.contentView addSubview:note];
+    [self text:@"1. Tick Show test pattern. The circle is for the eye behind the red filter, the square for the eye "
+               @"behind the blue filter, and the bars for both.\n"
+               @"2. Brightness: look at the bars with one eye, then the other. Lower the brighter eye's slider until "
+               @"both look the same.\n"
+               @"3. Ghosts: with only the red-filter eye open, raise \"Blue seen through the red filter\" until the square "
+               @"is gone. With only the blue-filter eye open, raise \"Red seen through the blue filter\" until the circle "
+               @"is gone. Use the least that does it: more makes black lighter.\n"
+               @"4. Untick the pattern and play. Leave the game's own Red Level and Blue Level (in its Calibrate window) "
+               @"at the top: these sliders do the balancing."
+             at:NSMakeRect(16, 312, 390, 158)
+          small:YES];
+    self.patternBox = [NSButton checkboxWithTitle:@"Show test pattern" target:self action:@selector(patternChanged:)];
+    self.patternBox.frame = NSMakeRect(14, 280, 300, 22);
+    self.patternBox.state = showPattern ? NSControlStateValueOn : NSControlStateValueOff;
+    [self.panel.contentView addSubview:self.patternBox];
+    [self row:@"Brightness of the red-filter eye" y:224 tag:0 setting:gainRed];
+    [self row:@"Brightness of the blue-filter eye" y:170 tag:1 setting:gainBlue];
+    [self row:@"Blue seen through the red filter" y:116 tag:2 setting:ghostBlue];
+    [self row:@"Red seen through the blue filter" y:62 tag:3 setting:ghostRed];
+    NSButton *reset = [NSButton buttonWithTitle:@"Reset" target:self action:@selector(reset:)];
+    reset.frame = NSMakeRect(310, 14, 96, 30);
+    [self.panel.contentView addSubview:reset];
     [self showValues];
     [self.panel orderFrontRegardless];
 }
 - (void)showValues {
-    self.blueValue.stringValue = [NSString stringWithFormat:@"%.0f%%", ghostBlue.load() * 100];
-    self.redValue.stringValue = [NSString stringWithFormat:@"%.0f%%", ghostRed.load() * 100];
+    for (NSUInteger i = 0; i < self.values.count; i++)
+        self.values[i].stringValue = [NSString stringWithFormat:@"%.0f%%", [self setting:NSInteger(i)].get() * 100];
 }
-- (void)blueMoved:(NSSlider *)slider {
-    ghostBlue = float(slider.doubleValue / 100);
-    [NSUserDefaults.standardUserDefaults setDouble:ghostBlue forKey:kBlueKey];
+- (void)moved:(NSSlider *)slider {
+    [self setting:slider.tag].set(float(slider.doubleValue / 100));
     [self showValues];
 }
-- (void)redMoved:(NSSlider *)slider {
-    ghostRed = float(slider.doubleValue / 100);
-    [NSUserDefaults.standardUserDefaults setDouble:ghostRed forKey:kRedKey];
+- (void)patternChanged:(NSButton *)box {
+    showPattern = box.state == NSControlStateValueOn;
+}
+- (void)reset:(id)sender {
+    for (NSUInteger i = 0; i < self.sliders.count; i++) {
+        Setting &s = [self setting:NSInteger(i)];
+        s.set(s.fallback);
+        self.sliders[i].doubleValue = s.fallback * 100;
+    }
     [self showValues];
 }
 @end
@@ -127,14 +181,32 @@ const char *const kVertex = "void main() { gl_Position = gl_Vertex; }\n";
 const char *const kFragment =
     "#extension GL_ARB_texture_rectangle : enable\n"
     "uniform sampler2DRect frame;\n"
-    "uniform float a, b, lift;\n"
+    "uniform vec2 size;\n"
+    "uniform float a, b, lift, gainRed, gainBlue, pattern;\n"
+    // The test pattern's two pictures, as the game's would be (values, not light): a circle in the left third for
+    // the red-filter eye, a square in the right third for the blue-filter eye, and between them six bars from black to
+    // white for both.
+    "vec2 testPattern(vec2 p) {\n"
+    "    float third = size.x / 3.0, r = min(third, size.y) * 0.32;\n"
+    "    if (p.x < third) return vec2(distance(p, vec2(third * 0.5, size.y * 0.5)) < r ? 1.0 : 0.0, 0.0);\n"
+    "    if (p.x >= 2.0 * third) {\n"
+    "        vec2 d = abs(p - vec2(third * 2.5, size.y * 0.5));\n"
+    "        return vec2(0.0, max(d.x, d.y) < r ? 1.0 : 0.0);\n"
+    "    }\n"
+    "    float bar = floor((size.y - p.y) / size.y * 6.0);\n"
+    "    float v = clamp(bar / 5.0, 0.0, 1.0);\n"
+    "    return vec2(v, v);\n"
+    "}\n"
     "void main() {\n"
     "    vec3 c = texture2DRect(frame, gl_FragCoord.xy).rgb;\n"
-    "    vec2 lr = lift + (1.0 - lift) * pow(c.rb, vec2(2.2));\n"
+    "    vec2 values = pattern > 0.5 ? testPattern(gl_FragCoord.xy) : c.rb;\n"
+    "    float green = pattern > 0.5 ? 0.0 : c.g;\n"
+    "    vec2 lr = pow(values, vec2(2.2)) * vec2(gainRed, gainBlue);\n"
+    "    lr = lift + (1.0 - lift) * lr;\n"
     "    float d = 1.0 - a * b;\n"
     "    vec2 o = vec2(lr.x - a * lr.y, lr.y - b * lr.x) / d;\n"
     "    o = pow(clamp(o, 0.0, 1.0), vec2(1.0 / 2.2));\n"
-    "    gl_FragColor = vec4(o.x, c.g, o.y, 1.0);\n"
+    "    gl_FragColor = vec4(o.x, green, o.y, 1.0);\n"
     "}\n";
 
 // The drawable's size in pixels: the size the context is set to draw at, else its view's.
@@ -163,15 +235,16 @@ bool drawableSize(int &w, int &h) {
 }  // namespace
 
 namespace b32::gl {
-// Called before a present: the pass, on a frame drawn through both masks, when a share is set.
+// Called before a present: the pass, on a frame drawn through both masks, when a setting is off its neutral value or
+// the pattern is on.
 void anaglyphBeforePresent() {
     bool anaglyph = sawRedOnly && sawBlueOnly;
     sawRedOnly = sawBlueOnly = false;
     if (!anaglyph) return;
     showPanelOnce();
-    readShares();
-    float a = ghostBlue, b = ghostRed;
-    if (a <= 0 && b <= 0) return;
+    float a = ghostBlue.get(), b = ghostRed.get(), gr = gainRed.get(), gb = gainBlue.get();
+    bool pattern = showPattern;
+    if (a <= 0 && b <= 0 && gr >= 1 && gb >= 1 && !pattern) return;
     int w, h;
     if (!drawableSize(w, h)) return;
 
@@ -183,7 +256,7 @@ void anaglyphBeforePresent() {
         glAttachShader(program, compile(GL_FRAGMENT_SHADER, kFragment));
         glLinkProgram(program);
         glGenTextures(1, &texture);
-        log("anaglyph pass: ghost shares blue %.2f, red %.2f, at %d x %d", a, b, w, h);
+        log("anaglyph pass: at %d x %d (eyes %.2f, %.2f; ghosts blue %.2f, red %.2f)", w, h, gr, gb, a, b);
     }
     GLint oldProgram = 0, oldActive = 0, oldTexture = 0, oldDraw = 0, oldRead = 0;
     glGetIntegerv(GL_CURRENT_PROGRAM, &oldProgram);
@@ -214,9 +287,13 @@ void anaglyphBeforePresent() {
     glViewport(0, 0, w, h);
     glUseProgram(program);
     glUniform1i(glGetUniformLocation(program, "frame"), 0);
+    glUniform2f(glGetUniformLocation(program, "size"), float(w), float(h));
     glUniform1f(glGetUniformLocation(program, "a"), a);
     glUniform1f(glGetUniformLocation(program, "b"), b);
     glUniform1f(glGetUniformLocation(program, "lift"), std::max(a, b));
+    glUniform1f(glGetUniformLocation(program, "gainRed"), gr);
+    glUniform1f(glGetUniformLocation(program, "gainBlue"), gb);
+    glUniform1f(glGetUniformLocation(program, "pattern"), pattern ? 1.0f : 0.0f);
     glBegin(GL_QUADS);
     glVertex2f(-1, -1), glVertex2f(1, -1), glVertex2f(1, 1), glVertex2f(-1, 1);
     glEnd();
