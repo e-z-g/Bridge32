@@ -123,7 +123,10 @@ Rect CGRectInset(Rect, float, float);
 const void *CFStringCreateWithCString(const void *, const char *, unsigned);
 Range CFStringGetRangeOfComposedCharactersAtIndex(const void *, long);
 
-static volatile uint32_t *badPointer = (uint32_t *)0x7000;
+// Unmapped: above any test binary and below the guest libraries (layout::kLibraryBase). Not just past the
+// binary: guest memory is mapped in the host's 16 KB pages, so the rest of the binary's last page reads as zeros
+// (0x7000 did once the binary reached 0x4000).
+static volatile uint32_t *badPointer = (uint32_t *)0x0E000000;
 static volatile uint32_t faultAddress, faultEip;
 
 // A real one: { trapno, cpu, err, faultvaddr }, then x86_thread_state32.
@@ -271,6 +274,8 @@ int main(int argc, char **argv) {
     failures += check(faultAddress == (uint32_t)(uintptr_t)badPointer, "fault-address");
     failures += check(faultEip == faulting, "fault-eip");
     failures += check(result == 0x600D, "fault-resume");
+    if (faultAddress != (uint32_t)(uintptr_t)badPointer || faultEip != faulting || result != 0x600D)
+        printf("fault: address 0x%x, eip 0x%x (want 0x%x), result 0x%x\n", faultAddress, faultEip, faulting, result);
 
     printf(failures ? "abi FAILED\n" : "abi passed\n");
     return failures;
