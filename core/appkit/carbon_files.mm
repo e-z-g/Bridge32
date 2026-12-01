@@ -261,9 +261,12 @@ B32_THUNK(_PBGetCatInfoSync) {
         c.ret(uint32_t(int32_t(result)));
     };
     GuestAddr namePtr = c.mem.read<uint32_t>(pb + 18);
+    if (namePtr && !c.mem.isMapped(namePtr)) namePtr = 0;  // nothing to read or write there
     int16_t index = c.mem.read<int16_t>(pb + 28);
     int32_t dir = directoryOn(c.mem.read<int16_t>(pb + 22), c.mem.read<int32_t>(pb + 48));
-    std::string path = index < 0 || !namePtr ? pathForId(dir) : resolve(dir, pascalString(c, namePtr));
+    // The name is read only when asking by name (index 0); by index it is only written, the buffer's old contents
+    // being anything at all.
+    std::string path = index != 0 || !namePtr ? pathForId(dir) : resolve(dir, pascalString(c, namePtr));
     if (index > 0) {
         // A walk asks for 1, 2, 3...: the folder is listed at the first and kept, so the order stays the same
         // through the walk and it isn't listed again for every item.
@@ -630,6 +633,27 @@ B32_THUNK(_PBHOpenDFSync) {
     c.ret(uint32_t(int32_t(result)));
 }
 B32_THUNK(_PBHOpenSync) { thunk__PBHOpenDFSync(c); }
+// OSErr PBSetCatInfoSync(CInfoPBPtr): Finder information and dates aren't kept; the item has only to exist.
+B32_THUNK(_PBSetCatInfoSync) {
+    GuestAddr pb = c.args.ptr();
+    int32_t dir = directoryOn(c.mem.read<int16_t>(pb + 22), c.mem.read<int32_t>(pb + 48));
+    GuestAddr name = c.mem.read<uint32_t>(pb + 18);
+    std::string path = name && c.mem.isMapped(name) ? resolve(dir, pascalString(c, name)) : pathForId(dir);
+    int16_t result = int16_t(exists(path) ? kNoErr : kFnfErr);
+    c.mem.write<int16_t>(pb + 16, result);
+    c.ret(uint32_t(int32_t(result)));
+}
+// OSErr PBHCreateSync(HParmBlkPtr): an empty file, ioNamePtr 18 in ioVRefNum 22 / ioDirID 48; dupFNErr if it exists.
+B32_THUNK(_PBHCreateSync) {
+    GuestAddr pb = c.args.ptr();
+    int32_t dir = directoryOn(c.mem.read<int16_t>(pb + 22), c.mem.read<int32_t>(pb + 48));
+    std::string path = resolve(dir, pascalString(c, c.mem.read<uint32_t>(pb + 18)));
+    int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
+    int16_t result = int16_t(fd >= 0 ? kNoErr : errno == EEXIST ? kDupFNErr : errnoStatus());
+    if (fd >= 0) ::close(fd);
+    c.mem.write<int16_t>(pb + 16, result);
+    c.ret(uint32_t(int32_t(result)));
+}
 // OSErr FSpCreate(spec, creator, type, script)
 B32_THUNK(_FSpCreate) {
     std::string path = specPath(c, c.args.ptr());
@@ -763,6 +787,12 @@ B32_THUNK(_PBWriteSync) { paramBlockTransfer(c, true); }
 B32_THUNK(_PBCloseSync) {
     GuestAddr pb = c.args.ptr();
     finishParamBlock(c, pb, int16_t(::close(c.mem.read<int16_t>(pb + 24)) == 0 ? kNoErr : kParamErr));
+}
+// OSErr PBSetEOFSync(ParmBlkPtr): the file's length set to ioMisc 28.
+B32_THUNK(_PBSetEOFSync) {
+    GuestAddr pb = c.args.ptr();
+    int16_t result = int16_t(::ftruncate(c.mem.read<int16_t>(pb + 24), off_t(c.mem.read<uint32_t>(pb + 28))) == 0 ? kNoErr : kIoErr);
+    finishParamBlock(c, pb, result);
 }
 B32_THUNK(_PBGetEOFSync) {
     GuestAddr pb = c.args.ptr();
@@ -981,13 +1011,18 @@ B32_THUNK(_ATSFontDeactivate) {
 // OSErr PBHGetVInfoSync(HParmBlkPtr): ioNamePtr 18, ioVRefNum 22, ioVolIndex 28,
 // ioVNmAlBlks 46, ioVAlBlkSiz 48, ioVFrBlk 62. An index above 0 enumerates, and
 // past the last volume the answer is nsvErr, which is how callers stop.
-B32_THUNK(_PBHGetVInfoSync) {
+namespace {
+// PBHGetVInfoSync and PBXGetVolInfoSync: HVolumeParam and XVolumeParam share their layout (ioNamePtr 18, ioVRefNum
+// 22, ioVolIndex 28, ioVNmAlBlks 46, ioVAlBlkSiz 48, ioVFrBlk 62); the X form adds ioVTotalBytes 122 and
+// ioVFreeBytes 130 (64-bit). ioResult 16 gets the result too.
+void volumeInfo(Call &c, bool extended) {
     constexpr int32_t kNoSuchVolume = -35;
     GuestAddr pb = c.args.ptr();
     int16_t index = c.mem.read<int16_t>(pb + 28), reference = c.mem.read<int16_t>(pb + 22);
     std::vector<Volume> volumes = mountedVolumes();
     int position = positionOf(volumes, index, reference);
     if (position < 0 || size_t(position) >= volumes.size()) {
+        c.mem.write<int16_t>(pb + 16, int16_t(kNoSuchVolume));
         c.ret(uint32_t(kNoSuchVolume));
         return;
     }
@@ -998,8 +1033,12 @@ B32_THUNK(_PBHGetVInfoSync) {
         total = uint64_t(st.f_blocks) * st.f_bsize;
         free = uint64_t(st.f_bavail) * st.f_bsize;
     }
-    // The sizes this call reports stop at 2 GB, as they always did for the programs that multiply the block
-    // counts out in 32 bits: with more than that free, such a sum wraps round to something small.
+    if (extended) {
+        c.mem.write<uint64_t>(pb + 122, total);
+        c.mem.write<uint64_t>(pb + 130, std::min(free, total));
+    }
+    // The sizes the block counts give stop at 2 GB, as they always did for the programs that multiply them out in
+    // 32 bits: with more than that free, such a sum wraps round to something small.
     constexpr uint64_t kMostReported = 0x7FFFFFFF;
     total = std::min(total, kMostReported);
     free = std::min(free, total);
@@ -1009,8 +1048,12 @@ B32_THUNK(_PBHGetVInfoSync) {
     c.mem.write<uint16_t>(pb + 46, uint16_t(std::min<uint64_t>(total / blockSize, 65535)));
     c.mem.write<uint32_t>(pb + 48, blockSize);
     c.mem.write<uint16_t>(pb + 62, uint16_t(std::min<uint64_t>(free / blockSize, 65535)));
+    c.mem.write<int16_t>(pb + 16, 0);
     c.ret(0);
 }
+}  // namespace
+B32_THUNK(_PBHGetVInfoSync) { volumeInfo(c, false); }
+B32_THUNK(_PBXGetVolInfoSync) { volumeInfo(c, true); }
 
 // OSErr FSGetVolumeInfo(FSVolumeRefNum volume, ItemCount index, FSVolumeRefNum *actualVolume,
 //     FSVolumeInfoBitmap whichInfo, FSVolumeInfo *info, HFSUniStr255 *name, FSRef *rootDirectory):
@@ -1159,6 +1202,8 @@ std::string forkPath(const std::string &path) {
     NSString *full = @(path.c_str());
     if (![full hasPrefix:contents]) return "";
     NSString *relative = [full substringFromIndex:contents.length + 1];
+    // The guest's own files (B32Guest/MacOS/...) have their forks under the guest's layout (Forks/MacOS/...).
+    if ([relative hasPrefix:@"B32Guest/"]) relative = [relative substringFromIndex:9];
     NSString *fork = [[contents stringByAppendingPathComponent:@"B32Guest/Forks"] stringByAppendingPathComponent:relative];
     return [NSFileManager.defaultManager fileExistsAtPath:fork] ? fork.fileSystemRepresentation : "";
 }
@@ -1196,6 +1241,19 @@ ResFileRefNum openResFile(const FSRef *ref, SInt8 permission) {
     return number;
 }
 }  // namespace
+#if defined(B32_GUEST_PPC)
+// A CFM program's own resource fork is the application's resource file, opened at launch and made current, as the
+// Process Manager did (Zoombinis Island Odyssey's alerts and dialogs are there).
+void b32::pefOpenProgramResources(Runtime &, const std::string &path) {
+    FSRef ref;
+    if (FSPathMakeRef(reinterpret_cast<const UInt8 *>(path.c_str()), &ref, nullptr) != noErr) return;
+    ResFileRefNum number = openResFile(&ref, fsRdPerm);
+    if (number > 0) {
+        UseResFile(number);
+        log("the program's resources: file %d", number);
+    }
+}
+#endif
 // OSErr ResolveAlias(const FSSpec *fromFile, AliasHandle, FSSpec *target, Boolean *wasChanged): by the record's
 // relative part, since the folders it names were the maker's. An AliasRecord (version 2, big-endian; read from
 // Nanosaur 2's skeletons): target name a Str63 at 50, nlvlFrom at 130 (levels up from fromFile to the folder
@@ -1340,6 +1398,11 @@ B32_THUNK(_GetSoundHeaderOffset) {
 B32_THUNK(_HUnlock) {}
 // void MoreMasters(void): master pointers are made as handles are.
 B32_THUNK(_MoreMasters) {}
+// Size MaxMem(Size *grow): as MaxBlock, nothing to grow.
+B32_THUNK(_MaxMem) {
+    if (GuestAddr grow = c.args.ptr()) c.mem.write<uint32_t>(grow, 0);
+    c.ret(64u << 20);
+}
 // Size MaxBlock(void), FreeMem(void), TempMaxMem(Size *grow): the heap has room; 64 MB is said.
 B32_THUNK(_MaxBlock) { c.ret(64u << 20); }
 B32_THUNK(_FreeMem) { c.ret(64u << 20); }

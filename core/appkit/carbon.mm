@@ -767,6 +767,35 @@ B32_THUNK(_BlockMove) {
     int32_t count = c.args.i32();
     if (count > 0) std::memmove(c.mem.ptr<void>(dst), c.mem.ptr<void>(src), size_t(count));
 }
+// double_t dec2num(const decimal *): SANE's decimal record { sgn 0 (1 negative), exp 2 (short), sig 4 (a Pascal
+// string of digits; "N..." a NaN, "I" infinity) } as a number: sig times ten to the exp.
+B32_THUNK(_dec2num) {
+    GuestAddr d = c.args.ptr();
+    bool negative = c.mem.read<uint8_t>(d) != 0;
+    int16_t exponent = c.mem.read<int16_t>(d + 2);
+    uint8_t length = std::min<uint8_t>(c.mem.read<uint8_t>(d + 4), 36);
+    std::string digits(c.mem.ptr<char>(d + 5), length);
+    double value;
+    if (!digits.empty() && digits[0] == 'I') value = INFINITY;
+    else if (!digits.empty() && digits[0] == 'N') value = NAN;
+    else value = (digits.empty() ? 0 : std::strtod(digits.c_str(), nullptr)) * std::pow(10.0, exponent);
+    c.retF64(negative ? -value : value);
+}
+// void CopyPascalStringToC(ConstStr255Param, char *): the bytes, then a NUL (the two may be the same buffer).
+B32_THUNK(_CopyPascalStringToC) {
+    GuestAddr from = c.args.ptr(), to = c.args.ptr();
+    uint8_t length = c.mem.read<uint8_t>(from);
+    std::memmove(c.mem.ptr<uint8_t>(to), c.mem.ptr<uint8_t>(from + 1), length);
+    c.mem.write<uint8_t>(to + length, 0);
+}
+// void UnloadScrap(void), MoreMasterPointers(UInt32): nothing to do here.
+B32_THUNK(_UnloadScrap) { c.ret(0); }
+B32_THUNK(_MoreMasterPointers) { c.args.u32(); }
+// The Dialog Manager's UPPs: the procedure itself.
+B32_THUNK(_NewModalFilterUPP) { c.ret(c.args.ptr()); }
+B32_THUNK(_NewUserItemUPP) { c.ret(c.args.ptr()); }
+B32_THUNK(_DisposeModalFilterUPP) { c.args.ptr(); }
+B32_THUNK(_DisposeUserItemUPP) { c.args.ptr(); }
 // void BlockMoveData(const void *src, void *dst, Size count): BlockMove for data (no cache flush, which costs
 // nothing here).
 B32_THUNK(_BlockMoveData) {

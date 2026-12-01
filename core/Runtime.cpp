@@ -483,6 +483,7 @@ void Runtime::load(const std::string &path) {
 #if defined(B32_GUEST_PPC)
 // An FSSpec for a file, as the AppKit shell's File Manager makes them (carbon_files.mm); without the shell, zeros.
 __attribute__((weak)) void pefFileSpec(Runtime &, Cpu &, GuestAddr, const std::string &) {}
+__attribute__((weak)) void pefOpenProgramResources(Runtime &, const std::string &) {}
 
 // A thunk as a CFM import: a transition vector { the thunk's stub, no TOC }.
 GuestAddr Runtime::thunkVector(const std::string &symbol) {
@@ -572,6 +573,7 @@ void Runtime::loadPef(const std::string &path) {
     image_.entry = program.main;
     image_.hasMain = true;
     image_.exports = program.exports;
+    pefOpenProgramResources(*this, path);
 }
 #endif
 

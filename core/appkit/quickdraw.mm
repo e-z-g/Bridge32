@@ -263,6 +263,13 @@ GuestAddr screenFramebuffer(Runtime &rt) {
 
 // GDHandle GetMainDevice(void)
 B32_THUNK(_GetMainDevice) { c.ret(screenDeviceHandle(c.rt)); }
+// void SetPalette(WindowRef, PaletteHandle, Boolean), ActivatePalette(WindowRef): direct colour has no palette to set.
+B32_THUNK(_SetPalette) {}
+B32_THUNK(_ActivatePalette) {}
+// CGrafPtr GetQDGlobalsThePort(void): the current port.
+B32_THUNK(_GetQDGlobalsThePort) { c.ret(currentPort); }
+// short GetMBarHeight(void): Mac OS X's menu bar, 22 pixels.
+B32_THUNK(_GetMBarHeight) { c.ret(22); }
 // GDHandle GetMaxDevice(const Rect *): the deepest device over the rect, the screen's (the only one here).
 B32_THUNK(_GetMaxDevice) {
     c.args.ptr();
@@ -394,6 +401,24 @@ B32_THUNK(_SectRect) {
     int16_t bottom = std::min(ra[2], rb[2]), right = std::min(ra[3], rb[3]);
     writeRect(c.rt, out, top, left, bottom, right);
     c.ret(top < bottom && left < right);
+}
+// void UnionRect(const Rect *, const Rect *, Rect *out): the smallest rect holding both.
+B32_THUNK(_UnionRect) {
+    GuestAddr a = c.args.ptr(), b = c.args.ptr(), out = c.args.ptr();
+    int16_t ra[4], rb[4];
+    for (int i = 0; i < 4; i++) {
+        ra[i] = c.mem.read<int16_t>(a + uint32_t(i) * 2);
+        rb[i] = c.mem.read<int16_t>(b + uint32_t(i) * 2);
+    }
+    writeRect(c.rt, out, std::min(ra[0], rb[0]), std::min(ra[1], rb[1]), std::max(ra[2], rb[2]), std::max(ra[3], rb[3]));
+}
+// void SetCursor(const Cursor *), GetQDGlobalsArrow(Cursor *): the system's arrow shows; the arrow given back is
+// blank (Cursor: data 32, mask 32, hotSpot 4).
+B32_THUNK(_SetCursor) { c.args.ptr(); }
+B32_THUNK(_GetQDGlobalsArrow) {
+    GuestAddr out = c.args.ptr();
+    for (uint32_t i = 0; out && i < 68; i++) c.mem.write<uint8_t>(out + i, 0);
+    c.ret(out);
 }
 // Points: { short v, h }, a word on the stack when passed by value (v in its low half).
 // void AddPt(Point src, Point *dst), SubPt(Point src, Point *dst): dst plus or minus src.
@@ -724,6 +749,20 @@ B32_THUNK(_RectRgn) {
     GuestAddr handle = c.args.ptr(), rect = c.args.ptr();
     setRectRegion(c, handle, c.mem.read<int16_t>(rect), c.mem.read<int16_t>(rect + 2), c.mem.read<int16_t>(rect + 4),
                   c.mem.read<int16_t>(rect + 6));
+}
+// void OpenRgn(void), CloseRgn(RgnHandle): drawing isn't recorded as a region here; the region comes out empty.
+B32_THUNK(_OpenRgn) {}
+B32_THUNK(_CloseRgn) { setRectRegion(c, c.args.ptr(), 0, 0, 0, 0); }
+// RgnHandle GetGrayRgn(void): the desktop, the screen below the menu bar (22 pixels: GetMBarHeight).
+B32_THUNK(_GetGrayRgn) {
+    static GuestAddr gray = 0;
+    if (!gray) {
+        gray = c.heap.calloc(1, 4);
+        c.mem.write<uint32_t>(gray, c.heap.calloc(1, 10));
+    }
+    GuestAddr map = c.mem.read<uint32_t>(b32::appkit::screenPixMap(c.rt));
+    setRectRegion(c, gray, 22, c.mem.read<int16_t>(map + 8), c.mem.read<int16_t>(map + 10), c.mem.read<int16_t>(map + 12));
+    c.ret(gray);
 }
 // RgnHandle GetPortVisibleRegion(CGrafPtr, RgnHandle): the port's whole rect, in its own coordinates (nothing here
 // covers part of a window): an offscreen port's rect as made, a window's content from its top left corner.

@@ -1336,6 +1336,21 @@ B32_THUNK(_InsTime) {
     timeGeneration[task]++;
 }
 B32_THUNK(_InsXTime) { thunk__InsTime(c); }
+// OSErr InstallTimeTask(QElemPtr), InstallXTimeTask(QElemPtr): InsTime, with a result.
+B32_THUNK(_InstallTimeTask) {
+    thunk__InsTime(c);
+    c.ret(0);
+}
+B32_THUNK(_InstallXTimeTask) {
+    thunk__InsTime(c);
+    c.ret(0);
+}
+// SInt32 OTAtomicAdd32(SInt32 amount, SInt32 *value): the sum, stored atomically.
+B32_THUNK(_OTAtomicAdd32) {
+    int32_t amount = c.args.i32();
+    GuestAddr value = c.args.ptr();
+    c.ret(c.mem.atomicUpdate<uint32_t>(value, [amount](uint32_t v) { return uint32_t(int32_t(v) + amount); }) + uint32_t(amount));
+}
 // void RmvTime(QElemPtr): a pending run is cancelled; tmCount gets 0.
 B32_THUNK(_RmvTime) {
     GuestAddr task = c.args.ptr();
@@ -1344,6 +1359,11 @@ B32_THUNK(_RmvTime) {
         timeGeneration[task]++;
     }
     c.mem.write<int32_t>(task + 10, 0);
+}
+// OSErr RemoveTimeTask(QElemPtr): RmvTime, with a result.
+B32_THUNK(_RemoveTimeTask) {
+    thunk__RmvTime(c);
+    c.ret(0);
 }
 // void PrimeTime(QElemPtr, long count)
 B32_THUNK(_PrimeTime) {

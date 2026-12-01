@@ -1835,6 +1835,20 @@ B32_THUNK(_DisableMenuItem) { itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff
 B32_THUNK(_EnableMenuCommand) {}
 B32_THUNK(_DisableMenuCommand) {}
 B32_THUNK(_GetMenuHandle) { c.ret(0); }
+// MenuRef GetMenu(short id): the classic Menu Manager's menus aren't shown (a game's full-screen window hides the
+// menu bar); a handle to an empty MenuInfo stands for one, its items' text empty and any text set dropped.
+B32_THUNK(_GetMenu) {
+    c.args.u32();
+    GuestAddr handle = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(handle, c.heap.calloc(1, 64));
+    c.ret(handle);
+}
+B32_THUNK(_GetMenuItemText) {
+    c.args.ptr();
+    c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint8_t>(out, 0);
+}
+B32_THUNK(_SetMenuItemText) {}
 B32_THUNK(_MenuSelect) { c.ret(0); }
 B32_THUNK(_GetMenuItemCommandID) {
     NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
@@ -2186,6 +2200,37 @@ B32_THUNK(_SetRect) {
     c.mem.writeArray<int16_t>(rect, fields, 4);
 }
 // RgnHandle NewRgn(): a handle to { short rgnSize; Rect rgnBBox }, an empty rectangle.
+// void ParamText(ConstStr255Param ^0, ^1, ^2, ^3): an alert's substitutions, logged so its message can be read.
+B32_THUNK(_ParamText) {
+    std::string text;
+    for (int i = 0; i < 4; i++) {
+        GuestAddr p = c.args.ptr();
+        if (p && c.mem.isMapped(p)) text += (i ? " | " : "") + std::string(c.mem.ptr<char>(p + 1), c.mem.read<uint8_t>(p));
+    }
+    log("ParamText: %s", text.c_str());
+}
+// CursHandle GetCursor(short id): a blank 16 x 16 cursor (Cursor: data 32, mask 32, hotSpot 4), as the arrow is
+// what shows.
+B32_THUNK(_GetCursor) {
+    c.args.u32();
+    GuestAddr handle = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(handle, c.heap.calloc(1, 68));
+    c.ret(handle);
+}
+// Handle GetNewMBar(short id), void SetMenuBar(Handle): a menu bar list stands for nothing here; menus a program
+// builds itself (NewMenu, InsertMenu) are the ones shown.
+B32_THUNK(_GetNewMBar) {
+    c.args.u32();
+    GuestAddr handle = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(handle, c.heap.calloc(1, 4));
+    c.ret(handle);
+}
+B32_THUNK(_SetMenuBar) { c.args.ptr(); }
+// short GetWVariant(WindowRef): the window definition's variant, 0 (a document window).
+B32_THUNK(_GetWVariant) {
+    c.args.ptr();
+    c.ret(0);
+}
 B32_THUNK(_NewRgn) {
     GuestAddr handle = c.heap.calloc(1, 4), region = c.heap.calloc(1, 10);
     c.mem.write<uint16_t>(region, 10);
