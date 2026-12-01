@@ -576,12 +576,18 @@ B32_THUNK(_AddDurationToAbsolute) {
 }
 B32_THUNK(_DurationToAbsolute) { c.ret64(ticksFromNanos(durationNanos(c.args.i32()))); }
 B32_THUNK(_AbsoluteToNanoseconds) { c.ret64(nanosFromTicks(c.args.u64())); }
-// void Microseconds(UnsignedWide *): microseconds since start-up, high word first.
+// void Microseconds(UnsignedWide *): microseconds since start-up. UnsignedWide is { hi, lo } on a big-endian
+// Mac and { lo, hi } on Intel (MacTypes.h), so it is the guest's 64-bit integer either way.
 B32_THUNK(_Microseconds) {
     GuestAddr out = c.args.ptr();
     uint64_t us = nanosFromTicks(mach_absolute_time()) / 1000;
+#if defined(B32_GUEST_BIG_ENDIAN)
     c.mem.write<uint32_t>(out, uint32_t(us >> 32));
     c.mem.write<uint32_t>(out + 4, uint32_t(us));
+#else
+    c.mem.write<uint32_t>(out, uint32_t(us));
+    c.mem.write<uint32_t>(out + 4, uint32_t(us >> 32));
+#endif
 }
 B32_THUNK(_NanosecondsToAbsolute) { c.ret64(ticksFromNanos(c.args.u64())); }
 // AbsoluteTime AddAbsoluteToAbsolute(AbsoluteTime, AbsoluteTime), and Sub: both by value, as 64-bit counts.
