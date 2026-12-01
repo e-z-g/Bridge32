@@ -954,4 +954,21 @@ B32_THUNK(_NSGetAlertPanel) {
     c.ret(bridge(c).toGuest(NSGetAlertPanel(t.title, @"%@", t.defaultButton, t.alternate, t.other, t.message)));
 }
 B32_THUNK(_NSReleaseAlertPanel) { NSReleaseAlertPanel(bridge(c).toHost(c.args.ptr())); }
+// title, default, alternate, other, window, delegate, didEnd:, didDismiss:, contextInfo, message format,
+// arguments... The delegate is the guest's, so the selectors reach its methods; contextInfo goes over as
+// a pointer into guest memory, which the bridge turns back into the guest's address.
+B32_THUNK(_NSBeginAlertSheet) {
+    Bridge &b = bridge(c);
+    NSString *title = b.toHost(c.args.ptr());
+    NSString *defaultButton = b.toHost(c.args.ptr());
+    NSString *alternate = b.toHost(c.args.ptr());
+    NSString *other = b.toHost(c.args.ptr());
+    NSWindow *window = b.toHost(c.args.ptr());
+    id delegate = b.toHost(c.args.ptr());
+    GuestAddr didEnd = c.args.ptr(), didDismiss = c.args.ptr(), context = c.args.ptr();
+    NSString *message = formatted(c, c.args.ptr());
+    NSBeginAlertSheet(title, defaultButton, alternate, other, window, delegate, didEnd ? b.hostSel(didEnd) : nullptr,
+                      didDismiss ? b.hostSel(didDismiss) : nullptr, context ? c.mem.ptr<void>(context) : nullptr,
+                      @"%@", message);
+}
 #pragma clang diagnostic pop
