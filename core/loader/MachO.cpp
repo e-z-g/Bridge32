@@ -78,6 +78,7 @@ inline void fix(load_command &c) { swapWords(&c, 0, 2); }
 inline void fix(segment_command &s) { swapWords(&s, 0, 2); swapWords(&s, 6, 8); }
 // Past the two 16-byte names: addr to reserved2.
 inline void fix(section &s) { swapWords(&s, 8, 9); }
+inline void fix(routines_command &r) { swapWords(&r, 0, 10); }
 inline void fix(symtab_command &c) { swapWords(&c, 0, 6); }
 inline void fix(dysymtab_command &c) { swapWords(&c, 0, 20); }
 inline void fix(dyld_info_command &c) { swapWords(&c, 0, 12); }
