@@ -14,6 +14,36 @@
 #include "core/Log.h"
 #include "core/mem/Layout.h"
 #include "core/Runtime.h"
+#if defined(B32_GUEST_PPC)
+#include "core/appkit/Carbon.h"
+#include <pthread.h>
+// The AppKit shell's onMainThread (carbon_ui.mm) replaces this; a build without the shell runs the work here.
+__attribute__((weak)) void b32::appkit::onMainThread(void (^work)(void)) { work(); }
+namespace {
+// A window's or view's method called from a thread of the guest's own runs on the main thread, which today's AppKit
+// insists on and Mac OS X 10.4's didn't: Allegro 4 makes, sizes and shows its window from its game thread while the
+// main thread waits for that thread's mutex (Pyjamarama). The main thread does the work there (postMainThreadWork,
+// run while it waits for a guest mutex or semaphore). PowerPC guests only: i386 games that work as they are are left
+// alone. Classes looked up by name, as the build without the AppKit shell doesn't link AppKit.
+bool hostCallOnMainThread(id recv) {
+    static Class windowClass = objc_getClass("NSWindow"), viewClass = objc_getClass("NSView");
+    return !pthread_main_np() && windowClass && !object_isClass(recv) &&
+           ([recv isKindOfClass:windowClass] || [recv isKindOfClass:viewClass]);
+}
+// Runs work there, an exception it throws thrown again on this thread.
+void onMainThreadRethrowing(void (^work)(void)) {
+    __block id caught = nil;
+    b32::appkit::onMainThread(^{
+        @try {
+            work();
+        } @catch (id thrown) {
+            caught = [thrown retain];
+        }
+    });
+    if (caught) @throw [caught autorelease];
+}
+}  // namespace
+#endif
 
 #include <unordered_set>
 #include <pthread.h>
@@ -452,6 +482,13 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
         if (superInfo && !overrideAcceptsSuper(it->second.fn))
             fatal("super send of overridden selector %s is not supported yet", name);
         OverrideCall oc{c, *this, recv, receiver, hsel, name, args, retPtr, superInfo ? superInfo->host : nil};
+#if defined(B32_GUEST_PPC)
+        if (hostCallOnMainThread(recv)) {
+            OverrideFn fn = it->second.fn;
+            OverrideCall *call = &oc;
+            onMainThreadRethrowing(^{ fn(*call); });
+        } else
+#endif
         it->second.fn(oc);
         if (stret) c.cpu.popStructPointer();
         return;
@@ -554,6 +591,15 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
     // the guest's @catch doesn't run, but code like SWRevealViewController,
     // which tries segues that may not exist, carries on.
     @try {
+#if defined(B32_GUEST_PPC)
+        if (hostCallOnMainThread(recv)) {
+            ffi_cif *cif = &hc.cif;
+            void (*fn)(void) = direct ? FFI_FN(direct) : superInfo ? FFI_FN(objc_msgSendSuper) : FFI_FN(objc_msgSend);
+            void **argv = values.data();
+            uint8_t *out = result;
+            onMainThreadRethrowing(^{ ffi_call(cif, fn, out, argv); });
+        } else
+#endif
         ffi_call(&hc.cif, direct ? FFI_FN(direct) : superInfo ? FFI_FN(objc_msgSendSuper) : FFI_FN(objc_msgSend),
                  result, values.data());
     } @catch (id thrown) {

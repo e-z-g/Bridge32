@@ -234,6 +234,24 @@ bool isGuestApplication(id receiver) {
     return std::strncmp(name, "NS", 2) != 0 && name[0] != '_';
 }
 }  // namespace
+#if defined(B32_GUEST_PPC)
+// The main bundle's executable, as the guest asks for it, is the guest's own program (Contents/B32Guest/MacOS/<name>,
+// its argv[0]), not the wrapper's Bridge32: Allegro 4 changes into Resources/<the program's name> when that folder
+// exists, where Pyjamarama keeps data.dat. PowerPC guests only for now: i386 games that work as they are are left alone.
+namespace {
+NSString *guestExecutablePath(id receiver) {
+    if (object_isClass(receiver) || receiver != NSBundle.mainBundle) return nil;
+    NSString *name = NSBundle.mainBundle.infoDictionary[@"B32GuestExecutable"];
+    if (!name) return nil;
+    return [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:[@"Contents/B32Guest/MacOS" stringByAppendingPathComponent:name]];
+}
+bool isWrappedMainBundle(id receiver) { return guestExecutablePath(receiver) != nil; }
+}  // namespace
+B32_OVERRIDE_WHEN(isWrappedMainBundle, "executablePath") { o.c.ret(o.bridge.toGuest(guestExecutablePath(o.receiver))); }
+B32_OVERRIDE_WHEN(isWrappedMainBundle, "executableURL") {
+    o.c.ret(o.bridge.toGuest([NSURL fileURLWithPath:guestExecutablePath(o.receiver)]));
+}
+#endif
 // -[NSWorkspace launchApplication:] and -openFile: on an app tools/make-app.sh wrapped (a launcher's game inside its
 // Resources: Trine's TrineGame.app) start its Bridge32 program directly, as a child with this run's environment
 // (B32_GUEST_LIBS, B32_WINDOWED, the log), which LaunchServices wouldn't pass on. Anything else is the host's.
@@ -305,15 +323,29 @@ B32_OVERRIDE_WHEN_SUPER(isWindowInstance, "initWithContentRect:styleMask:backing
     NSBackingStoreType backing = NSBackingStoreType(o.args.u32());
     BOOL defer = (o.args.u32() & 0xff) != 0;
     using Init = id (*)(id, SEL, NSRect, NSWindowStyleMask, NSBackingStoreType, BOOL);
-    id result = o.superClass ? ((Init)class_getMethodImplementation(o.superClass, o.sel))(o.receiver, o.sel, rect, style, backing, defer)
-                             : [(NSWindow *)o.receiver initWithContentRect:rect styleMask:style backing:backing defer:defer];
+    // On the main thread, which today's AppKit insists on: Allegro 4's Mac port runs the game, which makes its
+    // window, on a thread of its own (Pyjamarama).
+    __block id result = nil;
+    Class superClass = o.superClass;
+    id receiver = o.receiver;
+    SEL sel = o.sel;
+    b32::appkit::onMainThread(^{
+        result = superClass ? ((Init)class_getMethodImplementation(superClass, sel))(receiver, sel, rect, style, backing, defer)
+                            : [(NSWindow *)receiver initWithContentRect:rect styleMask:style backing:backing defer:defer];
+    });
     o.c.ret(o.bridge.toGuest(result));
 }
 B32_OVERRIDE_WHEN_SUPER(isViewInstance, "initWithFrame:") {
     NSRect rect = guestRect(o);
     using Init = id (*)(id, SEL, NSRect);
-    id result = o.superClass ? ((Init)class_getMethodImplementation(o.superClass, o.sel))(o.receiver, o.sel, rect)
-                             : [(NSView *)o.receiver initWithFrame:rect];
+    __block id result = nil;
+    Class superClass = o.superClass;
+    id receiver = o.receiver;
+    SEL sel = o.sel;
+    b32::appkit::onMainThread(^{
+        result = superClass ? ((Init)class_getMethodImplementation(superClass, sel))(receiver, sel, rect)
+                            : [(NSView *)receiver initWithFrame:rect];
+    });
     o.c.ret(o.bridge.toGuest(result));
 }
 B32_OVERRIDE_WHEN(isGuestApplication, "isRunning") { o.c.ret(guestAppStopped ? 0u : 1u); }
@@ -937,17 +969,24 @@ AlertText alertText(Call &c) {
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+// On the main thread, where AppKit runs a modal panel: Allegro's allegro_message comes from its game thread.
 B32_THUNK(_NSRunAlertPanel) {
     AlertText t = alertText(c);
-    c.ret(uint32_t(NSRunAlertPanel(t.title, @"%@", t.defaultButton, t.alternate, t.other, t.message)));
+    __block NSInteger answer = 0;
+    b32::appkit::onMainThread(^{ answer = NSRunAlertPanel(t.title, @"%@", t.defaultButton, t.alternate, t.other, t.message); });
+    c.ret(uint32_t(answer));
 }
 B32_THUNK(_NSRunCriticalAlertPanel) {
     AlertText t = alertText(c);
-    c.ret(uint32_t(NSRunCriticalAlertPanel(t.title, @"%@", t.defaultButton, t.alternate, t.other, t.message)));
+    __block NSInteger answer = 0;
+    b32::appkit::onMainThread(^{ answer = NSRunCriticalAlertPanel(t.title, @"%@", t.defaultButton, t.alternate, t.other, t.message); });
+    c.ret(uint32_t(answer));
 }
 B32_THUNK(_NSRunInformationalAlertPanel) {
     AlertText t = alertText(c);
-    c.ret(uint32_t(NSRunInformationalAlertPanel(t.title, @"%@", t.defaultButton, t.alternate, t.other, t.message)));
+    __block NSInteger answer = 0;
+    b32::appkit::onMainThread(^{ answer = NSRunInformationalAlertPanel(t.title, @"%@", t.defaultButton, t.alternate, t.other, t.message); });
+    c.ret(uint32_t(answer));
 }
 B32_THUNK(_NSGetAlertPanel) {
     AlertText t = alertText(c);

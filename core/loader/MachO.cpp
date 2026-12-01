@@ -524,7 +524,16 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
                     // instantiation): the pointer already holds its address.
                     struct nlist sym;
                     sym = fetch<decltype(sym)>(slice + symtab.symoff + indirect * sizeof sym);
-                    if ((sym.n_type & N_TYPE) == N_SECT && !(sym.n_type & N_EXT)) continue;
+                    // If the image was moved and no relocation entry moved the pointer with it (an image without
+                    // LC_DYLD_INFO, prebound: Allegro 4.1.16's lazy pointers to its own libgcc helpers, linked at
+                    // 0x30000000), it still holds the address as linked, and moves now.
+                    if ((sym.n_type & N_TYPE) == N_SECT && !(sym.n_type & N_EXT)) {
+                        GuestAddr where = sect.addr + slide + k * 4;
+                        uint32_t stored = mem_.read<uint32_t>(where);
+                        if (slide && !haveDyldInfo && (stored & ~1u) == sym.n_value)
+                            mem_.write<uint32_t>(where, stored + slide);
+                        continue;
+                    }
                     bind(sect.addr + slide + k * 4, symbolName(indirect), 0);
                 }
             }

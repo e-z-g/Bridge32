@@ -38,8 +38,10 @@ def align(value, to):
 
 
 def assemble(source, obj):
-    from importlib.machinery import SourceFileLoader
-    helper = SourceFileLoader("ppc_asm", os.path.join(os.path.dirname(os.path.abspath(__file__)), "ppc-asm.py")).load_module()
+    import importlib.util  # SourceFileLoader.load_module is gone from Python 3.12
+    spec = importlib.util.spec_from_file_location("ppc_asm", os.path.join(os.path.dirname(os.path.abspath(__file__)), "ppc-asm.py"))
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
     clang = helper.find_clang()
     subprocess.run(clang + ["-target", "powerpc-unknown-linux-gnu", "-mcpu=7400", "-maltivec", "-c", "-o", obj, source], check=True)
 

@@ -78,7 +78,20 @@ public:
             count_++;
             return;
         }
-        released_.wait(guard, [&] { return count_ == 0; });
+        auto free = [&] { return count_ == 0; };
+        if (pthread_main_np()) {
+            // On the main thread, what other threads wait for it to do (postMainThreadWork) is done meanwhile, as in
+            // MPWaitOnSemaphore: Allegro 4's game thread holds a mutex while it makes its window, which today's AppKit
+            // makes on the main thread, and the main thread waits for that mutex in applicationDidFinishLaunching
+            // (Pyjamarama).
+            while (!released_.wait_for(guard, std::chrono::milliseconds(10), free)) {
+                guard.unlock();
+                runMainThreadWork();
+                guard.lock();
+            }
+        } else {
+            released_.wait(guard, free);
+        }
         owner_ = me;
         count_ = 1;
     }

@@ -517,31 +517,40 @@ B32_THUNK(_CFDataGetBytes) {
     CFDataGetBytes(data, r, c.mem.ptr<UInt8>(c.args.ptr()));
 }
 
+namespace {
+// The long, CFIndex and NSInteger types are 32-bit in the guest, CGFloat a float: the type the host is asked for.
+CFNumberType hostNumberType(CFNumberType type) {
+    switch (type) {
+    case kCFNumberLongType: case kCFNumberCFIndexType: case kCFNumberNSIntegerType: return kCFNumberSInt32Type;
+    case kCFNumberCGFloatType: return kCFNumberFloat32Type;
+    default: return type;
+    }
+}
+// The value's size in the guest. It is moved as an integer of that size, so a PowerPC guest gets its own byte order.
+uint32_t guestNumberSize(CFNumberType type) {
+    switch (type) {
+    case kCFNumberSInt8Type: case kCFNumberCharType: return 1;
+    case kCFNumberSInt16Type: case kCFNumberShortType: return 2;
+    case kCFNumberSInt64Type: case kCFNumberLongLongType: case kCFNumberFloat64Type: case kCFNumberDoubleType: return 8;
+    default: return 4;
+    }
+}
+}  // namespace
+
 // Boolean CFNumberGetValue(CFNumberRef, CFNumberType, void *valuePtr)
-// The long, CFIndex and NSInteger types are 32-bit in the guest, CGFloat a float.
 B32_THUNK(_CFNumberGetValue) {
     CFNumberRef number = (CFNumberRef)bridge(c).toHost(c.args.ptr());
     CFNumberType type = CFNumberType(c.args.u32());
     GuestAddr out = c.args.ptr();
-    switch (type) {
-    case kCFNumberLongType: case kCFNumberCFIndexType: case kCFNumberNSIntegerType: {
-        int32_t v = 0;
-        Boolean ok = CFNumberGetValue(number, kCFNumberSInt32Type, &v);
-        c.mem.write<int32_t>(out, v);
-        c.ret(ok);
-        break;
+    alignas(8) uint8_t value[8] = {};
+    Boolean ok = CFNumberGetValue(number, hostNumberType(type), value);
+    switch (guestNumberSize(type)) {
+    case 1: c.mem.write<uint8_t>(out, value[0]); break;
+    case 2: { uint16_t v; std::memcpy(&v, value, 2); c.mem.write<uint16_t>(out, v); break; }
+    case 8: { uint64_t v; std::memcpy(&v, value, 8); c.mem.write<uint64_t>(out, v); break; }
+    default: { uint32_t v; std::memcpy(&v, value, 4); c.mem.write<uint32_t>(out, v); break; }
     }
-    case kCFNumberCGFloatType: {
-        float v = 0;
-        Boolean ok = CFNumberGetValue(number, kCFNumberFloat32Type, &v);
-        c.mem.write<float>(out, v);
-        c.ret(ok);
-        break;
-    }
-    default:  // every other type has the same size in both ABIs
-        c.ret(CFNumberGetValue(number, type, c.mem.ptr<void>(out)));
-        break;
-    }
+    c.ret(ok);
 }
 
 // CFNumberType CFNumberGetType(CFNumberRef): types whose size differs in the
@@ -563,15 +572,15 @@ B32_THUNK(_CFNumberGetByteSize) { c.ret(uint32_t(CFNumberGetByteSize((CFNumberRe
 B32_THUNK(_CFNumberCreate) {
     c.args.ptr();
     CFNumberType type = CFNumberType(c.args.u32());
-    GuestAddr value = c.args.ptr();
-    CFNumberRef number;
-    switch (type) {
-    case kCFNumberLongType: case kCFNumberCFIndexType: case kCFNumberNSIntegerType:
-        number = CFNumberCreate(nullptr, kCFNumberSInt32Type, c.mem.ptr<void>(value));
-        break;
-    case kCFNumberCGFloatType: number = CFNumberCreate(nullptr, kCFNumberFloat32Type, c.mem.ptr<void>(value)); break;
-    default: number = CFNumberCreate(nullptr, type, c.mem.ptr<void>(value)); break;
+    GuestAddr in = c.args.ptr();
+    alignas(8) uint8_t value[8] = {};
+    switch (guestNumberSize(type)) {
+    case 1: value[0] = c.mem.read<uint8_t>(in); break;
+    case 2: { uint16_t v = c.mem.read<uint16_t>(in); std::memcpy(value, &v, 2); break; }
+    case 8: { uint64_t v = c.mem.read<uint64_t>(in); std::memcpy(value, &v, 8); break; }
+    default: { uint32_t v = c.mem.read<uint32_t>(in); std::memcpy(value, &v, 4); break; }
     }
+    CFNumberRef number = CFNumberCreate(nullptr, hostNumberType(type), value);
     c.ret(bridge(c).toGuest((id)number));
 }
 

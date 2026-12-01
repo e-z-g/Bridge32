@@ -12,7 +12,7 @@
 // None of this is converted for big-endian guests yet: socklen_t pointers,
 // fd_set's bit words, socket option values and the structs built for the guest
 // all have a byte order the host doesn't share, and no PowerPC app has needed
-// them. The thunks aren't there, so an app that imports one is told at load.
+// them. The thunks aren't there, so an app that imports one is told at load; select alone is at the end.
 
 #if !defined(B32_GUEST_BIG_ENDIAN)
 
@@ -385,3 +385,45 @@ B32_THUNK(_getnameinfo) {
 }
 
 #endif  // !B32_GUEST_BIG_ENDIAN
+
+#if defined(B32_GUEST_BIG_ENDIAN)
+// select for big-endian guests, the one call here a PowerPC program has needed: Allegro 4's timer thread sleeps
+// in it with no descriptors (Pyjamarama). fd_set is an array of 32-bit words, bit fd % 32 of word fd / 32, the
+// same on both sides, so each word is only put in the other byte order.
+#include "Thunks.h"
+#include "core/Runtime.h"
+
+#include <sys/select.h>
+#include <sys/time.h>
+
+#include <cerrno>
+
+using namespace b32;
+
+// int select(int, fd_set *, fd_set *, fd_set *, struct timeval *)
+B32_THUNK(_select) {
+    int n = c.args.i32();
+    GuestAddr sets[3] = {c.args.ptr(), c.args.ptr(), c.args.ptr()};
+    GuestAddr timeout = c.args.ptr();
+    if (n < 0 || n > FD_SETSIZE) n = FD_SETSIZE;
+    uint32_t words = uint32_t(n + 31) / 32;
+    fd_set host[3];
+    for (int i = 0; i < 3; i++) {
+        FD_ZERO(&host[i]);
+        for (uint32_t w = 0; sets[i] && w < words; w++)
+            reinterpret_cast<uint32_t *>(&host[i])[w] = c.mem.read<uint32_t>(sets[i] + w * 4);
+    }
+    struct timeval tv{};
+    if (timeout) tv = {c.mem.read<int32_t>(timeout), c.mem.read<int32_t>(timeout + 4)};
+    int r = ::select(n, sets[0] ? &host[0] : nullptr, sets[1] ? &host[1] : nullptr, sets[2] ? &host[2] : nullptr,
+                     timeout ? &tv : nullptr);
+    if (r < 0) {
+        setGuestErrno(c, errno);
+    } else {
+        for (int i = 0; i < 3; i++)
+            for (uint32_t w = 0; sets[i] && w < words; w++)
+                c.mem.write<uint32_t>(sets[i] + w * 4, reinterpret_cast<uint32_t *>(&host[i])[w]);
+    }
+    c.ret(uint32_t(r));
+}
+#endif  // B32_GUEST_BIG_ENDIAN
