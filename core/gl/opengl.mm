@@ -323,7 +323,12 @@ void dumpTexture(GLsizei width, GLsizei height, GLenum format, GLenum type, cons
         else if (type == GL_UNSIGNED_SHORT_4_4_4_4) o[0] = uint8_t((s[i] >> 12 & 15) * 17), o[1] = uint8_t((s[i] >> 8 & 15) * 17), o[2] = uint8_t((s[i] >> 4 & 15) * 17), o[3] = uint8_t((s[i] & 15) * 17);
         else if (type == GL_UNSIGNED_SHORT_5_5_5_1) o[0] = uint8_t((s[i] >> 11 & 31) * 255 / 31), o[1] = uint8_t((s[i] >> 6 & 31) * 255 / 31), o[2] = uint8_t((s[i] >> 1 & 31) * 255 / 31), o[3] = (s[i] & 1) ? 255 : 0;
         else if (type == GL_UNSIGNED_SHORT_5_6_5) o[0] = uint8_t((s[i] >> 11 & 31) * 255 / 31), o[1] = uint8_t((s[i] >> 5 & 63) * 255 / 63), o[2] = uint8_t((s[i] & 31) * 255 / 31), o[3] = 255;
-        else return;
+        else if (format == GL_BGRA && (type == GL_UNSIGNED_INT_8_8_8_8_REV || type == GL_UNSIGNED_BYTE)) o[0] = b[i * 4 + 2], o[1] = b[i * 4 + 1], o[2] = b[i * 4], o[3] = b[i * 4 + 3];
+        else if (format == GL_BGRA && type == GL_UNSIGNED_SHORT_1_5_5_5_REV) o[0] = uint8_t((s[i] >> 10 & 31) * 255 / 31), o[1] = uint8_t((s[i] >> 5 & 31) * 255 / 31), o[2] = uint8_t((s[i] & 31) * 255 / 31), o[3] = (s[i] & 0x8000) ? 255 : 0;
+        else {
+            log("texture dump: format 0x%04x type 0x%04x not written", format, type);
+            return;
+        }
     }
     unsigned char *planes[1] = {rgba.data()};
     NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:planes pixelsWide:width pixelsHigh:height
