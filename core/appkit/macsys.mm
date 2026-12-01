@@ -1342,6 +1342,14 @@ B32_THUNK(_Gestalt) {
     case 'sys2': value = 6; break;
     case 'sys3': value = 8; break;
     case 'qtim': value = 0x07658000; break;  // QuickTime 7.6.5; its calls are thunks that fail softly
+    case 'cbon': value = 0x0160; break;  // CarbonLib 1.6, as Mac OS X answered a CFM program (Bubble Trouble wants 1.0.4)
+    case 'cfrg': value = 1; break;       // the Code Fragment Manager is present
+    case 'thds': value = 1; break;       // the Thread Manager is present
+    case 'qd  ': value = 0x0230; break;  // 32-bit Color QuickDraw (CrossCards wants colour)
+    case 'qdrw': value = 0xF; break;     // QuickDraw's features: colour, deep GWorlds, direct PixMaps, greyish text
+    // The Sound Manager's attributes: 16-bit sound, double buffering, several channels, 16-bit audio support, the
+    // sound input manager (JumpStart 6th Grade checks for "Sound Manager 3.0").
+    case 'snd ': value = 1 << 3 | 1 << 7 | 1 << 10 | 1 << 11 | 1 << 12; break;
     case 'ram ':   // physical RAM, bytes, as capped at 2 GB in the era
     case 'lram':   // logical RAM, bytes
     case 'ramm': {  // physical RAM, megabytes: a game with too little refuses to start

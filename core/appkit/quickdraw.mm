@@ -263,6 +263,35 @@ GuestAddr screenFramebuffer(Runtime &rt) {
 
 // GDHandle GetMainDevice(void)
 B32_THUNK(_GetMainDevice) { c.ret(screenDeviceHandle(c.rt)); }
+// --- the classic start-up calls (Mac OS 8 and 9 programs; Carbon dropped them) ------------------------------------
+// void InitGraf(void *thePort): QuickDraw's globals, laid out before the address given (the thePort field, last of
+// QDGlobals): white -8, black -16, gray -24, ltGray -32, dkGray -40 (patterns of 8 bytes), arrow -108 (a Cursor, 68
+// bytes, left blank), screenBits -122 (a BitMap, 14 bytes: the screen's pixels, quickdraw.mm's framebuffer), randSeed
+// -126. thePort stays as the program set it until a SetPort.
+B32_THUNK(_InitGraf) {
+    GuestAddr port = c.args.ptr();
+    auto pattern = [&](int32_t at, uint8_t even, uint8_t odd) {
+        for (uint32_t i = 0; i < 8; i++) c.mem.write<uint8_t>(port + uint32_t(at) + i, i % 2 ? odd : even);
+    };
+    pattern(-8, 0x00, 0x00);
+    pattern(-16, 0xFF, 0xFF);
+    pattern(-24, 0xAA, 0x55);
+    pattern(-32, 0x88, 0x22);
+    pattern(-40, 0x77, 0xDD);
+    for (uint32_t i = 0; i < 68; i++) c.mem.write<uint8_t>(port - 108 + i, 0);
+    b32::appkit::screenFramebuffer(c.rt);
+    GuestAddr map = c.mem.read<uint32_t>(b32::appkit::screenPixMap(c.rt));
+    for (uint32_t i = 0; i < 14; i++) c.mem.write<uint8_t>(port - 122 + i, c.mem.read<uint8_t>(map + i));
+    c.mem.write<int32_t>(port - 126, 1);
+}
+// void InitFonts(void), InitWindows(void), InitMenus(void), TEInit(void), InitDialogs(void *resumeProc),
+// MaxApplZone(void): Mac OS X needed none of them.
+B32_THUNK(_InitFonts) {}
+B32_THUNK(_InitWindows) {}
+B32_THUNK(_InitMenus) {}
+B32_THUNK(_TEInit) {}
+B32_THUNK(_InitDialogs) { c.args.ptr(); }
+B32_THUNK(_MaxApplZone) {}
 // void SetPalette(WindowRef, PaletteHandle, Boolean), ActivatePalette(WindowRef): direct colour has no palette to set.
 B32_THUNK(_SetPalette) {}
 B32_THUNK(_ActivatePalette) {}
@@ -270,6 +299,21 @@ B32_THUNK(_ActivatePalette) {}
 B32_THUNK(_GetQDGlobalsThePort) { c.ret(currentPort); }
 // short GetMBarHeight(void): Mac OS X's menu bar, 22 pixels.
 B32_THUNK(_GetMBarHeight) { c.ret(22); }
+// short HasDepth(GDHandle, short depth, short whichFlags, short flags): the screen can show 1 to 32 bits.
+B32_THUNK(_HasDepth) {
+    c.args.ptr();
+    int16_t depth = int16_t(c.args.u32());
+    c.ret(depth >= 1 && depth <= 32 ? 1 : 0);
+}
+// void CTabChanged(CTabHandle): the table's seed would change; nothing keeps a copy here.
+B32_THUNK(_CTabChanged) { c.args.ptr(); }
+// CCrsrHandle GetCCursor(short id): a blank colour cursor (the system's arrow shows).
+B32_THUNK(_GetCCursor) {
+    c.args.u32();
+    GuestAddr handle = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(handle, c.heap.calloc(1, 96));
+    c.ret(handle);
+}
 // GDHandle GetMaxDevice(const Rect *): the deepest device over the rect, the screen's (the only one here).
 B32_THUNK(_GetMaxDevice) {
     c.args.ptr();
@@ -632,6 +676,10 @@ B32_THUNK(_GetQDGlobalsBlack) { c.ret(patternBytes(c, 0xff)); }
 B32_THUNK(_GetQDGlobalsWhite) { c.ret(patternBytes(c, 0x00)); }
 // ConstPatternParam GetQDGlobalsGray(void)
 B32_THUNK(_GetQDGlobalsGray) { c.ret(patternBytes(c, 0xaa)); }
+// ConstPatternParam GetQDGlobalsLightGray(void), GetQDGlobalsDarkGray(void): QuickDraw's light and dark grey patterns
+// (one byte repeated, as the others here).
+B32_THUNK(_GetQDGlobalsLightGray) { c.ret(patternBytes(c, 0x88)); }
+B32_THUNK(_GetQDGlobalsDarkGray) { c.ret(patternBytes(c, 0x77)); }
 
 // --- regions: what a game invalidates and clips with --------------------------
 // The host has no QuickDraw, so these work on Graphite2D's Region

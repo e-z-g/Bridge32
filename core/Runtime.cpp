@@ -522,9 +522,27 @@ const PefFragment *Runtime::pefLibrary(const std::string &name) {
     if (auto it = pefLibraries_.find(name); it != pefLibraries_.end()) return &it->second;
     std::vector<std::string> dirs = {mainDir_};
     dirs.insert(dirs.end(), guestLibraryDirs_.begin(), guestLibraryDirs_.end());
+    // By file name first; else by the fragment name in a 'cfrg' resource, read from the file's resource fork or the
+    // wrapped copy's plain-file copy of it (B32Guest/Forks, beside MacOS).
+    auto byFragmentName = [&](const std::string &dir) -> std::string {
+        DIR *d = opendir(dir.c_str());
+        if (!d) return {};
+        std::string found;
+        while (dirent *e = readdir(d)) {
+            std::string file = dir + "/" + e->d_name;
+            if (e->d_name[0] == '.' || !PefLoader::isPef(file)) continue;
+            std::string forks = dir.substr(0, dir.rfind('/')) + "/Forks/" + dir.substr(dir.rfind('/') + 1) + "/" + e->d_name;
+            for (const std::string &fork : {forks, file + "/..namedfork/rsrc"})
+                for (const std::string &fragment : PefLoader::fragmentNames(fork))
+                    if (fragment == name && found.empty()) found = file;
+        }
+        closedir(d);
+        return found;
+    };
     for (const std::string &dir : dirs) {
         std::string file = dir + "/" + name;
-        if (access(file.c_str(), R_OK) != 0 || !PefLoader::isPef(file)) continue;
+        if (access(file.c_str(), R_OK) != 0 || !PefLoader::isPef(file)) file = byFragmentName(dir);
+        if (file.empty()) continue;
         PefFragment fragment = makePefLoader().load(file);
         for (const auto &range : fragment.code) PowerCpu::addCfmCode(range.addr, range.size);
         if (fragment.init) pefInits_.push_back({fragment.init, file});

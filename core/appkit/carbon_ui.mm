@@ -1835,6 +1835,20 @@ B32_THUNK(_DisableMenuItem) { itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff
 B32_THUNK(_EnableMenuCommand) {}
 B32_THUNK(_DisableMenuCommand) {}
 B32_THUNK(_GetMenuHandle) { c.ret(0); }
+// void InsertMenu(MenuRef, MenuID before), DrawMenuBar(void), DisableItem/EnableItem(MenuRef, UInt16): the classic
+// Menu Manager's menus aren't shown (see GetMenu).
+// MenuRef NewMenu(MenuID, ConstStr255Param title): a handle standing for the menu, as GetMenu gives.
+B32_THUNK(_NewMenu) {
+    c.args.u32();
+    c.args.ptr();
+    GuestAddr handle = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(handle, c.heap.calloc(1, 64));
+    c.ret(handle);
+}
+B32_THUNK(_InsertMenu) {}
+B32_THUNK(_DrawMenuBar) {}
+B32_THUNK(_DisableItem) {}
+B32_THUNK(_EnableItem) {}
 // MenuRef GetMenu(short id): the classic Menu Manager's menus aren't shown (a game's full-screen window hides the
 // menu bar); a handle to an empty MenuInfo stands for one, its items' text empty and any text set dropped.
 B32_THUNK(_GetMenu) {

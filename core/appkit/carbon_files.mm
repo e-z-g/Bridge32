@@ -1364,6 +1364,37 @@ B32_THUNK(_GetResource) {
                 char(type), id, ResError(), CurResFile());
     c.ret(toGuestHandle(c, h));
 }
+// CTabHandle GetCTable(short id): the 'clut' resource of that id, else (as for 8, the system's 256 colours) the
+// standard palette: the 6 x 6 x 6 cube from white down (215 colours), then ramps of red, green, blue and grey
+// (10 each, the cube's levels left out) and black. CTab: ctSeed, ctFlags, ctSize (entries - 1), then
+// ColorSpec { value, red, green, blue } of 8 bytes each.
+B32_THUNK(_GetCTable) {
+    int16_t id = int16_t(c.args.u32());
+    if (Handle h = GetResource('clut', id)) return c.ret(toGuestHandle(c, h));
+    std::vector<uint16_t> colours;  // r, g, b triples
+    const uint16_t cube[6] = {0xFFFF, 0xCCCC, 0x9999, 0x6666, 0x3333, 0x0000};
+    for (int r = 0; r < 6; r++)
+        for (int g = 0; g < 6; g++)
+            for (int b = 0; b < 6; b++)
+                if (r < 5 || g < 5 || b < 5) colours.insert(colours.end(), {cube[r], cube[g], cube[b]});
+    const uint16_t ramp[10] = {0xEEEE, 0xDDDD, 0xBBBB, 0xAAAA, 0x8888, 0x7777, 0x5555, 0x4444, 0x2222, 0x1111};
+    for (int channel = 0; channel < 4; channel++)
+        for (uint16_t level : ramp)
+            colours.insert(colours.end(), {uint16_t(channel == 0 || channel == 3 ? level : 0),
+                                           uint16_t(channel == 1 || channel == 3 ? level : 0),
+                                           uint16_t(channel == 2 || channel == 3 ? level : 0)});
+    colours.insert(colours.end(), {0, 0, 0});
+    uint32_t count = uint32_t(colours.size() / 3);
+    GuestAddr table = c.heap.calloc(1, 8 + count * 8), handle = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(table, uint32_t(id));
+    c.mem.write<uint16_t>(table + 6, uint16_t(count - 1));
+    for (uint32_t i = 0; i < count; i++) {
+        c.mem.write<uint16_t>(table + 8 + i * 8, uint16_t(i));
+        for (uint32_t k = 0; k < 3; k++) c.mem.write<uint16_t>(table + 10 + i * 8 + k * 2, colours[i * 3 + k]);
+    }
+    c.mem.write<uint32_t>(handle, table);
+    c.ret(handle);
+}
 B32_THUNK(_Get1Resource) {
     uint32_t type = c.args.u32();
     c.ret(toGuestHandle(c, Get1Resource(type, ResID(int16_t(c.args.u32())))));
@@ -1398,6 +1429,8 @@ B32_THUNK(_GetSoundHeaderOffset) {
 B32_THUNK(_HUnlock) {}
 // void MoreMasters(void): master pointers are made as handles are.
 B32_THUNK(_MoreMasters) {}
+// void SetGrowZone(GrowZoneUPP): the heap never runs short here, so the routine is never called.
+B32_THUNK(_SetGrowZone) { c.args.ptr(); }
 // Size MaxMem(Size *grow): as MaxBlock, nothing to grow.
 B32_THUNK(_MaxMem) {
     if (GuestAddr grow = c.args.ptr()) c.mem.write<uint32_t>(grow, 0);

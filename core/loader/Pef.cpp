@@ -215,6 +215,41 @@ std::vector<std::string> PefLoader::importedLibraries(const std::string &path) {
     return names;
 }
 
+std::vector<std::string> PefLoader::fragmentNames(const std::string &resourceForkPath) {
+    std::vector<std::string> names;
+    std::ifstream in(resourceForkPath, std::ios::binary);
+    if (!in) return names;
+    std::vector<uint8_t> fork{std::istreambuf_iterator<char>(in), {}};
+    auto u32 = [&](size_t at) -> uint32_t {
+        return at + 4 <= fork.size() ? uint32_t(fork[at]) << 24 | uint32_t(fork[at + 1]) << 16 | uint32_t(fork[at + 2]) << 8 | fork[at + 3] : 0;
+    };
+    auto u16 = [&](size_t at) -> uint16_t { return at + 2 <= fork.size() ? uint16_t(fork[at] << 8 | fork[at + 1]) : 0; };
+    if (fork.size() < 16) return names;
+    // Resource fork: data offset, map offset; the map's type list (offset at 24) of { type, count - 1, list offset }
+    // and reference lists of { id, name offset, attributes:8 data offset:24, handle }.
+    uint32_t dataAt = u32(0), mapAt = u32(4);
+    uint32_t typeList = mapAt + u16(mapAt + 24);
+    int types = u16(typeList) + 1;
+    for (int t = 0; t < types && t < 1000; t++) {
+        size_t entry = typeList + 2 + size_t(t) * 8;
+        if (u32(entry) != 0x63667267) continue;  // 'cfrg'
+        size_t refs = typeList + u16(entry + 6);
+        uint32_t data = dataAt + (u32(refs + 4) & 0xFFFFFF) + 4;
+        // cfrg 0: a 32-byte header, the member count at 28, then members of memberSize (at 40), name at 42.
+        uint32_t count = u32(data + 28);
+        size_t member = data + 32;
+        for (uint32_t m = 0; m < count && m < 64 && member + 43 <= fork.size(); m++) {
+            uint8_t length = fork[member + 42];
+            if (member + 43 + length > fork.size()) break;
+            names.emplace_back(reinterpret_cast<const char *>(fork.data() + member + 43), length);
+            uint16_t size = u16(member + 40);
+            if (!size) break;
+            member += size;
+        }
+    }
+    return names;
+}
+
 PefFragment PefLoader::load(const std::string &path) {
     std::vector<uint8_t> data = readFile(path);
     Reader r{data};

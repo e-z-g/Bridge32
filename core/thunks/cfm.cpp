@@ -49,5 +49,10 @@ B32_THUNK(_CloseConnection) {
     c.args.ptr();
     c.ret(0);
 }
-// NumVersion SndSoundManagerVersion(void): 3.6, the version of Mac OS 9 and Carbon.
-B32_THUNK(_SndSoundManagerVersion) { c.ret(0x03600000); }
+// NumVersion SndSoundManagerVersion(void): 3.6, the version of Mac OS 9 and Carbon. NumVersion is a 4-byte struct,
+// returned through a hidden pointer on PowerPC (JumpStart 6th Grade read garbage and said Sound Manager 3.0 wasn't
+// there).
+B32_THUNK(_SndSoundManagerVersion) {
+    StructResult out(c, 4);
+    c.mem.write<uint32_t>(out, 0x03600000);
+}

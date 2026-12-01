@@ -46,6 +46,9 @@ public:
     static bool isPef(const std::string &path);
     // The names of the libraries a container imports, read without loading it.
     static std::vector<std::string> importedLibraries(const std::string &path);
+    // The fragment names in a resource fork's 'cfrg' resource (the names programs import a library by, which may
+    // differ from its file's: StarCraft's "Storm (Carbon)" is "StormCarbon"); empty if it has none.
+    static std::vector<std::string> fragmentNames(const std::string &resourceForkPath);
 
     PefFragment load(const std::string &path);
 

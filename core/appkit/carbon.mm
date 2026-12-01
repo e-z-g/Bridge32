@@ -781,6 +781,62 @@ B32_THUNK(_dec2num) {
     else value = (digits.empty() ? 0 : std::strtod(digits.c_str(), nullptr)) * std::pow(10.0, exponent);
     c.retF64(negative ? -value : value);
 }
+// UniversalProcPtr GetToolTrapAddress(UInt16 trap), GetOSTrapAddress(UInt16), NGetTrapAddress(UInt16, TrapType):
+// a program compares a trap's address with _Unimplemented's (0xA89F) to see whether the trap is there. Every trap is
+// "there" here (its address made from its number), but _Unimplemented's own.
+namespace {
+uint32_t trapAddress(uint16_t trap) { return (trap & 0x3FF) == 0x09F ? 0xFFFE0000u : 0xFFFD0000u | trap; }
+}  // namespace
+B32_THUNK(_GetToolTrapAddress) { c.ret(trapAddress(uint16_t(c.args.u32()))); }
+B32_THUNK(_GetOSTrapAddress) { c.ret(trapAddress(uint16_t(c.args.u32()))); }
+B32_THUNK(_NGetTrapAddress) { c.ret(trapAddress(uint16_t(c.args.u32()))); }
+// void UppercaseText(Ptr, short length, ScriptCode): in place, ASCII and Mac Roman's accented letters as the
+// Roman script's uppercase tables would.
+B32_THUNK(_UppercaseText) {
+    GuestAddr text = c.args.ptr();
+    int16_t length = int16_t(c.args.u32());
+    for (int16_t i = 0; i < length; i++) {
+        uint8_t ch = c.mem.read<uint8_t>(text + uint32_t(i));
+        if (ch >= 'a' && ch <= 'z') c.mem.write<uint8_t>(text + uint32_t(i), uint8_t(ch - 32));
+    }
+}
+// void EmptyHandle(Handle): the handle's block gone, its master pointer NULL.
+B32_THUNK(_EmptyHandle) {
+    GuestAddr handle = c.args.ptr();
+    if (handle) c.mem.write<uint32_t>(handle, 0);
+}
+// void SetApplLimit(void *), ObscureCursor(void): nothing to do here.
+B32_THUNK(_SetApplLimit) { c.args.ptr(); }
+B32_THUNK(_ObscureCursor) {}
+// Ptr LMGetCurStackBase(void), long LMGetDefltStack(void): the calling thread's stack top and an 8 MB stack.
+B32_THUNK(_LMGetCurStackBase) { c.ret((c.cpu.sp() + 0xFFFFF) & ~0xFFFFFu); }
+B32_THUNK(_LMGetDefltStack) { c.ret(8u << 20); }
+// short LMGetMBarHeight(void): Mac OS X's menu bar, 22 pixels.
+B32_THUNK(_LMGetMBarHeight) { c.ret(22); }
+// void GetFNum(ConstStr255Param name, short *number): the font's number; a name not known is the application font (1).
+B32_THUNK(_GetFNum) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<int16_t>(out, 1);
+}
+// UniversalProcPtr NewRoutineDescriptor(ProcPtr, ProcInfoType, ISAType): on PowerPC a routine descriptor is only
+// the procedure (the 68k emulator's mixed mode isn't here). void DisposeRoutineDescriptor(UniversalProcPtr).
+B32_THUNK(_NewRoutineDescriptor) { c.ret(c.args.ptr()); }
+B32_THUNK(_DisposeRoutineDescriptor) { c.args.ptr(); }
+// StringPtr c2pstr(char *), char *p2cstr(StringPtr): converted in place.
+B32_THUNK(_c2pstr) {
+    GuestAddr s = c.args.ptr();
+    size_t length = std::min<size_t>(std::strlen(c.mem.ptr<char>(s)), 255);
+    std::memmove(c.mem.ptr<uint8_t>(s + 1), c.mem.ptr<uint8_t>(s), length);
+    c.mem.write<uint8_t>(s, uint8_t(length));
+    c.ret(s);
+}
+B32_THUNK(_p2cstr) {
+    GuestAddr s = c.args.ptr();
+    uint8_t length = c.mem.read<uint8_t>(s);
+    std::memmove(c.mem.ptr<uint8_t>(s), c.mem.ptr<uint8_t>(s + 1), length);
+    c.mem.write<uint8_t>(s + length, 0);
+    c.ret(s);
+}
 // void CopyPascalStringToC(ConstStr255Param, char *): the bytes, then a NUL (the two may be the same buffer).
 B32_THUNK(_CopyPascalStringToC) {
     GuestAddr from = c.args.ptr(), to = c.args.ptr();
