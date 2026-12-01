@@ -1364,6 +1364,15 @@ B32_THUNK(_Gestalt) {
 // AbsoluteTime is 8 bytes (EAX:EDX); as ticks of mach_absolute_time, which is
 // what callers treat it as.
 B32_THUNK(_UpTime) { c.ret64(mach_absolute_time()); }
+// void GetTimeBaseInfo(UInt32 *minDelta, UInt32 *numerator, UInt32 *denominator, UInt32 *processorSpeed,
+// UInt32 *busSpeed): UpTime's units, mach_absolute_time's, as numerator / denominator nanoseconds.
+B32_THUNK(_GetTimeBaseInfo) {
+    mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    const uint32_t values[5] = {1, base.numer, base.denom, 1000000000u, 100000000u};
+    for (uint32_t value : values)
+        if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, value);
+}
 // Duration: milliseconds if positive.
 B32_THUNK(_AbsoluteToDuration) {
     mach_timebase_info_data_t base;

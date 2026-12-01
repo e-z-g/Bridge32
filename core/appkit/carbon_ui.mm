@@ -534,6 +534,74 @@ CWindow *registerWindow(Call &c, NSWindow *ns) {
     return window;
 }
 
+// A Carbon window's port draws on the screen's PixMap at the window's place (its portRect, in screen
+// coordinates), so what is drawn there is the screen framebuffer's (quickdraw.mm), shown in the window's content
+// view: after CopyBits to the screen and on QDFlushPortBuffer. One update queued a window at a time.
+namespace {
+std::mutex showLock;
+std::unordered_map<GuestAddr, std::atomic<bool> *> showQueued;
+void showWindowPixels(Runtime &rt, CWindow *w) {
+    std::atomic<bool> *queued;
+    {
+        std::lock_guard guard(showLock);
+        auto &slot = showQueued[w->handle];
+        if (!slot) slot = new std::atomic<bool>(false);
+        queued = slot;
+    }
+    if (queued->exchange(true)) return;
+    GuestMemory *mem = &rt.mem();
+    GuestAddr map = mem->read<uint32_t>(b32::appkit::screenPixMap(rt));
+    GuestAddr handle = w->handle;
+    NSView *view = w->content;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        queued->store(false);
+        GuestAddr base = mem->read<uint32_t>(map);
+        if (!base) return;
+        uint32_t rowBytes = mem->read<uint16_t>(map + 4) & 0x3FFF;
+        int top = mem->read<int16_t>(map + 6), left = mem->read<int16_t>(map + 8);
+        int bottom = mem->read<int16_t>(map + 10), right = mem->read<int16_t>(map + 12);
+        int wt = mem->read<int16_t>(handle + 18), wl = mem->read<int16_t>(handle + 20);
+        int wb = mem->read<int16_t>(handle + 22), wr = mem->read<int16_t>(handle + 24);
+        int t = std::max(wt, top), l = std::max(wl, left), b = std::min(wb, bottom), r = std::min(wr, right);
+        if (b <= t || r <= l) return;
+        size_t width = size_t(r - l), height = size_t(b - t);
+        NSMutableData *pixels = [NSMutableData dataWithLength:width * height * 4];
+        for (size_t y = 0; y < height; y++)
+            std::memcpy((uint8_t *)pixels.mutableBytes + y * width * 4,
+                        mem->ptr<uint8_t>(base + uint32_t(t - top + int(y)) * rowBytes + uint32_t(l - left) * 4), width * 4);
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)pixels);
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+#if defined(B32_GUEST_BIG_ENDIAN)
+        CGBitmapInfo info = kCGBitmapByteOrder32Big | CGBitmapInfo(kCGImageAlphaNoneSkipFirst);
+#else
+        CGBitmapInfo info = kCGBitmapByteOrder32Little | CGBitmapInfo(kCGImageAlphaNoneSkipFirst);
+#endif
+        CGImageRef image = CGImageCreate(width, height, 8, 32, width * 4, space, info, provider, nullptr, false,
+                                         kCGRenderingIntentDefault);
+        view.wantsLayer = YES;
+        view.layer.contentsGravity = kCAGravityResize;
+        view.layer.magnificationFilter = kCAFilterNearest;
+        view.layer.contents = (__bridge id)image;
+        CGImageRelease(image);
+        CGColorSpaceRelease(space);
+        CGDataProviderRelease(provider);
+    });
+}
+}  // namespace
+}  // namespace (the file's)
+namespace b32::appkit {
+bool showCarbonWindowPort(Runtime &rt, GuestAddr port) {
+    CWindow *w = windowOf(port);
+    if (!w) return false;
+    showWindowPixels(rt, w);
+    return true;
+}
+void showCarbonWindows(Runtime &rt) {
+    for (auto &[handle, w] : windows) showWindowPixels(rt, w);
+}
+}  // namespace b32::appkit
+namespace {
+
 // Runs AppKit work on the main thread, which today's AppKit insists on for windows ("NSWindow should only be
 // instantiated on the main thread", "...geometry should only be modified on the main thread"): at once on the main
 // thread, and from a thread of the guest's own (Unity 3.5's player makes and titles its window from its game thread)

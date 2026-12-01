@@ -17,7 +17,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <sys/xattr.h>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -69,14 +71,15 @@ void writePascal(Call &c, GuestAddr out, const std::string &utf8, uint32_t max =
     c.mem.write<uint8_t>(out, uint8_t(n));
     c.mem.copyIn(out + 1, bytes.bytes, n);
 }
+std::string volumeRoot(const std::string &name);
 // A name relative to a directory; ':' separates components, and a leading one means "relative".
 std::string resolve(int32_t dir, const std::string &name) {
     std::string base = pathForId(dir), rest = name;
     bool absolute = !rest.empty() && rest[0] != ':' && rest.find(':') != std::string::npos;
     if (absolute) {
-        // "Volume:Folder:File" names from the root.
+        // "Volume:Folder:File" names from that volume's root (see volumeRoot).
+        base = volumeRoot(rest.substr(0, rest.find(':')));
         rest = rest.substr(rest.find(':') + 1);
-        base = "/";
     } else if (!rest.empty() && rest[0] == ':') {
         rest = rest.substr(1);
     }
@@ -96,6 +99,8 @@ std::string resolve(int32_t dir, const std::string &name) {
         if (colon == std::string::npos) break;
         start = colon + 1;
     }
+    static const bool trace = getenv("B32_TRACE_FILES") != nullptr;
+    if (trace && name.find(':') != std::string::npos) log("resolve(dir %d, \"%s\") = %s", dir, name.c_str(), path.empty() ? "/" : path.c_str());
     return path.empty() ? "/" : path;
 }
 bool exists(const std::string &path) {
@@ -122,6 +127,12 @@ std::string specPath(Call &c, GuestAddr spec) {
 namespace b32::appkit {
 std::string specFilePath(Call &c, GuestAddr spec) { return specPath(c, spec); }
 }  // namespace b32::appkit
+#if defined(B32_GUEST_PPC)
+void b32::pefFileSpec(Runtime &rt, Cpu &cpu, GuestAddr spec, const std::string &path) {
+    Call c{rt, cpu, rt.mem(), rt.heap(), Args(cpu), "CFragInitBlock"};
+    writeSpec(c, spec, path);
+}
+#endif
 namespace {
 
 int32_t errnoStatus() { return errno == ENOENT ? kFnfErr : errno == EEXIST ? kDupFNErr : kIoErr; }
@@ -146,8 +157,41 @@ struct Volume {
     std::string mount, name;
     int16_t hostRef = 0;
 };
+std::vector<Volume> listVolumes();
+// The volumes, asked of the host at most every two seconds: a game asks on every catalog call, and the host's
+// answer takes a while.
 std::vector<Volume> mountedVolumes() {
+    static std::mutex lock;
+    static std::vector<Volume> cached;
+    static std::chrono::steady_clock::time_point asked;
+    std::lock_guard guard(lock);
+    auto now = std::chrono::steady_clock::now();
+    if (cached.empty() || now - asked > std::chrono::seconds(2)) {
+        cached = listVolumes();
+        asked = now;
+    }
+    return cached;
+}
+// The start-up disk, the host's volumes in /Volumes, and the folders B32_VOLUMES names as volumes of their own
+// ("Name=/folder;Name2=/folder2": a copy of a game's CD, Zoombinis Mountain Rescue's "Zoombini2").
+std::vector<Volume> listVolumes() {
     std::vector<Volume> list = {{"/", "Macintosh HD", 0}};
+    if (const char *extra = getenv("B32_VOLUMES")) {
+        std::string rest = extra;
+        while (!rest.empty()) {
+            size_t end = rest.find(';');
+            std::string item = rest.substr(0, end);
+            size_t equals = item.find('=');
+            if (equals != std::string::npos && equals > 0) {
+                std::string folder = item.substr(equals + 1);
+                char real[PATH_MAX];
+                if (realpath(folder.c_str(), real)) folder = real;
+                list.push_back({folder, item.substr(0, equals), 0});
+            }
+            if (end == std::string::npos) break;
+            rest = rest.substr(end + 1);
+        }
+    }
     struct statfs *mounts = nullptr;
     int count = ::getmntinfo(&mounts, MNT_NOWAIT);
     for (int i = 0; i < count; i++) {
@@ -180,6 +224,19 @@ int positionOf(const std::vector<Volume> &volumes, int16_t index, int16_t refere
         if (volumes[i].hostRef == reference) return int(i);
     return -1;
 }
+// Where a Mac volume named in a full path is: a mounted volume of that name, else a folder of that name beside the
+// program or beside its app (a copy of a game's CD: Zoombinis Mountain Rescue reads "Zoombini2:bmp:..."), else the
+// root, as names of the start-up disk.
+std::string volumeRoot(const std::string &name) {
+    for (const Volume &v : mountedVolumes())
+        if (v.name == name && v.mount != "/") return v.mount;
+    NSString *bundle = NSBundle.mainBundle.bundlePath;
+    for (NSString *dir in @[[bundle stringByAppendingPathComponent:@"Contents/B32Guest/MacOS"], bundle.stringByDeletingLastPathComponent]) {
+        std::string candidate = std::string(dir.fileSystemRepresentation) + "/" + name;
+        if (isDirectory(candidate)) return candidate;
+    }
+    return "/";
+}
 bool isVolumeRoot(const std::string &path) {
     if (path == "/") return true;
     for (const Volume &v : mountedVolumes())
@@ -198,29 +255,64 @@ void writeCatalogInfo(Call &c, GuestAddr info, const std::string &path, const st
 // directory itself; 0 about the named item.
 B32_THUNK(_PBGetCatInfoSync) {
     GuestAddr pb = c.args.ptr();
+    // The result goes in ioResult (16) too, which callers read instead (Miles walks its folder until it is set).
+    auto finish = [&](int16_t result) {
+        c.mem.write<int16_t>(pb + 16, result);
+        c.ret(uint32_t(int32_t(result)));
+    };
     GuestAddr namePtr = c.mem.read<uint32_t>(pb + 18);
     int16_t index = c.mem.read<int16_t>(pb + 28);
     int32_t dir = directoryOn(c.mem.read<int16_t>(pb + 22), c.mem.read<int32_t>(pb + 48));
     std::string path = index < 0 || !namePtr ? pathForId(dir) : resolve(dir, pascalString(c, namePtr));
     if (index > 0) {
-        NSArray *entries = [NSFileManager.defaultManager contentsOfDirectoryAtPath:@(path.c_str()) error:nil];
-        if (size_t(index) > entries.count) {
-            c.ret(uint32_t(kFnfErr));
-            return;
+        // A walk asks for 1, 2, 3...: the folder is listed at the first and kept, so the order stays the same
+        // through the walk and it isn't listed again for every item.
+        static std::mutex listingLock;
+        static std::string listedPath;
+        static NSArray *listing = nil;
+        NSArray *entries;
+        {
+            std::lock_guard guard(listingLock);
+            if (index == 1 || listedPath != path || !listing) {
+                [listing release];
+                listing = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:@(path.c_str()) error:nil] retain];
+                listedPath = path;
+            }
+            entries = [[listing retain] autorelease];
         }
+        if (size_t(index) > entries.count) return finish(int16_t(kFnfErr));
         path = (path == "/" ? "" : path) + "/" + [entries[size_t(index) - 1] fileSystemRepresentation];
     }
-    if (!exists(path)) {
-        c.ret(uint32_t(kFnfErr));
-        return;
-    }
+    static const bool trace = getenv("B32_TRACE_FILES") != nullptr;
+    if (trace) log("PBGetCatInfoSync(%s, index %d)", path.c_str(), index);
+    if (!exists(path)) return finish(int16_t(kFnfErr));
     if (namePtr) writePascal(c, namePtr, path == "/" ? "Macintosh HD" : leafOf(path));
     c.mem.write<int16_t>(pb + 22, kVolume);
     bool directory = isDirectory(path);
     c.mem.write<uint8_t>(pb + 30, directory ? 0x10 : 0);
     if (directory) c.mem.write<int32_t>(pb + 48, idForPath(path));
+    // DirInfo: ioDrNmFls 52, how many items the folder holds (a walk goes from 1 to it: Zoombinis Mountain Rescue).
+    // HFileInfo: ioFlFndrInfo 32 (type, creator, flags...), ioFlLgLen 54 and ioFlPyLen 58 (the data fork),
+    // ioFlRLgLen 64 and ioFlRPyLen 68 (the resource fork), ioFlCrDat 72 and ioFlMdDat 76 (seconds since 1904).
+    struct stat st{};
+    ::stat(path.c_str(), &st);
+    if (directory) {
+        NSArray *entries = [NSFileManager.defaultManager contentsOfDirectoryAtPath:@(path.c_str()) error:nil];
+        c.mem.write<uint16_t>(pb + 52, uint16_t(std::min<NSUInteger>(entries.count, 0xFFFF)));
+    } else {
+        uint8_t finder[32] = {};
+        if (getxattr(path.c_str(), "com.apple.FinderInfo", finder, sizeof finder, 0, 0) >= 16)
+            c.mem.copyIn(pb + 32, finder, 16);
+        ssize_t rsrc = getxattr(path.c_str(), "com.apple.ResourceFork", nullptr, 0, 0, 0);
+        c.mem.write<uint32_t>(pb + 54, uint32_t(st.st_size));
+        c.mem.write<uint32_t>(pb + 58, uint32_t((st.st_size + 511) & ~off_t(511)));
+        c.mem.write<uint32_t>(pb + 64, rsrc > 0 ? uint32_t(rsrc) : 0);
+        c.mem.write<uint32_t>(pb + 68, rsrc > 0 ? uint32_t((rsrc + 511) & ~ssize_t(511)) : 0);
+    }
+    c.mem.write<uint32_t>(pb + 72, uint32_t(st.st_birthtimespec.tv_sec + 2082844800));
+    c.mem.write<uint32_t>(pb + 76, uint32_t(st.st_mtimespec.tv_sec + 2082844800));
     c.mem.write<int32_t>(pb + 100, isVolumeRoot(path) ? kRootParent : idForPath(parentOf(path)));
-    c.ret(0);
+    finish(0);
 }
 
 namespace {
@@ -499,6 +591,45 @@ B32_THUNK(_FSpOpenDF) {
     c.mem.write<int16_t>(out, int16_t(fd));
     c.ret(0);
 }
+namespace {
+// Opens a file's data fork as the File Manager's reference number (the host descriptor), read-write falling back
+// to read-only; a negative OSErr on failure.
+int openDataFork(const std::string &path, int permission) {
+    int flags = permission == 1 ? O_RDONLY : permission == 2 ? O_WRONLY : O_RDWR;
+    int fd = ::open(path.c_str(), flags);
+    if (fd < 0 && (flags & O_RDWR)) fd = ::open(path.c_str(), O_RDONLY);
+    return fd < 0 ? errnoStatus() : fd;
+}
+}  // namespace
+// OSErr HOpenDF(short vRefNum, long dirID, ConstStr255Param name, SInt8 permission, short *ref)
+B32_THUNK(_HOpenDF) {
+    int16_t volume = int16_t(c.args.u32());
+    int32_t dir = directoryOn(volume, c.args.i32());
+    std::string path = resolve(dir, pascalString(c, c.args.ptr()));
+    int permission = c.args.u32() & 0xff;
+    GuestAddr out = c.args.ptr();
+    int fd = openDataFork(path, permission);
+    if (fd < 0) return c.ret(uint32_t(fd));
+    if (out) c.mem.write<int16_t>(out, int16_t(fd));
+    c.ret(0);
+}
+// OSErr PBHOpenDFSync(HParmBlkPtr), PBHOpenSync(HParmBlkPtr): HOpenDF in a parameter block, ioNamePtr 18,
+// ioVRefNum 22, ioPermssn 27, ioDirID 48; the reference number out at ioRefNum 24, the result at ioResult 16.
+B32_THUNK(_PBHOpenDFSync) {
+    GuestAddr pb = c.args.ptr();
+    int32_t dir = directoryOn(c.mem.read<int16_t>(pb + 22), c.mem.read<int32_t>(pb + 48));
+    std::string path = resolve(dir, pascalString(c, c.mem.read<uint32_t>(pb + 18)));
+    int fd = openDataFork(path, c.mem.read<uint8_t>(pb + 27));
+    static const bool trace = getenv("B32_TRACE_FILES") != nullptr;
+    if (trace)
+        log("PBHOpenDFSync(volume %d, dir %d, \"%s\": %s) = %d", c.mem.read<int16_t>(pb + 22), c.mem.read<int32_t>(pb + 48),
+            pascalString(c, c.mem.read<uint32_t>(pb + 18)).c_str(), path.c_str(), fd);
+    int16_t result = int16_t(fd < 0 ? fd : 0);
+    if (fd >= 0) c.mem.write<int16_t>(pb + 24, int16_t(fd));
+    c.mem.write<int16_t>(pb + 16, result);
+    c.ret(uint32_t(int32_t(result)));
+}
+B32_THUNK(_PBHOpenSync) { thunk__PBHOpenDFSync(c); }
 // OSErr FSpCreate(spec, creator, type, script)
 B32_THUNK(_FSpCreate) {
     std::string path = specPath(c, c.args.ptr());
@@ -544,6 +675,96 @@ B32_THUNK(_SetFPos) {
     off_t at = ::lseek(fd, offset, mode == 1 ? SEEK_SET : mode == 2 ? SEEK_END : SEEK_CUR);
     c.ret(uint32_t(at < 0 ? kIoErr : kNoErr));
 }
+// The File Manager's parameter-block I/O (ParamBlockRec's ioParam): ioResult 16, ioRefNum 24, ioMisc 28 (the EOF),
+// ioBuffer 32, ioReqCount 36, ioActCount 40, ioPosMode 44 (low two bits: at the mark 0, from the start 1, from the
+// end 2, from the mark 3), ioPosOffset 46 (the mark, after a call).
+namespace {
+int16_t finishParamBlock(Call &c, GuestAddr pb, int16_t result) {
+    c.mem.write<int16_t>(pb + 16, result);
+    c.ret(uint32_t(int32_t(result)));
+    return result;
+}
+bool seekForParamBlock(Call &c, GuestAddr pb, int fd) {
+    int mode = c.mem.read<int16_t>(pb + 44) & 3;
+    int32_t offset = c.mem.read<int32_t>(pb + 46);
+    if (mode == 0) return true;
+    return ::lseek(fd, offset, mode == 1 ? SEEK_SET : mode == 2 ? SEEK_END : SEEK_CUR) >= 0;
+}
+void paramBlockTransfer(Call &c, bool write) {
+    GuestAddr pb = c.args.ptr();
+    int fd = c.mem.read<int16_t>(pb + 24);
+    uint32_t want = c.mem.read<uint32_t>(pb + 36);
+    GuestAddr buffer = c.mem.read<uint32_t>(pb + 32);
+    c.mem.write<uint32_t>(pb + 40, 0);
+    if (!seekForParamBlock(c, pb, fd)) return void(finishParamBlock(c, pb, int16_t(kIoErr)));
+    ssize_t done = want == 0 ? 0 : write ? ::write(fd, c.mem.ptr<void>(buffer), want) : ::read(fd, c.mem.ptr<void>(buffer), want);
+    if (done < 0) return void(finishParamBlock(c, pb, int16_t(kIoErr)));
+    c.mem.write<uint32_t>(pb + 40, uint32_t(done));
+    c.mem.write<int32_t>(pb + 46, int32_t(::lseek(fd, 0, SEEK_CUR)));
+    finishParamBlock(c, pb, int16_t(!write && uint32_t(done) < want ? kEofErr : kNoErr));
+}
+}  // namespace
+B32_THUNK(_PBReadSync) { paramBlockTransfer(c, false); }
+// OSErr PBReadAsync(ParmBlkPtr): read at once; then the completion routine (ioCompletion 12), if any, is called
+// with the block, as the File Manager would when the read finished.
+B32_THUNK(_PBReadAsync) {
+    GuestAddr pb = c.cpu.arg(0);
+    paramBlockTransfer(c, false);
+    uint32_t result = c.mem.read<uint16_t>(pb + 16);
+    if (GuestAddr completion = c.mem.read<uint32_t>(pb + 12)) c.cpu.call(completion, {pb});
+    c.ret(uint32_t(int32_t(int16_t(result))));
+}
+// OSErr PBFlushVolSync(ParmBlkPtr): written data is the host's to flush.
+B32_THUNK(_PBFlushVolSync) { finishParamBlock(c, c.args.ptr(), kNoErr); }
+// OSErr PBGetFCBInfoSync(FCBPBPtr): an open file (ioRefNum 24; ioFCBIndx 28 must be 0) described: its name at
+// ioNamePtr 18, ioVRefNum 22, ioFCBFlNm 32 (its id), ioFCBFlags 36, ioFCBEOF 40, ioFCBPLen 44, ioFCBCrPs 48 (the
+// mark), ioFCBVRefNum 52, ioFCBParID 58.
+B32_THUNK(_PBGetFCBInfoSync) {
+    GuestAddr pb = c.args.ptr();
+    int fd = c.mem.read<int16_t>(pb + 24);
+    char path[PATH_MAX] = "";
+    struct stat st;
+    if (c.mem.read<int16_t>(pb + 28) != 0 || ::fcntl(fd, F_GETPATH, path) != 0 || ::fstat(fd, &st) != 0)
+        return void(finishParamBlock(c, pb, int16_t(-51)));  // rfNumErr
+    if (GuestAddr name = c.mem.read<uint32_t>(pb + 18)) writePascal(c, name, leafOf(path), 63);
+    c.mem.write<int16_t>(pb + 22, kVolume);
+    c.mem.write<int32_t>(pb + 32, idForPath(path));
+    int flags = ::fcntl(fd, F_GETFL);
+    c.mem.write<uint16_t>(pb + 36, uint16_t((flags & O_ACCMODE) != O_RDONLY ? 0x0100 : 0));  // write permission
+    c.mem.write<uint32_t>(pb + 40, uint32_t(st.st_size));
+    c.mem.write<uint32_t>(pb + 44, uint32_t((st.st_size + 511) & ~off_t(511)));
+    c.mem.write<uint32_t>(pb + 48, uint32_t(::lseek(fd, 0, SEEK_CUR)));
+    c.mem.write<int16_t>(pb + 52, kVolume);
+    c.mem.write<int32_t>(pb + 58, idForPath(parentOf(path)));
+    finishParamBlock(c, pb, kNoErr);
+}
+B32_THUNK(_PBWriteSync) { paramBlockTransfer(c, true); }
+B32_THUNK(_PBCloseSync) {
+    GuestAddr pb = c.args.ptr();
+    finishParamBlock(c, pb, int16_t(::close(c.mem.read<int16_t>(pb + 24)) == 0 ? kNoErr : kParamErr));
+}
+B32_THUNK(_PBGetEOFSync) {
+    GuestAddr pb = c.args.ptr();
+    struct stat st;
+    if (::fstat(c.mem.read<int16_t>(pb + 24), &st) != 0) return void(finishParamBlock(c, pb, int16_t(kParamErr)));
+    c.mem.write<uint32_t>(pb + 28, uint32_t(st.st_size));
+    finishParamBlock(c, pb, kNoErr);
+}
+B32_THUNK(_PBSetFPosSync) {
+    GuestAddr pb = c.args.ptr();
+    int fd = c.mem.read<int16_t>(pb + 24);
+    if (!seekForParamBlock(c, pb, fd)) return void(finishParamBlock(c, pb, int16_t(kIoErr)));
+    c.mem.write<int32_t>(pb + 46, int32_t(::lseek(fd, 0, SEEK_CUR)));
+    finishParamBlock(c, pb, kNoErr);
+}
+B32_THUNK(_PBGetFPosSync) {
+    GuestAddr pb = c.args.ptr();
+    off_t at = ::lseek(c.mem.read<int16_t>(pb + 24), 0, SEEK_CUR);
+    if (at < 0) return void(finishParamBlock(c, pb, int16_t(kParamErr)));
+    c.mem.write<int32_t>(pb + 46, int32_t(at));
+    c.mem.write<uint16_t>(pb + 44, 0);
+    finishParamBlock(c, pb, kNoErr);
+}
 B32_THUNK(_GetEOF) {
     int fd = int16_t(c.args.u32());
     GuestAddr out = c.args.ptr();
@@ -588,6 +809,28 @@ B32_THUNK(_DirCreate) {
     int result = ::mkdir(path.c_str(), 0755) == 0 ? kNoErr : errnoStatus();
     if (result == kNoErr && out) c.mem.write<int32_t>(out, idForPath(path));
     c.ret(uint32_t(result));
+}
+// OSErr PBDirCreateSync(HParmBlkPtr): DirCreate in a parameter block, ioNamePtr 18, ioVRefNum 22, ioDirID 48 (the
+// parent going in, the new folder's id coming out), ioResult 16.
+B32_THUNK(_PBDirCreateSync) {
+    GuestAddr pb = c.args.ptr();
+    int32_t parent = directoryOn(c.mem.read<int16_t>(pb + 22), c.mem.read<int32_t>(pb + 48));
+    std::string path = resolve(parent, pascalString(c, c.mem.read<uint32_t>(pb + 18)));
+    int result = ::mkdir(path.c_str(), 0755) == 0 ? kNoErr : errnoStatus();
+    if (result == kNoErr) c.mem.write<int32_t>(pb + 48, idForPath(path));
+    c.mem.write<int16_t>(pb + 16, int16_t(result));
+    c.ret(uint32_t(result));
+}
+// OSErr ResolveAliasFile(FSSpec *, Boolean resolveChains, Boolean *targetIsFolder, Boolean *wasAliased): nothing
+// here is an alias file; the spec stays as it is, and is reported as a folder or not.
+B32_THUNK(_ResolveAliasFile) {
+    GuestAddr spec = c.args.ptr();
+    c.args.u32();
+    GuestAddr isFolder = c.args.ptr(), wasAliased = c.args.ptr();
+    std::string path = specPath(c, spec);
+    if (wasAliased) c.mem.write<uint8_t>(wasAliased, 0);
+    if (isFolder) c.mem.write<uint8_t>(isFolder, isDirectory(path) ? 1 : 0);
+    c.ret(exists(path) ? kNoErr : uint32_t(int32_t(-43)));  // fnfErr
 }
 // OSErr GetProcessInformation(const ProcessSerialNumber *, ProcessInfoRec *): this process, whatever the
 // number. ProcessInfoRec (68k-aligned): processInfoLength 0, processName 4 (a Str31, or NULL),
@@ -1074,11 +1317,71 @@ B32_THUNK(_GetSoundHeaderOffset) {
     c.ret(uint32_t(-206));  // badFormat
 }
 B32_THUNK(_HUnlock) {}
+// void MoreMasters(void): master pointers are made as handles are.
+B32_THUNK(_MoreMasters) {}
+// Size MaxBlock(void), FreeMem(void), TempMaxMem(Size *grow): the heap has room; 64 MB is said.
+B32_THUNK(_MaxBlock) { c.ret(64u << 20); }
+B32_THUNK(_FreeMem) { c.ret(64u << 20); }
+B32_THUNK(_TempMaxMem) {
+    if (GuestAddr grow = c.args.ptr()) c.mem.write<uint32_t>(grow, 0);
+    c.ret(64u << 20);
+}
+// void TempHLock(Handle, OSErr *), TempHUnlock(Handle, OSErr *): handles never move here.
+B32_THUNK(_TempHLock) {
+    c.args.ptr();
+    if (GuestAddr error = c.args.ptr()) c.mem.write<int16_t>(error, 0);
+}
+B32_THUNK(_TempHUnlock) {
+    c.args.ptr();
+    if (GuestAddr error = c.args.ptr()) c.mem.write<int16_t>(error, 0);
+}
 B32_THUNK(_GetHandleSize) {
     GuestAddr master = c.args.ptr();
     c.ret(master ? c.heap.sizeOf(c.mem.read<uint32_t>(master)) : 0);
 }
 B32_THUNK(_DisposeHandle) {}
+// long Munger(Handle h, long offset, const void *ptr1, long len1, const void *ptr2, long len2): from offset, finds
+// ptr1's len1 bytes (or, with ptr1 NULL, takes len1 bytes there; a negative len1 runs to the end) and replaces
+// them with ptr2's len2 bytes, the handle resized. With ptr2 NULL nothing is replaced and the found offset is the
+// result; otherwise the offset just past the replacement. Not found: a negative result.
+B32_THUNK(_Munger) {
+    GuestAddr master = c.args.ptr();
+    int32_t offset = c.args.i32();
+    GuestAddr p1 = c.args.ptr();
+    int32_t len1 = c.args.i32();
+    GuestAddr p2 = c.args.ptr();
+    int32_t len2 = c.args.i32();
+    GuestAddr block = master ? c.mem.read<uint32_t>(master) : 0;
+    int32_t size = block ? int32_t(c.heap.sizeOf(block)) : 0;
+    if (!block || offset < 0 || offset > size) return c.ret(uint32_t(-1));
+    const uint8_t *data = c.mem.ptr<uint8_t>(block);
+    int32_t at = offset, found = len1;
+    if (p1) {
+        if (len1 < 0) len1 = 0;
+        const uint8_t *needle = c.mem.ptr<uint8_t>(p1);
+        at = -1;
+        for (int32_t i = offset; i + len1 <= size; i++)
+            if (std::memcmp(data + i, needle, size_t(len1)) == 0) {
+                at = i;
+                break;
+            }
+        if (at < 0) return c.ret(uint32_t(-1));
+        found = len1;
+    } else if (len1 < 0 || offset + len1 > size) {
+        found = size - offset;
+    }
+    if (!p2) return c.ret(uint32_t(at));
+    if (len2 < 0) len2 = 0;
+    std::vector<uint8_t> bytes(data, data + size);
+    std::vector<uint8_t> with(c.mem.ptr<uint8_t>(p2), c.mem.ptr<uint8_t>(p2) + len2);
+    bytes.erase(bytes.begin() + at, bytes.begin() + at + found);
+    bytes.insert(bytes.begin() + at, with.begin(), with.end());
+    GuestAddr fresh = c.heap.calloc(1, bytes.empty() ? 1 : uint32_t(bytes.size()));
+    if (!bytes.empty()) c.mem.copyIn(fresh, bytes.data(), bytes.size());
+    c.mem.write<uint32_t>(master, fresh);
+    c.heap.free(block);
+    c.ret(uint32_t(at + len2));
+}
 // OSErr PtrToHand(const void *, Handle *out, long size): a new handle holding a copy of the bytes
 B32_THUNK(_PtrToHand) {
     GuestAddr from = c.args.ptr(), out = c.args.ptr();

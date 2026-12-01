@@ -22,6 +22,12 @@ namespace appkit {
 // (core/appkit/quickdraw.mm).
 extern GuestAddr currentPort;
 GuestAddr screenPixMap(Runtime &rt);
+// The screen's pixels: the main device's PixMap given a buffer of its bounds' size (32 bits) the first time this is
+// asked, which CopyBits to a window and a game drawing on the screen itself write into.
+GuestAddr screenFramebuffer(Runtime &rt);
+// Shows the framebuffer's pixels under a Carbon window (its port) in the window, or under every Carbon window.
+bool showCarbonWindowPort(Runtime &rt, GuestAddr port);
+void showCarbonWindows(Runtime &rt);
 // The handle of the GDevice standing for the main screen (GetMainDevice's).
 GuestAddr mainDeviceHandle(Runtime &rt);
 // Makes the guest a running Mac application the first time Carbon UI is used.

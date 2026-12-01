@@ -230,6 +230,21 @@ GuestAddr screenPixMap(Runtime &rt) {
     return rt.mem().read<uint32_t>(rt.mem().read<uint32_t>(deviceHandle) + 22);
 }
 
+GuestAddr screenFramebuffer(Runtime &rt) {
+    static std::mutex lock;
+    std::lock_guard guard(lock);
+    GuestAddr map = rt.mem().read<uint32_t>(screenPixMap(rt));
+    if (GuestAddr base = rt.mem().read<uint32_t>(map)) return base;
+    int16_t top = rt.mem().read<int16_t>(map + 6), left = rt.mem().read<int16_t>(map + 8);
+    int16_t bottom = rt.mem().read<int16_t>(map + 10), right = rt.mem().read<int16_t>(map + 12);
+    uint32_t width = uint32_t(std::max(1, right - left)), height = uint32_t(std::max(1, bottom - top));
+    GuestAddr base = rt.heap().calloc(height, width * 4);
+    rt.mem().write<uint32_t>(map, base);
+    rt.mem().write<uint16_t>(map + 4, uint16_t(width * 4) | 0x8000);
+    log("the screen's pixels: %ux%u at 0x%08x", width, height, base);
+    return base;
+}
+
 }  // namespace b32::appkit
 
 // GDHandle GetMainDevice(void)
@@ -422,6 +437,17 @@ B32_THUNK(_QDFlushPortBuffer) {
     GuestAddr port = c.args.ptr();
     c.args.ptr();
     showViewPortIfAny(c.rt, port);
+}
+// void SetClip(RgnHandle), GetClip(RgnHandle): no clipping is kept (drawing here isn't clipped), and the clip given
+// back is the whole plane.
+B32_THUNK(_SetClip) { c.args.ptr(); }
+B32_THUNK(_GetClip) {
+    GuestAddr region = c.args.ptr();
+    if (!region) return;
+    GuestAddr r = c.mem.read<uint32_t>(region);
+    if (!r) return;
+    c.mem.write<uint16_t>(r, 10);
+    writeRect(c.rt, r + 2, -32767, -32767, 32767, 32767);
 }
 B32_THUNK(_PenNormal) {}
 B32_THUNK(_PenSize) { c.args.i32(); c.args.i32(); }
@@ -1446,7 +1472,18 @@ B32_OVERRIDE_WHEN(isQuickDrawView, "qdPort") { o.c.ret(viewPortOf(o.c.rt, (NSVie
 B32_THUNK(_LockPortBits) { c.args.ptr(); c.ret(0); }
 B32_THUNK(_UnlockPortBits) { c.args.ptr(); c.ret(0); }
 // const BitMap *GetPortBitMapForCopyBits(CGrafPtr): the port's PixMap itself.
-B32_THUNK(_GetPortBitMapForCopyBits) { c.ret(c.mem.read<uint32_t>(c.mem.read<uint32_t>(c.args.ptr() + 4))); }
+B32_THUNK(_GetPortBitMapForCopyBits) {
+    GuestAddr handle = c.mem.read<uint32_t>(c.args.ptr() + 4);
+    if (handle == b32::appkit::screenPixMap(c.rt)) b32::appkit::screenFramebuffer(c.rt);  // a window's port
+    c.ret(c.mem.read<uint32_t>(handle));
+}
+// void GetQDGlobalsScreenBits(BitMap *): the screen's PixMap, as a BitMap { baseAddr, rowBytes, bounds }.
+B32_THUNK(_GetQDGlobalsScreenBits) {
+    GuestAddr out = c.args.ptr();
+    b32::appkit::screenFramebuffer(c.rt);
+    GuestAddr map = c.mem.read<uint32_t>(b32::appkit::screenPixMap(c.rt));
+    for (uint32_t i = 0; i < 14; i++) c.mem.write<uint8_t>(out + i, c.mem.read<uint8_t>(map + i));
+}
 // Boolean QDDone(GrafPtr): drawing here is done when the call returns.
 B32_THUNK(_QDDone) { c.args.ptr(); c.ret(1); }
 
@@ -1503,6 +1540,9 @@ B32_THUNK(_CopyBits) {
         }
     }
     if (GuestAddr port = viewPortWithBase(dst.base)) showViewPort(c.rt, port);
+    else if (dst.base == c.mem.read<uint32_t>(c.mem.read<uint32_t>(b32::appkit::screenPixMap(c.rt)))) b32::appkit::showCarbonWindows(c.rt);
 }
 
-void showViewPortIfAny(Runtime &rt, GuestAddr port) { showViewPort(rt, port); }
+void showViewPortIfAny(Runtime &rt, GuestAddr port) {
+    if (!b32::appkit::showCarbonWindowPort(rt, port)) showViewPort(rt, port);
+}

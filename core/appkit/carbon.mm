@@ -6,6 +6,9 @@
 #include "core/Log.h"
 #include "core/appkit/Carbon.h"
 #include "core/Runtime.h"
+#if defined(B32_GUEST_PPC)
+#include "core/arch/ppc/PowerCpu.h"
+#endif
 #include "core/objc/Bridge.h"
 #include "core/thunks/CTable.h"
 
@@ -237,7 +240,17 @@ B32_THUNK(_CFBundleGetFunctionPointerForName) {
         c.ret(0);
         return;
     }
-    c.ret(c.rt.lookUp(std::string("_") + name.UTF8String, true));
+    GuestAddr code = c.rt.lookUp(std::string("_") + name.UTF8String, true);
+#if defined(B32_GUEST_PPC)
+    // A CFM caller calls what it gets through a transition vector, { code, TOC }, without wrapping it itself
+    // (Zoombinis Mountain Rescue's OSXVideoRequest, for ApplicationServices' display calls): it gets one.
+    if (code && b32::PowerCpu::isCfmCode(c.cpu.returnAddress())) {
+        GuestAddr vector = c.heap.calloc(1, 8);
+        c.mem.write<uint32_t>(vector, code);
+        code = vector;
+    }
+#endif
+    c.ret(code);
 }
 
 // --- File Manager: FSRef is opaque and the same on both sides ------------------------------
@@ -735,6 +748,13 @@ B32_THUNK(_DateToSeconds) {
 }
 // void BlockMove(const void *src, void *dst, Size count): overlapping is allowed.
 B32_THUNK(_BlockMove) {
+    GuestAddr src = c.args.ptr(), dst = c.args.ptr();
+    int32_t count = c.args.i32();
+    if (count > 0) std::memmove(c.mem.ptr<void>(dst), c.mem.ptr<void>(src), size_t(count));
+}
+// void BlockMoveData(const void *src, void *dst, Size count): BlockMove for data (no cache flush, which costs
+// nothing here).
+B32_THUNK(_BlockMoveData) {
     GuestAddr src = c.args.ptr(), dst = c.args.ptr();
     int32_t count = c.args.i32();
     if (count > 0) std::memmove(c.mem.ptr<void>(dst), c.mem.ptr<void>(src), size_t(count));

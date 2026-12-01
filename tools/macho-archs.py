@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Prints the architectures in a Mach-O file, one per line: i386, ppc, x86_64,
 arm, arm64, ppc64. Thin or fat, either byte order. lipo -archs does this for
-the formats it knows, but it can't read a thin PowerPC binary any more.
+the formats it knows, but it can't read a thin PowerPC binary any more. A
+PowerPC PEF container (a CFM program) counts as ppc.
 
 usage: macho-archs.py FILE   (prints nothing for a file that isn't Mach-O)
 """
@@ -13,9 +14,13 @@ NAMES = {7: "i386", 18: "ppc", 0x01000007: "x86_64", 12: "arm", 0x0100000C: "arm
 
 def archs(path):
     with open(path, "rb") as f:
-        head = f.read(8)
+        head = f.read(12)
         if len(head) < 8:
             return []
+        if head == b"Joy!peffpwpc":  # a PowerPC PEF container (a CFM program), which Bridge32's PowerPC guest loads
+            return ["ppc"]
+        head = head[:8]
+        f.seek(8)  # the fat table follows the first eight bytes
         magic, = struct.unpack(">I", head[:4])
         if magic in (0xCAFEBABE, 0xCAFEBABF):  # fat (BE); a 32- or 64-bit table
             count, = struct.unpack(">I", head[4:8])

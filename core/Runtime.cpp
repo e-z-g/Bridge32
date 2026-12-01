@@ -8,6 +8,10 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#if defined(B32_GUEST_PPC)
+#include "core/arch/ppc/PowerCpu.h"
+#endif
 
 #include <algorithm>
 #include <climits>
@@ -439,6 +443,12 @@ GuestAddr Runtime::librarySymbol(uint32_t handle, const std::string &symbol) {
 
 void Runtime::load(const std::string &path) {
     mainDir_ = path.substr(0, path.rfind('/'));
+#if defined(B32_GUEST_PPC)
+    if (PefLoader::isPef(path)) {
+        loadPef(path);
+        return;
+    }
+#endif
     image_ = makeLoader().load(path);
     bindPendingImports(image_.exports);  // a library may call back into the program that loaded it
     // Old binaries reach dyld through two pointers at the start of __dyld:
@@ -469,6 +479,101 @@ void Runtime::load(const std::string &path) {
     }
 #endif
 }
+
+#if defined(B32_GUEST_PPC)
+// An FSSpec for a file, as the AppKit shell's File Manager makes them (carbon_files.mm); without the shell, zeros.
+__attribute__((weak)) void pefFileSpec(Runtime &, Cpu &, GuestAddr, const std::string &) {}
+
+// A thunk as a CFM import: a transition vector { the thunk's stub, no TOC }.
+GuestAddr Runtime::thunkVector(const std::string &symbol) {
+    std::lock_guard guard(openLock_);
+    if (auto it = thunkVectors_.find(symbol); it != thunkVectors_.end()) return it->second;
+    // Code only: a function Bridge32 lacks gets its stub (which reports it when called), never resolve()'s guess at a
+    // host constant of that name.
+    GuestAddr code;
+    if (auto it = nativeFunctions_.find(symbol); it != nativeFunctions_.end()) code = it->second;
+    else if (GuestAddr native = arch::nativeFunction(*mem_, *heap_, symbol)) code = nativeFunctions_[symbol] = native;
+    else code = thunks_->stubFor(symbol);
+    GuestAddr vector = heap_->calloc(1, 8);
+    mem_->write<uint32_t>(vector, code);
+    return thunkVectors_[symbol] = vector;
+}
+
+PefLoader Runtime::makePefLoader() {
+    return PefLoader(*mem_, *heap_, [this](const std::string &library, const std::string &symbol, int symbolClass, bool weak) -> GuestAddr {
+        // A library that comes with the program (Zoombinis Mountain Rescue's Miles and Bink Carbon Libraries) is
+        // loaded as guest code; anything else (CarbonLib, InterfaceLib...) is Bridge32's own.
+        if (const PefFragment *fragment = pefLibrary(library)) {
+            if (auto it = fragment->exports.find(symbol); it != fragment->exports.end()) return it->second;
+            if (!weak) log("%s doesn't export %s", library.c_str(), symbol.c_str());
+            return 0;
+        }
+        std::string name = "_" + symbol;
+        if (symbolClass == 1) return resolve(name);  // data
+        if (symbolClass == 0) return resolve(name);  // a code address itself
+        return thunkVector(name);
+    });
+}
+
+// A fragment the program imports by name: a PEF file of that name in the program's folder or a guest library
+// folder, loaded (its own imports first) the first time; null for a system library.
+const PefFragment *Runtime::pefLibrary(const std::string &name) {
+    if (auto it = pefLibraries_.find(name); it != pefLibraries_.end()) return &it->second;
+    std::vector<std::string> dirs = {mainDir_};
+    dirs.insert(dirs.end(), guestLibraryDirs_.begin(), guestLibraryDirs_.end());
+    for (const std::string &dir : dirs) {
+        std::string file = dir + "/" + name;
+        if (access(file.c_str(), R_OK) != 0 || !PefLoader::isPef(file)) continue;
+        PefFragment fragment = makePefLoader().load(file);
+        for (const auto &range : fragment.code) PowerCpu::addCfmCode(range.addr, range.size);
+        if (fragment.init) pefInits_.push_back({fragment.init, file});
+        return &(pefLibraries_[name] = std::move(fragment));
+    }
+    return nullptr;
+}
+
+uint32_t Runtime::cfmConnect(const std::string &name) {
+    // System libraries a program may ask for by name, which Bridge32's own functions stand in for.
+    static const char *const kSystem[] = {"CarbonLib", "InterfaceLib", "SoundLib", "QuickTimeLib", "MathLib", "StdCLib",
+                                          "ObjectSupportLib", "AppearanceLib", "DriverServicesLib", "NameRegistryLib",
+                                          "ControlStripLib", "Apple;Carbon;Multimedia", "Apple;Carbon;Core", "QuickTimeMusicLib"};
+    bool known = pefLibrary(name) != nullptr;
+    for (const char *system : kSystem) known = known || name == system;
+    if (!known) return 0;
+    std::lock_guard guard(openLock_);
+    for (size_t i = 0; i < cfmConnections_.size(); i++)
+        if (cfmConnections_[i] == name) return uint32_t(i + 1);
+    cfmConnections_.push_back(name);
+    return uint32_t(cfmConnections_.size());
+}
+
+GuestAddr Runtime::cfmSymbol(uint32_t connection, const std::string &symbol, int *symbolClass) {
+    std::string library;
+    {
+        std::lock_guard guard(openLock_);
+        if (!connection || connection > cfmConnections_.size()) return 0;
+        library = cfmConnections_[connection - 1];
+    }
+    if (symbolClass) *symbolClass = 2;  // kTVectorCFragSymbol
+    if (const PefFragment *fragment = pefLibrary(library)) {
+        auto it = fragment->exports.find(symbol);
+        return it == fragment->exports.end() ? 0 : it->second;
+    }
+    return thunkVector("_" + symbol);
+}
+
+void Runtime::loadPef(const std::string &path) {
+    pef_ = true;
+    PefFragment program = makePefLoader().load(path);
+    for (const auto &range : program.code) PowerCpu::addCfmCode(range.addr, range.size);
+    if (program.init) pefInits_.push_back({program.init, path});
+    if (!program.main) fatal("%s has no main symbol", path.c_str());
+    image_.path = path;
+    image_.entry = program.main;
+    image_.hasMain = true;
+    image_.exports = program.exports;
+}
+#endif
 
 GuestAddr Runtime::buildProcessStack(GuestAddr top, const std::vector<std::string> &argv,
                                      const std::vector<std::string> &envp, GuestAddr *argvOut,
@@ -552,6 +657,31 @@ int Runtime::run(const std::vector<std::string> &argv, const std::vector<std::st
     } popOnExit{pool};
 
     try {
+#if defined(B32_GUEST_PPC)
+        // A CFM program: each fragment's init routine, given a CFragSystem7InitBlock, then main, which the
+        // runtime's start routine stands behind and which takes no arguments. The block: contextID, closureID,
+        // connectionID, then the locator { where (1, the data fork), FSSpec *, offset, length } (16 bytes), then
+        // libName (a Pascal string) and a reserved word (Miles Carbon Library reads its FSSpec at +16).
+        if (pef_) {
+            for (const auto &[init, file] : pefInits_) {
+                GuestAddr block = heap_->calloc(1, 40), spec = heap_->calloc(1, 70);
+                pefFileSpec(*this, *cpu_, spec, file);
+                struct stat st{};
+                ::stat(file.c_str(), &st);
+                std::string leaf = file.substr(file.rfind('/') + 1);
+                GuestAddr name = heap_->calloc(1, 256);
+                mem_->write<uint8_t>(name, uint8_t(std::min<size_t>(leaf.size(), 255)));
+                mem_->copyIn(name + 1, leaf.data(), std::min<size_t>(leaf.size(), 255));
+                mem_->write<uint32_t>(block + 12, 1);  // kDataForkCFragLocator
+                mem_->write<uint32_t>(block + 16, spec);
+                mem_->write<uint32_t>(block + 24, uint32_t(st.st_size));
+                mem_->write<uint32_t>(block + 28, name);
+                int32_t error = int32_t(cpu_->call(init, {block}));
+                if (error) log("%s's init routine returned %d", leaf.c_str(), error);
+            }
+            return int32_t(cpu_->call(image_.entry, {}));
+        }
+#endif
         // dyld initializes libraries first, then runs the app's +load and
         // initializers, before the entry point.
         for (const Image &lib : libraries_)
