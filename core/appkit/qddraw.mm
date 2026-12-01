@@ -195,6 +195,10 @@ struct Surface {
     bool hasClip = false;
     GuestAddr port = 0;
     bool window = false;
+    // A 32-bit map's bytes B, G, R, x (its PixMap's pixelFormat 'BGRA': an i386 program's screen, windows and view
+    // ports, in the host's order) rather than x, R, G, B (k32ARGBPixelFormat, a GWorld's: Nanosaur 2 swaps its
+    // calibration pictures' words to ARGB on Intel, as their bytes were on Mac OS X).
+    bool bgra = false;
     std::vector<std::array<int, 4>> covered;  // pixmap rects of windows in front, left alone (a window's visRgn)
 };
 
@@ -216,6 +220,7 @@ bool surfaceForPort(Runtime &rt, GuestAddr port, Surface &s) {
         s.bottom = mem.read<int16_t>(map + 10), s.right = mem.read<int16_t>(map + 12);
         s.depth = (rb & 0x8000) ? mem.read<int16_t>(map + 32) : 1;
         if (s.depth <= 8 && s.depth > 1) s.palette = paletteOf(mem, mem.read<uint32_t>(map + 42));
+        s.bgra = s.depth == 32 && mem.read<uint32_t>(map + 38) == b32::appkit::kPixelFormatBGRA;
         // The port's rect clips too.
         GuestAddr rect = port + b32::appkit::kPortRect;
         int pt = mem.read<int16_t>(rect), pl = mem.read<int16_t>(rect + 2), pb = mem.read<int16_t>(rect + 4),
@@ -258,6 +263,7 @@ Surface surfaceForBits(GuestMemory &mem, GuestAddr map) {
     s.bottom = mem.read<int16_t>(map + 10), s.right = mem.read<int16_t>(map + 12);
     s.depth = (rb & 0x8000) ? mem.read<int16_t>(map + 32) : 1;
     if (s.depth <= 8 && s.depth > 1) s.palette = paletteOf(mem, mem.read<uint32_t>(map + 42));
+    s.bgra = s.depth == 32 && mem.read<uint32_t>(map + 38) == b32::appkit::kPixelFormatBGRA;
     s.clipTop = s.top, s.clipLeft = s.left, s.clipBottom = s.bottom, s.clipRight = s.right;
     return s;
 }
@@ -269,7 +275,10 @@ uint32_t getRaw(const Surface &s, int x, int y) {
     uint32_t c = uint32_t(x - s.left);
     GuestAddr at = s.base + uint32_t(y - s.top) * s.rowBytes;
     switch (s.depth) {
-    case 32: return s.mem->read<uint32_t>(at + c * 4) & 0xFFFFFF;
+    case 32: {
+        const uint8_t *q = s.mem->ptr<uint8_t>(at + c * 4);
+        return s.bgra ? uint32_t(q[2]) << 16 | uint32_t(q[1]) << 8 | q[0] : uint32_t(q[1]) << 16 | uint32_t(q[2]) << 8 | q[3];
+    }
     case 16: return s.mem->read<uint16_t>(at + c * 2);
     case 8: return row[c];
     case 4: return (row[c / 2] >> (c & 1 ? 0 : 4)) & 0xF;
@@ -278,14 +287,18 @@ uint32_t getRaw(const Surface &s, int x, int y) {
     default: return 0;
     }
 }
-// 32-bit pixels are xRGB words and 16-bit ones xRGB 1555 words, in the guest's byte order, as the guest writes
-// them (and the windows' pixels are shown: carbon_ui.mm).
+// 32-bit pixels are xRGB in the map's byte order (Surface::bgra), 16-bit ones xRGB 1555 words in the guest's.
 void putRaw(const Surface &s, int x, int y, uint32_t v) {
     uint8_t *row = rowAt(s, y);
     uint32_t c = uint32_t(x - s.left);
     GuestAddr at = s.base + uint32_t(y - s.top) * s.rowBytes;
     switch (s.depth) {
-    case 32: s.mem->write<uint32_t>(at + c * 4, 0xFF000000 | v); break;
+    case 32: {
+        uint8_t *q = s.mem->ptr<uint8_t>(at + c * 4);
+        if (s.bgra) q[0] = uint8_t(v), q[1] = uint8_t(v >> 8), q[2] = uint8_t(v >> 16), q[3] = 0xFF;
+        else q[0] = 0xFF, q[1] = uint8_t(v >> 16), q[2] = uint8_t(v >> 8), q[3] = uint8_t(v);
+        break;
+    }
     case 16: s.mem->write<uint16_t>(at + c * 2, uint16_t(v)); break;
     case 8: row[c] = uint8_t(v); break;
     case 4: {
@@ -1470,7 +1483,7 @@ void copyBits(Call &c, Surface &src, Surface &dst, Rect16 s, Rect16 d, int mode,
     uint32_t backRgb = rgbOf(st.back), foreValue = valueOf(dst, rgbOf(st.fore)), backValue = valueOf(dst, backRgb);
     mode &= 0x7F;
     bool same = sw == dw && sh == dh, direct = (mode == kSrcCopy || mode == 64 /*ditherCopy*/) && !maskRgn && !mask &&
-                                                src.depth == dst.depth && src.depth >= 8 &&
+                                                src.depth == dst.depth && src.depth >= 8 && (src.depth != 32 || src.bgra == dst.bgra) &&
                                                 (src.depth != 8 || src.palette == dst.palette ||
                                                  (src.palette && dst.palette && !std::memcmp(src.palette->rgb, dst.palette->rgb, sizeof src.palette->rgb)));
     std::vector<uint32_t> map;  // a source index to the destination's value, for an indexed source
@@ -1521,7 +1534,7 @@ void copyBits(Call &c, Surface &src, Surface &dst, Rect16 s, Rect16 d, int mode,
                     value = dst.depth == 8 ? (map.empty() ? index : map[index]) : rgb;
                 } else {
                     const uint8_t *q = sp + i * 4;
-                    rgb = kGuestBigEndian ? uint32_t(q[1]) << 16 | uint32_t(q[2]) << 8 | q[3] : uint32_t(q[2]) << 16 | uint32_t(q[1]) << 8 | q[0];
+                    rgb = src.bgra ? uint32_t(q[2]) << 16 | uint32_t(q[1]) << 8 | q[0] : uint32_t(q[1]) << 16 | uint32_t(q[2]) << 8 | q[3];
                     if (transparent && rgb == backRgb) continue;
                     value = dst.depth == 8 ? valueOf(dst, rgb) : rgb;
                 }
@@ -1529,8 +1542,8 @@ void copyBits(Call &c, Surface &src, Surface &dst, Rect16 s, Rect16 d, int mode,
                     dp[i] = uint8_t(value);
                 } else {
                     uint8_t *q = dp + i * 4;
-                    if (kGuestBigEndian) q[0] = 0xFF, q[1] = uint8_t(value >> 16), q[2] = uint8_t(value >> 8), q[3] = uint8_t(value);
-                    else q[3] = 0xFF, q[2] = uint8_t(value >> 16), q[1] = uint8_t(value >> 8), q[0] = uint8_t(value);
+                    if (dst.bgra) q[3] = 0xFF, q[2] = uint8_t(value >> 16), q[1] = uint8_t(value >> 8), q[0] = uint8_t(value);
+                    else q[0] = 0xFF, q[1] = uint8_t(value >> 16), q[2] = uint8_t(value >> 8), q[3] = uint8_t(value);
                 }
             }
             continue;

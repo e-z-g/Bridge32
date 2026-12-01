@@ -59,7 +59,7 @@ constexpr uint32_t kMouseDeltaParam = fourCC("mdta"), kWindowMouseLocationParam 
                    kMouseChordParam = fourCC("chor"), kWheelAxisParam = fourCC("mwax"), kWheelDeltaParam = fourCC("mwdl");
 constexpr uint32_t kTypeHIPoint = fourCC("hipt"), kTypeQDPoint = fourCC("QDpt");
 
-enum class Kind { Button, CheckBox, StaticText, EditText, Popup, Box, Separator, Bar, Arrows, Pane, Image, RadioGroup };
+enum class Kind { Button, CheckBox, StaticText, EditText, Popup, Box, Separator, Bar, Arrows, Pane, Image, RadioGroup, Slider };
 
 struct Handler {
     GuestAddr function, user, ref;
@@ -84,6 +84,7 @@ struct CControl {
     int32_t identifier, minimum, maximum, value;
     GuestAddr action, refcon;
     CMenu *menu;
+    GuestAddr drawProc;  // a user pane's drawing procedure (SetControlData's kControlUserPaneDrawProcTag)
 };
 struct CWindow {
     GuestAddr handle, target;
@@ -92,6 +93,10 @@ struct CWindow {
     std::vector<CControl *> controls;
     GuestAddr refcon;
     bool dialog = false;  // a Dialog Manager window: its items are views, not the screen's pixels
+    // A window from a nib with controls AppKit draws: the screen's pixels show only in its user panes, the rest is
+    // the window's own background under the controls (Nanosaur 2's anaglyph calibration window: a picture in a pane
+    // among sliders and text, which the black screen behind it hid).
+    bool panesOnly = false;
     // A classic program's window drawn by the program's own window definition (WDEF): a borderless NSWindow over the
     // structure region the definition computes, the content inset in it by these (points).
     bool framed = false;
@@ -445,11 +450,26 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
         // as the Carbon group lays out its cells. Its value is the chosen button's number from 1; 0 is none.
         control->kind = Kind::RadioGroup;
         control->maximum = 0;
+        // The titles are a flat list, or a list of rows each a list of its columns' titles (Nanosaur 2's image
+        // chooser: one row of four); the columns' count is numColumns or numCols.
         NSMutableArray<NSString *> *titles = [NSMutableArray array];
-        for (NSXMLElement *entry in child(e, @"radioTitles").children)
-            if ([entry isKindOfClass:[NSXMLElement class]]) [titles addObject:entry.stringValue ?: @""];
+        bool nested = false;
+        for (NSXMLElement *entry in child(e, @"radioTitles").children) {
+            if (![entry isKindOfClass:[NSXMLElement class]]) continue;
+            if ([entry.name isEqualToString:@"array"]) {
+                nested = true;
+                for (NSXMLElement *cell in entry.children)
+                    if ([cell isKindOfClass:[NSXMLElement class]]) [titles addObject:cell.stringValue ?: @""];
+            } else {
+                [titles addObject:entry.stringValue ?: @""];
+            }
+        }
         control->maximum = int32_t(titles.count);
-        NSInteger columns = std::max(1, [childText(e, @"numColumns") intValue]);
+        // With no initialValue the first button is the one chosen: Nanosaur 2 never sets its image chooser and
+        // takes the value less 1 as the number of the picture to show, 0 at the start.
+        if (!childText(e, @"initialValue") && titles.count) control->value = 1;
+        NSString *columnText = childText(e, @"numColumns") ?: childText(e, @"numCols");
+        NSInteger columns = std::max(1, [columnText intValue]);
         NSInteger rows = childText(e, @"numRows") ? std::max(1, [childText(e, @"numRows") intValue])
                                                   : (NSInteger(titles.count) + columns - 1) / columns;
         CGFloat gapY = [childText(e, @"intercellHeight") doubleValue], gapX = [childText(e, @"intercellWidth") doubleValue];
@@ -457,7 +477,9 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
         CGFloat cellW = (frame.size.width - gapX * (columns - 1)) / columns;
         NSView *group = [[NSView alloc] initWithFrame:frame];
         for (NSUInteger i = 0; i < titles.count; i++) {
-            NSInteger row = NSInteger(i) % rows, column = NSInteger(i) / rows;
+            // A flat list fills the columns one after another; a nested one is in rows.
+            NSInteger row = nested ? NSInteger(i) / columns : NSInteger(i) % rows;
+            NSInteger column = nested ? NSInteger(i) % columns : NSInteger(i) / rows;
             NSButton *radio = [NSButton radioButtonWithTitle:titles[i] target:responder() action:@selector(radioFired:)];
             if (isSmall) {
                 radio.controlSize = NSControlSizeSmall;
@@ -490,6 +512,17 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
         bar.maxValue = control->maximum;
         bar.doubleValue = control->value;
         view = bar;
+    } else if ([cls isEqualToString:@"IBCarbonSlider"]) {
+        // Vertical when taller than wide, with its minimum at the bottom as AppKit has it (which end Carbon's vertical
+        // slider has its minimum at is not checked). Live sliders send their command as they move.
+        control->kind = Kind::Slider;
+        NSSlider *slider = [NSSlider sliderWithValue:control->value minValue:control->minimum maxValue:control->maximum
+                                              target:responder() action:@selector(fire:)];
+        slider.frame = frame;
+        slider.vertical = frame.size.height > frame.size.width;
+        slider.continuous = [[childText(e, @"isLive") uppercaseString] isEqualToString:@"TRUE"];
+        if (int ticks = [childText(e, @"numTickMarks") intValue]; ticks > 1) slider.numberOfTickMarks = ticks;
+        view = slider;
     } else if ([cls isEqualToString:@"IBCarbonLittleArrows"]) {
         control->kind = Kind::Arrows;
         NSStepper *stepper = [[NSStepper alloc] initWithFrame:frame];
@@ -632,7 +665,7 @@ void showWindowPixels(Runtime &rt, CWindow *w) {
         static std::unordered_map<CWindow *, std::vector<uint8_t>> shown;
         std::vector<uint8_t> &last = shown[w];
         size_t rowLength = width * 4;
-        bool same = last.size() == rowLength * height && view.layer.contents;
+        bool same = last.size() == rowLength * height && (w->panesOnly || view.layer.contents);
         for (size_t y = 0; same && y < height; y++)
             same = std::memcmp(last.data() + y * rowLength, mem->ptr<uint8_t>(base + uint32_t(t - top + int(y)) * rowBytes + uint32_t(l - left) * 4),
                                rowLength) == 0;
@@ -654,10 +687,25 @@ void showWindowPixels(Runtime &rt, CWindow *w) {
         CGBitmapInfo info = kCGBitmapByteOrder32Little | CGBitmapInfo(kCGImageAlphaNoneSkipFirst);
         CGImageRef image = CGImageCreate(width, height, 8, 32, width * 4, space, info, provider, nullptr, false,
                                          kCGRenderingIntentDefault);
-        view.wantsLayer = YES;
-        view.layer.contentsGravity = kCAGravityResize;
-        view.layer.magnificationFilter = kCAFilterNearest;
-        view.layer.contents = (__bridge id)image;
+        auto showIn = [](NSView *v, CGImageRef picture) {
+            v.wantsLayer = YES;
+            v.layer.contentsGravity = kCAGravityResize;
+            v.layer.magnificationFilter = kCAFilterNearest;
+            v.layer.contents = (__bridge id)picture;
+        };
+        if (w->panesOnly) {
+            // Each user pane shows its part of the pixels (its frame is in the content view's flipped coordinates,
+            // the picture's start at the content's place on the screen less what the screen's edge cut off).
+            for (CControl *control : w->controls) {
+                if (control->kind != Kind::Pane) continue;
+                NSRect f = NSOffsetRect(((NSView *)control->view).frame, -(l - wl), -(t - wt));
+                CGImageRef part = CGImageCreateWithImageInRect(image, NSRectToCGRect(f));
+                if (part) showIn((NSView *)control->view, part);
+                CGImageRelease(part);
+            }
+        } else {
+            showIn(view, image);
+        }
         CGImageRelease(image);
         CGColorSpaceRelease(space);
         CGDataProviderRelease(provider);
@@ -1231,6 +1279,8 @@ B32_THUNK(_CreateWindowFromNib) {
     CWindow *window = registerWindow(c, ns);
     bool compositing = [[childText(e, @"compositing") uppercaseString] isEqualToString:@"TRUE"];
     if (NSXMLElement *root = child(e, @"rootControl")) addSubviews(c, doc, resolve(doc, root), window, NSZeroPoint, compositing);
+    for (CControl *control : window->controls)
+        if (control->kind != Kind::Pane && control->kind != Kind::Image) window->panesOnly = true;
     [ns center];
     c.mem.write<uint32_t>(out, window->handle);
     c.ret(0);
@@ -1661,11 +1711,19 @@ void showClassic(Call &c, CWindow *w) {
     noteFront(c);
 }
 }  // namespace
+// A window's user panes draw themselves through their procedures (ControlUserPaneDrawProcPtr: control, part 0).
+namespace {
+void drawUserPanes(CWindow *w) {
+    for (CControl *control : w->controls)
+        if (control->drawProc && ![(NSView *)control->view isHidden]) Runtime::threadCpu().call(control->drawProc, {control->handle, 0});
+}
+}  // namespace
 B32_THUNK(_ShowWindow) {
     CWindow *w = windowOf(c.args.ptr());
     if (w) runOnMainThread(^{ [w->window makeKeyAndOrderFront:nil]; });
     linkWindows(c);
     if (w && c.rt.classicToolbox()) showClassic(c, w);
+    if (w) drawUserPanes(w);
 }
 B32_THUNK(_HideWindow) {
     CWindow *w = windowOf(c.args.ptr());
@@ -2148,6 +2206,7 @@ void refreshValue(CControl *control) {
     case Kind::CheckBox: control->value = ((NSButton *)control->view).state == NSControlStateValueOn; break;
     case Kind::Popup: control->value = int32_t(((NSPopUpButton *)control->view).indexOfSelectedItem) + 1; break;
     case Kind::Arrows: control->value = ((NSStepper *)control->view).intValue; break;
+    case Kind::Slider: control->value = ((NSSlider *)control->view).intValue; break;
     case Kind::RadioGroup: {
         control->value = 0;
         NSArray<NSView *> *buttons = ((NSView *)control->view).subviews;
@@ -2166,6 +2225,7 @@ void applyValue(CControl *control) {
             [(NSPopUpButton *)control->view selectItemAtIndex:control->value - 1];
         break;
     case Kind::Arrows: ((NSStepper *)control->view).intValue = control->value; break;
+    case Kind::Slider: ((NSSlider *)control->view).intValue = control->value; break;
     case Kind::Bar: ((NSProgressIndicator *)control->view).doubleValue = control->value; break;
     case Kind::RadioGroup: {
         NSArray<NSView *> *buttons = ((NSView *)control->view).subviews;
@@ -2195,6 +2255,7 @@ void setMinimum(Call &c) {
     if (control) {
         control->minimum = value;
         if (control->kind == Kind::Arrows) ((NSStepper *)control->view).minValue = value;
+        if (control->kind == Kind::Slider) ((NSSlider *)control->view).minValue = value;
         if (control->kind == Kind::Bar) ((NSProgressIndicator *)control->view).minValue = value;
     }
 }
@@ -2204,6 +2265,7 @@ void setMaximum(Call &c) {
     if (control) {
         control->maximum = value;
         if (control->kind == Kind::Arrows) ((NSStepper *)control->view).maxValue = value;
+        if (control->kind == Kind::Slider) ((NSSlider *)control->view).maxValue = value;
         if (control->kind == Kind::Bar) ((NSProgressIndicator *)control->view).maxValue = value;
     }
 }
@@ -2351,7 +2413,8 @@ B32_THUNK(_SetControlData) {
         else if (tag == kTextTag) text = [[[NSString alloc] initWithBytes:c.mem.ptr<char>(data) length:size encoding:NSMacOSRomanStringEncoding] autorelease];
         if (text) ((NSTextField *)control->view).stringValue = text;
     }
-    (void)kUserPaneDraw;  // a pane's drawing callback isn't called: the panes hold only decoration here
+    // A user pane's drawing procedure, called as the window is shown (DrawUserPanes).
+    if (control && tag == kUserPaneDraw && size >= 4) control->drawProc = c.mem.read<uint32_t>(data);
     c.ret(0);
 }
 // OSErr GetControlData(control, part, tag, size, void *out, Size *actual)
@@ -2901,6 +2964,10 @@ B32_THUNK(_QuitEventLoop) {
 B32_THUNK(_RunAppModalLoopForWindow) {
     if (CWindow *w = windowOf(c.args.ptr())) {
         autoPressOK(w);
+        // The panes drawn again once the loop runs: when ShowWindow drew them, the window that opened this one (in its
+        // own modal loop) still counted as in front, and the part of a pane under it was left alone (Nanosaur 2's
+        // calibration picture, drawn from the Video Mode dialog's Calibrate button).
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), (__bridge CFTypeRef)NSModalPanelRunLoopMode, ^{ drawUserPanes(w); });
         [NSApp runModalForWindow:w->window];
     }
     c.ret(0);

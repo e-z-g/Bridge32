@@ -15,6 +15,10 @@ struct Call;
 }
 
 namespace b32::appkit {
+// A 32-bit PixMap's pixelFormat (38) when its bytes are B, G, R, x: what an i386 program's screen, windows and
+// view ports hold (the host's order, shown as they are); a GWorld's are x, R, G, B (k32ARGBPixelFormat, 32).
+constexpr uint32_t kPixelFormatBGRA = 0x42475241;  // 'BGRA'
+
 
 // A CGrafPort's fields as classic Mac OS lays them out (68k alignment, which classic programs read directly):
 // device 0, portPixMap 2, portVersion 6 (0xC000 for a colour port), grafVars 8, chExtra 12, pnLocHFrac 14,

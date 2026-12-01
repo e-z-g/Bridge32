@@ -137,6 +137,15 @@ GuestAddr newPixMapHandle(Runtime &rt, GuestAddr base, uint32_t rowBytes, GuestA
 
 // GDevice (Quickdraw.h): gdType 4, gdFlags 20, gdPMap 22, gdNextGD 30, gdRect 34;
 // 64 bytes behind a handle.
+// The screen's, a window's and a view port's 32-bit pixels are in the host's order for an i386 program (BGRx, shown
+// as they are), so their PixMaps say 'BGRA'; a PowerPC program's are xRGB in its own order, as a GWorld's are.
+void markHostOrder(Runtime &rt, GuestAddr pixmapHandle) {
+#if !defined(B32_GUEST_BIG_ENDIAN)
+    rt.mem().write<uint32_t>(rt.mem().read<uint32_t>(pixmapHandle) + 38, b32::appkit::kPixelFormatBGRA);
+#else
+    (void)rt, (void)pixmapHandle;
+#endif
+}
 GuestAddr screenDeviceHandle(Runtime &rt) {
     static GuestAddr deviceHandle = 0;
     if (deviceHandle) return deviceHandle;
@@ -146,6 +155,7 @@ GuestAddr screenDeviceHandle(Runtime &rt) {
     GuestAddr pixmapBounds = rt.heap().alloc(8);
     writeRect(rt, pixmapBounds, 0, 0, height, width);
     GuestAddr pixmapHandle = newPixMapHandle(rt, 0, uint32_t(width) * 4, pixmapBounds, 32);
+    markHostOrder(rt, pixmapHandle);
 
     deviceHandle = rt.heap().alloc(4);
     GuestAddr device = rt.heap().calloc(1, 64);
@@ -1604,7 +1614,9 @@ GuestAddr viewPortOf(Runtime &rt, NSView *view) {
     GuestAddr base = rt.heap().calloc(height, rowBytes);
     GuestAddr bounds = rt.heap().calloc(1, 8);
     writeRect(rt, bounds, 0, 0, int16_t(height), int16_t(width));
-    GuestAddr port = newWorldPort(rt, newPixMapHandle(rt, base, rowBytes, bounds, 32), bounds);
+    GuestAddr viewMap = newPixMapHandle(rt, base, rowBytes, bounds, 32);
+    markHostOrder(rt, viewMap);
+    GuestAddr port = newWorldPort(rt, viewMap, bounds);
     viewPorts[port] = {view, base, width, height, rowBytes};
     portOfView[(__bridge void *)view] = port;
     showPending[port] = new std::atomic<bool>(false);
