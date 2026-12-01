@@ -65,6 +65,13 @@ GuestAddr newPixMapHandle(Runtime &rt, GuestAddr base, uint32_t rowBytes, GuestA
     rt.mem().write<int16_t>(map + 32, depth);
     rt.mem().write<int16_t>(map + 34, depth == 32 ? 4 : 3);
     rt.mem().write<int16_t>(map + 36, 8);
+    // pmTable: a direct PixMap's colour table is a token one, as QuickDraw's were, { ctSeed, ctFlags, ctSize (entries
+    // - 1), one entry }: a game reads and copies its seed (Zoombinis Mountain Rescue, from the screen's to its GWorld's).
+    GuestAddr table = rt.heap().alloc(4);
+    GuestAddr tableData = rt.heap().calloc(1, 16);
+    rt.mem().write<uint32_t>(table, tableData);
+    rt.mem().write<uint32_t>(tableData, uint32_t(depth));  // ctSeed: what QuickDraw seeds a direct device's table with
+    rt.mem().write<uint32_t>(map + 42, table);
     return handle;
 }
 
@@ -256,6 +263,11 @@ GuestAddr screenFramebuffer(Runtime &rt) {
 
 // GDHandle GetMainDevice(void)
 B32_THUNK(_GetMainDevice) { c.ret(screenDeviceHandle(c.rt)); }
+// GDHandle GetMaxDevice(const Rect *): the deepest device over the rect, the screen's (the only one here).
+B32_THUNK(_GetMaxDevice) {
+    c.args.ptr();
+    c.ret(screenDeviceHandle(c.rt));
+}
 // GDHandle GetDeviceList(void): the first device, the screen's (the only one here).
 B32_THUNK(_GetDeviceList) { c.ret(screenDeviceHandle(c.rt)); }
 // GDHandle GetNextDevice(GDHandle)
@@ -712,6 +724,21 @@ B32_THUNK(_RectRgn) {
     GuestAddr handle = c.args.ptr(), rect = c.args.ptr();
     setRectRegion(c, handle, c.mem.read<int16_t>(rect), c.mem.read<int16_t>(rect + 2), c.mem.read<int16_t>(rect + 4),
                   c.mem.read<int16_t>(rect + 6));
+}
+// RgnHandle GetPortVisibleRegion(CGrafPtr, RgnHandle): the port's whole rect, in its own coordinates (nothing here
+// covers part of a window): an offscreen port's rect as made, a window's content from its top left corner.
+B32_THUNK(_GetPortVisibleRegion) {
+    GuestAddr port = c.args.ptr(), region = c.args.ptr();
+    int16_t top = c.mem.read<int16_t>(port + 18), left = c.mem.read<int16_t>(port + 20);
+    int16_t bottom = c.mem.read<int16_t>(port + 22), right = c.mem.read<int16_t>(port + 24);
+    bool offscreen;
+    {
+        std::lock_guard guard(portsLock);
+        offscreen = worldPorts.count(port) != 0;
+    }
+    if (offscreen) setRectRegion(c, region, top, left, bottom, right);
+    else setRectRegion(c, region, 0, 0, int16_t(bottom - top), int16_t(right - left));
+    c.ret(region);
 }
 // void CopyRgn(RgnHandle src, RgnHandle dst)
 B32_THUNK(_CopyRgn) {

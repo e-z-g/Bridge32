@@ -1313,3 +1313,56 @@ B32_THUNK(_DisposeThread) {
 // void ThreadBeginCritical(void), ThreadEndCritical(void): only one thread has the turn anyway.
 B32_THUNK(_ThreadBeginCritical) {}
 B32_THUNK(_ThreadEndCritical) {}
+
+// --- the Time Manager ------------------------------------------------------------------------------------------
+// A TMTask { qLink 0, qType 4, tmAddr 6 (its TimerUPP), tmCount 10, tmWakeUp 14, tmReserved 18 }: PrimeTime runs
+// tmAddr once with the task after the delay (milliseconds if positive, microseconds if negative), from a queue of
+// its own as the interrupt-time timer ran it; a routine that wants a regular tick primes the task again (Miles' sound
+// service: Zoombinis Mountain Rescue). RmvTime cancels what is pending.
+namespace {
+std::mutex timeLock;
+std::unordered_map<GuestAddr, uint64_t> timeGeneration;  // bumped by RmvTime and each PrimeTime
+dispatch_queue_t timeQueue() {
+    static dispatch_queue_t queue = dispatch_queue_create("b32.time-manager", DISPATCH_QUEUE_SERIAL);
+    return queue;
+}
+}  // namespace
+B32_THUNK(_NewTimerUPP) { c.ret(c.args.ptr()); }
+B32_THUNK(_DisposeTimerUPP) { c.args.ptr(); }
+// void InsTime(QElemPtr), InsXTime(QElemPtr): the task is known; nothing runs until PrimeTime.
+B32_THUNK(_InsTime) {
+    GuestAddr task = c.args.ptr();
+    std::lock_guard guard(timeLock);
+    timeGeneration[task]++;
+}
+B32_THUNK(_InsXTime) { thunk__InsTime(c); }
+// void RmvTime(QElemPtr): a pending run is cancelled; tmCount gets 0.
+B32_THUNK(_RmvTime) {
+    GuestAddr task = c.args.ptr();
+    {
+        std::lock_guard guard(timeLock);
+        timeGeneration[task]++;
+    }
+    c.mem.write<int32_t>(task + 10, 0);
+}
+// void PrimeTime(QElemPtr, long count)
+B32_THUNK(_PrimeTime) {
+    GuestAddr task = c.args.ptr();
+    int32_t count = c.args.i32();
+    int64_t nanos = count >= 0 ? int64_t(count) * 1000000 : -int64_t(count) * 1000;
+    uint64_t generation;
+    {
+        std::lock_guard guard(timeLock);
+        generation = ++timeGeneration[task];
+    }
+    c.mem.write<int32_t>(task + 10, count);
+    GuestMemory *mem = &c.mem;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, nanos), timeQueue(), ^{
+        {
+            std::lock_guard guard(timeLock);
+            if (timeGeneration[task] != generation) return;  // removed or primed again since
+        }
+        mem->write<int32_t>(task + 10, 0);
+        if (GuestAddr routine = mem->read<uint32_t>(task + 6)) Runtime::threadCpu().call(routine, {task});
+    });
+}

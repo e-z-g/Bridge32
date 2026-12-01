@@ -2054,6 +2054,11 @@ B32_THUNK(_GetNextEvent) {
     c.ret(event.valid ? 1 : 0);
 }
 B32_THUNK(_FlushEvents) {}
+// OSStatus FlushEventQueue(EventQueueRef): what was waiting is dropped; Bridge32 queues no Carbon events of its own.
+B32_THUNK(_FlushEventQueue) {
+    c.args.ptr();
+    c.ret(0);
+}
 B32_THUNK(_ConvertEventRefToEventRecord) {
     GuestAddr handle = c.args.ptr(), record = c.args.ptr();
     auto it = events.find(handle);

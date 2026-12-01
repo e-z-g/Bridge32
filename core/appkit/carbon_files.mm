@@ -667,6 +667,15 @@ B32_THUNK(_PBMakeFSRefSync) {
 B32_THUNK(_FSRead) { fileRead(c, false); }
 B32_THUNK(_FSWrite) { fileRead(c, true); }
 B32_THUNK(_FSClose) { c.ret(uint32_t(::close(int16_t(c.args.u32())) == 0 ? kNoErr : kParamErr)); }
+// OSErr GetFPos(short ref, long *position): the mark.
+B32_THUNK(_GetFPos) {
+    int fd = int16_t(c.args.u32());
+    GuestAddr out = c.args.ptr();
+    off_t at = ::lseek(fd, 0, SEEK_CUR);
+    if (at < 0) return c.ret(uint32_t(int32_t(-51)));  // rfNumErr
+    if (out) c.mem.write<int32_t>(out, int32_t(at));
+    c.ret(0);
+}
 // OSErr SetFPos(ref, mode, offset): start 1, end 2, mark 3.
 B32_THUNK(_SetFPos) {
     int fd = int16_t(c.args.u32());
