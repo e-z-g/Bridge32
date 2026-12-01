@@ -187,3 +187,63 @@ B32_THUNK(_GetMoviesError) { c.ret(0); }
 // TimeValue, long flags): the player has the sound already.
 B32_THUNK(_GetTrackMedia) { c.ret(c.args.ptr()); }
 B32_THUNK(_LoadMediaIntoRam) { c.ret(0); }
+
+// QTKit's QTMovie, for movies that are sound only (Mr Dork 2's music): what the guest gets for the class name
+// QTMovie, which the host no longer has (see Bridge::stubForName). The rest of QTKit (pictures, visual
+// contexts, editing) isn't here.
+@interface B32Compat_QTMovie : NSObject {
+    AVAudioPlayer *player_;
+}
+@end
+@implementation B32Compat_QTMovie
++ (BOOL)canInitWithFile:(NSString *)path { return [[NSFileManager defaultManager] isReadableFileAtPath:path]; }
++ (id)movieWithFile:(NSString *)path error:(NSError **)error { return [[[self alloc] initWithFile:path error:error] autorelease]; }
++ (id)movieWithURL:(NSURL *)url error:(NSError **)error { return [[[self alloc] initWithURL:url error:error] autorelease]; }
+- (id)initWithFile:(NSString *)path error:(NSError **)error {
+    return [self initWithURL:path ? [NSURL fileURLWithPath:path] : nil error:error];
+}
+- (id)initWithURL:(NSURL *)url error:(NSError **)error {
+    if (!(self = [super init])) return nil;
+    AVURLAsset *asset = url ? [AVURLAsset URLAssetWithURL:url options:nil] : nil;
+    if (asset && [asset tracksWithMediaType:AVMediaTypeVideo].count > 0) {
+        log("QTMovie %s: has a picture, not played", url.path.UTF8String ?: "");
+    } else if (url) {
+        NSError *failure = nil;
+        player_ = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&failure];
+        if (player_) [player_ prepareToPlay];
+        log("QTMovie %s: %s", url.path.UTF8String ?: "", player_ ? "sound" : "not playable");
+        if (!player_ && error) *error = failure;
+    }
+    if (!player_) {
+        [self release];
+        return nil;
+    }
+    return self;
+}
+- (void)dealloc {
+    [player_ stop];
+    [player_ release];
+    [super dealloc];
+}
+- (void)play { [player_ play]; }
+- (void)stop { [player_ pause]; }
+- (void)gotoBeginning { player_.currentTime = 0; }
+- (void)gotoEnd { player_.currentTime = player_.duration; }
+- (float)volume { return player_.volume; }
+- (void)setVolume:(float)volume { player_.volume = volume; }
+- (BOOL)muted { return player_.volume == 0; }
+- (void)setMuted:(BOOL)muted { if (muted) player_.volume = 0; }
+- (float)rate { return player_.playing ? 1 : 0; }
+- (void)setRate:(float)rate {
+    if (rate > 0) [player_ play];
+    else [player_ pause];
+}
+// QTMovieLoopsAttribute ("QTMovieLoopsAttribute") as a number: whether it plays over again for ever.
+- (void)setAttribute:(id)value forKey:(NSString *)key {
+    if ([key isEqualToString:@"QTMovieLoopsAttribute"]) player_.numberOfLoops = [value boolValue] ? -1 : 0;
+}
+- (id)attributeForKey:(NSString *)key {
+    if ([key isEqualToString:@"QTMovieLoopsAttribute"]) return @(player_.numberOfLoops < 0);
+    return nil;
+}
+@end

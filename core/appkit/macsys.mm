@@ -739,6 +739,22 @@ NSDictionary *keyboardProperties() {
     }();
     return properties;
 }
+// Whether a matching dictionary for IOHIDDevice would match the keyboard: it names no usage, or a keyboard's
+// (generic desktop page 1, usage 6), by PrimaryUsagePage/PrimaryUsage, DeviceUsagePage/DeviceUsage or among
+// DeviceUsagePairs. A search for joysticks (DDHidLib's, Mr Dork 2's) must not find it.
+bool matchesKeyboard(CFDictionaryRef matching) {
+    NSDictionary *d = (__bridge NSDictionary *)matching;
+    auto fits = [](id page, id usage) {
+        return (!page || [page intValue] == 1) && (!usage || [usage intValue] == 6);
+    };
+    if (NSArray *pairs = d[@"DeviceUsagePairs"]; [pairs isKindOfClass:[NSArray class]] && pairs.count) {
+        for (NSDictionary *pair in pairs)
+            if ([pair isKindOfClass:[NSDictionary class]] && fits(pair[@"DeviceUsagePage"], pair[@"DeviceUsage"])) return true;
+        return false;
+    }
+    return fits(d[@"PrimaryUsagePage"], d[@"PrimaryUsage"]) && fits(d[@"DeviceUsagePage"], d[@"DeviceUsage"]);
+}
+
 // A COM object: a guest word holding the address of a table of stubs named "_b32hid<suffix>_<method>".
 GuestAddr makeComObject(Call &c, const char *const *methods, size_t count) {
     GuestAddr table = c.heap.calloc(uint32_t(count), 4);
@@ -900,7 +916,7 @@ B32_THUNK(_IOServiceGetMatchingServices) {
     IOObjectRelease(iterator);
     // In their place, one keyboard of Bridge32's own, whose device interface answers from the keys GetKeys
     // reports (Nanosaur 2 won't start without a HID keyboard, and reads its controls through it).
-    if (hid) entries.push_back(virtualKeyboard());
+    if (hid && matchesKeyboard(dictionary)) entries.push_back(virtualKeyboard());
     bool optical = provider && (CFStringCompare(provider, CFSTR("IOCDMedia"), 0) == 0 ||
                                 CFStringCompare(provider, CFSTR("IODVDMedia"), 0) == 0 ||
                                 CFStringCompare(provider, CFSTR("IOBDMedia"), 0) == 0);
