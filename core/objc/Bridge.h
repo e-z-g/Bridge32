@@ -326,6 +326,9 @@ private:
 
     // __cfstring constants: guest address -> immortal host string.
     GuestAddr cfstringIsa_ = 0;
+    // The isa of the older compilers' NSConstantString { isa, bytes, length } in __OBJC,__cstring_object
+    // (__NSConstantStringClassReference); those strings are listed in cfstringSections_ too.
+    GuestAddr nsstringIsa_ = 0;
     std::vector<std::pair<GuestAddr, GuestAddr>> cfstringSections_;
     // Constant strings of images without a __cfstring section (before Mac OS X 10.4's compilers),
     // found in their data by their isa.

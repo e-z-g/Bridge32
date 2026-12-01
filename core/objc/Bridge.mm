@@ -348,6 +348,7 @@ Bridge::Bridge(Runtime &rt) : rt_(rt) {
     handleGuests_.push_back(0);
     emptyCache_ = rt_.heap().calloc(1, 16);
     cfstringIsa_ = rt_.heap().calloc(1, 32);
+    nsstringIsa_ = rt_.heap().calloc(1, 32);
 }
 
 // --- selectors --------------------------------------------------------------
@@ -382,6 +383,7 @@ GuestAddr Bridge::resolveDataSymbol(const std::string &symbol) {
         return stubForName(symbol.substr(metaPrefix.size()))->meta->addr;
     if (symbol == "__objc_empty_cache" || symbol == "__objc_empty_vtable") return emptyCache_;
     if (symbol == "___CFConstantStringClassReference") return cfstringIsa_;
+    if (symbol == "__NSConstantStringClassReference") return nsstringIsa_;
     return 0;
 }
 
@@ -565,7 +567,7 @@ ClassInfo *Bridge::classInfo(GuestAddr cls) {
 
 ClassInfo *Bridge::classOf(GuestAddr object) {
     GuestAddr isa = rt_.mem().read<uint32_t>(object);
-    if (isa == cfstringIsa_) return stubForName("NSString");
+    if (isa == cfstringIsa_ || isa == nsstringIsa_) return stubForName("NSString");
     return classInfo(isa);
 }
 
@@ -583,9 +585,9 @@ void Bridge::setupImage(const Image &image) {
 
     bool hasCfstrings = false;
     for (const auto &s : image.sections) {
-        if (s.name == "__cfstring") {
+        if (s.name == "__cfstring" || (s.segment == "__OBJC" && s.name == "__cstring_object")) {
             cfstringSections_.push_back({s.addr, s.addr + s.size});
-            hasCfstrings = true;
+            if (s.name == "__cfstring") hasCfstrings = true;
         }
         // Unique selector references: each points at a name string.
         if (s.name == "__objc_selrefs")
@@ -1277,10 +1279,19 @@ bool Bridge::isConstantString(GuestAddr object) const {
 id Bridge::cfstringToHost(GuestAddr addr) {
     if (auto it = cfstrings_.find(addr); it != cfstrings_.end()) return it->second;
     GuestMemory &mem = rt_.mem();
-    // struct { isa, flags, const char *bytes, long length }
-    uint32_t flags = mem.read<uint32_t>(addr + 4);
-    GuestAddr bytes = mem.read<uint32_t>(addr + 8);
-    uint32_t length = mem.read<uint32_t>(addr + 12);
+    // struct { isa, flags, const char *bytes, long length }, or the older NSConstantString's
+    // struct { isa, const char *bytes, unsigned length } (always bytes)
+    uint32_t flags, length;
+    GuestAddr bytes;
+    if (mem.read<uint32_t>(addr) == nsstringIsa_) {
+        flags = 0x7c8;
+        bytes = mem.read<uint32_t>(addr + 4);
+        length = mem.read<uint32_t>(addr + 8);
+    } else {
+        flags = mem.read<uint32_t>(addr + 4);
+        bytes = mem.read<uint32_t>(addr + 8);
+        length = mem.read<uint32_t>(addr + 12);
+    }
     NSString *s;
     if (flags == 0x7d0) {  // UTF-16 contents
         std::vector<unichar> characters = mem.readArray<unichar>(bytes, length);
