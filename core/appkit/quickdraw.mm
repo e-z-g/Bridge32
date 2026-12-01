@@ -242,6 +242,13 @@ GuestAddr screenFramebuffer(Runtime &rt) {
     rt.mem().write<uint32_t>(map, base);
     rt.mem().write<uint16_t>(map + 4, uint16_t(width * 4) | 0x8000);
     log("the screen's pixels: %ux%u at 0x%08x", width, height, base);
+    // A program may write the screen's memory itself, with no call that says so (Bink's movies: Zoombinis Mountain
+    // Rescue), as a Mac's screen showed its memory: the windows over it are refreshed from it 30 times a second.
+    Runtime *runtime = &rt;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), NSEC_PER_SEC / 30, NSEC_PER_SEC / 120);
+    dispatch_source_set_event_handler(timer, ^{ showCarbonWindows(*runtime); });
+    dispatch_resume(timer);
     return base;
 }
 
@@ -249,6 +256,8 @@ GuestAddr screenFramebuffer(Runtime &rt) {
 
 // GDHandle GetMainDevice(void)
 B32_THUNK(_GetMainDevice) { c.ret(screenDeviceHandle(c.rt)); }
+// GDHandle GetDeviceList(void): the first device, the screen's (the only one here).
+B32_THUNK(_GetDeviceList) { c.ret(screenDeviceHandle(c.rt)); }
 // GDHandle GetNextDevice(GDHandle)
 B32_THUNK(_GetNextDevice) { c.args.ptr(); c.ret(0); }
 // GDHandle GetGDevice(void)

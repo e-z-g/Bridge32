@@ -10,6 +10,8 @@
 #include "core/Runtime.h"
 
 #include <libproc.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <pthread.h>
 #include <unistd.h>
 
 #include <cmath>
@@ -1112,3 +1114,202 @@ B32_THUNK(_NSLookupAndBindSymbolWithHint) {
 }
 // void *NSAddressOfSymbol(NSSymbol)
 B32_THUNK(_NSAddressOfSymbol) { c.ret(c.args.u32()); }
+
+// --- the Thread Manager ------------------------------------------------------------------------------------------
+// Its threads are cooperative, as they were: each is a guest thread of its own, but only one of them runs guest code
+// at a time, the holder of "the turn", and the turn passes only where the Thread Manager passed it: when the holder
+// yields (YieldToAnyThread, YieldToThread), stops itself, disposes of itself or ends. Code written for that keeps
+// shared counters without atomics (Bink's lock is a counter each side increments and waits to see at 1: run truly
+// alongside, two increments collided and both sides waited for ever: Zoombinis Mountain Rescue). The application's
+// thread holds the turn from the first NewThread. Interrupt-time code (sound callbacks, file completions) runs outside
+// it. The application's thread is kApplicationThreadID (2); the others are numbered from 3. A thread made suspended
+// (kNewSuspend) waits until SetThreadState makes it ready. One disposed of by another runs on until it yields, then
+// never gets the turn again.
+namespace {
+constexpr uint32_t kCurrentThreadID = 1, kApplicationThreadID = 2, kNewSuspend = 1;
+constexpr uint16_t kReadyThreadState = 0, kStoppedThreadState = 1;
+struct ManagedThread {
+    bool ready = true, disposed = false;
+};
+std::mutex managedLock;  // guards everything below
+std::condition_variable turnChanged;
+std::unordered_map<uint32_t, ManagedThread *> managed;
+std::unordered_map<GuestAddr, uint32_t> managedByHandle;  // a started thread's pthread_t -> its ThreadID
+uint32_t nextManagedId = 3;
+bool turnsTaken = false;    // the Thread Manager is in use: the turn is passed
+uint32_t turnHolder = 0;    // ThreadID holding the turn, 0 for none
+uint64_t turnsGiven = 0;    // how many times the turn was taken, for a yield to see that another had it
+uint32_t turnWaiters = 0;
+
+uint32_t currentThreadIdLocked() {
+    GuestAddr self = startedGuestThread();
+    auto it = self ? managedByHandle.find(self) : managedByHandle.end();
+    return it == managedByHandle.end() ? kApplicationThreadID : it->second;
+}
+uint32_t currentThreadId() {
+    std::lock_guard guard(managedLock);
+    return currentThreadIdLocked();
+}
+bool mayRun(uint32_t id) {
+    if (id == kApplicationThreadID) return true;
+    auto it = managed.find(id);
+    return it != managed.end() && it->second->ready && !it->second->disposed;
+}
+// Waits for the turn and takes it (with the lock held).
+void takeTurn(std::unique_lock<std::mutex> &guard, uint32_t id) {
+    turnWaiters++;
+    turnChanged.wait(guard, [&] { return turnHolder == 0 && mayRun(id); });
+    turnWaiters--;
+    turnHolder = id;
+    turnsGiven++;
+}
+void giveTurn(uint32_t id) {
+    if (turnHolder == id) turnHolder = 0;
+    turnChanged.notify_all();
+}
+
+// Yields the turn and takes it back once another thread has had it, or straight away if none is waiting; on the
+// application's thread, its own work also runs meanwhile (at most every 5 ms): work queued for the main thread and one
+// turn of its run loop (its dispatch queue: the screen's refresh), as yielding let everything else run.
+void yieldHere() {
+    {
+        std::unique_lock guard(managedLock);
+        uint32_t id = currentThreadIdLocked();
+        if (turnsTaken && turnHolder == id) {
+            uint64_t before = turnsGiven;
+            giveTurn(id);
+            turnChanged.wait(guard, [&] { return turnsGiven != before || turnWaiters == 0; });
+            takeTurn(guard, id);
+        } else {
+            guard.unlock();
+            std::this_thread::yield();
+        }
+    }
+    if (!pthread_main_np()) return;
+    static std::chrono::steady_clock::time_point last;
+    auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::milliseconds(5)) return;
+    last = now;
+    runMainThreadWork();
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
+}
+}  // namespace
+
+// ThreadEntryUPP NewThreadEntryUPP(ThreadEntryProcPtr), and the other Thread Manager UPPs: the procedure itself.
+B32_THUNK(_NewThreadEntryUPP) { c.ret(c.args.ptr()); }
+B32_THUNK(_DisposeThreadEntryUPP) { c.args.ptr(); }
+// OSErr NewThread(ThreadStyle, ThreadEntryTPP entry, void *parameter, Size stackSize, ThreadOptions options,
+//                 void **result, ThreadID *made)
+B32_THUNK(_NewThread) {
+    c.args.u32();
+    GuestAddr entry = c.args.ptr(), parameter = c.args.ptr();
+    c.args.u32();
+    uint32_t options = c.args.u32();
+    GuestAddr resultOut = c.args.ptr(), madeOut = c.args.ptr();
+    auto *thread = new ManagedThread;
+    thread->ready = !(options & kNewSuspend);
+    uint32_t id;
+    Runtime &rt = c.rt;
+    {
+        std::unique_lock guard(managedLock);
+        if (!turnsTaken) {  // from now on the turn is passed; the caller has it
+            turnsTaken = true;
+            turnHolder = currentThreadIdLocked();
+            turnsGiven++;
+        }
+        id = nextManagedId++;
+        managed[id] = thread;
+        // The new thread's first act is to wait for the turn; it is registered under the lock before it can ask
+        // who it is.
+        GuestAddr handle = startGuestThread(rt, entry, parameter, [&rt, id, resultOut](uint32_t result) {
+            if (resultOut) rt.mem().write<uint32_t>(resultOut, result);
+            std::lock_guard guard(managedLock);
+            if (auto it = managed.find(id); it != managed.end()) it->second->disposed = true;
+            giveTurn(id);
+        }, [id] {
+            std::unique_lock guard(managedLock);
+            takeTurn(guard, id);
+        });
+        managedByHandle[handle] = id;
+    }
+    log("NewThread %u%s", id, thread->ready ? "" : " (suspended)");
+    if (madeOut) c.mem.write<uint32_t>(madeOut, id);
+    c.ret(0);
+}
+// OSErr YieldToAnyThread(void), YieldToThread(ThreadID)
+B32_THUNK(_YieldToAnyThread) {
+    static const bool trace = getenv("B32_TRACE_YIELD") != nullptr;
+    if (trace && pthread_main_np()) {
+        static std::chrono::steady_clock::time_point said;
+        if (std::chrono::steady_clock::now() - said > std::chrono::seconds(1)) {
+            said = std::chrono::steady_clock::now();
+            std::string frames;
+            for (uint32_t ret : c.cpu.frameChain(8)) frames += " " + std::to_string(ret);
+            log("YieldToAnyThread on the main thread from 0x%08x (frames%s)", c.cpu.returnAddress(), frames.c_str());
+        }
+    }
+    yieldHere();
+    c.ret(0);
+}
+B32_THUNK(_YieldToThread) {
+    c.args.u32();
+    yieldHere();
+    c.ret(0);
+}
+// OSErr GetCurrentThread(ThreadID *)
+B32_THUNK(_GetCurrentThread) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, currentThreadId());
+    c.ret(0);
+}
+// OSErr SetThreadState(ThreadID, ThreadState, ThreadID suggested): stopped (1) waits, without the turn, until made
+// ready (0) again.
+B32_THUNK(_SetThreadState) {
+    uint32_t id = c.args.u32();
+    uint16_t state = uint16_t(c.args.u32());
+    c.args.u32();
+    std::unique_lock guard(managedLock);
+    uint32_t self = currentThreadIdLocked();
+    if (id == kCurrentThreadID) id = self;
+    auto it = managed.find(id);
+    if (it == managed.end()) return c.ret(id == kApplicationThreadID ? 0 : uint32_t(int32_t(-618)));  // threadNotFoundErr
+    it->second->ready = state != kStoppedThreadState;
+    turnChanged.notify_all();
+    if (!it->second->ready && id == self) {
+        giveTurn(self);
+        takeTurn(guard, self);  // once made ready again
+    }
+    c.ret(0);
+}
+// OSErr GetThreadState(ThreadID, ThreadState *)
+B32_THUNK(_GetThreadState) {
+    uint32_t id = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    std::lock_guard guard(managedLock);
+    uint32_t self = currentThreadIdLocked();
+    if (id == kCurrentThreadID) id = self;
+    auto it = managed.find(id);
+    uint16_t state = id == self ? 2 : it != managed.end() && !it->second->ready ? kStoppedThreadState : kReadyThreadState;
+    if (out) c.mem.write<uint16_t>(out, state);
+    c.ret(it != managed.end() || id == kApplicationThreadID ? 0 : uint32_t(int32_t(-618)));
+}
+// OSErr DisposeThread(ThreadID, void *result, Boolean recycle)
+B32_THUNK(_DisposeThread) {
+    uint32_t id = c.args.u32();
+    c.args.ptr();
+    c.args.u32();
+    std::unique_lock guard(managedLock);
+    uint32_t self = currentThreadIdLocked();
+    if (id == kCurrentThreadID) id = self;
+    auto it = managed.find(id);
+    if (it == managed.end()) return c.ret(uint32_t(int32_t(-618)));
+    it->second->disposed = true;
+    turnChanged.notify_all();
+    if (id == self) {  // a thread ending itself gives up the turn and never runs again
+        giveTurn(self);
+        turnChanged.wait(guard, [] { return false; });
+    }
+    c.ret(0);
+}
+// void ThreadBeginCritical(void), ThreadEndCritical(void): only one thread has the turn anyway.
+B32_THUNK(_ThreadBeginCritical) {}
+B32_THUNK(_ThreadEndCritical) {}

@@ -8,8 +8,8 @@
 // channel plays (volume, rate) take effect at once; quietCmd and flushCmd drop what hasn't played.
 //
 // Sample data is copied when its bufferCmd is taken, in the header's own format: 8-bit offset binary or
-// 16-bit, which an i386 program writes in its own byte order ('twos' and 'sowt' in a compressed header
-// say which).
+// 16-bit, which a program writes in its own byte order, little-endian on i386 and big-endian on PowerPC ('twos'
+// and 'sowt' in a compressed header say which).
 
 #include "core/Log.h"
 #include "core/Runtime.h"
@@ -115,7 +115,9 @@ void fireDue(Channel *ch) {
             ch->callbacks.pop_front();
         }
     }
-    for (const Channel::Pending &p : due)
+    // Each by value: the block runs later, after `due` is gone (a reference into it read freed memory).
+    for (const Channel::Pending pending : due) {
+        Channel::Pending p = pending;
         dispatch_async(ch->calls, ^{
             GuestMemory &mem = memory();
             GuestAddr proc = mem.read<uint32_t>(ch->guest + kCallBackOffset);
@@ -123,8 +125,12 @@ void fireDue(Channel *ch) {
             mem.write<uint16_t>(ch->scratch, p.cmd);
             mem.write<int16_t>(ch->scratch + 2, p.param1);
             mem.write<uint32_t>(ch->scratch + 4, p.param2);
+            static const bool trace = getenv("B32_TRACE_SOUND") != nullptr;
+            if (trace) log("Sound Manager: callback 0x%08x(0x%08x, 0x%08x { %u, %d, 0x%08x })", proc, ch->guest, ch->scratch,
+                           p.cmd, p.param1, mem.read<uint32_t>(ch->scratch + 4));
             Runtime::threadCpu().call(proc, {ch->guest, ch->scratch});
         });
+    }
 }
 
 // Makes the channel's queue play `format`, starting it afresh if it played another.
@@ -189,6 +195,9 @@ OSErr playBuffer(Channel *ch, GuestAddr header) {
             unsignedSamples = type == 'raw ' || (type == 'NONE' && bits == 8);
         } else {
             unsignedSamples = bits == 8;
+#if defined(B32_GUEST_BIG_ENDIAN)
+            bigEndian = bits == 16;  // the guest's own order, big-endian on PowerPC
+#endif
         }
     } else {
         return kBadFormat;
@@ -202,7 +211,7 @@ OSErr playBuffer(Channel *ch, GuestAddr header) {
     if (AudioQueueAllocateBuffer(ch->queue, bytes, &buffer) != noErr) return kBadFormat;
     auto *out = static_cast<int16_t *>(buffer->mAudioData);
     if (bits == 16) {
-        std::memcpy(out, mem.ptr<const int16_t>(samples), bytes);
+        std::memcpy(out, mem.ptr<const uint8_t>(samples), bytes);  // as bytes: the order is settled below
         if (bigEndian)
             for (uint32_t i = 0; i < count; i++) out[i] = int16_t(__builtin_bswap16(uint16_t(out[i])));
     } else {
@@ -239,6 +248,8 @@ OSErr doCommand(Channel *ch, GuestAddr command, bool immediate) {
     uint16_t cmd = mem.read<uint16_t>(command);
     int16_t param1 = mem.read<int16_t>(command + 2);
     uint32_t param2 = mem.read<uint32_t>(command + 4);
+    static const bool trace = getenv("B32_TRACE_SOUND") != nullptr;
+    if (trace) log("Sound Manager: command %u (%d, 0x%08x)%s on 0x%08x", cmd, param1, param2, immediate ? ", at once" : "", ch->guest);
     switch (cmd) {
     case kBufferCmd:
     case kSoundCmd:

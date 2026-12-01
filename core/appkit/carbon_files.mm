@@ -705,14 +705,26 @@ void paramBlockTransfer(Call &c, bool write) {
 }
 }  // namespace
 B32_THUNK(_PBReadSync) { paramBlockTransfer(c, false); }
-// OSErr PBReadAsync(ParmBlkPtr): read at once; then the completion routine (ioCompletion 12), if any, is called
-// with the block, as the File Manager would when the read finished.
+// OSErr PBReadAsync(ParmBlkPtr): the read is done at once, but reported as the File Manager reported one: the call
+// returns with ioResult 1 (in progress), and only afterwards, from a queue of its own, is the result put in ioResult
+// and the completion routine (ioCompletion 12) called with the block. A caller marks the read pending after the call
+// and its completion routine clears that (Bink's reading thread waited for ever when both happened inside the call).
 B32_THUNK(_PBReadAsync) {
     GuestAddr pb = c.cpu.arg(0);
     paramBlockTransfer(c, false);
-    uint32_t result = c.mem.read<uint16_t>(pb + 16);
-    if (GuestAddr completion = c.mem.read<uint32_t>(pb + 12)) c.cpu.call(completion, {pb});
-    c.ret(uint32_t(int32_t(int16_t(result))));
+    int16_t result = c.mem.read<int16_t>(pb + 16);
+    c.mem.write<int16_t>(pb + 16, 1);
+    c.ret(0);
+    static dispatch_queue_t completions = dispatch_queue_create("b32.file-completions", DISPATCH_QUEUE_SERIAL);
+    GuestMemory *mem = &c.mem;
+    dispatch_async(completions, ^{
+        mem->write<int16_t>(pb + 16, result);
+        static const bool trace = getenv("B32_TRACE_FILES") != nullptr;
+        GuestAddr completion = mem->read<uint32_t>(pb + 12);
+        if (trace) log("PBReadAsync 0x%08x done (%d), completion 0x%08x", pb, result, completion);
+        if (completion) Runtime::threadCpu().call(completion, {pb});
+        if (trace && completion) log("PBReadAsync 0x%08x completion returned", pb);
+    });
 }
 // OSErr PBFlushVolSync(ParmBlkPtr): written data is the host's to flush.
 B32_THUNK(_PBFlushVolSync) { finishParamBlock(c, c.args.ptr(), kNoErr); }

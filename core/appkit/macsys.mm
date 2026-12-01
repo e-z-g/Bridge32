@@ -1361,9 +1361,12 @@ B32_THUNK(_Gestalt) {
     c.ret(value < 0 ? uint32_t(-5551) : 0);  // gestaltUndefSelectorErr
 }
 
-// AbsoluteTime is 8 bytes (EAX:EDX); as ticks of mach_absolute_time, which is
-// what callers treat it as.
-B32_THUNK(_UpTime) { c.ret64(mach_absolute_time()); }
+// AbsoluteTime is an 8-byte struct, returned as structs are (EAX:EDX on i386, through a hidden pointer on PowerPC);
+// as ticks of mach_absolute_time, which is what callers treat it as.
+B32_THUNK(_UpTime) {
+    StructResult out(c, 8);
+    c.mem.write<uint64_t>(out, mach_absolute_time());
+}
 // void GetTimeBaseInfo(UInt32 *minDelta, UInt32 *numerator, UInt32 *denominator, UInt32 *processorSpeed,
 // UInt32 *busSpeed): UpTime's units, mach_absolute_time's, as numerator / denominator nanoseconds.
 B32_THUNK(_GetTimeBaseInfo) {

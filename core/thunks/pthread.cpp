@@ -194,12 +194,14 @@ B32_THUNK(_pthread_create) {
 
 namespace b32 {
 GuestAddr startedGuestThread() { return selfHandle; }
-GuestAddr startGuestThread(Runtime &rt, GuestAddr fn, GuestAddr arg, std::function<void(uint32_t result)> finished) {
+GuestAddr startGuestThread(Runtime &rt, GuestAddr fn, GuestAddr arg, std::function<void(uint32_t result)> finished,
+                           std::function<void()> started) {
     GuestAddr handle = rt.heap().calloc(1, 16);
     uint32_t slot = takeSlot();
     std::lock_guard guard(threadsLock);
-    std::thread host([&rt, handle, slot, fn, arg, finished = std::move(finished)] {
+    std::thread host([&rt, handle, slot, fn, arg, finished = std::move(finished), started = std::move(started)] {
         selfHandle = handle;
+        if (started) started();
         uint32_t result = rt.runThread(slot, fn, arg);
         if (finished) finished(result);
         std::lock_guard guard(threadsLock);

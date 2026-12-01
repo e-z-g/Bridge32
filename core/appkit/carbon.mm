@@ -582,13 +582,23 @@ uint64_t durationNanos(int32_t duration) {
 }
 }  // namespace
 
+// AbsoluteTime and Nanoseconds are 8-byte structs (UnsignedWide), which come back as structs do: in EAX:EDX on
+// i386, through a hidden result pointer on PowerPC (Bink's timing called UpTime that way and waited for ever on a
+// value never written). Each thunk declares the result before reading its arguments.
 // AbsoluteTime AddDurationToAbsolute(Duration, AbsoluteTime)
 B32_THUNK(_AddDurationToAbsolute) {
+    StructResult out(c, 8);
     int32_t duration = c.args.i32();
-    c.ret64(c.args.u64() + ticksFromNanos(durationNanos(duration)));
+    c.mem.write<uint64_t>(out, c.args.u64() + ticksFromNanos(durationNanos(duration)));
 }
-B32_THUNK(_DurationToAbsolute) { c.ret64(ticksFromNanos(durationNanos(c.args.i32()))); }
-B32_THUNK(_AbsoluteToNanoseconds) { c.ret64(nanosFromTicks(c.args.u64())); }
+B32_THUNK(_DurationToAbsolute) {
+    StructResult out(c, 8);
+    c.mem.write<uint64_t>(out, ticksFromNanos(durationNanos(c.args.i32())));
+}
+B32_THUNK(_AbsoluteToNanoseconds) {
+    StructResult out(c, 8);
+    c.mem.write<uint64_t>(out, nanosFromTicks(c.args.u64()));
+}
 // void Microseconds(UnsignedWide *): microseconds since start-up. UnsignedWide is { hi, lo } on a big-endian
 // Mac and { lo, hi } on Intel (MacTypes.h), so it is the guest's 64-bit integer either way.
 B32_THUNK(_Microseconds) {
@@ -602,15 +612,20 @@ B32_THUNK(_Microseconds) {
     c.mem.write<uint32_t>(out + 4, uint32_t(us >> 32));
 #endif
 }
-B32_THUNK(_NanosecondsToAbsolute) { c.ret64(ticksFromNanos(c.args.u64())); }
+B32_THUNK(_NanosecondsToAbsolute) {
+    StructResult out(c, 8);
+    c.mem.write<uint64_t>(out, ticksFromNanos(c.args.u64()));
+}
 // AbsoluteTime AddAbsoluteToAbsolute(AbsoluteTime, AbsoluteTime), and Sub: both by value, as 64-bit counts.
 B32_THUNK(_AddAbsoluteToAbsolute) {
+    StructResult out(c, 8);
     uint64_t a = c.args.u64(), b = c.args.u64();
-    c.ret64(a + b);
+    c.mem.write<uint64_t>(out, a + b);
 }
 B32_THUNK(_SubAbsoluteFromAbsolute) {
+    StructResult out(c, 8);
     uint64_t a = c.args.u64(), b = c.args.u64();
-    c.ret64(a > b ? a - b : 0);
+    c.mem.write<uint64_t>(out, a > b ? a - b : 0);
 }
 // UInt32 MPProcessors(void): the processors a Multiprocessing Services task could use.
 B32_THUNK(_MPProcessors) {
@@ -985,32 +1000,6 @@ B32_THUNK(_SetMovieBox) {
     c.args.ptr();
     c.args.ptr();
 }
-#if defined(B32_GUEST_BIG_ENDIAN)
-// Sound Manager channels exist but are silent for the PowerPC guest (core/audio/soundmanager.mm plays
-// them for i386).
-B32_THUNK(_SndNewChannel) {
-    GuestAddr out = c.args.ptr();
-    if (!c.mem.read<uint32_t>(out)) c.mem.write<uint32_t>(out, c.heap.calloc(1, 64));
-    c.ret(0);
-}
-B32_THUNK(_SndDisposeChannel) { c.ret(0); }
-B32_THUNK(_SndPlay) { c.ret(0); }
-B32_THUNK(_SndDoCommand) { c.ret(0); }
-B32_THUNK(_SndDoImmediate) { c.ret(0); }
-// OSErr SndChannelStatus(SndChannelPtr, short length, SCStatus *): a silent channel, never busy.
-B32_THUNK(_SndChannelStatus) {
-    c.args.ptr();
-    int16_t length = int16_t(c.args.u32());
-    GuestAddr status = c.args.ptr();
-    if (status && length > 0) {
-        std::vector<uint8_t> zeros(size_t(length), 0);
-        c.mem.copyIn(status, zeros.data(), zeros.size());
-    }
-    c.ret(0);
-}
-B32_THUNK(_NewSndCallBackUPP) { c.ret(c.args.ptr()); }
-B32_THUNK(_DisposeSndCallBackUPP) {}
-#endif
 B32_THUNK(_ExitToShell) { c.rt.exit(0); }
 
 // What crt1 from before 10.5 looks at: hooks it calls when they're set.
