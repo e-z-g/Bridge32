@@ -18,6 +18,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <sys/resource.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <unistd.h>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -456,11 +460,28 @@ void countPresent() {
     static auto start = std::chrono::steady_clock::now();
     static uint32_t frames = 0;
     std::lock_guard guard(lock);
+    // Seconds since the process started, for the log lines: a load ends where the rate rises.
+    static double began = [] {
+        struct kinfo_proc info {};
+        size_t size = sizeof info;
+        int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+        if (sysctl(mib, 4, &info, &size, nullptr, 0) != 0) return 0.0;
+        return double(info.kp_proc.p_starttime.tv_sec) + double(info.kp_proc.p_starttime.tv_usec) / 1e6;
+    }();
     frames++;
     auto now = std::chrono::steady_clock::now();
     double seconds = std::chrono::duration<double>(now - start).count();
     if (seconds >= 5) {
-        log("fps: %u frames in %.1f s, %.1f per second", frames, seconds, frames / seconds);
+        struct timeval tv;
+        gettimeofday(&tv, nullptr);
+        double at = began ? double(tv.tv_sec) + double(tv.tv_usec) / 1e6 - began : 0;
+        // and the process's CPU time so far (user and system), which other programs running at once disturb
+        // far less than the clock: a load's cost to compare between builds.
+        struct rusage usage {};
+        getrusage(RUSAGE_SELF, &usage);
+        double cpu = double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) +
+                     double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6;
+        log("fps: %u frames in %.1f s, %.1f per second (at %.0f s, cpu %.1f s)", frames, seconds, frames / seconds, at, cpu);
         frames = 0;
         start = now;
     }
