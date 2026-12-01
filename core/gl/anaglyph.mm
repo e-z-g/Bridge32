@@ -62,8 +62,12 @@ std::atomic<bool> showPattern{getenv("B32_ANAGLYPH_PATTERN") != nullptr};  // B3
 bool sawRedOnly = false, sawBlueOnly = false;  // in the frame being drawn
 }  // namespace
 
-// The calibration panel. It floats above the game and never takes the keyboard.
-@interface B32AnaglyphPanel : NSObject
+// The calibration panel. It floats above the game, full-screen window included (which is at the main menu's level
+// and one: at the status level it took a click on the game to cover it), and never takes the keyboard. The game hides
+// the cursor while it plays (Nanosaur 2's HideCursor), so over the panel it is shown, and hidden again on leaving.
+@interface B32AnaglyphPanel : NSObject {
+    int unhidden;  // the cursor's hides undone while the pointer is over the panel
+}
 @property(retain) NSPanel *panel;
 @property(retain) NSMutableArray<NSSlider *> *sliders;
 @property(retain) NSMutableArray<NSTextField *> *values;
@@ -106,7 +110,7 @@ bool sawRedOnly = false, sawBlueOnly = false;  // in the frame being drawn
                                                backing:NSBackingStoreBuffered
                                                  defer:NO] autorelease];
     self.panel.title = @"Anaglyph B&W calibration";
-    self.panel.level = NSStatusWindowLevel;
+    self.panel.level = NSPopUpMenuWindowLevel;
     self.panel.becomesKeyOnlyIfNeeded = YES;
     self.panel.hidesOnDeactivate = NO;
     [self text:@"1. Tick Show test pattern. The circle is for the eye behind the red filter, the square for the eye "
@@ -132,7 +136,27 @@ bool sawRedOnly = false, sawBlueOnly = false;  // in the frame being drawn
     reset.frame = NSMakeRect(310, 14, 96, 30);
     [self.panel.contentView addSubview:reset];
     [self showValues];
+    NSView *content = self.panel.contentView;
+    [content addTrackingArea:[[[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                                           options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways |
+                                                                   NSTrackingInVisibleRect
+                                                             owner:self
+                                                          userInfo:nil] autorelease]];
     [self.panel orderFrontRegardless];
+}
+// AppKit counts hides: as many are undone as it takes to show the cursor (at most 64), and as many done again.
+- (void)mouseEntered:(NSEvent *)event {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    while (!CGCursorIsVisible() && unhidden < 64) {
+        [NSCursor unhide];
+        unhidden++;
+    }
+#pragma clang diagnostic pop
+    [NSCursor.arrowCursor set];
+}
+- (void)mouseExited:(NSEvent *)event {
+    for (; unhidden > 0; unhidden--) [NSCursor hide];
 }
 - (void)showValues {
     for (NSUInteger i = 0; i < self.values.count; i++)
