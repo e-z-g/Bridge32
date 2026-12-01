@@ -454,6 +454,9 @@ B32_THUNK(_glShaderSource) {
     glShaderSource(shader, 1, &pointer, nullptr);
 }
 
+namespace b32::gl {
+void anaglyphBeforePresent();  // anaglyph.mm: ghost cancellation for red and blue anaglyph frames
+}
 // B32_GL_SNAPSHOT=path.png saves what the guest just presented, every 60th
 // frame, and logs the frame count: a way to look at a game from a script.
 namespace {
@@ -528,6 +531,7 @@ bool isOpenGLContext(id receiver) { return [receiver isKindOfClass:[NSOpenGLCont
 namespace b32::gl {
 // For the presents that don't come through here (AGL's).
 void snapshotPresented() {
+    anaglyphBeforePresent();
     countPresent();
     snapshotIfAsked();
 }
@@ -597,12 +601,14 @@ B32_OVERRIDE_WHEN_SUPER(isOpenGLContext, "update") {
 }
 B32_OVERRIDE_WHEN(isOpenGLContext, "flushBuffer") {
     b32::appkit::announceKeyWindowsOnce();
+    b32::gl::anaglyphBeforePresent();
     countPresent();
     snapshotIfAsked();
     [(NSOpenGLContext *)o.receiver flushBuffer];
 }
 B32_THUNK(_CGLFlushDrawable) {
     b32::appkit::announceKeyWindowsOnce();
+    b32::gl::anaglyphBeforePresent();
     countPresent();
     snapshotIfAsked();
     c.ret(uint32_t(CGLFlushDrawable(static_cast<CGLContextObj>(hostPointer(c.args.u32())))));

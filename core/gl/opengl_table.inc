@@ -100,7 +100,7 @@
     {"glColor4uiv", "v:p"},
     {"glColor4us", "v:uuuu"},
     {"glColor4usv", "v:p"},
-    {"glColorMask", "v:uuuu"},
+    // glColorMask is a thunk of its own in anaglyph.mm (the ghost-cancellation pass notes the masks).
     {"glColorMaskIndexedEXT", "v:uuuuu"},
     {"glColorMaterial", "v:uu"},
     {"glColorPointer", "v:iuia"},
