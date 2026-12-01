@@ -52,7 +52,56 @@ void copyRect(Runtime &rt, GuestAddr to, GuestAddr from) {
 // A PixMap in the guest's memory, behind a handle: baseAddr 0, rowBytes 4,
 // bounds 6, pmVersion 14, hRes 22, vRes 26, pixelType 30, pixelSize 32,
 // cmpCount 34, cmpSize 36, pixelFormat 38, pmTable 42 (see Quickdraw.h; 50 bytes).
-GuestAddr newPixMapHandle(Runtime &rt, GuestAddr base, uint32_t rowBytes, GuestAddr bounds, int16_t depth) {
+// A colour table copied into a new handle (CTab: ctSeed, ctFlags, ctSize, then 8 bytes an entry).
+GuestAddr copyColorTable(Runtime &rt, GuestAddr tableHandle) {
+    GuestAddr table = tableHandle ? rt.mem().read<uint32_t>(tableHandle) : 0;
+    if (!table) return 0;
+    uint32_t size = 8 + (uint32_t(rt.mem().read<int16_t>(table + 6) & 0xFF) + 1) * 8;
+    GuestAddr handle = rt.heap().alloc(4), copy = rt.heap().calloc(1, size);
+    for (uint32_t i = 0; i < size; i++) rt.mem().write<uint8_t>(copy + i, rt.mem().read<uint8_t>(table + i));
+    rt.mem().write<uint32_t>(handle, copy);
+    return handle;
+}
+// The standard colour table of an indexed depth, as QuickDraw's default ones: for 8 bits the 6 x 6 x 6 cube from
+// white down, then ramps of red, green, blue and grey (the cube's levels left out) and black (carbon_files.mm's
+// GetCTable gives the same); for fewer bits a grey ramp from white to black.
+GuestAddr standardColorTable(Runtime &rt, int depth) {
+    std::vector<uint32_t> colours;  // 0xRRGGBB
+    if (depth == 8) {
+        const uint8_t cube[6] = {0xFF, 0xCC, 0x99, 0x66, 0x33, 0x00};
+        for (int r = 0; r < 6; r++)
+            for (int g = 0; g < 6; g++)
+                for (int b = 0; b < 6; b++)
+                    if (r < 5 || g < 5 || b < 5) colours.push_back(uint32_t(cube[r]) << 16 | uint32_t(cube[g]) << 8 | cube[b]);
+        const uint8_t ramp[10] = {0xEE, 0xDD, 0xBB, 0xAA, 0x88, 0x77, 0x55, 0x44, 0x22, 0x11};
+        for (int channel = 0; channel < 4; channel++)
+            for (uint8_t level : ramp)
+                colours.push_back((channel == 0 || channel == 3 ? uint32_t(level) << 16 : 0) | (channel == 1 || channel == 3 ? uint32_t(level) << 8 : 0) |
+                                  (channel == 2 || channel == 3 ? level : 0));
+        colours.push_back(0);
+    } else {
+        int n = 1 << depth;
+        for (int i = 0; i < n; i++) {
+            uint32_t v = uint32_t(255 - i * 255 / (n - 1));
+            colours.push_back(v << 16 | v << 8 | v);
+        }
+    }
+    GuestAddr handle = rt.heap().alloc(4), table = rt.heap().calloc(1, 8 + uint32_t(colours.size()) * 8);
+    rt.mem().write<uint32_t>(table, uint32_t(depth));
+    rt.mem().write<uint16_t>(table + 6, uint16_t(colours.size() - 1));
+    for (size_t i = 0; i < colours.size(); i++) {
+        GuestAddr spec = table + 8 + uint32_t(i) * 8;
+        rt.mem().write<uint16_t>(spec, uint16_t(i));
+        for (int k = 0; k < 3; k++) {
+            uint16_t v = uint16_t((colours[i] >> (16 - 8 * k)) & 0xFF);
+            rt.mem().write<uint16_t>(spec + 2 + uint32_t(k) * 2, uint16_t(v << 8 | v));
+        }
+    }
+    rt.mem().write<uint32_t>(handle, table);
+    return handle;
+}
+
+GuestAddr newPixMapHandle(Runtime &rt, GuestAddr base, uint32_t rowBytes, GuestAddr bounds, int16_t depth, GuestAddr ctab = 0) {
     GuestAddr handle = rt.heap().alloc(4);
     GuestAddr map = rt.heap().calloc(1, 50);
     rt.mem().write<uint32_t>(handle, map);
@@ -72,6 +121,15 @@ GuestAddr newPixMapHandle(Runtime &rt, GuestAddr base, uint32_t rowBytes, GuestA
     rt.mem().write<uint32_t>(table, tableData);
     rt.mem().write<uint32_t>(tableData, uint32_t(depth));  // ctSeed: what QuickDraw seeds a direct device's table with
     rt.mem().write<uint32_t>(map + 42, table);
+    // An indexed PixMap (8 bits or fewer): pixelType 0, one component of the depth, and a real colour table, a copy
+    // of the one the program gave or the depth's standard one.
+    if (depth <= 8) {
+        rt.mem().write<int16_t>(map + 30, 0);
+        rt.mem().write<int16_t>(map + 34, 1);
+        rt.mem().write<int16_t>(map + 36, depth);
+        GuestAddr own = ctab ? copyColorTable(rt, ctab) : 0;
+        rt.mem().write<uint32_t>(map + 42, own ? own : standardColorTable(rt, depth));
+    }
     return handle;
 }
 
@@ -112,11 +170,25 @@ std::mutex portsLock;
 std::unordered_set<GuestAddr> worldPorts;
 std::unordered_map<GuestAddr, b32::appkit::PortState> portStates;
 
-// CGrafPort: portPixMap 4, portRect 18 (the classic 32-bit layout; 100 bytes).
+// A rect region's handle (rgnSize 10, rgnBBox).
+GuestAddr newRectRegion(Runtime &rt, int16_t top, int16_t left, int16_t bottom, int16_t right) {
+    GuestAddr handle = rt.heap().alloc(4), region = rt.heap().calloc(1, 10);
+    rt.mem().write<uint16_t>(region, 10);
+    writeRect(rt, region + 2, top, left, bottom, right);
+    rt.mem().write<uint32_t>(handle, region);
+    return handle;
+}
+// A CGrafPort (QuickDraw.h's layout) over a PixMap, its portRect the bounds, with a visRgn of its rect and a clipRgn
+// of the whole plane, as OpenCPort left them.
 GuestAddr newWorldPort(Runtime &rt, GuestAddr pixmapHandle, GuestAddr bounds) {
-    GuestAddr port = rt.heap().calloc(1, 100);
-    rt.mem().write<uint32_t>(port + 4, pixmapHandle);
-    copyRect(rt, port + 18, bounds);
+    using namespace b32::appkit;
+    GuestAddr port = rt.heap().calloc(1, kPortSize);
+    rt.mem().write<uint32_t>(port + kPortPixMap, pixmapHandle);
+    rt.mem().write<uint16_t>(port + kPortVersion, 0xC000);
+    copyRect(rt, port + kPortRect, bounds);
+    rt.mem().write<uint32_t>(port + kPortVisRgn, newRectRegion(rt, rt.mem().read<int16_t>(bounds), rt.mem().read<int16_t>(bounds + 2),
+                                                               rt.mem().read<int16_t>(bounds + 4), rt.mem().read<int16_t>(bounds + 6)));
+    rt.mem().write<uint32_t>(port + kPortClipRgn, newRectRegion(rt, -32767, -32767, 32767, 32767));
     std::lock_guard guard(portsLock);
     worldPorts.insert(port);
     portStates[port] = {};
@@ -142,7 +214,7 @@ bool portPixels(Runtime &rt, GuestAddr port, PortPixels &out) {
         std::lock_guard guard(portsLock);
         if (!worldPorts.count(port)) return false;
     }
-    GuestAddr handle = rt.mem().read<uint32_t>(port + 4);
+    GuestAddr handle = rt.mem().read<uint32_t>(port + kPortPixMap);
     if (!handle) return false;
     GuestAddr map = rt.mem().read<uint32_t>(handle);
     if (!map) return false;
@@ -160,52 +232,18 @@ PortState portState(GuestAddr port) {
     std::lock_guard guard(portsLock);
     return stateOf(port);
 }
+void editPortState(GuestAddr port, const std::function<void(PortState &)> &change) {
+    std::lock_guard guard(portsLock);
+    change(stateOf(port));
+}
+bool isWorldPort(GuestAddr port) {
+    std::lock_guard guard(portsLock);
+    return worldPorts.count(port) != 0;
+}
 
 }  // namespace b32::appkit
 
 namespace {
-
-// Paints a rect of a port's pixels one color, clipped to them: how EraseRect clears a GWorld. 1-bit pixels
-// are ink (1) for a dark color and paper (0) for a light one, as QuickDraw mapped colors to black and white.
-void fillPixels(Runtime &rt, const b32::appkit::PortPixels &px, int16_t top, int16_t left, int16_t bottom, int16_t right,
-                b32::appkit::QDColor color) {
-    top = std::max(top, px.top);
-    left = std::max(left, px.left);
-    bottom = std::min(bottom, px.bottom);
-    right = std::min(right, px.right);
-    if (top >= bottom || left >= right) return;
-    uint8_t *pixels = rt.mem().ptr<uint8_t>(px.base);
-    for (int y = top; y < bottom; y++) {
-        uint8_t *row = pixels + uint32_t(y - px.top) * px.rowBytes;
-        for (int x = left; x < right; x++) {
-            uint32_t column = uint32_t(x - px.left);
-            switch (px.depth) {
-            case 1: {
-                bool ink = color.red * 0.299 + color.green * 0.587 + color.blue * 0.114 < 0x8000;
-                uint8_t bit = uint8_t(0x80 >> (column % 8));
-                row[column / 8] = ink ? row[column / 8] | bit : row[column / 8] & ~bit;
-                break;
-            }
-            case 16: {  // xRGB, five bits each, big-endian
-                uint16_t value = uint16_t((color.red >> 11) << 10 | (color.green >> 11) << 5 | color.blue >> 11);
-                row[column * 2] = uint8_t(value >> 8);
-                row[column * 2 + 1] = uint8_t(value);
-                break;
-            }
-            case 32: {  // xRGB, a byte each, in that order whatever the processor
-                uint8_t *p = row + column * 4;
-                p[0] = 0xff;
-                p[1] = uint8_t(color.red >> 8);
-                p[2] = uint8_t(color.green >> 8);
-                p[3] = uint8_t(color.blue >> 8);
-                break;
-            }
-            default:
-                return;
-            }
-        }
-    }
-}
 
 // The color a classic color constant (ForeColor, BackColor) names.
 b32::appkit::QDColor classicColor(int32_t constant) {
@@ -389,25 +427,71 @@ B32_THUNK(_SetGWorld) {
 // void GetPortBounds(CGrafPtr port, Rect *out): the port's own rect, where it
 // was laid out. A window's port is served in carbon_ui.mm, with its live bounds.
 // PixMapHandle GetPortPixMap(CGrafPtr port)
-B32_THUNK(_GetPortPixMap) { c.ret(c.mem.read<uint32_t>(c.args.ptr() + 4)); }
+B32_THUNK(_GetPortPixMap) {
+    GuestAddr port = c.args.ptr();
+    b32::appkit::syncWindowPort(c.rt, port);
+    c.ret(c.mem.read<uint32_t>(port + b32::appkit::kPortPixMap));
+}
 
 // QDErr NewGWorld(GWorldPtr *out, short depth, Rect *bounds, CTabHandle, GDHandle, GWorldFlags)
 B32_THUNK(_NewGWorld) {
     GuestAddr out = c.args.ptr();
     int16_t depth = c.args.i32();
     GuestAddr bounds = c.args.ptr();
-    c.args.ptr();
+    GuestAddr ctab = c.args.ptr();
     c.args.ptr();
     c.args.u32();
+    if (depth == 0) depth = 32;  // the screen's
     int16_t rect[4];
     for (int i = 0; i < 4; i++) rect[i] = c.mem.read<int16_t>(bounds + uint32_t(i) * 2);
     uint32_t width = uint32_t(rect[3] - rect[1]), height = uint32_t(rect[2] - rect[0]);
     uint32_t bytes = (width * uint32_t(depth) + 31) / 32 * 4;  // long-aligned rows
     GuestAddr buffer = c.heap.calloc(std::max<uint32_t>(height, 1), std::max<uint32_t>(bytes, 4));
-    GuestAddr port = newWorldPort(c.rt, newPixMapHandle(c.rt, buffer, bytes, bounds, depth), bounds);
+    GuestAddr port = newWorldPort(c.rt, newPixMapHandle(c.rt, buffer, bytes, bounds, depth, ctab), bounds);
     c.mem.write<uint32_t>(out, port);
     c.ret(0);
 }
+// GWorldFlags UpdateGWorld(GWorldPtr *, short depth, const Rect *bounds, CTabHandle, GDHandle, GWorldFlags): new
+// pixels when the size or depth changed (depth 0: as it was), the given colour table copied in; the flags given back
+// with reallocPix (1 << 20) when the pixels were made anew. The old pixels aren't copied over.
+B32_THUNK(_UpdateGWorld) {
+    GuestAddr inout = c.args.ptr();
+    int16_t depth = int16_t(c.args.i32());
+    GuestAddr bounds = c.args.ptr();
+    GuestAddr ctab = c.args.ptr();
+    c.args.ptr();
+    uint32_t flags = c.args.u32();
+    GuestAddr port = inout ? c.mem.read<uint32_t>(inout) : 0;
+    GuestAddr handle = port ? c.mem.read<uint32_t>(port + b32::appkit::kPortPixMap) : 0;
+    GuestAddr map = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (!map || !bounds) return c.ret(0x80000000u);  // gwFlagErr
+    int16_t oldDepth = c.mem.read<int16_t>(map + 32);
+    if (depth == 0) depth = oldDepth;
+    int16_t r[4], o[4];
+    for (int i = 0; i < 4; i++) r[i] = c.mem.read<int16_t>(bounds + uint32_t(i) * 2), o[i] = c.mem.read<int16_t>(map + 6 + uint32_t(i) * 2);
+    uint32_t result = flags & 0xF0000000u;
+    if (depth != oldDepth || r[2] - r[0] != o[2] - o[0] || r[3] - r[1] != o[3] - o[1]) {
+        uint32_t width = uint32_t(r[3] - r[1]), height = uint32_t(r[2] - r[0]);
+        uint32_t bytes = (width * uint32_t(depth) + 31) / 32 * 4;
+        GuestAddr buffer = c.heap.calloc(std::max<uint32_t>(height, 1), std::max<uint32_t>(bytes, 4));
+        GuestAddr table = c.mem.read<uint32_t>(map + 42);
+        GuestAddr fresh = newPixMapHandle(c.rt, buffer, bytes, bounds, depth, ctab ? ctab : (depth <= 8 ? table : 0));
+        c.mem.write<uint32_t>(port + b32::appkit::kPortPixMap, fresh);
+        result |= 1u << 20;  // reallocPix
+    } else {
+        copyRect(c.rt, map + 6, bounds);
+        if (ctab && depth <= 8)
+            if (GuestAddr own = copyColorTable(c.rt, ctab)) c.mem.write<uint32_t>(map + 42, own);
+    }
+    copyRect(c.rt, port + b32::appkit::kPortRect, bounds);
+    c.ret(result);
+}
+// GWorldFlags GetPixelsState(PixMapHandle), void SetPixelsState(PixMapHandle, GWorldFlags): never purged or moved.
+B32_THUNK(_GetPixelsState) {
+    c.args.ptr();
+    c.ret(1u << 7);  // pixelsLocked
+}
+B32_THUNK(_SetPixelsState) {}
 // QDErr NewGWorldFromPtr(GWorldPtr *out, short depth, Rect *bounds, CTabHandle, GDHandle,
 //                       GWorldFlags, Ptr base, long rowBytes): the guest's buffer, as it is.
 B32_THUNK(_NewGWorldFromPtr) {
@@ -445,7 +529,7 @@ B32_THUNK(_QTNewGWorldFromPtr) {
 // void DisposeGWorld(GWorldPtr): the heap holds what it allocated until the guest ends
 B32_THUNK(_DisposeGWorld) { c.args.ptr(); }
 // PixMapHandle GetGWorldPixMap(GWorldPtr)
-B32_THUNK(_GetGWorldPixMap) { c.ret(c.mem.read<uint32_t>(c.args.ptr() + 4)); }
+B32_THUNK(_GetGWorldPixMap) { c.ret(c.mem.read<uint32_t>(c.args.ptr() + b32::appkit::kPortPixMap)); }
 // Boolean LockPixels(PixMapHandle)
 B32_THUNK(_LockPixels) { c.ret(1); }
 // void UnlockPixels(PixMapHandle)
@@ -538,13 +622,6 @@ B32_THUNK(_PinRect) {
     c.ret(uint32_t(uint16_t(v)) << 16 | uint16_t(h));
 }
 // void EraseRect(const Rect *): the current port's background color, in a GWorld's pixels.
-B32_THUNK(_EraseRect) {
-    GuestAddr rect = c.args.ptr();
-    b32::appkit::PortPixels px;
-    if (!rect || !b32::appkit::portPixels(c.rt, currentPort, px)) return;
-    fillPixels(c.rt, px, c.mem.read<int16_t>(rect), c.mem.read<int16_t>(rect + 2), c.mem.read<int16_t>(rect + 4),
-               c.mem.read<int16_t>(rect + 6), b32::appkit::portState(currentPort).back);
-}
 // PicHandle GetPicture(short id): none. The host has nothing left that reads a 'PICT', so a
 // splash screen drawn from one is skipped, as a game does when the resource is missing.
 // void SetEntries(short start, short count, CSpecArray): the screen's colour table changed; the screen here has
@@ -557,14 +634,9 @@ B32_THUNK(_PortChanged) {}
 // void OpenPort(GrafPtr): a classic port made current; the port's fields are the program's.
 B32_THUNK(_OpenPort) { b32::appkit::currentPort = c.args.ptr(); }
 // GetPicture is carbon_files.mm's (a 'PICT' resource); a picture isn't drawn yet.
-B32_THUNK(_DrawPicture) { c.args.ptr(); }
 B32_THUNK(_KillPicture) { c.args.ptr(); }
-// The rest paint nothing: the guest's own blitter or OpenGL puts the pixels up.
-B32_THUNK(_PaintRect) { c.args.ptr(); }
-B32_THUNK(_FrameRect) { c.args.ptr(); }
 B32_THUNK(_InvalRect) { c.args.ptr(); }
 B32_THUNK(_ValidRect) { c.args.ptr(); }
-B32_THUNK(_ClipRect) { c.args.ptr(); }
 // void QDFlushPortBuffer(CGrafPtr, RgnHandle): a view's port is shown (see CopyBits, below).
 void showViewPortIfAny(Runtime &rt, GuestAddr port);
 B32_THUNK(_QDFlushPortBuffer) {
@@ -572,19 +644,6 @@ B32_THUNK(_QDFlushPortBuffer) {
     c.args.ptr();
     showViewPortIfAny(c.rt, port);
 }
-// void SetClip(RgnHandle), GetClip(RgnHandle): no clipping is kept (drawing here isn't clipped), and the clip given
-// back is the whole plane.
-B32_THUNK(_SetClip) { c.args.ptr(); }
-B32_THUNK(_GetClip) {
-    GuestAddr region = c.args.ptr();
-    if (!region) return;
-    GuestAddr r = c.mem.read<uint32_t>(region);
-    if (!r) return;
-    c.mem.write<uint16_t>(r, 10);
-    writeRect(c.rt, r + 2, -32767, -32767, 32767, 32767);
-}
-B32_THUNK(_PenNormal) {}
-B32_THUNK(_PenSize) { c.args.i32(); c.args.i32(); }
 // The current port's colors: what text is drawn and a rect erased in.
 B32_THUNK(_RGBForeColor) { setPortColor(currentPort, true, readColor(c, c.args.ptr())); }
 B32_THUNK(_RGBBackColor) { setPortColor(currentPort, false, readColor(c, c.args.ptr())); }
@@ -616,21 +675,6 @@ B32_THUNK(_Move) {
     std::lock_guard guard(portsLock);
     stateOf(currentPort).penH = int16_t(stateOf(currentPort).penH + dh);
     stateOf(currentPort).penV = int16_t(stateOf(currentPort).penV + dv);
-}
-// void GetPenState(PenState *), SetPenState(const PenState *): the pen's place is all that is kept;
-// it is drawn with nowhere else. PenState is { Point pnLoc, pnSize; short pnMode; Pattern pnPat; }.
-B32_THUNK(_GetPenState) {
-    GuestAddr out = c.args.ptr();
-    std::lock_guard guard(portsLock);
-    const int16_t fields[5] = {stateOf(currentPort).penV, stateOf(currentPort).penH, 1, 1, 8};  // patCopy
-    c.mem.writeArray<int16_t>(out, fields, 5);
-    for (int i = 0; i < 8; i++) c.mem.write<uint8_t>(out + 10 + uint32_t(i), 0xff);  // black
-}
-B32_THUNK(_SetPenState) {
-    GuestAddr in = c.args.ptr();
-    std::lock_guard guard(portsLock);
-    stateOf(currentPort).penV = c.mem.read<int16_t>(in);
-    stateOf(currentPort).penH = c.mem.read<int16_t>(in + 2);
 }
 // void TextFont(short family), TextFace(StyleParameter), TextSize(short)
 B32_THUNK(_TextFont) {
@@ -863,8 +907,10 @@ B32_THUNK(_GetGrayRgn) {
 // covers part of a window): an offscreen port's rect as made, a window's content from its top left corner.
 B32_THUNK(_GetPortVisibleRegion) {
     GuestAddr port = c.args.ptr(), region = c.args.ptr();
-    int16_t top = c.mem.read<int16_t>(port + 18), left = c.mem.read<int16_t>(port + 20);
-    int16_t bottom = c.mem.read<int16_t>(port + 22), right = c.mem.read<int16_t>(port + 24);
+    b32::appkit::syncWindowPort(c.rt, port);
+    GuestAddr r = port + b32::appkit::kPortRect;
+    int16_t top = c.mem.read<int16_t>(r), left = c.mem.read<int16_t>(r + 2);
+    int16_t bottom = c.mem.read<int16_t>(r + 4), right = c.mem.read<int16_t>(r + 6);
     bool offscreen;
     {
         std::lock_guard guard(portsLock);
@@ -941,7 +987,7 @@ B32_THUNK(_SetEntryColor) {
 // void SetPortBounds(CGrafPtr, const Rect *)
 B32_THUNK(_SetPortBounds) {
     GuestAddr port = c.args.ptr(), rect = c.args.ptr();
-    if (port) copyRect(c.rt, port + 18, rect);
+    if (port) copyRect(c.rt, port + b32::appkit::kPortRect, rect);
 }
 // Boolean EqualRect(const Rect *, const Rect *)
 B32_THUNK(_EqualRect) {
@@ -951,7 +997,6 @@ B32_THUNK(_EqualRect) {
     c.ret(equal);
 }
 // void FillRect(const Rect *): the port's pixels are the game's business
-B32_THUNK(_FillRect) { c.args.ptr(); }
 
 // --- ports a guest makes for itself -------------------------------------------
 
@@ -1447,7 +1492,7 @@ B32_THUNK(_GraphicsImportDraw) {
     CGContextRelease(context);
     // The PixMap's pixelFormat (38): QTNewGWorldFromPtr's 'BGRA', 'RGBA' or 'ABGR'; anything else is ARGB.
     GuestAddr port = imp->port ? imp->port : currentPort;
-    GuestAddr pixmapHandle = c.mem.read<uint32_t>(port + 4);
+    GuestAddr pixmapHandle = c.mem.read<uint32_t>(port + b32::appkit::kPortPixMap);
     uint32_t order = pixmapHandle ? c.mem.read<uint32_t>(c.mem.read<uint32_t>(pixmapHandle) + 38) : 0;
     writePixels(argb, width, height, c.mem.ptr<uint8_t>(px.base), px.rowBytes, px.depth, order, top, left, bottom, right);
     c.ret(0);
@@ -1593,58 +1638,6 @@ void showViewPort(Runtime &rt, GuestAddr port) {
     });
 }
 
-// A BitMap or PixMap as CopyBits is given it: baseAddr 0, rowBytes 4 (top bit: a PixMap), bounds 6, and in a PixMap
-// pixelSize 32, pmTable 42.
-struct Bits {
-    GuestAddr base;
-    uint32_t rowBytes;
-    int16_t top, left, bottom, right;
-    int depth;
-    GuestAddr table;  // CTabHandle of an indexed PixMap
-};
-Bits readBits(GuestMemory &mem, GuestAddr map) {
-    Bits b{};
-    b.base = mem.read<uint32_t>(map);
-    uint16_t rb = mem.read<uint16_t>(map + 4);
-    b.rowBytes = rb & 0x3fff;
-    b.top = mem.read<int16_t>(map + 6);
-    b.left = mem.read<int16_t>(map + 8);
-    b.bottom = mem.read<int16_t>(map + 10);
-    b.right = mem.read<int16_t>(map + 12);
-    b.depth = (rb & 0x8000) ? mem.read<int16_t>(map + 32) : 1;
-    b.table = (rb & 0x8000) ? mem.read<uint32_t>(map + 42) : 0;
-    return b;
-}
-
-// One pixel as 0x00RRGGBB.
-uint32_t readPixel(GuestMemory &mem, const Bits &b, const uint32_t *palette, int x, int y) {
-    GuestAddr row = b.base + uint32_t(y - b.top) * b.rowBytes;
-    int dx = x - b.left;
-    switch (b.depth) {
-    case 32: return mem.read<uint32_t>(row + uint32_t(dx) * 4) & 0xFFFFFF;
-    case 16: {
-        uint16_t p = mem.read<uint16_t>(row + uint32_t(dx) * 2);
-        uint32_t r = (p >> 10) & 31, g = (p >> 5) & 31, bl = p & 31;
-        return (r << 19 | r << 14) & 0xFF0000 | (g << 11 | g << 6) & 0xFF00 | (bl << 3 | bl >> 2);
-    }
-    case 8: return palette[mem.read<uint8_t>(row + uint32_t(dx))];
-    case 1: return (mem.read<uint8_t>(row + uint32_t(dx) / 8) >> (7 - dx % 8)) & 1 ? 0 : 0xFFFFFF;
-    default: return 0;
-    }
-}
-void writePixel(GuestMemory &mem, const Bits &b, int x, int y, uint32_t rgb) {
-    GuestAddr row = b.base + uint32_t(y - b.top) * b.rowBytes;
-    int dx = x - b.left;
-    switch (b.depth) {
-    case 32: mem.write<uint32_t>(row + uint32_t(dx) * 4, rgb); break;
-    case 16:
-        mem.write<uint16_t>(row + uint32_t(dx) * 2,
-                            uint16_t((rgb >> 9 & 0x7C00) | (rgb >> 6 & 0x03E0) | (rgb >> 3 & 0x001F)));
-        break;
-    default: break;
-    }
-}
-
 }  // namespace
 
 B32_OVERRIDE_WHEN(isQuickDrawView, "qdPort") { o.c.ret(viewPortOf(o.c.rt, (NSView *)o.receiver)); }
@@ -1654,9 +1647,10 @@ B32_THUNK(_LockPortBits) { c.args.ptr(); c.ret(0); }
 B32_THUNK(_UnlockPortBits) { c.args.ptr(); c.ret(0); }
 // const BitMap *GetPortBitMapForCopyBits(CGrafPtr): the port's PixMap itself.
 B32_THUNK(_GetPortBitMapForCopyBits) {
-    GuestAddr handle = c.mem.read<uint32_t>(c.args.ptr() + 4);
-    if (handle == b32::appkit::screenPixMap(c.rt)) b32::appkit::screenFramebuffer(c.rt);  // a window's port
-    c.ret(c.mem.read<uint32_t>(handle));
+    GuestAddr port = c.args.ptr();
+    b32::appkit::syncWindowPort(c.rt, port);  // a window's: the screen's pixels at its place
+    GuestAddr handle = c.mem.read<uint32_t>(port + b32::appkit::kPortPixMap);
+    c.ret(handle ? c.mem.read<uint32_t>(handle) : 0);
 }
 // void GetQDGlobalsScreenBits(BitMap *): the screen's PixMap, as a BitMap { baseAddr, rowBytes, bounds }.
 B32_THUNK(_GetQDGlobalsScreenBits) {
@@ -1668,61 +1662,13 @@ B32_THUNK(_GetQDGlobalsScreenBits) {
 // Boolean QDDone(GrafPtr): drawing here is done when the call returns.
 B32_THUNK(_QDDone) { c.args.ptr(); c.ret(1); }
 
-// void CopyBits(const BitMap *src, const BitMap *dst, const Rect *srcRect, const Rect *dstRect, short mode,
-// RgnHandle mask): a plain copy, scaled to the destination rect, between 1-, 8- (through the colour table), 16- and
-// 32-bit maps; the mode and mask are left out. Into a view's port, the view is shown afterwards.
-B32_THUNK(_CopyBits) {
-    GuestAddr srcMap = c.args.ptr(), dstMap = c.args.ptr(), srcRect = c.args.ptr(), dstRect = c.args.ptr();
-    c.args.i32();
-    c.args.ptr();
-    Bits src = readBits(c.mem, srcMap), dst = readBits(c.mem, dstMap);
-    auto rectAt = [&](GuestAddr r, int16_t v[4]) {
-        for (int i = 0; i < 4; i++) v[i] = c.mem.read<int16_t>(r + uint32_t(i) * 2);
-    };
-    int16_t s[4], d[4];  // top, left, bottom, right
-    rectAt(srcRect, s);
-    rectAt(dstRect, d);
-    int sw = s[3] - s[1], sh = s[2] - s[0], dw = d[3] - d[1], dh = d[2] - d[0];
-    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || !src.base || !dst.base) return;
-    uint32_t palette[256] = {};
-    if (src.depth == 8 && src.table) {
-        GuestAddr table = c.mem.read<uint32_t>(src.table);
-        int count = std::min(255, int(c.mem.read<int16_t>(table + 6))) + 1;
-        for (int i = 0; i < count; i++) {
-            GuestAddr spec = table + 8 + uint32_t(i) * 8;
-            int index = c.mem.read<int16_t>(spec) & 0xFF;
-            palette[index] = uint32_t(c.mem.read<uint16_t>(spec + 2) >> 8) << 16 |
-                             uint32_t(c.mem.read<uint16_t>(spec + 4) >> 8) << 8 | (c.mem.read<uint16_t>(spec + 6) >> 8);
-        }
-    }
-    bool sameSize = sw == dw && sh == dh;
-    for (int y = d[0]; y < d[2]; y++) {
-        if (y < dst.top || y >= dst.bottom) continue;
-        int sy = s[0] + (sameSize ? y - d[0] : (y - d[0]) * sh / dh);
-        if (sy < src.top || sy >= src.bottom) continue;
-        if (sameSize && src.depth == dst.depth && src.depth >= 8) {
-            // A row at a time: the bytes as they are.
-            int x0 = std::max<int>(d[1], dst.left), x1 = std::min<int>(d[3], dst.right);
-            int sx0 = s[1] + (x0 - d[1]);
-            int lo = std::max(sx0, int(src.left)), shift = lo - sx0;
-            int n = std::min(x1 - x0 - shift, int(src.right) - lo);
-            if (n <= 0) continue;
-            uint32_t bpp = uint32_t(src.depth) / 8;
-            std::memmove(c.mem.ptr<uint8_t>(dst.base + uint32_t(y - dst.top) * dst.rowBytes + uint32_t(x0 + shift - dst.left) * bpp),
-                         c.mem.ptr<uint8_t>(src.base + uint32_t(sy - src.top) * src.rowBytes + uint32_t(lo - src.left) * bpp),
-                         size_t(n) * bpp);
-            continue;
-        }
-        for (int x = d[1]; x < d[3]; x++) {
-            if (x < dst.left || x >= dst.right) continue;
-            int sx = s[1] + (sameSize ? x - d[1] : (x - d[1]) * sw / dw);
-            if (sx < src.left || sx >= src.right) continue;
-            writePixel(c.mem, dst, x, y, readPixel(c.mem, src, palette, sx, sy));
-        }
-    }
-    if (GuestAddr port = viewPortWithBase(dst.base)) showViewPort(c.rt, port);
-    else if (dst.base == c.mem.read<uint32_t>(c.mem.read<uint32_t>(b32::appkit::screenPixMap(c.rt)))) b32::appkit::showCarbonWindows(c.rt);
+namespace b32::appkit {
+// After CopyBits (qddraw.mm) into a map: a view's port with those pixels is shown, or the windows on the screen.
+void showAfterCopyInto(Runtime &rt, GuestAddr dstBase) {
+    if (GuestAddr port = viewPortWithBase(dstBase)) showViewPort(rt, port);
+    else if (dstBase == rt.mem().read<uint32_t>(rt.mem().read<uint32_t>(b32::appkit::screenPixMap(rt)))) b32::appkit::showCarbonWindows(rt);
 }
+}  // namespace b32::appkit
 
 void showViewPortIfAny(Runtime &rt, GuestAddr port) {
     if (!b32::appkit::showCarbonWindowPort(rt, port)) showViewPort(rt, port);

@@ -49,6 +49,7 @@
 #include <pthread.h>
 #include <condition_variable>
 #include <mutex>
+#include <ctime>
 #include <unordered_map>
 
 using namespace b32;
@@ -1195,6 +1196,87 @@ void yieldHere() {
 }
 }  // namespace
 
+// void Delay(unsigned long ticks, unsigned long *finalTicks): waits that many sixtieths of a second, yielding as it
+// goes (the application's own work runs meanwhile on its thread); finalTicks gets TickCount at the end.
+B32_THUNK(_Delay) {
+    uint32_t ticks = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(uint64_t(ticks) * 1000000 / 60);
+    while (std::chrono::steady_clock::now() < until) {
+        yieldHere();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if (out) {
+        struct timespec ts;  // TickCount's clock (the system's uptime)
+        clock_gettime(CLOCK_UPTIME_RAW, &ts);
+        c.mem.write<uint32_t>(out, uint32_t((double(ts.tv_sec) + ts.tv_nsec / 1e9) * 60));
+    }
+}
+// Fixed FixMul(Fixed, Fixed), FixDiv(Fixed, Fixed): 16.16 arithmetic; dividing by zero gives the largest value of
+// the dividend's sign, as the Toolbox did.
+B32_THUNK(_FixMul) {
+    int64_t a = int32_t(c.args.u32()), b = int32_t(c.args.u32());
+    c.ret(uint32_t(int32_t(std::clamp<int64_t>((a * b) >> 16, INT32_MIN, INT32_MAX))));
+}
+B32_THUNK(_FixDiv) {
+    int64_t a = int32_t(c.args.u32()), b = int32_t(c.args.u32());
+    if (b == 0) return c.ret(a < 0 ? 0x80000000u : 0x7FFFFFFFu);
+    c.ret(uint32_t(int32_t(std::clamp<int64_t>((a << 16) / b, INT32_MIN, INT32_MAX))));
+}
+// long BitAnd(long, long)
+B32_THUNK(_BitAnd) {
+    uint32_t a = c.args.u32(), b = c.args.u32();
+    c.ret(a & b);
+}
+// short Random(void): QuickDraw's generator (randSeed times 16807 modulo 2^31 - 1), its low 16 bits as a signed
+// number, -32768 turned into 0.
+B32_THUNK(_Random) {
+    static std::mutex lock;
+    static uint64_t seed = 1;
+    std::lock_guard guard(lock);
+    seed = seed * 16807 % 2147483647;
+    int16_t value = int16_t(seed & 0xFFFF);
+    c.ret(uint32_t(int32_t(value == -32768 ? 0 : value)));
+}
+namespace {
+// Mac Roman letters as the Toolbox compared them: case folded unless caseSens, diacritics dropped unless diacSens
+// (the accented capitals and smalls of 0x80-0x9F and 0xCB-0xCF, 0xE5-0xF4 as their plain letters).
+uint8_t foldMacRoman(uint8_t ch, bool caseSens, bool diacSens) {
+    static const char plain[] = "AACENOUaaaaaaceeeeiiiinooooouuuu";  // 0x80-0x9F
+    if (!diacSens && ch >= 0x80 && ch <= 0x9F) ch = uint8_t(plain[ch - 0x80]);
+    if (!diacSens) {
+        switch (ch) {
+        case 0xCB: case 0xCC: case 0xE5: case 0xE7: ch = 'A'; break;
+        case 0xCD: case 0xEF: case 0xF1: case 0xF4: ch = 'O'; break;
+        case 0xE6: case 0xE8: case 0xE9: ch = 'E'; break;
+        case 0xEA: case 0xEB: case 0xEC: case 0xED: ch = 'I'; break;
+        case 0xF2: case 0xF3: ch = 'U'; break;
+        default: break;
+        }
+    }
+    if (!caseSens && ch >= 'a' && ch <= 'z') ch = uint8_t(ch - 32);
+    return ch;
+}
+}  // namespace
+// Boolean EqualString(ConstStr255Param, ConstStr255Param, Boolean caseSens, Boolean diacSens)
+B32_THUNK(_EqualString) {
+    GuestAddr a = c.args.ptr(), b = c.args.ptr();
+    bool caseSens = c.args.u32() & 0xFF, diacSens = c.args.u32() & 0xFF;
+    uint8_t na = a ? c.mem.read<uint8_t>(a) : 0, nb = b ? c.mem.read<uint8_t>(b) : 0;
+    if (na != nb) return c.ret(0);
+    for (uint32_t i = 1; i <= na; i++)
+        if (foldMacRoman(c.mem.read<uint8_t>(a + i), caseSens, diacSens) != foldMacRoman(c.mem.read<uint8_t>(b + i), caseSens, diacSens))
+            return c.ret(0);
+    c.ret(1);
+}
+// void UpperString(Str255, Boolean diacSens): in place.
+B32_THUNK(_UpperString) {
+    GuestAddr s = c.args.ptr();
+    bool diacSens = c.args.u32() & 0xFF;
+    if (!s) return;
+    uint8_t n = c.mem.read<uint8_t>(s);
+    for (uint32_t i = 1; i <= n; i++) c.mem.write<uint8_t>(s + i, foldMacRoman(c.mem.read<uint8_t>(s + i), false, diacSens));
+}
 // ThreadEntryUPP NewThreadEntryUPP(ThreadEntryProcPtr), and the other Thread Manager UPPs: the procedure itself.
 B32_THUNK(_NewThreadEntryUPP) { c.ret(c.args.ptr()); }
 B32_THUNK(_DisposeThreadEntryUPP) { c.args.ptr(); }

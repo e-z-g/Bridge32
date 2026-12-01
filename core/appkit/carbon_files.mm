@@ -1327,12 +1327,91 @@ std::string forkPath(const std::string &path) {
 }
 
 // A guest Handle: a pointer to a pointer to the bytes.
+#if defined(B32_GUEST_BIG_ENDIAN)
+// A resource's bytes as its file holds them. The host's Resource Manager swaps Apple's own types (STR#, DITL, crsr,
+// snd and others; checked 1 December 2026 on Cythera's forks: a STR# count of 00 04 came back as 04 00) into the
+// host's order for a little-endian program, which a big-endian guest must not see, and there is no call left that
+// turns it off (RegisterResourceEndianFilter is not in Mac OS X). So the guest's copy is read from the file: the
+// resource map of the fork the resource came from, found through its file reference number. False when it isn't
+// in a file (a resource the program added) or the fork can't be read.
+struct ForkMap {
+    struct timespec modified{};
+    std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> where;  // (type << 16 | id): data offset, length
+};
+std::mutex forkMapsLock;
+std::unordered_map<std::string, ForkMap> forkMaps;
+bool rawResource(Handle host, std::vector<uint8_t> &out) {
+    ResID id;
+    ResType type;
+    Str255 name;
+    GetResInfo(host, &id, &type, name);
+    if (ResError() != noErr) return false;
+    ResFileRefNum file = HomeResFile(host);
+    if (file <= 0) return false;
+    FSRef ref;
+    HFSUniStr255 forkName;
+    if (FSGetForkCBInfo(file, 0, nullptr, nullptr, nullptr, &ref, &forkName) != noErr) return false;
+    UInt8 pathBytes[1024];
+    if (FSRefMakePath(&ref, pathBytes, sizeof pathBytes) != noErr) return false;
+    std::string path = reinterpret_cast<char *>(pathBytes);
+    HFSUniStr255 resourceForkName;
+    FSGetResourceForkName(&resourceForkName);
+    if (forkName.length == resourceForkName.length &&
+        std::memcmp(forkName.unicode, resourceForkName.unicode, forkName.length * sizeof(UniChar)) == 0)
+        path += "/..namedfork/rsrc";
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return false;
+    std::lock_guard guard(forkMapsLock);
+    ForkMap &map = forkMaps[path];
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    auto be16 = [](const uint8_t *p) { return uint32_t(p[0] << 8 | p[1]); };
+    auto be32 = [](const uint8_t *p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; };
+    uint8_t header[16];
+    bool ok = fread(header, 1, 16, f) == 16;
+    uint32_t dataOffset = ok ? be32(header) : 0;
+    if (ok && (map.where.empty() || map.modified.tv_sec != st.st_mtimespec.tv_sec || map.modified.tv_nsec != st.st_mtimespec.tv_nsec)) {
+        map.where.clear();
+        map.modified = st.st_mtimespec;
+        uint32_t mapOffset = be32(header + 4), mapLength = be32(header + 12);
+        std::vector<uint8_t> m(mapLength);
+        ok = fseek(f, long(mapOffset), SEEK_SET) == 0 && fread(m.data(), 1, mapLength, f) == mapLength && mapLength >= 30;
+        if (ok) {
+            uint32_t typeList = be16(&m[24]), types = (be16(&m[typeList]) + 1) & 0xFFFF;
+            for (uint32_t i = 0; i < types && typeList + 10 + 8 * i <= mapLength; i++) {
+                const uint8_t *t = &m[typeList + 2 + 8 * i];
+                uint32_t count = be16(t + 4) + 1, refs = typeList + be16(t + 6);
+                for (uint32_t j = 0; j < count && refs + 12 * j + 8 <= mapLength; j++) {
+                    const uint8_t *r = &m[refs + 12 * j];
+                    uint32_t at = dataOffset + (be32(r + 4) & 0xFFFFFF);
+                    uint8_t length[4];
+                    if (fseek(f, long(at), SEEK_SET) != 0 || fread(length, 1, 4, f) != 4) continue;
+                    map.where[uint64_t(be32(t)) << 16 | be16(r)] = {at + 4, be32(length)};
+                }
+            }
+        }
+    }
+    auto it = map.where.find(uint64_t(type) << 16 | uint16_t(id));
+    ok = ok && it != map.where.end();
+    if (ok) {
+        out.resize(it->second.second);
+        ok = fseek(f, long(it->second.first), SEEK_SET) == 0 && fread(out.data(), 1, out.size(), f) == out.size();
+    }
+    fclose(f);
+    return ok;
+}
+#endif
 GuestAddr toGuestHandle(Call &c, Handle host) {
     if (!host) return 0;
     if (auto it = guestHandles.find(host); it != guestHandles.end()) return it->second;
     Size size = GetHandleSize(host);
+    const void *from = *host;
+#if defined(B32_GUEST_BIG_ENDIAN)
+    std::vector<uint8_t> raw;
+    if (rawResource(host, raw) && Size(raw.size()) == size) from = raw.data();
+#endif
     GuestAddr bytes = c.heap.alloc(uint32_t(std::max<Size>(size, 1))), master = c.heap.calloc(1, 4);
-    c.mem.copyIn(bytes, *host, size_t(size));
+    c.mem.copyIn(bytes, from, size_t(size));
     c.mem.write<uint32_t>(master, bytes);
     setBlockSize(bytes, uint32_t(size));
     guestHandles[host] = master;
@@ -1695,6 +1774,31 @@ B32_THUNK(_ApplicationZone) { c.ret(tokenZone(c)); }
 B32_THUNK(_SystemZone) { c.ret(tokenZone(c)); }
 B32_THUNK(_SetZone) { c.args.ptr(); }
 B32_THUNK(_InitZone) {}
+// OSErr FlushVol(ConstStr63Param, short vRefNum): written data is the host's to flush.
+B32_THUNK(_FlushVol) { c.ret(0); }
+// StringPtr PLstrcpy(StringPtr dst, ConstStr255Param src)
+B32_THUNK(_PLstrcpy) {
+    GuestAddr dst = c.args.ptr(), src = c.args.ptr();
+    if (dst && src) {
+        uint8_t n = c.mem.read<uint8_t>(src);
+        for (uint32_t i = 0; i <= n; i++) c.mem.write<uint8_t>(dst + i, c.mem.read<uint8_t>(src + i));
+    }
+    c.ret(dst);
+}
+// OSErr HandToHand(Handle *): the handle given back as a new one holding a copy of its bytes.
+B32_THUNK(_HandToHand) {
+    GuestAddr inout = c.args.ptr();
+    GuestAddr master = inout ? c.mem.read<uint32_t>(inout) : 0;
+    GuestAddr block = master ? c.mem.read<uint32_t>(master) : 0;
+    if (!block) return c.ret(uint32_t(int32_t(-109)));  // nilHandleErr
+    uint32_t size = blockSize(c, block);
+    GuestAddr copy = newGuestHandle(c, size);
+    if (size) c.mem.copyIn(c.mem.read<uint32_t>(copy), c.mem.ptr<char>(block), size);
+    c.mem.write<uint32_t>(inout, copy);
+    c.ret(0);
+}
+// void MoveHHi(Handle): blocks never move here.
+B32_THUNK(_MoveHHi) {}
 // void MoreMasters(void): master pointers are made as handles are.
 B32_THUNK(_MoreMasters) {}
 // void SetGrowZone(GrowZoneUPP): the heap never runs short here, so the routine is never called.
@@ -1836,6 +1940,11 @@ B32_THUNK(_NewHandleClear) {
     c.ret(newGuestHandle(c, size));
 }
 // void GetIndString(Str255 out, resID, index): the index'th Pascal string of a 'STR#' resource.
+namespace b32::appkit {
+// A resource from the current chain as a guest handle (GetResource), in the guest's byte order: the file's bytes
+// for a big-endian guest, the host's swapped copy for a little-endian one. 0 if there is none.
+GuestAddr guestResource(Call &c, uint32_t type, int16_t id) { return toGuestHandle(c, GetResource(type, ResID(id))); }
+}  // namespace b32::appkit
 // PicHandle GetPicture(short id): the 'PICT' resource of that id. PaletteHandle GetNewPalette(short id): the
 // 'pltt' resource, as a palette is only handed back to SetPalette here.
 B32_THUNK(_GetPicture) { c.ret(toGuestHandle(c, GetResource('PICT', ResID(int16_t(c.args.u32()))))); }

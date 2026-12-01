@@ -1344,6 +1344,8 @@ B32_THUNK(_Gestalt) {
     case 'sys3': value = 8; break;
     case 'qtim': value = 0x07658000; break;  // QuickTime 7.6.5; its calls are thunks that fail softly
     case 'cbon': value = 0x0160; break;  // CarbonLib 1.6, as Mac OS X answered a CFM program (Bubble Trouble wants 1.0.4)
+    case 'evnt': value = 1; break;           // Apple events are present (gestaltAppleEventsPresent), the launch's
+                                             // Open Application among them (carbon_ui.mm)
     case 'qtrs': value = 1; break;           // QuickTime's features: its PowerPC library is present (bit 0)
     case 'cpnt': value = 0x00030000; break;  // the Component Manager, as QuickTime 3 brought it (Cythera asks
                                              // before it opens QuickTime Music's tune player)

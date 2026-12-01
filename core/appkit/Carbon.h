@@ -27,6 +27,8 @@ GuestAddr screenPixMap(Runtime &rt);
 GuestAddr screenFramebuffer(Runtime &rt);
 // Shows the framebuffer's pixels under a Carbon window (its port) in the window, or under every Carbon window.
 bool showCarbonWindowPort(Runtime &rt, GuestAddr port);
+// A resource as a guest handle, in the guest's byte order (carbon_files.mm); 0 if there is none.
+GuestAddr guestResource(Call &c, uint32_t type, int16_t id);
 void showCarbonWindows(Runtime &rt);
 // The handle of the GDevice standing for the main screen (GetMainDevice's).
 GuestAddr mainDeviceHandle(Runtime &rt);

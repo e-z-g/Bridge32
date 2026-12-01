@@ -5,12 +5,19 @@
 #include "core/mem/GuestMemory.h"
 
 #include <cstdint>
+#include <functional>
+#include <vector>
 
 namespace b32 {
 class Runtime;
 }
 
 namespace b32::appkit {
+
+// A CGrafPort's fields as classic Mac OS lays them out (68k alignment, which classic programs read directly):
+// device 0, portPixMap 2, portVersion 6 (0xC000 for a colour port), grafVars 8, chExtra 12, pnLocHFrac 14,
+// portRect 16, visRgn 24, clipRgn 28; 108 bytes in all.
+constexpr uint32_t kPortPixMap = 2, kPortVersion = 6, kPortRect = 16, kPortVisRgn = 24, kPortClipRgn = 28, kPortSize = 108;
 
 // An RGBColor: 16 bits a component.
 struct QDColor {
@@ -38,7 +45,24 @@ struct PortState {
     int16_t penH = 0, penV = 0;
     QDColor fore{0, 0, 0}, back{0xffff, 0xffff, 0xffff};
     int16_t textFont = 0, textFace = 0, textSize = 0;
+    // What the drawing calls (qddraw.mm) use: the pen's size, transfer mode and pattern, whether it is hidden
+    // (HidePen counts), the background pattern, the text mode, and the clip region as the guest's region bytes
+    // (empty: no clip). A window's port also keeps its origin here (SetOrigin; a GWorld's moves its rects).
+    int16_t penWidth = 1, penHeight = 1, penMode = 8;  // patCopy
+    uint8_t penPattern[8] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    uint8_t backPattern[8] = {};
+    int16_t penHidden = 0, textMode = 1;  // srcOr
+    std::vector<uint8_t> clip;
+    int16_t originH = 0, originV = 0;
 };
 PortState portState(GuestAddr port);
+// Changes a port's state under QuickDraw's lock.
+void editPortState(GuestAddr port, const std::function<void(PortState &)> &change);
+// Whether a port is one QuickDraw made with pixels of its own (a GWorld, or a port made by CreateNewPort).
+bool isWorldPort(GuestAddr port);
+// For a window's port (carbon_ui.mm): its PixMap made the screen's pixels with bounds that put its local
+// coordinates at the window's place, and its portRect the content's size at the port's origin. False for any
+// other port.
+bool syncWindowPort(Runtime &rt, GuestAddr port);
 
 }  // namespace b32::appkit

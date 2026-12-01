@@ -1,0 +1,1535 @@
+// Classic QuickDraw's drawing, for programs that draw with QuickDraw itself rather than into pixels of their own
+// (a classic PowerPC program such as Cythera): rectangles, ovals, round rects, polygons and regions filled, framed,
+// painted, erased and inverted with the pen's pattern and transfer mode; lines; text; PICT pictures; CopyBits and
+// its masked forms. Everything is drawn into a port's pixels in the guest's memory: a GWorld's own, or, for a
+// window's port, the screen framebuffer at the window's place (quickdraw.mm), which carbon_ui.mm shows in the
+// window. 1-, 8-, 16- and 32-bit pixels; an 8-bit port's colours are looked up in its colour table.
+//
+// The rules are Inside Macintosh's (Imaging With QuickDraw, 1994), as remembered where the book wasn't to hand:
+// a pattern lines up with the port's local coordinates; the pen hangs below and to the right of the point it
+// draws at; a frame lies inside its rect; the clip region and the port's rect both clip.
+
+#include "core/Log.h"
+#include "core/Runtime.h"
+#include "core/appkit/Carbon.h"
+#include "core/appkit/Fonts.h"
+#include "core/appkit/QuickDraw.h"
+#include "core/thunks/Thunks.h"
+
+#import <AppKit/AppKit.h>
+#include <CoreText/CoreText.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <iterator>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+using namespace b32;
+using b32::appkit::PortState;
+using b32::appkit::QDColor;
+
+namespace b32::appkit {
+void showAfterCopyInto(Runtime &rt, GuestAddr dstBase);  // quickdraw.mm: a view's port or the screen's windows shown
+}
+
+namespace {
+
+// Transfer modes: the pattern ones (8-15; 12-15 the same with the pattern inverted), the source ones (0-7), and
+// transparent.
+constexpr int kPatCopy = 8, kPatOr = 9, kPatXor = 10, kPatBic = 11, kNotPatCopy = 12;
+constexpr int kSrcCopy = 0, kSrcOr = 1, kSrcXor = 2, kSrcBic = 3, kNotSrcCopy = 4, kNotSrcOr = 5, kNotSrcXor = 6,
+              kNotSrcBic = 7, kTransparent = 36;
+
+uint32_t rgbOf(QDColor c) { return uint32_t(c.red >> 8) << 16 | uint32_t(c.green >> 8) << 8 | (c.blue >> 8); }
+
+// --- colour tables ---------------------------------------------------------------------------------
+
+// A colour table (CTabHandle: ctSeed 0, ctFlags 4, ctSize 6, then ColorSpec { value, red, green, blue }), read,
+// with a cache from 15-bit colours to the nearest entry.
+struct Palette {
+    uint32_t rgb[256] = {};
+    int count = 0;
+    std::vector<uint16_t> nearest = std::vector<uint16_t>(32768, 0xFFFF);
+};
+std::mutex palettesLock;
+std::unordered_map<GuestAddr, std::pair<uint64_t, Palette *>> palettes;  // by table block, with its bytes' hash
+
+Palette *paletteOf(GuestMemory &mem, GuestAddr tableHandle) {
+    GuestAddr table = tableHandle ? mem.read<uint32_t>(tableHandle) : 0;
+    if (!table) return nullptr;
+    int size = std::min(255, int(mem.read<int16_t>(table + 6))) + 1;
+    if (size <= 0) return nullptr;
+    bool device = mem.read<uint16_t>(table + 4) & 0x8000;
+    uint64_t hash = 1469598103934665603ull;
+    for (int i = 0; i < size * 8 + 8; i++) hash = (hash ^ mem.read<uint8_t>(table + uint32_t(i))) * 1099511628211ull;
+    std::lock_guard guard(palettesLock);
+    auto &slot = palettes[table];
+    if (slot.second && slot.first == hash) return slot.second;
+    delete slot.second;
+    auto *p = new Palette;
+    p->count = size;
+    for (int i = 0; i < size; i++) {
+        GuestAddr spec = table + 8 + uint32_t(i) * 8;
+        int index = device ? i : (mem.read<int16_t>(spec) & 0xFF);
+        p->rgb[index] = uint32_t(mem.read<uint16_t>(spec + 2) >> 8) << 16 | uint32_t(mem.read<uint16_t>(spec + 4) >> 8) << 8 |
+                        (mem.read<uint16_t>(spec + 6) >> 8);
+        p->count = std::max(p->count, index + 1);
+    }
+    slot = {hash, p};
+    return p;
+}
+
+int nearestIndex(Palette *p, uint32_t rgb) {
+    if (!p) return 0;
+    uint32_t key = (rgb >> 9 & 0x7C00) | (rgb >> 6 & 0x03E0) | (rgb >> 3 & 0x001F);
+    uint16_t &cached = p->nearest[key];
+    if (cached != 0xFFFF) {
+        if (p->rgb[cached] == rgb) return cached;
+    }
+    int r = rgb >> 16 & 0xFF, g = rgb >> 8 & 0xFF, b = rgb & 0xFF, best = 0;
+    long bestDistance = -1;
+    for (int i = 0; i < p->count; i++) {
+        int dr = int(p->rgb[i] >> 16 & 0xFF) - r, dg = int(p->rgb[i] >> 8 & 0xFF) - g, db = int(p->rgb[i] & 0xFF) - b;
+        long d = long(dr) * dr * 3 + long(dg) * dg * 4 + long(db) * db * 2;
+        if (bestDistance < 0 || d < bestDistance) bestDistance = d, best = i;
+        if (d == 0) break;
+    }
+    cached = uint16_t(best);
+    return best;
+}
+
+// --- regions ---------------------------------------------------------------------------------------
+
+// A region as QuickDraw stores it: rgnSize 0, rgnBBox 2; a rectangle when the size is 10, else rows from 10: a y,
+// the x's where being inside changes against the row before, 0x7FFF, and a last 0x7FFF.
+struct Region {
+    int top = 0, left = 0, bottom = 0, right = 0;
+    bool rect = true;
+    std::vector<std::pair<int, std::vector<int>>> rows;
+    bool empty() const { return bottom <= top || right <= left; }
+};
+Region regionFromBytes(const uint8_t *p, size_t size, bool bigEndian) {
+    auto rd = [&](size_t at) -> int {
+        if (at + 2 > size) return 0x7FFF;
+        return int16_t(bigEndian ? (p[at] << 8 | p[at + 1]) : (p[at + 1] << 8 | p[at]));
+    };
+    Region r;
+    int rgnSize = rd(0) & 0xFFFF;
+    r.top = rd(2), r.left = rd(4), r.bottom = rd(6), r.right = rd(8);
+    if (rgnSize <= 10 || size <= 10) return r;
+    r.rect = false;
+    size_t at = 10;
+    while (at + 2 <= std::min<size_t>(size, size_t(rgnSize))) {
+        int y = rd(at);
+        at += 2;
+        if (y == 0x7FFF) break;
+        std::vector<int> xs;
+        while (at + 2 <= size) {
+            int x = rd(at);
+            at += 2;
+            if (x == 0x7FFF) break;
+            xs.push_back(x);
+        }
+        r.rows.push_back({y, xs});
+    }
+    return r;
+}
+std::vector<uint8_t> regionBytes(GuestMemory &mem, GuestAddr handle) {
+    GuestAddr block = handle ? mem.read<uint32_t>(handle) : 0;
+    if (!block) return {};
+    uint32_t size = mem.read<uint16_t>(block);
+    if (size < 10) size = 10;
+    std::vector<uint8_t> bytes(size);
+    for (uint32_t i = 0; i < size; i++) bytes[i] = mem.read<uint8_t>(block + i);
+    return bytes;  // the guest's byte order
+}
+constexpr bool kGuestBigEndian =
+#if defined(B32_GUEST_BIG_ENDIAN)
+    true;
+#else
+    false;
+#endif
+Region readRegion(GuestMemory &mem, GuestAddr handle) {
+    std::vector<uint8_t> b = regionBytes(mem, handle);
+    return b.empty() ? Region{} : regionFromBytes(b.data(), b.size(), kGuestBigEndian);
+}
+
+// Walks a region's rows from its top: the x pairs [x0, x1) inside at each y.
+struct RegionWalker {
+    const Region &r;
+    size_t next = 0;
+    std::vector<int> active;
+    int y;
+    explicit RegionWalker(const Region &region) : r(region), y(region.top) {}
+    // The spans at row `row` (rows must be asked in increasing order).
+    const std::vector<int> &at(int row) {
+        while (next < r.rows.size() && r.rows[next].first <= row) {
+            for (int x : r.rows[next].second) {
+                auto it = std::lower_bound(active.begin(), active.end(), x);
+                if (it != active.end() && *it == x) active.erase(it);
+                else active.insert(it, x);
+            }
+            next++;
+        }
+        return active;
+    }
+};
+
+// --- surfaces --------------------------------------------------------------------------------------
+
+// Where drawing in a port lands: pixels with their bounds (the pixmap's coordinates), how local coordinates map
+// onto them (x + dx), the clip in pixmap coordinates, and the port's clip region (local coordinates).
+struct Surface {
+    GuestMemory *mem = nullptr;
+    GuestAddr base = 0;
+    uint32_t rowBytes = 0;
+    int depth = 0;
+    int top = 0, left = 0, bottom = 0, right = 0;
+    int dx = 0, dy = 0;
+    int clipTop = 0, clipLeft = 0, clipBottom = 0, clipRight = 0;
+    Palette *palette = nullptr;
+    Region clip;
+    bool hasClip = false;
+    GuestAddr port = 0;
+    bool window = false;
+};
+
+bool surfaceForPort(Runtime &rt, GuestAddr port, Surface &s) {
+    if (!port) return false;
+    GuestMemory &mem = rt.mem();
+    s.mem = &mem;
+    s.port = port;
+    PortState state = b32::appkit::portState(port);
+    s.window = b32::appkit::syncWindowPort(rt, port);
+    if (s.window || b32::appkit::isWorldPort(port)) {
+        GuestAddr handle = mem.read<uint32_t>(port + b32::appkit::kPortPixMap);
+        GuestAddr map = handle ? mem.read<uint32_t>(handle) : 0;
+        if (!map) return false;
+        s.base = mem.read<uint32_t>(map);
+        uint16_t rb = mem.read<uint16_t>(map + 4);
+        s.rowBytes = rb & 0x3FFF;
+        s.top = mem.read<int16_t>(map + 6), s.left = mem.read<int16_t>(map + 8);
+        s.bottom = mem.read<int16_t>(map + 10), s.right = mem.read<int16_t>(map + 12);
+        s.depth = (rb & 0x8000) ? mem.read<int16_t>(map + 32) : 1;
+        if (s.depth <= 8 && s.depth > 1) s.palette = paletteOf(mem, mem.read<uint32_t>(map + 42));
+        // The port's rect clips too.
+        GuestAddr rect = port + b32::appkit::kPortRect;
+        int pt = mem.read<int16_t>(rect), pl = mem.read<int16_t>(rect + 2), pb = mem.read<int16_t>(rect + 4),
+            pr = mem.read<int16_t>(rect + 6);
+        s.clipTop = std::max<int>(s.top, pt), s.clipLeft = std::max<int>(s.left, pl);
+        s.clipBottom = std::min<int>(s.bottom, pb), s.clipRight = std::min<int>(s.right, pr);
+        if (pb <= pt || pr <= pl) s.clipTop = s.top, s.clipLeft = s.left, s.clipBottom = s.bottom, s.clipRight = s.right;
+    } else {
+        return false;
+    }
+    if (!state.clip.empty()) {
+        s.clip = regionFromBytes(state.clip.data(), state.clip.size(), kGuestBigEndian);
+        s.hasClip = true;
+        s.clipTop = std::max(s.clipTop, s.clip.top + s.dy), s.clipBottom = std::min(s.clipBottom, s.clip.bottom + s.dy);
+        s.clipLeft = std::max(s.clipLeft, s.clip.left + s.dx), s.clipRight = std::min(s.clipRight, s.clip.right + s.dx);
+    }
+    return s.base && s.rowBytes && s.clipBottom > s.clipTop && s.clipRight > s.clipLeft;
+}
+
+// A surface for a BitMap or PixMap as CopyBits is handed one (baseAddr 0, rowBytes 4, bounds 6; a PixMap's
+// pixelSize 32, pmTable 42), unclipped.
+Surface surfaceForBits(GuestMemory &mem, GuestAddr map) {
+    Surface s;
+    s.mem = &mem;
+    s.base = mem.read<uint32_t>(map);
+    uint16_t rb = mem.read<uint16_t>(map + 4);
+    s.rowBytes = rb & 0x3FFF;
+    s.top = mem.read<int16_t>(map + 6), s.left = mem.read<int16_t>(map + 8);
+    s.bottom = mem.read<int16_t>(map + 10), s.right = mem.read<int16_t>(map + 12);
+    s.depth = (rb & 0x8000) ? mem.read<int16_t>(map + 32) : 1;
+    if (s.depth <= 8 && s.depth > 1) s.palette = paletteOf(mem, mem.read<uint32_t>(map + 42));
+    s.clipTop = s.top, s.clipLeft = s.left, s.clipBottom = s.bottom, s.clipRight = s.right;
+    return s;
+}
+
+uint8_t *rowAt(const Surface &s, int y) { return s.mem->ptr<uint8_t>(s.base + uint32_t(y - s.top) * s.rowBytes); }
+
+uint32_t getRaw(const Surface &s, int x, int y) {
+    uint8_t *row = rowAt(s, y);
+    uint32_t c = uint32_t(x - s.left);
+    GuestAddr at = s.base + uint32_t(y - s.top) * s.rowBytes;
+    switch (s.depth) {
+    case 32: return s.mem->read<uint32_t>(at + c * 4) & 0xFFFFFF;
+    case 16: return s.mem->read<uint16_t>(at + c * 2);
+    case 8: return row[c];
+    case 4: return (row[c / 2] >> (c & 1 ? 0 : 4)) & 0xF;
+    case 2: return (row[c / 4] >> (6 - 2 * (c & 3))) & 3;
+    case 1: return (row[c / 8] >> (7 - (c & 7))) & 1;
+    default: return 0;
+    }
+}
+// 32-bit pixels are xRGB words and 16-bit ones xRGB 1555 words, in the guest's byte order, as the guest writes
+// them (and the windows' pixels are shown: carbon_ui.mm).
+void putRaw(const Surface &s, int x, int y, uint32_t v) {
+    uint8_t *row = rowAt(s, y);
+    uint32_t c = uint32_t(x - s.left);
+    GuestAddr at = s.base + uint32_t(y - s.top) * s.rowBytes;
+    switch (s.depth) {
+    case 32: s.mem->write<uint32_t>(at + c * 4, 0xFF000000 | v); break;
+    case 16: s.mem->write<uint16_t>(at + c * 2, uint16_t(v)); break;
+    case 8: row[c] = uint8_t(v); break;
+    case 4: {
+        int shift = c & 1 ? 0 : 4;
+        row[c / 2] = uint8_t((row[c / 2] & ~(0xF << shift)) | ((v & 0xF) << shift));
+        break;
+    }
+    case 2: {
+        int shift = 6 - 2 * int(c & 3);
+        row[c / 4] = uint8_t((row[c / 4] & ~(3 << shift)) | ((v & 3) << shift));
+        break;
+    }
+    case 1: {
+        uint8_t bit = uint8_t(0x80 >> (c & 7));
+        row[c / 8] = v ? row[c / 8] | bit : row[c / 8] & ~bit;
+        break;
+    }
+    default: break;
+    }
+}
+// A colour as a pixel value of the surface, and back.
+uint32_t valueOf(const Surface &s, uint32_t rgb) {
+    switch (s.depth) {
+    case 32: return rgb;
+    case 16: return (rgb >> 9 & 0x7C00) | (rgb >> 6 & 0x03E0) | (rgb >> 3 & 0x001F);
+    case 1: return ((rgb >> 16 & 0xFF) * 299 + (rgb >> 8 & 0xFF) * 587 + (rgb & 0xFF) * 114) < 128000 ? 1 : 0;
+    default: return s.palette ? uint32_t(nearestIndex(s.palette, rgb)) : 0;
+    }
+}
+uint32_t rgbOfValue(const Surface &s, uint32_t v) {
+    switch (s.depth) {
+    case 32: return v & 0xFFFFFF;
+    case 16: {
+        uint32_t r = v >> 10 & 31, g = v >> 5 & 31, b = v & 31;
+        return (r << 3 | r >> 2) << 16 | (g << 3 | g >> 2) << 8 | (b << 3 | b >> 2);
+    }
+    case 1: return v ? 0 : 0xFFFFFF;
+    default: return s.palette && int(v) < s.palette->count ? s.palette->rgb[v] : 0;
+    }
+}
+uint32_t inverted(const Surface &s, uint32_t v) {
+    switch (s.depth) {
+    case 32: return v ^ 0xFFFFFF;
+    case 16: return v ^ 0x7FFF;
+    default: return v ^ ((1u << s.depth) - 1);
+    }
+}
+
+// Calls fn(y, x0, x1) for the parts of a rect (pixmap coordinates) inside the surface's clip.
+template <typename Fn> void forClippedSpans(const Surface &s, int top, int left, int bottom, int right, Fn fn) {
+    top = std::max(top, s.clipTop), bottom = std::min(bottom, s.clipBottom);
+    left = std::max(left, s.clipLeft), right = std::min(right, s.clipRight);
+    if (top >= bottom || left >= right) return;
+    if (!s.hasClip || s.clip.rect) {
+        for (int y = top; y < bottom; y++) fn(y, left, right);
+        return;
+    }
+    RegionWalker walk(s.clip);
+    for (int y = top; y < bottom; y++) {
+        const std::vector<int> &xs = walk.at(y - s.dy);
+        for (size_t i = 0; i + 1 < xs.size(); i += 2) {
+            int x0 = std::max(left, xs[i] + s.dx), x1 = std::min(right, xs[i + 1] + s.dx);
+            if (x0 < x1) fn(y, x0, x1);
+        }
+    }
+}
+
+// A pen or fill pattern: on at (x, y) in local coordinates.
+bool patternOn(const uint8_t *pattern, int x, int y) { return (pattern[y & 7] >> (7 - (x & 7))) & 1; }
+
+// Draws with a pattern transfer mode (8-15) over the span: fore where the pattern is on, back where it's off, as
+// the mode says.
+struct PatternInk {
+    const uint8_t *pattern;
+    uint32_t fore, back;  // pixel values
+    int mode;
+    bool solid;           // every bit on
+};
+PatternInk inkFor(const Surface &s, const PortState &st, const uint8_t *pattern, int mode) {
+    PatternInk ink{pattern, valueOf(s, rgbOf(st.fore)), valueOf(s, rgbOf(st.back)), mode, true};
+    for (int i = 0; i < 8; i++) ink.solid = ink.solid && pattern[i] == 0xFF;
+    return ink;
+}
+void inkSpan(const Surface &s, const PatternInk &ink, int y, int x0, int x1) {
+    int mode = ink.mode >= 8 && ink.mode <= 15 ? ink.mode : ink.mode >= 0 && ink.mode <= 7 ? ink.mode + 8 : kPatCopy;
+    bool invert = mode >= kNotPatCopy;
+    if (invert) mode -= 4;
+    for (int x = x0; x < x1; x++) {
+        bool on = ink.solid || patternOn(ink.pattern, x - s.dx, y - s.dy);
+        if (invert) on = !on;
+        switch (mode) {
+        case kPatCopy: putRaw(s, x, y, on ? ink.fore : ink.back); break;
+        case kPatOr:
+            if (on) putRaw(s, x, y, ink.fore);
+            break;
+        case kPatXor:
+            if (on) putRaw(s, x, y, inverted(s, getRaw(s, x, y)));
+            break;
+        case kPatBic:
+            if (on) putRaw(s, x, y, ink.back);
+            break;
+        default: break;
+        }
+    }
+}
+
+// --- the shapes ------------------------------------------------------------------------------------
+
+struct Rect16 {
+    int top, left, bottom, right;
+};
+Rect16 readRect(GuestMemory &mem, GuestAddr r) {
+    return {mem.read<int16_t>(r), mem.read<int16_t>(r + 2), mem.read<int16_t>(r + 4), mem.read<int16_t>(r + 6)};
+}
+
+// A shape as spans of local x for each local y: a rect, an oval or a round rect (oval corners ow x oh).
+enum class Shape { Rect, Oval, RoundRect };
+void shapeSpan(Shape shape, const Rect16 &r, int ow, int oh, int y, int &x0, int &x1) {
+    x0 = r.left, x1 = r.right;
+    if (shape == Shape::Rect) return;
+    double a, b, cy;
+    if (shape == Shape::Oval) {
+        a = (r.right - r.left) / 2.0, b = (r.bottom - r.top) / 2.0, cy = (r.top + r.bottom) / 2.0;
+        double t = (y + 0.5 - cy) / b, half = t * t < 1 ? a * std::sqrt(1 - t * t) : 0;
+        double cx = (r.left + r.right) / 2.0;
+        x0 = int(std::lround(cx - half)), x1 = int(std::lround(cx + half));
+        return;
+    }
+    ow = std::min(ow, r.right - r.left), oh = std::min(oh, r.bottom - r.top);
+    a = ow / 2.0, b = oh / 2.0;
+    double yy = y + 0.5, inset = 0;
+    if (yy < r.top + b) {
+        double t = (r.top + b - yy) / b;
+        inset = a - a * std::sqrt(std::max(0.0, 1 - t * t));
+    } else if (yy > r.bottom - b) {
+        double t = (yy - (r.bottom - b)) / b;
+        inset = a - a * std::sqrt(std::max(0.0, 1 - t * t));
+    }
+    x0 = int(std::lround(r.left + inset)), x1 = int(std::lround(r.right - inset));
+}
+
+enum class Verb { Paint, Erase, Invert, Fill, Frame };
+
+// Draws a shape in the current port: paint (pen pattern and mode), erase (background pattern, patCopy), invert,
+// fill (the given pattern, patCopy) or frame (the outline, the pen's size thick, inside the shape).
+void drawShape(Call &c, Verb verb, Shape shape, Rect16 r, int ow = 0, int oh = 0, const uint8_t *fillPattern = nullptr) {
+    Surface s;
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    if (!surfaceForPort(c.rt, port, s) || r.bottom <= r.top || r.right <= r.left) return;
+    PortState st = b32::appkit::portState(port);
+    if ((verb == Verb::Paint || verb == Verb::Frame) && st.penHidden > 0) return;
+    PatternInk ink;
+    static const uint8_t black[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    switch (verb) {
+    case Verb::Paint:
+    case Verb::Frame: ink = inkFor(s, st, st.penPattern, st.penMode); break;
+    case Verb::Erase: {
+        PortState swapped = st;
+        std::swap(swapped.fore, swapped.back);
+        ink = inkFor(s, swapped, black, kPatCopy);
+        bool plain = true;
+        for (int i = 0; i < 8; i++) plain = plain && st.backPattern[i] == 0;
+        if (!plain) ink = inkFor(s, st, st.backPattern, kNotPatCopy);
+        break;
+    }
+    case Verb::Invert: ink = inkFor(s, st, black, kPatXor); break;
+    case Verb::Fill: ink = inkFor(s, st, fillPattern ? fillPattern : black, kPatCopy); break;
+    }
+    int pw = std::max(1, int(st.penWidth)), ph = std::max(1, int(st.penHeight));
+    Rect16 inner{r.top + ph, r.left + pw, r.bottom - ph, r.right - pw};
+    for (int y = r.top; y < r.bottom; y++) {
+        int x0, x1;
+        shapeSpan(shape, r, ow, oh, y, x0, x1);
+        if (x0 >= x1) continue;
+        auto put = [&](int a, int b) {
+            if (a >= b) return;
+            forClippedSpans(s, y + s.dy, a + s.dx, y + 1 + s.dy, b + s.dx, [&](int py, int px0, int px1) { inkSpan(s, ink, py, px0, px1); });
+        };
+        if (verb != Verb::Frame || inner.bottom <= inner.top || inner.right <= inner.left || y < inner.top || y >= inner.bottom) {
+            put(x0, x1);
+            continue;
+        }
+        int i0, i1;
+        shapeSpan(shape, inner, std::max(0, ow - 2 * pw), std::max(0, oh - 2 * ph), y, i0, i1);
+        if (i0 >= i1) put(x0, x1);
+        else put(x0, std::min(i0, x1)), put(std::max(i1, x0), x1);
+    }
+    if (s.window) b32::appkit::showCarbonWindowPort(c.rt, port);
+}
+
+// Paints the region (local coordinates) with an ink.
+void drawRegion(Call &c, Verb verb, const Region &rgn, const uint8_t *fillPattern = nullptr) {
+    Surface s;
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    if (rgn.empty() || !surfaceForPort(c.rt, port, s)) return;
+    PortState st = b32::appkit::portState(port);
+    if ((verb == Verb::Paint || verb == Verb::Frame) && st.penHidden > 0) return;
+    static const uint8_t black[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    PatternInk ink;
+    if (verb == Verb::Erase) {
+        PortState swapped = st;
+        std::swap(swapped.fore, swapped.back);
+        ink = inkFor(s, swapped, black, kPatCopy);
+    } else if (verb == Verb::Invert) {
+        ink = inkFor(s, st, black, kPatXor);
+    } else if (verb == Verb::Fill) {
+        ink = inkFor(s, st, fillPattern ? fillPattern : black, kPatCopy);
+    } else {
+        ink = inkFor(s, st, st.penPattern, st.penMode);
+    }
+    auto spansOf = [&](int y, std::vector<int> &out, RegionWalker &walk) {
+        out.clear();
+        if (rgn.rect) {
+            if (y >= rgn.top && y < rgn.bottom) out = {rgn.left, rgn.right};
+        } else {
+            out = walk.at(y);
+        }
+    };
+    RegionWalker walk(rgn), above(rgn), below(rgn);
+    std::vector<int> row, up, down;
+    for (int y = rgn.top; y < rgn.bottom; y++) {
+        spansOf(y, row, walk);
+        for (size_t i = 0; i + 1 < row.size(); i += 2) {
+            int x0 = row[i], x1 = row[i + 1];
+            if (verb != Verb::Frame) {
+                forClippedSpans(s, y + s.dy, x0 + s.dx, y + 1 + s.dy, x1 + s.dx, [&](int py, int a, int b) { inkSpan(s, ink, py, a, b); });
+                continue;
+            }
+            // A frame: the pixels inside whose neighbour above, below, left or right is outside.
+            if (y > rgn.top) spansOf(y - 1, up, above); else up.clear();
+            if (y + 1 < rgn.bottom) spansOf(y + 1, down, below); else down.clear();
+            auto inside = [](const std::vector<int> &xs, int x) {
+                for (size_t k = 0; k + 1 < xs.size(); k += 2)
+                    if (x >= xs[k] && x < xs[k + 1]) return true;
+                return false;
+            };
+            for (int x = x0; x < x1; x++)
+                if (x == x0 || x == x1 - 1 || !inside(up, x) || !inside(down, x))
+                    forClippedSpans(s, y + s.dy, x + s.dx, y + 1 + s.dy, x + 1 + s.dx, [&](int py, int a, int b) { inkSpan(s, ink, py, a, b); });
+        }
+    }
+    if (s.window) b32::appkit::showCarbonWindowPort(c.rt, port);
+}
+
+// A line from (h0, v0) to (h1, v1), local coordinates, with the pen: its rect at every point.
+void drawLine(Call &c, int h0, int v0, int h1, int v1) {
+    Surface s;
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    if (!surfaceForPort(c.rt, port, s)) return;
+    PortState st = b32::appkit::portState(port);
+    if (st.penHidden > 0) return;
+    PatternInk ink = inkFor(s, st, st.penPattern, st.penMode);
+    int pw = std::max(1, int(st.penWidth)), ph = std::max(1, int(st.penHeight));
+    int dx = std::abs(h1 - h0), dy = -std::abs(v1 - v0), sx = h0 < h1 ? 1 : -1, sy = v0 < v1 ? 1 : -1, err = dx + dy;
+    int x = h0, y = v0;
+    for (int guard = 0; guard < 70000; guard++) {
+        forClippedSpans(s, y + s.dy, x + s.dx, y + ph + s.dy, x + pw + s.dx, [&](int py, int a, int b) { inkSpan(s, ink, py, a, b); });
+        if (x == h1 && y == v1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) err += dy, x += sx;
+        if (e2 <= dx) err += dx, y += sy;
+    }
+    if (s.window) b32::appkit::showCarbonWindowPort(c.rt, port);
+}
+
+// --- polygons ----------------------------------------------------------------------------------------
+
+// While a polygon is open (OpenPoly), LineTo and Line add its points instead of drawing.
+std::mutex polyLock;
+bool polyOpen = false;
+std::vector<std::pair<int, int>> polyPoints;  // (h, v)
+
+// A polygon handle: polySize 0, polyBBox 2, then points (v, h).
+std::vector<std::pair<int, int>> readPoly(GuestMemory &mem, GuestAddr handle) {
+    std::vector<std::pair<int, int>> points;
+    GuestAddr p = handle ? mem.read<uint32_t>(handle) : 0;
+    if (!p) return points;
+    uint32_t size = mem.read<uint16_t>(p);
+    for (uint32_t at = 10; at + 4 <= size; at += 4) points.push_back({mem.read<int16_t>(p + at + 2), mem.read<int16_t>(p + at)});
+    return points;
+}
+// The polygon as a region of spans (even-odd).
+Region polyRegion(const std::vector<std::pair<int, int>> &pts) {
+    Region r;
+    if (pts.size() < 3) return r;
+    int top = INT32_MAX, bottom = INT32_MIN, left = INT32_MAX, right = INT32_MIN;
+    for (auto &[h, v] : pts) top = std::min(top, v), bottom = std::max(bottom, v), left = std::min(left, h), right = std::max(right, h);
+    r.top = top, r.bottom = bottom, r.left = left, r.right = right, r.rect = false;
+    std::vector<int> previous;
+    for (int y = top; y < bottom; y++) {
+        std::vector<double> xs;
+        for (size_t i = 0; i < pts.size(); i++) {
+            auto [h0, v0] = pts[i];
+            auto [h1, v1] = pts[(i + 1) % pts.size()];
+            double yy = y + 0.5;
+            if ((v0 <= yy && v1 > yy) || (v1 <= yy && v0 > yy)) xs.push_back(h0 + (yy - v0) * (h1 - h0) / double(v1 - v0));
+        }
+        std::sort(xs.begin(), xs.end());
+        std::vector<int> spans;
+        for (size_t i = 0; i + 1 < xs.size(); i += 2) {
+            int a = int(std::lround(xs[i])), b = int(std::lround(xs[i + 1]));
+            if (a < b) spans.push_back(a), spans.push_back(b);
+        }
+        // The row as inversion points against the row before.
+        std::vector<int> changes;
+        std::set_symmetric_difference(previous.begin(), previous.end(), spans.begin(), spans.end(), std::back_inserter(changes));
+        if (!changes.empty()) r.rows.push_back({y, changes});
+        previous = spans;
+    }
+    if (!previous.empty()) r.rows.push_back({bottom, previous});
+    return r;
+}
+
+// --- text ------------------------------------------------------------------------------------------
+
+NSString *macRoman(const char *bytes, size_t length) {
+    NSString *s = [[[NSString alloc] initWithBytes:bytes length:length encoding:NSMacOSRomanStringEncoding] autorelease];
+    return s ?: @"";
+}
+CTFontRef fontOf(const PortState &st) { return b32::appkit::copyQuickDrawFont(st.textFont, st.textSize, st.textFace); }
+double textWidth(NSString *text, CTFontRef font) {
+    NSAttributedString *a = [[[NSAttributedString alloc] initWithString:text attributes:@{(id)kCTFontAttributeName : (__bridge id)font}] autorelease];
+    CTLineRef line = CTLineCreateWithAttributedString((CFAttributedStringRef)a);
+    double w = CTLineGetTypographicBounds(line, nullptr, nullptr, nullptr);
+    CFRelease(line);
+    return w;
+}
+
+// Draws text with its baseline's left end at the pen, in the fore colour, without smoothing (as QuickDraw drew
+// it), the text mode's way: srcCopy fills the line's box with the back colour first; srcOr and the rest draw the
+// glyphs alone (srcXor inverts under them, srcBic paints them back). The pen moves on by the width.
+void drawTextAtPen(Call &c, NSString *text) {
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    PortState st = b32::appkit::portState(port);
+    CTFontRef font = fontOf(st);
+    NSAttributedString *a = [[[NSAttributedString alloc] initWithString:text attributes:@{(id)kCTFontAttributeName : (__bridge id)font,
+                                                                                         (id)kCTForegroundColorFromContextAttributeName : @YES}] autorelease];
+    CTLineRef line = CTLineCreateWithAttributedString((CFAttributedStringRef)a);
+    CGFloat ascent = 0, descent = 0, leading = 0;
+    double width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+    int w = int(std::ceil(width)) + 2, up = int(std::ceil(ascent)) + 1, down = int(std::ceil(descent)) + 1, h = up + down;
+    Surface s;
+    if (w > 2 && h > 0 && w < 8192 && surfaceForPort(c.rt, port, s)) {
+        std::vector<uint8_t> alpha(size_t(w) * h, 0);
+        CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
+        CGContextRef ctx = CGBitmapContextCreate(alpha.data(), size_t(w), size_t(h), 8, size_t(w), gray, kCGImageAlphaNone);
+        CGContextSetShouldAntialias(ctx, false);
+        CGContextSetShouldSmoothFonts(ctx, false);
+        CGContextSetGrayFillColor(ctx, 1, 1);
+        CGContextSetTextPosition(ctx, 0, down);
+        CTLineDraw(line, ctx);
+        CGContextRelease(ctx);
+        CGColorSpaceRelease(gray);
+        uint32_t fore = valueOf(s, rgbOf(st.fore)), back = valueOf(s, rgbOf(st.back));
+        int left = st.penH, top = st.penV - up;
+        if (st.textMode == kSrcCopy)
+            forClippedSpans(s, top + s.dy, left + s.dx, top + h + s.dy, left + int(std::lround(width)) + s.dx, [&](int y, int x0, int x1) {
+                for (int x = x0; x < x1; x++) putRaw(s, x, y, back);
+            });
+        forClippedSpans(s, top + s.dy, left + s.dx, top + h + s.dy, left + w + s.dx, [&](int y, int x0, int x1) {
+            const uint8_t *row = alpha.data() + size_t(y - s.dy - top) * w;  // the context's rows run top down
+            for (int x = x0; x < x1; x++) {
+                if (row[x - s.dx - left] < 128) continue;
+                switch (st.textMode) {
+                case kSrcXor: putRaw(s, x, y, inverted(s, getRaw(s, x, y))); break;
+                case kSrcBic: putRaw(s, x, y, back); break;
+                default: putRaw(s, x, y, fore); break;
+                }
+            }
+        });
+        if (s.window) b32::appkit::showCarbonWindowPort(c.rt, port);
+    }
+    CFRelease(line);
+    CFRelease(font);
+    b32::appkit::editPortState(port, [&](PortState &p) { p.penH = int16_t(p.penH + std::lround(width)); });
+}
+
+// --- pictures --------------------------------------------------------------------------------------
+
+// A picture's bytes are big-endian whatever the program's order.
+struct Reader {
+    const uint8_t *p;
+    size_t size, at = 0;
+    bool ok() const { return at <= size; }
+    int u8() { return at < size ? p[at++] : (at++, 0); }
+    int s16() { int v = int16_t(at + 2 <= size ? (p[at] << 8 | p[at + 1]) : 0); at += 2; return v; }
+    int u16() { return s16() & 0xFFFF; }
+    uint32_t u32() { uint32_t v = at + 4 <= size ? uint32_t(p[at]) << 24 | uint32_t(p[at + 1]) << 16 | uint32_t(p[at + 2]) << 8 | p[at + 3] : 0; at += 4; return v; }
+    Rect16 rect() { int t = s16(), l = s16(), b = s16(), r = s16(); return {t, l, b, r}; }
+    void skip(size_t n) { at += n; }
+};
+
+// One PackBits row into `out` (`count` bytes), the packed length first: a byte, or a word when rowBytes > 250.
+void unpackRow(Reader &rd, uint32_t rowBytes, std::vector<uint8_t> &out, size_t count, bool words) {
+    out.assign(count, 0);
+    if (rowBytes < 8) {
+        for (size_t i = 0; i < rowBytes && i < count; i++) out[i] = uint8_t(rd.u8());
+        return;
+    }
+    size_t length = rowBytes > 250 ? size_t(rd.u16()) : size_t(rd.u8()), end = rd.at + length, o = 0;
+    size_t unit = words ? 2 : 1;
+    while (rd.at < end && rd.at < rd.size) {
+        int n = rd.u8();
+        if (n >= 128) {
+            int times = 257 - n;
+            uint8_t v[2] = {uint8_t(rd.u8()), uint8_t(unit == 2 ? rd.u8() : 0)};
+            for (int k = 0; k < times; k++)
+                for (size_t u = 0; u < unit; u++)
+                    if (o < count) out[o++] = v[u];
+        } else {
+            for (size_t k = 0; k < (n + 1) * unit; k++) {
+                uint8_t v = uint8_t(rd.u8());
+                if (o < count) out[o++] = v;
+            }
+        }
+    }
+    rd.at = end;
+}
+
+// Draws one bits opcode's image (rows of 0x00RRGGBB, `w` x `h`, at srcRect within the source bounds) onto the
+// destination rect (local coordinates of the current port), through the mask region (picture coordinates) if
+// any, mapped from picture coordinates by (frame -> dst).
+struct PictureMap {
+    Rect16 frame, dst;
+    int x(int px) const { return frame.right == frame.left ? dst.left : dst.left + (px - frame.left) * (dst.right - dst.left) / (frame.right - frame.left); }
+    int y(int py) const { return frame.bottom == frame.top ? dst.top : dst.top + (py - frame.top) * (dst.bottom - dst.top) / (frame.bottom - frame.top); }
+};
+
+void blitImage(const Surface &s, const std::vector<uint32_t> &image, int w, int h, Rect16 bounds, Rect16 src, Rect16 dstPic,
+               const Region *mask, const PictureMap &map, int mode, uint32_t backRgb) {
+    Rect16 d{map.y(dstPic.top), map.x(dstPic.left), map.y(dstPic.bottom), map.x(dstPic.right)};
+    int dw = d.right - d.left, dh = d.bottom - d.top, sw = src.right - src.left, sh = src.bottom - src.top;
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+    RegionWalker walk(mask ? *mask : Region{});
+    std::vector<int> spans;
+    for (int y = d.top; y < d.bottom; y++) {
+        int sy = src.top + (y - d.top) * sh / dh - bounds.top;
+        if (sy < 0 || sy >= h) continue;
+        bool masked = mask && !mask->rect;
+        if (masked) {
+            // The mask is in picture coordinates: its row at the source's y mapped into the picture's destination.
+            int py = dstPic.top + (y - d.top) * (dstPic.bottom - dstPic.top) / dh;
+            spans = walk.at(py);
+        }
+        forClippedSpans(s, y + s.dy, d.left + s.dx, y + 1 + s.dy, d.right + s.dx, [&](int py, int x0, int x1) {
+            for (int x = x0; x < x1; x++) {
+                int lx = x - s.dx;
+                if (masked) {
+                    int px = dstPic.left + (lx - d.left) * (dstPic.right - dstPic.left) / dw;
+                    bool in = false;
+                    for (size_t k = 0; k + 1 < spans.size(); k += 2)
+                        if (px >= spans[k] && px < spans[k + 1]) in = true;
+                    if (!in) continue;
+                } else if (mask && mask->rect) {
+                    int px = dstPic.left + (lx - d.left) * (dstPic.right - dstPic.left) / dw;
+                    int pyy = dstPic.top + (py - s.dy - d.top) * (dstPic.bottom - dstPic.top) / dh;
+                    if (px < mask->left || px >= mask->right || pyy < mask->top || pyy >= mask->bottom) continue;
+                }
+                int sx = src.left + (lx - d.left) * sw / dw - bounds.left;
+                if (sx < 0 || sx >= w) continue;
+                uint32_t rgb = image[size_t(sy) * w + sx];
+                if (mode == kTransparent && rgb == backRgb) continue;
+                putRaw(s, x, py, valueOf(s, rgb));
+            }
+        });
+    }
+}
+
+// Reads a bits opcode (0x90, 0x91, 0x98, 0x99, 0x9A, 0x9B) at the reader and draws it.
+bool pictureBits(Reader &rd, int op, const Surface &s, const PictureMap &map, const PortState &st) {
+    bool direct = op == 0x9A || op == 0x9B, region = op & 1, packed = op != 0x90 && op != 0x91;
+    if (direct) rd.skip(4);  // baseAddr
+    int rb = rd.u16();
+    bool pixmap = direct || (rb & 0x8000);
+    uint32_t rowBytes = uint32_t(rb & 0x3FFF);
+    Rect16 bounds = rd.rect();
+    int pixelSize = 1, packType = 0, cmpCount = 1;
+    uint32_t palette[256];
+    for (int i = 0; i < 256; i++) palette[i] = 0;
+    palette[0] = rgbOf(st.back), palette[1] = rgbOf(st.fore);
+    if (pixmap) {
+        rd.u16();  // pmVersion
+        packType = rd.u16();
+        rd.u32(), rd.u32(), rd.u32();  // packSize, hRes, vRes
+        rd.u16();                      // pixelType
+        pixelSize = rd.u16();
+        cmpCount = rd.u16();
+        rd.u16();                      // cmpSize
+        rd.u32(), rd.u32(), rd.u32();  // planeBytes, pmTable, pmReserved
+        if (!direct) {
+            rd.u32();
+            int flags = rd.u16(), size = rd.u16();
+            for (int i = 0; i <= size && i < 256; i++) {
+                int value = rd.u16();
+                int r = rd.u16(), g = rd.u16(), b = rd.u16();
+                palette[(flags & 0x8000) ? i : (value & 0xFF)] = uint32_t(r >> 8) << 16 | uint32_t(g >> 8) << 8 | uint32_t(b >> 8);
+            }
+        }
+    }
+    Rect16 src = rd.rect(), dst = rd.rect();
+    int mode = rd.u16();
+    Region mask;
+    bool hasMask = false;
+    if (region) {
+        size_t start = rd.at;
+        int size = rd.u16();
+        mask = regionFromBytes(rd.p + start, std::min<size_t>(size_t(size), rd.size - start), true);
+        hasMask = true;
+        rd.at = start + size_t(size);
+    }
+    int w = bounds.right - bounds.left, h = bounds.bottom - bounds.top;
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || !rd.ok()) return false;
+    std::vector<uint32_t> image(size_t(w) * h, 0);
+    std::vector<uint8_t> row;
+    for (int y = 0; y < h; y++) {
+        if (pixelSize == 32 && (packType == 4 || packType == 0) && packed && rowBytes >= 8) {  // the components' planes, packed a byte at a time
+            unpackRow(rd, rowBytes, row, size_t(w) * cmpCount, false);
+            int skipAlpha = cmpCount == 4 ? w : 0;
+            for (int x = 0; x < w; x++)
+                image[size_t(y) * w + x] = uint32_t(row[skipAlpha + x]) << 16 | uint32_t(row[skipAlpha + w + x]) << 8 | row[skipAlpha + 2 * w + x];
+            continue;
+        }
+        if (pixelSize == 16 && packed && (packType == 3 || packType == 0) && rowBytes >= 8) unpackRow(rd, rowBytes, row, rowBytes, true);
+        else if (packed && rowBytes >= 8 && packType != 1 && packType != 2) unpackRow(rd, rowBytes, row, rowBytes, false);
+        else {
+            size_t n = packType == 2 ? size_t(w) * 3 : rowBytes;
+            row.assign(n, 0);
+            for (size_t i = 0; i < n; i++) row[i] = uint8_t(rd.u8());
+        }
+        for (int x = 0; x < w; x++) {
+            uint32_t rgb = 0;
+            switch (pixelSize) {
+            case 1: rgb = palette[(row[x / 8] >> (7 - x % 8)) & 1]; break;
+            case 2: rgb = palette[(row[x / 4] >> (6 - 2 * (x % 4))) & 3]; break;
+            case 4: rgb = palette[(row[x / 2] >> (x % 2 ? 0 : 4)) & 0xF]; break;
+            case 8: rgb = palette[row[x]]; break;
+            case 16: {
+                uint32_t v = uint32_t(row[2 * x]) << 8 | row[2 * x + 1], r = v >> 10 & 31, g = v >> 5 & 31, b = v & 31;
+                rgb = (r << 3 | r >> 2) << 16 | (g << 3 | g >> 2) << 8 | (b << 3 | b >> 2);
+                break;
+            }
+            case 32:
+                rgb = packType == 2 ? uint32_t(row[3 * x]) << 16 | uint32_t(row[3 * x + 1]) << 8 | row[3 * x + 2]
+                                    : uint32_t(row[4 * x + 1]) << 16 | uint32_t(row[4 * x + 2]) << 8 | row[4 * x + 3];
+                break;
+            default: break;
+            }
+            image[size_t(y) * w + x] = rgb;
+        }
+    }
+    if (!rd.ok()) return false;
+    blitImage(s, image, w, h, bounds, src, dst, hasMask ? &mask : nullptr, map, mode & 0x7F, rgbOf(st.back));
+    return true;
+}
+
+// Draws a picture (PicHandle) into the current port's dstRect. Version 2 pictures (and version 1 bits): their
+// pixel opcodes, with the colour, pen and comment opcodes read past; a shape opcode or one not known ends the
+// picture, logged once.
+void drawPicture(Call &c, GuestAddr handle, Rect16 dst) {
+    GuestAddr pic = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (!pic) return;
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    Surface s;
+    if (!surfaceForPort(c.rt, port, s)) return;
+    PortState st = b32::appkit::portState(port);
+    // The picture's length: the handle's block (its first word is only the low 16 bits).
+    uint32_t size = c.heap.sizeOf(pic);
+    if (size < 12) return;
+    std::vector<uint8_t> bytes(size);
+    for (uint32_t i = 0; i < size; i++) bytes[i] = c.mem.read<uint8_t>(pic + i);
+    Reader rd{bytes.data(), bytes.size()};
+    rd.skip(2);
+    PictureMap map{rd.rect(), dst};
+    bool v2 = bytes.size() > 14 && bytes[10] == 0x00 && bytes[11] == 0x11 && bytes[12] == 0x02 && bytes[13] == 0xFF;
+    bool v1 = bytes[10] == 0x11 && bytes[11] == 0x01;
+    if (!v1 && !v2) return;
+    rd.at = v2 ? 14 : 12;
+    for (int guard = 0; guard < 100000 && rd.at < rd.size; guard++) {
+        if (v2 && (rd.at & 1)) rd.at++;
+        int op = v2 ? rd.u16() : rd.u8();
+        switch (op) {
+        case 0x00: case 0x1E: case 0x1C: break;               // NOP, DefHilite, HiliteMode
+        case 0xFF: goto done;                                   // the end
+        case 0x0C00: rd.skip(24); break;                        // the version 2 header
+        case 0x01: rd.skip(size_t(rd.u16()) - 2); break;        // clip region
+        case 0x03: case 0x04: case 0x05: case 0x08: case 0x0D: case 0x11: case 0x15: case 0x16: case 0x23: case 0xA0: rd.skip(2); break;
+        case 0x06: case 0x07: case 0x0B: case 0x0C: case 0x0E: case 0x0F: case 0x21: rd.skip(4); break;
+        case 0x1A: case 0x1B: case 0x1D: case 0x1F: case 0x22: rd.skip(6); break;
+        case 0x02: case 0x09: case 0x0A: case 0x10: case 0x20: rd.skip(8); break;
+        case 0x12: case 0x13: case 0x14: goto done;            // pixel patterns: not read
+        case 0xA1: rd.skip(2), rd.skip(size_t(rd.u16())); break;
+        case 0x2C: case 0x2E: rd.skip(size_t(rd.u16())); break; // font name, glyph state
+        case 0x28: rd.skip(4), rd.skip(size_t(rd.u8())); break;
+        case 0x29: case 0x2A: rd.skip(1), rd.skip(size_t(rd.u8())); break;
+        case 0x2B: rd.skip(2), rd.skip(size_t(rd.u8())); break;
+        case 0x90: case 0x91: case 0x98: case 0x99: case 0x9A: case 0x9B:
+            if (!pictureBits(rd, op, s, map, st)) goto done;
+            break;
+        default: {
+            static std::mutex lock;
+            static std::unordered_map<int, bool> told;
+            std::lock_guard guard(lock);
+            if (!told[op]) log("DrawPicture: opcode 0x%04x not drawn; the rest of the picture is left out", op), told[op] = true;
+            goto done;
+        }
+        }
+    }
+done:
+    if (s.window) b32::appkit::showCarbonWindowPort(c.rt, port);
+}
+
+}  // namespace
+
+// --- the calls -------------------------------------------------------------------------------------
+
+// void PaintRect(const Rect *), FrameRect, EraseRect, InvertRect, FillRect(const Rect *, const Pattern *)
+B32_THUNK(_PaintRect) { drawShape(c, Verb::Paint, Shape::Rect, readRect(c.mem, c.args.ptr())); }
+B32_THUNK(_FrameRect) { drawShape(c, Verb::Frame, Shape::Rect, readRect(c.mem, c.args.ptr())); }
+B32_THUNK(_EraseRect) { drawShape(c, Verb::Erase, Shape::Rect, readRect(c.mem, c.args.ptr())); }
+B32_THUNK(_InvertRect) { drawShape(c, Verb::Invert, Shape::Rect, readRect(c.mem, c.args.ptr())); }
+B32_THUNK(_FillRect) {
+    Rect16 r = readRect(c.mem, c.args.ptr());
+    GuestAddr pat = c.args.ptr();
+    uint8_t pattern[8];
+    for (int i = 0; i < 8; i++) pattern[i] = pat ? c.mem.read<uint8_t>(pat + uint32_t(i)) : 0xFF;
+    drawShape(c, Verb::Fill, Shape::Rect, r, 0, 0, pattern);
+}
+B32_THUNK(_PaintOval) { drawShape(c, Verb::Paint, Shape::Oval, readRect(c.mem, c.args.ptr())); }
+B32_THUNK(_FrameOval) { drawShape(c, Verb::Frame, Shape::Oval, readRect(c.mem, c.args.ptr())); }
+B32_THUNK(_EraseOval) { drawShape(c, Verb::Erase, Shape::Oval, readRect(c.mem, c.args.ptr())); }
+B32_THUNK(_InvertOval) { drawShape(c, Verb::Invert, Shape::Oval, readRect(c.mem, c.args.ptr())); }
+// void PaintRoundRect(const Rect *, short ovalWidth, short ovalHeight), FrameRoundRect, EraseRoundRect
+B32_THUNK(_PaintRoundRect) {
+    Rect16 r = readRect(c.mem, c.args.ptr());
+    int ow = int16_t(c.args.i32()), oh = int16_t(c.args.i32());
+    drawShape(c, Verb::Paint, Shape::RoundRect, r, ow, oh);
+}
+B32_THUNK(_FrameRoundRect) {
+    Rect16 r = readRect(c.mem, c.args.ptr());
+    int ow = int16_t(c.args.i32()), oh = int16_t(c.args.i32());
+    drawShape(c, Verb::Frame, Shape::RoundRect, r, ow, oh);
+}
+B32_THUNK(_EraseRoundRect) {
+    Rect16 r = readRect(c.mem, c.args.ptr());
+    int ow = int16_t(c.args.i32()), oh = int16_t(c.args.i32());
+    drawShape(c, Verb::Erase, Shape::RoundRect, r, ow, oh);
+}
+// void FillCRect(const Rect *, PixPatHandle): a pixel pattern's one-bit form (pat1Data, at 20 of the PixPat), with
+// the port's colours; a full-colour pattern's pixels are tiled when its PixMap is 8-bit or deeper.
+B32_THUNK(_FillCRect) {
+    Rect16 r = readRect(c.mem, c.args.ptr());
+    GuestAddr pp = c.args.ptr();
+    GuestAddr pat = pp ? c.mem.read<uint32_t>(pp) : 0;
+    uint8_t pattern[8];
+    for (int i = 0; i < 8; i++) pattern[i] = pat ? c.mem.read<uint8_t>(pat + 20 + uint32_t(i)) : 0xFF;
+    GuestAddr mapHandle = pat ? c.mem.read<uint32_t>(pat + 2) : 0, dataHandle = pat ? c.mem.read<uint32_t>(pat + 6) : 0;
+    Surface s;
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    if (pat && c.mem.read<int16_t>(pat) == 1 && mapHandle && dataHandle && surfaceForPort(c.rt, port, s)) {
+        GuestAddr map = c.mem.read<uint32_t>(mapHandle);
+        Surface tile = surfaceForBits(c.mem, map);
+        tile.base = c.mem.read<uint32_t>(dataHandle);
+        int tw = tile.right - tile.left, th = tile.bottom - tile.top;
+        if (map && tile.base && tw > 0 && th > 0 && tile.depth >= 8) {
+            forClippedSpans(s, r.top + s.dy, r.left + s.dx, r.bottom + s.dy, r.right + s.dx, [&](int y, int x0, int x1) {
+                for (int x = x0; x < x1; x++) {
+                    int lx = ((x - s.dx) % tw + tw) % tw, ly = ((y - s.dy) % th + th) % th;
+                    putRaw(s, x, y, valueOf(s, rgbOfValue(tile, getRaw(tile, tile.left + lx, tile.top + ly))));
+                }
+            });
+            if (s.window) b32::appkit::showCarbonWindowPort(c.rt, port);
+            return;
+        }
+    }
+    drawShape(c, Verb::Fill, Shape::Rect, r, 0, 0, pattern);
+}
+// void PaintRgn(RgnHandle), EraseRgn, InvertRgn, FrameRgn, FillRgn(RgnHandle, const Pattern *)
+B32_THUNK(_PaintRgn) { drawRegion(c, Verb::Paint, readRegion(c.mem, c.args.ptr())); }
+B32_THUNK(_EraseRgn) { drawRegion(c, Verb::Erase, readRegion(c.mem, c.args.ptr())); }
+B32_THUNK(_InvertRgn) { drawRegion(c, Verb::Invert, readRegion(c.mem, c.args.ptr())); }
+B32_THUNK(_FrameRgn) { drawRegion(c, Verb::Frame, readRegion(c.mem, c.args.ptr())); }
+B32_THUNK(_FillRgn) {
+    Region r = readRegion(c.mem, c.args.ptr());
+    GuestAddr pat = c.args.ptr();
+    uint8_t pattern[8];
+    for (int i = 0; i < 8; i++) pattern[i] = pat ? c.mem.read<uint8_t>(pat + uint32_t(i)) : 0xFF;
+    drawRegion(c, Verb::Fill, r, pattern);
+}
+
+// The pen: void PenSize(short width, short height), PenMode(short), PenPat(const Pattern *), PenNormal(void),
+// HidePen(void), ShowPen(void), BackPat(const Pattern *), TextMode(short).
+B32_THUNK(_PenSize) {
+    int16_t w = int16_t(c.args.i32()), h = int16_t(c.args.i32());
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &p) { p.penWidth = w, p.penHeight = h; });
+}
+B32_THUNK(_PenMode) {
+    int16_t mode = int16_t(c.args.i32());
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &p) { p.penMode = mode; });
+}
+B32_THUNK(_PenPat) {
+    GuestAddr pat = c.args.ptr();
+    uint8_t bytes[8];
+    for (int i = 0; i < 8; i++) bytes[i] = pat ? c.mem.read<uint8_t>(pat + uint32_t(i)) : 0xFF;
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &p) { std::memcpy(p.penPattern, bytes, 8); });
+}
+B32_THUNK(_BackPat) {
+    GuestAddr pat = c.args.ptr();
+    uint8_t bytes[8];
+    for (int i = 0; i < 8; i++) bytes[i] = pat ? c.mem.read<uint8_t>(pat + uint32_t(i)) : 0;
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &p) { std::memcpy(p.backPattern, bytes, 8); });
+}
+// void BackPixPat(PixPatHandle): its one-bit form.
+B32_THUNK(_BackPixPat) {
+    GuestAddr pp = c.args.ptr();
+    GuestAddr pat = pp ? c.mem.read<uint32_t>(pp) : 0;
+    uint8_t bytes[8] = {};
+    for (int i = 0; i < 8 && pat; i++) bytes[i] = c.mem.read<uint8_t>(pat + 20 + uint32_t(i));
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &p) { std::memcpy(p.backPattern, bytes, 8); });
+}
+B32_THUNK(_PenNormal) {
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [](PortState &p) {
+        p.penWidth = p.penHeight = 1;
+        p.penMode = kPatCopy;
+        std::memset(p.penPattern, 0xFF, 8);
+    });
+}
+B32_THUNK(_HidePen) { b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [](PortState &p) { p.penHidden++; }); }
+B32_THUNK(_ShowPen) { b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [](PortState &p) { p.penHidden--; }); }
+B32_THUNK(_TextMode) {
+    int16_t mode = int16_t(c.args.i32());
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &p) { p.textMode = mode; });
+}
+B32_THUNK(_CharExtra) { c.args.u32(); }
+// void GetPenState(PenState *), SetPenState(const PenState *): PenState { Point pnLoc (v, h); Point pnSize;
+// short pnMode; Pattern pnPat; }.
+B32_THUNK(_GetPenState) {
+    GuestAddr out = c.args.ptr();
+    PortState st = b32::appkit::portState(b32::appkit::currentQuickDrawPort());
+    const int16_t fields[5] = {st.penV, st.penH, st.penHeight, st.penWidth, st.penMode};
+    c.mem.writeArray<int16_t>(out, fields, 5);
+    for (int i = 0; i < 8; i++) c.mem.write<uint8_t>(out + 10 + uint32_t(i), st.penPattern[i]);
+}
+B32_THUNK(_SetPenState) {
+    GuestAddr in = c.args.ptr();
+    PortState read;
+    read.penV = c.mem.read<int16_t>(in), read.penH = c.mem.read<int16_t>(in + 2);
+    read.penHeight = c.mem.read<int16_t>(in + 4), read.penWidth = c.mem.read<int16_t>(in + 6);
+    read.penMode = c.mem.read<int16_t>(in + 8);
+    for (int i = 0; i < 8; i++) read.penPattern[i] = c.mem.read<uint8_t>(in + 10 + uint32_t(i));
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &p) {
+        p.penV = read.penV, p.penH = read.penH, p.penWidth = read.penWidth, p.penHeight = read.penHeight, p.penMode = read.penMode;
+        std::memcpy(p.penPattern, read.penPattern, 8);
+    });
+}
+
+// Lines: void LineTo(short h, short v), Line(short dh, short dv). In an open polygon they add a point.
+B32_THUNK(_LineTo) {
+    int h = int16_t(c.args.i32()), v = int16_t(c.args.i32());
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    PortState st = b32::appkit::portState(port);
+    {
+        std::lock_guard guard(polyLock);
+        if (polyOpen) {
+            if (polyPoints.empty()) polyPoints.push_back({st.penH, st.penV});
+            polyPoints.push_back({h, v});
+        }
+    }
+    if (!polyOpen) drawLine(c, st.penH, st.penV, h, v);
+    b32::appkit::editPortState(port, [&](PortState &p) { p.penH = int16_t(h), p.penV = int16_t(v); });
+}
+B32_THUNK(_Line) {
+    int dh = int16_t(c.args.i32()), dv = int16_t(c.args.i32());
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    PortState st = b32::appkit::portState(port);
+    int h = st.penH + dh, v = st.penV + dv;
+    {
+        std::lock_guard guard(polyLock);
+        if (polyOpen) {
+            if (polyPoints.empty()) polyPoints.push_back({st.penH, st.penV});
+            polyPoints.push_back({h, v});
+        }
+    }
+    if (!polyOpen) drawLine(c, st.penH, st.penV, h, v);
+    b32::appkit::editPortState(port, [&](PortState &p) { p.penH = int16_t(h), p.penV = int16_t(v); });
+}
+
+// Polygons: PolyHandle OpenPoly(void), void ClosePoly(void), KillPoly(PolyHandle), PaintPoly(PolyHandle) and the
+// others. The handle is made at OpenPoly and filled at ClosePoly.
+GuestAddr openPolyHandle = 0;
+B32_THUNK(_OpenPoly) {
+    std::lock_guard guard(polyLock);
+    polyOpen = true;
+    polyPoints.clear();
+    openPolyHandle = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(openPolyHandle, c.heap.calloc(1, 10));
+    c.ret(openPolyHandle);
+}
+B32_THUNK(_ClosePoly) {
+    std::lock_guard guard(polyLock);
+    polyOpen = false;
+    if (!openPolyHandle) return;
+    uint32_t size = 10 + 4 * uint32_t(polyPoints.size());
+    GuestAddr p = c.heap.calloc(1, size);
+    int top = 32767, left = 32767, bottom = -32768, right = -32768;
+    for (size_t i = 0; i < polyPoints.size(); i++) {
+        auto [h, v] = polyPoints[i];
+        c.mem.write<int16_t>(p + 10 + uint32_t(i) * 4, int16_t(v));
+        c.mem.write<int16_t>(p + 12 + uint32_t(i) * 4, int16_t(h));
+        top = std::min(top, v), left = std::min(left, h), bottom = std::max(bottom, v), right = std::max(right, h);
+    }
+    c.mem.write<uint16_t>(p, uint16_t(size));
+    if (!polyPoints.empty()) {
+        const int16_t box[4] = {int16_t(top), int16_t(left), int16_t(bottom), int16_t(right)};
+        c.mem.writeArray<int16_t>(p + 2, box, 4);
+    }
+    c.mem.write<uint32_t>(openPolyHandle, p);
+    openPolyHandle = 0;
+}
+B32_THUNK(_KillPoly) { c.args.ptr(); }
+B32_THUNK(_PaintPoly) { drawRegion(c, Verb::Paint, polyRegion(readPoly(c.mem, c.args.ptr()))); }
+B32_THUNK(_ErasePoly) { drawRegion(c, Verb::Erase, polyRegion(readPoly(c.mem, c.args.ptr()))); }
+B32_THUNK(_InvertPoly) { drawRegion(c, Verb::Invert, polyRegion(readPoly(c.mem, c.args.ptr()))); }
+B32_THUNK(_FramePoly) {
+    std::vector<std::pair<int, int>> pts = readPoly(c.mem, c.args.ptr());
+    for (size_t i = 0; i + 1 < pts.size(); i++) drawLine(c, pts[i].first, pts[i].second, pts[i + 1].first, pts[i + 1].second);
+}
+
+// Clipping: void ClipRect(const Rect *), SetClip(RgnHandle), GetClip(RgnHandle).
+B32_THUNK(_ClipRect) {
+    Rect16 r = readRect(c.mem, c.args.ptr());
+    std::vector<uint8_t> bytes(10);
+    const int fields[5] = {10, r.top, r.left, r.bottom, r.right};
+    for (int i = 0; i < 5; i++) {
+        uint16_t v = uint16_t(fields[i]);
+        bytes[size_t(i) * 2] = kGuestBigEndian ? uint8_t(v >> 8) : uint8_t(v);
+        bytes[size_t(i) * 2 + 1] = kGuestBigEndian ? uint8_t(v) : uint8_t(v >> 8);
+    }
+    // The whole plane (QuickDraw's default) clips nothing.
+    if (r.top <= -32000 && r.left <= -32000 && r.bottom >= 32000 && r.right >= 32000) bytes.clear();
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &p) { p.clip = bytes; });
+}
+B32_THUNK(_SetClip) {
+    std::vector<uint8_t> bytes = regionBytes(c.mem, c.args.ptr());
+    Region r = bytes.empty() ? Region{} : regionFromBytes(bytes.data(), bytes.size(), kGuestBigEndian);
+    if (r.rect && r.top <= -32000 && r.left <= -32000 && r.bottom >= 32000 && r.right >= 32000) bytes.clear();
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &p) { p.clip = bytes; });
+}
+B32_THUNK(_GetClip) {
+    GuestAddr handle = c.args.ptr();
+    if (!handle) return;
+    std::vector<uint8_t> bytes = b32::appkit::portState(b32::appkit::currentQuickDrawPort()).clip;
+    if (bytes.empty()) {  // the whole plane
+        bytes.resize(10);
+        const int fields[5] = {10, -32767, -32767, 32767, 32767};
+        for (int i = 0; i < 5; i++) {
+            uint16_t v = uint16_t(fields[i]);
+            bytes[size_t(i) * 2] = kGuestBigEndian ? uint8_t(v >> 8) : uint8_t(v);
+            bytes[size_t(i) * 2 + 1] = kGuestBigEndian ? uint8_t(v) : uint8_t(v >> 8);
+        }
+    }
+    GuestAddr block = c.mem.read<uint32_t>(handle);
+    if (!block || c.heap.sizeOf(block) < bytes.size()) {
+        block = c.heap.calloc(1, uint32_t(bytes.size()));
+        c.mem.write<uint32_t>(handle, block);
+    }
+    c.mem.copyIn(block, bytes.data(), bytes.size());
+}
+
+// void SetOrigin(short h, short v): the port's top left becomes (h, v). A GWorld's rect and its PixMap's bounds
+// move by the change, as QuickDraw moved them; a window's origin is kept with its port.
+B32_THUNK(_SetOrigin) {
+    int h = int16_t(c.args.i32()), v = int16_t(c.args.i32());
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    if (!port) return;
+    if (b32::appkit::syncWindowPort(c.rt, port)) {
+        b32::appkit::editPortState(port, [&](PortState &p) { p.originH = int16_t(h), p.originV = int16_t(v); });
+        b32::appkit::syncWindowPort(c.rt, port);
+        return;
+    }
+    if (!b32::appkit::isWorldPort(port)) return;
+    GuestAddr rect = port + b32::appkit::kPortRect;
+    int dh = h - c.mem.read<int16_t>(rect + 2), dv = v - c.mem.read<int16_t>(rect);
+    if (!dh && !dv) return;
+    auto shift = [&](GuestAddr r) {
+        c.mem.write<int16_t>(r, int16_t(c.mem.read<int16_t>(r) + dv));
+        c.mem.write<int16_t>(r + 2, int16_t(c.mem.read<int16_t>(r + 2) + dh));
+        c.mem.write<int16_t>(r + 4, int16_t(c.mem.read<int16_t>(r + 4) + dv));
+        c.mem.write<int16_t>(r + 6, int16_t(c.mem.read<int16_t>(r + 6) + dh));
+    };
+    shift(rect);
+    GuestAddr handle = c.mem.read<uint32_t>(port + b32::appkit::kPortPixMap);
+    if (GuestAddr map = handle ? c.mem.read<uint32_t>(handle) : 0) shift(map + 6);
+}
+
+// Text: void DrawString(ConstStr255Param), DrawText(const void *, short first, short count), DrawChar(CharParameter);
+// short StringWidth(ConstStr255Param), CharWidth(CharParameter).
+B32_THUNK(_DrawString) {
+    GuestAddr s = c.args.ptr();
+    if (!s) return;
+    drawTextAtPen(c, macRoman(c.mem.ptr<char>(s + 1), c.mem.read<uint8_t>(s)));
+}
+B32_THUNK(_DrawText) {
+    GuestAddr text = c.args.ptr();
+    int first = int16_t(c.args.i32()), count = int16_t(c.args.i32());
+    if (!text || count <= 0) return;
+    drawTextAtPen(c, macRoman(c.mem.ptr<char>(text + uint32_t(first)), size_t(count)));
+}
+B32_THUNK(_DrawChar) {
+    char ch = char(c.args.u32() & 0xFF);
+    drawTextAtPen(c, macRoman(&ch, 1));
+}
+B32_THUNK(_StringWidth) {
+    GuestAddr s = c.args.ptr();
+    if (!s) return c.ret(0);
+    CTFontRef font = fontOf(b32::appkit::portState(b32::appkit::currentQuickDrawPort()));
+    double w = textWidth(macRoman(c.mem.ptr<char>(s + 1), c.mem.read<uint8_t>(s)), font);
+    CFRelease(font);
+    c.ret(uint32_t(int32_t(std::lround(w))));
+}
+B32_THUNK(_CharWidth) {
+    char ch = char(c.args.u32() & 0xFF);
+    CTFontRef font = fontOf(b32::appkit::portState(b32::appkit::currentQuickDrawPort()));
+    double w = textWidth(macRoman(&ch, 1), font);
+    CFRelease(font);
+    c.ret(uint32_t(int32_t(std::lround(w))));
+}
+// short TruncString(short width, Str255 string, TruncCode where): cut to fit, with an ellipsis (Mac Roman 0xC9) at
+// the end (truncEnd 0) or in the middle (truncMiddle 0x4000); 1 if it was cut, 0 if it fitted.
+B32_THUNK(_TruncString) {
+    int width = int16_t(c.args.i32());
+    GuestAddr s = c.args.ptr();
+    int where = int16_t(c.args.i32());
+    if (!s) return c.ret(0);
+    std::string text(c.mem.ptr<char>(s + 1), c.mem.read<uint8_t>(s));
+    CTFontRef font = fontOf(b32::appkit::portState(b32::appkit::currentQuickDrawPort()));
+    auto fits = [&](const std::string &t) { return textWidth(macRoman(t.data(), t.size()), font) <= width; };
+    int result = 0;
+    if (!fits(text)) {
+        result = 1;
+        std::string cut;
+        for (size_t keep = text.size(); keep-- > 0;) {
+            if (where == 0x4000) {
+                size_t head = (keep + 1) / 2, tail = keep / 2;
+                cut = text.substr(0, head) + "\xC9" + text.substr(text.size() - tail);
+            } else {
+                cut = text.substr(0, keep) + "\xC9";
+            }
+            if (fits(cut) || keep == 0) break;
+        }
+        text = cut;
+        c.mem.write<uint8_t>(s, uint8_t(text.size()));
+        c.mem.copyIn(s + 1, text.data(), text.size());
+    }
+    CFRelease(font);
+    c.ret(uint32_t(result));
+}
+// void TETextBox(const void *text, long length, const Rect *box, short just): the text wrapped at words into the
+// box, left (0), centred (1) or right (-1), each line's baseline one line height down, clipped to the box.
+B32_THUNK(_TETextBox) {
+    GuestAddr text = c.args.ptr();
+    int32_t length = c.args.i32();
+    Rect16 box = readRect(c.mem, c.args.ptr());
+    int just = int16_t(c.args.i32());
+    if (!text || length <= 0) return;
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    PortState saved = b32::appkit::portState(port);
+    CTFontRef font = fontOf(saved);
+    double ascent = CTFontGetAscent(font), lineHeight = std::ceil(ascent + CTFontGetDescent(font) + CTFontGetLeading(font));
+    std::string all(c.mem.ptr<char>(text), size_t(length));
+    std::vector<std::string> lines;
+    size_t at = 0;
+    while (at < all.size()) {
+        size_t end = all.find('\r', at);
+        std::string paragraph = all.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        at = end == std::string::npos ? all.size() : end + 1;
+        std::string line;
+        size_t p = 0;
+        while (p <= paragraph.size()) {
+            size_t space = paragraph.find(' ', p);
+            std::string word = paragraph.substr(p, space == std::string::npos ? std::string::npos : space - p);
+            std::string candidate = line.empty() ? word : line + " " + word;
+            if (!line.empty() && textWidth(macRoman(candidate.data(), candidate.size()), font) > box.right - box.left) {
+                lines.push_back(line);
+                line = word;
+            } else {
+                line = candidate;
+            }
+            if (space == std::string::npos) break;
+            p = space + 1;
+        }
+        lines.push_back(line);
+    }
+    std::vector<uint8_t> oldClip = saved.clip;
+    {  // the box clips, inside any clip the port has (its rect is used: the region's bounds)
+        std::vector<uint8_t> bytes(10);
+        const int fields[5] = {10, box.top, box.left, box.bottom, box.right};
+        for (int i = 0; i < 5; i++) {
+            uint16_t v = uint16_t(fields[i]);
+            bytes[size_t(i) * 2] = kGuestBigEndian ? uint8_t(v >> 8) : uint8_t(v);
+            bytes[size_t(i) * 2 + 1] = kGuestBigEndian ? uint8_t(v) : uint8_t(v >> 8);
+        }
+        b32::appkit::editPortState(port, [&](PortState &p) { p.clip = bytes; });
+    }
+    for (size_t i = 0; i < lines.size(); i++) {
+        double w = textWidth(macRoman(lines[i].data(), lines[i].size()), font);
+        int x = just == 1 ? int(box.left + (box.right - box.left - w) / 2) : just == -1 ? int(box.right - w) : box.left;
+        int y = int(box.top + ascent + i * lineHeight);
+        b32::appkit::editPortState(port, [&](PortState &p) { p.penH = int16_t(x), p.penV = int16_t(y); });
+        drawTextAtPen(c, macRoman(lines[i].data(), lines[i].size()));
+    }
+    b32::appkit::editPortState(port, [&](PortState &p) {
+        p.clip = oldClip;
+        p.penH = saved.penH, p.penV = saved.penV;
+    });
+    CFRelease(font);
+}
+
+// void DrawPicture(PicHandle, const Rect *dstRect)
+B32_THUNK(_DrawPicture) {
+    GuestAddr pic = c.args.ptr();
+    GuestAddr dst = c.args.ptr();
+    if (dst) drawPicture(c, pic, readRect(c.mem, dst));
+}
+
+// --- copying -----------------------------------------------------------------------------------------
+
+namespace {
+// Copies src's srcRect onto dst's dstRect (each in its own map's coordinates), scaled, through the mode: srcCopy;
+// transparent (the destination port's back colour left out); srcOr, srcBic and srcXor as for a one-bit source
+// (where it is black: fore, back, inverted); a mask region (dst coordinates) and a mask map (mask coordinates,
+// where it is set) when given.
+void copyBits(Call &c, Surface &src, Surface &dst, Rect16 s, Rect16 d, int mode, const Region *maskRgn, Surface *mask, Rect16 m) {
+    int sw = s.right - s.left, sh = s.bottom - s.top, dw = d.right - d.left, dh = d.bottom - d.top;
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || !src.base || !dst.base) return;
+    PortState st = b32::appkit::portState(b32::appkit::currentQuickDrawPort());
+    uint32_t backRgb = rgbOf(st.back), foreValue = valueOf(dst, rgbOf(st.fore)), backValue = valueOf(dst, backRgb);
+    mode &= 0x7F;
+    bool same = sw == dw && sh == dh, direct = (mode == kSrcCopy || mode == 64 /*ditherCopy*/) && !maskRgn && !mask &&
+                                                src.depth == dst.depth && src.depth >= 8 &&
+                                                (src.depth != 8 || src.palette == dst.palette ||
+                                                 (src.palette && dst.palette && !std::memcmp(src.palette->rgb, dst.palette->rgb, sizeof src.palette->rgb)));
+    std::vector<uint32_t> map;  // a source index to the destination's value, for an indexed source
+    if (src.depth <= 8 && src.depth > 1 && !direct) {
+        map.resize(size_t(1) << src.depth);
+        for (size_t i = 0; i < map.size(); i++) map[i] = valueOf(dst, rgbOfValue(src, uint32_t(i)));
+    }
+    RegionWalker walk(maskRgn ? *maskRgn : Region{});
+    for (int y = d.top; y < d.bottom; y++) {
+        if (y < dst.clipTop || y >= dst.clipBottom) continue;
+        int sy = s.top + (same ? y - d.top : (y - d.top) * sh / dh);
+        if (sy < src.top || sy >= src.bottom) continue;
+        int x0 = std::max<int>(d.left, dst.clipLeft), x1 = std::min<int>(d.right, dst.clipRight);
+        if (x0 >= x1) continue;
+        std::vector<int> spans;
+        if (maskRgn) {
+            if (maskRgn->rect) spans = (y >= maskRgn->top && y < maskRgn->bottom) ? std::vector<int>{maskRgn->left, maskRgn->right} : std::vector<int>{};
+            else spans = walk.at(y);
+            if (spans.empty()) continue;
+        }
+        if (direct && same && spans.empty()) {
+            int sx0 = s.left + (x0 - d.left), lo = std::max(sx0, src.left), shift = lo - sx0;
+            int n = std::min(x1 - x0 - shift, src.right - lo);
+            if (n <= 0) continue;
+            uint32_t bpp = uint32_t(src.depth) / 8;
+            std::memmove(rowAt(dst, y) + uint32_t(x0 + shift - dst.left) * bpp, rowAt(src, sy) + uint32_t(lo - src.left) * bpp, size_t(n) * bpp);
+            continue;
+        }
+        for (int x = x0; x < x1; x++) {
+            if (maskRgn) {
+                bool in = false;
+                for (size_t k = 0; k + 1 < spans.size(); k += 2)
+                    if (x >= spans[k] && x < spans[k + 1]) in = true;
+                if (!in) continue;
+            }
+            int sx = s.left + (same ? x - d.left : (x - d.left) * sw / dw);
+            if (sx < src.left || sx >= src.right) continue;
+            if (mask) {
+                int mx = m.left + (x - d.left) * (m.right - m.left) / dw, my = m.top + (y - d.top) * (m.bottom - m.top) / dh;
+                if (mx < mask->left || mx >= mask->right || my < mask->top || my >= mask->bottom) continue;
+                uint32_t mv = getRaw(*mask, mx, my);
+                if (mask->depth == 1 ? mv == 0 : rgbOfValue(*mask, mv) == 0xFFFFFF) continue;
+            }
+            uint32_t sv = getRaw(src, sx, sy);
+            if (src.depth == 1) {
+                bool on = sv != 0;
+                switch (mode) {
+                case kSrcCopy: putRaw(dst, x, y, on ? foreValue : backValue); break;
+                case kNotSrcCopy: putRaw(dst, x, y, on ? backValue : foreValue); break;
+                case kSrcOr: case kTransparent: if (on) putRaw(dst, x, y, foreValue); break;
+                case kNotSrcOr: if (!on) putRaw(dst, x, y, foreValue); break;
+                case kSrcBic: if (on) putRaw(dst, x, y, backValue); break;
+                case kNotSrcBic: if (!on) putRaw(dst, x, y, backValue); break;
+                case kSrcXor: if (on) putRaw(dst, x, y, inverted(dst, getRaw(dst, x, y))); break;
+                case kNotSrcXor: if (!on) putRaw(dst, x, y, inverted(dst, getRaw(dst, x, y))); break;
+                default: putRaw(dst, x, y, on ? foreValue : backValue); break;
+                }
+                continue;
+            }
+            uint32_t value = map.empty() ? (src.depth == dst.depth && direct ? sv : valueOf(dst, rgbOfValue(src, sv))) : map[sv];
+            switch (mode) {
+            case kTransparent:
+                if (rgbOfValue(src, sv) == backRgb) continue;
+                putRaw(dst, x, y, value);
+                break;
+            case kSrcOr:  // a colour source: what isn't white
+                if (rgbOfValue(src, sv) == 0xFFFFFF) continue;
+                putRaw(dst, x, y, value);
+                break;
+            case kSrcXor: putRaw(dst, x, y, getRaw(dst, x, y) ^ value); break;
+            case kSrcBic:
+                if (rgbOfValue(src, sv) != 0xFFFFFF) putRaw(dst, x, y, backValue);
+                break;
+            case kNotSrcCopy: putRaw(dst, x, y, inverted(dst, value)); break;
+            default: putRaw(dst, x, y, value); break;
+            }
+        }
+    }
+}
+// A destination map that is a port's own (the current port's PixMap, or the screen's for a window) is clipped as
+// the port is.
+void clipToPort(Call &c, Surface &dst) {
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    Surface ps;
+    if (!port || !surfaceForPort(c.rt, port, ps) || ps.base != dst.base) return;
+    dst.clipTop = std::max(dst.clipTop, ps.clipTop), dst.clipLeft = std::max(dst.clipLeft, ps.clipLeft);
+    dst.clipBottom = std::min(dst.clipBottom, ps.clipBottom), dst.clipRight = std::min(dst.clipRight, ps.clipRight);
+}
+}  // namespace
+
+// void CopyBits(const BitMap *src, const BitMap *dst, const Rect *srcRect, const Rect *dstRect, short mode,
+// RgnHandle maskRgn)
+B32_THUNK(_CopyBits) {
+    GuestAddr srcMap = c.args.ptr(), dstMap = c.args.ptr(), srcRect = c.args.ptr(), dstRect = c.args.ptr();
+    int mode = int16_t(c.args.i32());
+    GuestAddr maskHandle = c.args.ptr();
+    if (!srcMap || !dstMap || !srcRect || !dstRect) return;
+    Surface src = surfaceForBits(c.mem, srcMap), dst = surfaceForBits(c.mem, dstMap);
+    clipToPort(c, dst);
+    Region mask;
+    if (maskHandle) mask = readRegion(c.mem, maskHandle);
+    copyBits(c, src, dst, readRect(c.mem, srcRect), readRect(c.mem, dstRect), mode, maskHandle ? &mask : nullptr, nullptr, {});
+    b32::appkit::showAfterCopyInto(c.rt, dst.base);
+}
+// void CopyMask(const BitMap *src, const BitMap *mask, const BitMap *dst, const Rect *srcRect, const Rect *maskRect,
+// const Rect *dstRect), CopyDeepMask(..., short mode, RgnHandle maskRgn)
+B32_THUNK(_CopyMask) {
+    GuestAddr srcMap = c.args.ptr(), maskMap = c.args.ptr(), dstMap = c.args.ptr();
+    GuestAddr srcRect = c.args.ptr(), maskRect = c.args.ptr(), dstRect = c.args.ptr();
+    if (!srcMap || !dstMap || !srcRect || !dstRect) return;
+    Surface src = surfaceForBits(c.mem, srcMap), dst = surfaceForBits(c.mem, dstMap), mask;
+    if (maskMap) mask = surfaceForBits(c.mem, maskMap);
+    clipToPort(c, dst);
+    copyBits(c, src, dst, readRect(c.mem, srcRect), readRect(c.mem, dstRect), kSrcCopy, nullptr, maskMap ? &mask : nullptr,
+             maskRect ? readRect(c.mem, maskRect) : readRect(c.mem, srcRect));
+    b32::appkit::showAfterCopyInto(c.rt, dst.base);
+}
+B32_THUNK(_CopyDeepMask) {
+    GuestAddr srcMap = c.args.ptr(), maskMap = c.args.ptr(), dstMap = c.args.ptr();
+    GuestAddr srcRect = c.args.ptr(), maskRect = c.args.ptr(), dstRect = c.args.ptr();
+    int mode = int16_t(c.args.i32());
+    GuestAddr maskHandle = c.args.ptr();
+    if (!srcMap || !dstMap || !srcRect || !dstRect) return;
+    Surface src = surfaceForBits(c.mem, srcMap), dst = surfaceForBits(c.mem, dstMap), mask;
+    if (maskMap) mask = surfaceForBits(c.mem, maskMap);
+    clipToPort(c, dst);
+    Region rgn;
+    if (maskHandle) rgn = readRegion(c.mem, maskHandle);
+    copyBits(c, src, dst, readRect(c.mem, srcRect), readRect(c.mem, dstRect), mode, maskHandle ? &rgn : nullptr,
+             maskMap ? &mask : nullptr, maskRect ? readRect(c.mem, maskRect) : readRect(c.mem, srcRect));
+    b32::appkit::showAfterCopyInto(c.rt, dst.base);
+}
+
+// PixPatHandle NewPixPat(void): a full-colour pattern (patType 1) with a PixMap (patMap 2) and an empty data
+// handle (patData 6) for the program to fill, patXData 10, patXValid 14 (-1), patXMap 16, pat1Data 20 (black).
+namespace {
+GuestAddr newHandleOf(Call &c, uint32_t size) {
+    GuestAddr handle = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(handle, c.heap.calloc(1, size ? size : 1));
+    return handle;
+}
+}  // namespace
+B32_THUNK(_NewPixPat) {
+    GuestAddr pp = newHandleOf(c, 28), pat = c.mem.read<uint32_t>(pp);
+    c.mem.write<int16_t>(pat, 1);
+    c.mem.write<uint32_t>(pat + 2, newHandleOf(c, 50));
+    c.mem.write<uint32_t>(pat + 6, newHandleOf(c, 0));
+    c.mem.write<uint32_t>(pat + 10, newHandleOf(c, 0));
+    c.mem.write<int16_t>(pat + 14, -1);
+    c.mem.write<uint32_t>(pat + 16, newHandleOf(c, 50));
+    for (uint32_t i = 0; i < 8; i++) c.mem.write<uint8_t>(pat + 20 + i, 0xFF);
+    c.ret(pp);
+}
+// PixPatHandle GetPixPat(short id): the 'ppat' resource made a PixPat: the record at 0 with offsets where handles go
+// (patMap at 2, patData at 6), the PixMap at its offset (its pmTable an offset to the colour table), the pixels from
+// patData's offset to the table.
+B32_THUNK(_GetPixPat) {
+    int16_t id = int16_t(c.args.u32());
+    GuestAddr res = b32::appkit::guestResource(c, 'ppat', id);
+    GuestAddr r = res ? c.mem.read<uint32_t>(res) : 0;
+    if (!r) return c.ret(0);
+    uint32_t size = c.heap.sizeOf(r);
+    uint32_t mapOff = c.mem.read<uint32_t>(r + 2), dataOff = c.mem.read<uint32_t>(r + 6);
+    GuestAddr pp = newHandleOf(c, 28), pat = c.mem.read<uint32_t>(pp);
+    for (uint32_t i = 0; i < 28; i++) c.mem.write<uint8_t>(pat + i, c.mem.read<uint8_t>(r + i));
+    c.mem.write<uint32_t>(pat + 10, newHandleOf(c, 0));
+    c.mem.write<int16_t>(pat + 14, -1);
+    c.mem.write<uint32_t>(pat + 16, newHandleOf(c, 50));
+    if (c.mem.read<int16_t>(r) == 1 && mapOff + 50 <= size && dataOff < size) {
+        GuestAddr mapH = newHandleOf(c, 50), map = c.mem.read<uint32_t>(mapH);
+        for (uint32_t i = 0; i < 50; i++) c.mem.write<uint8_t>(map + i, c.mem.read<uint8_t>(r + mapOff + i));
+        uint32_t tableOff = c.mem.read<uint32_t>(map + 42);
+        uint32_t dataEnd = tableOff > dataOff && tableOff < size ? tableOff : size;
+        GuestAddr dataH = newHandleOf(c, dataEnd - dataOff);
+        c.mem.copyIn(c.mem.read<uint32_t>(dataH), c.mem.ptr<char>(r + dataOff), dataEnd - dataOff);
+        GuestAddr tableH = 0;
+        if (tableOff && tableOff + 8 <= size) {
+            uint32_t tableSize = 8 + (uint32_t(c.mem.read<int16_t>(r + tableOff + 6) & 0xFF) + 1) * 8;
+            tableSize = std::min(tableSize, size - tableOff);
+            tableH = newHandleOf(c, tableSize);
+            c.mem.copyIn(c.mem.read<uint32_t>(tableH), c.mem.ptr<char>(r + tableOff), tableSize);
+        }
+        c.mem.write<uint32_t>(map, c.mem.read<uint32_t>(dataH));  // baseAddr: the data, for anything that reads it
+        c.mem.write<uint32_t>(map + 42, tableH);
+        c.mem.write<uint32_t>(pat + 2, mapH);
+        c.mem.write<uint32_t>(pat + 6, dataH);
+    } else {
+        c.mem.write<int16_t>(pat, 0);
+        c.mem.write<uint32_t>(pat + 2, newHandleOf(c, 50));
+        c.mem.write<uint32_t>(pat + 6, newHandleOf(c, 0));
+    }
+    c.ret(pp);
+}
+B32_THUNK(_PixPatChanged) { c.args.ptr(); }
+B32_THUNK(_DisposePixPat) { c.args.ptr(); }
+// void CTab2Palette(CTabHandle, PaletteHandle, short usage, short tolerance), SetEntryUsage(...): palettes only
+// matter on an indexed screen, which this isn't.
+B32_THUNK(_CTab2Palette) {}
+B32_THUNK(_SetEntryUsage) {}
+// void SetCCursor(CCrsrHandle): the arrow stays.
+B32_THUNK(_SetCCursor) { c.args.ptr(); }
+// long Color2Index(const RGBColor *): the nearest entry of the current port's colour table (an 8-bit GWorld's), or
+// the colour itself packed for a direct port.
+B32_THUNK(_Color2Index) {
+    GuestAddr rgb = c.args.ptr();
+    QDColor color{c.mem.read<uint16_t>(rgb), c.mem.read<uint16_t>(rgb + 2), c.mem.read<uint16_t>(rgb + 4)};
+    Surface s;
+    if (surfaceForPort(c.rt, b32::appkit::currentQuickDrawPort(), s)) return c.ret(valueOf(s, rgbOf(color)));
+    c.ret(rgbOf(color));
+}
+// Boolean GetGray(GDHandle, const RGBColor *back, RGBColor *fore): the colour halfway between, which a direct
+// screen always has.
+B32_THUNK(_GetGray) {
+    c.args.ptr();
+    GuestAddr back = c.args.ptr(), fore = c.args.ptr();
+    for (int i = 0; i < 3; i++)
+        c.mem.write<uint16_t>(fore + uint32_t(i) * 2, uint16_t((c.mem.read<uint16_t>(back + uint32_t(i) * 2) + c.mem.read<uint16_t>(fore + uint32_t(i) * 2)) / 2));
+    c.ret(1);
+}
+B32_THUNK(_OpColor) { c.args.ptr(); }

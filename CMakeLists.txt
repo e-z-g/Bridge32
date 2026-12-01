@@ -221,7 +221,7 @@ if(B32_MAC)
         message(FATAL_ERROR "The AppKit shell is the Mac guests' and needs Unicorn in external/unicorn")
     endif()
     target_sources(b32core PRIVATE core/objc/foundation.mm core/objc/legacytables.mm core/objc/nxmaptable.mm core/appkit/appkit.mm core/appkit/compat.mm
-        core/appkit/macsys.mm core/appkit/carbon.mm core/appkit/carbon_ui.mm core/appkit/carbon_files.mm core/appkit/quickdraw.mm core/appkit/ats.mm core/appkit/agl.mm core/appkit/movies.mm core/appkit/controller.mm core/gl/opengl.mm core/audio/hal.mm core/audio/qtmusic.mm)
+        core/appkit/macsys.mm core/appkit/carbon.mm core/appkit/carbon_ui.mm core/appkit/carbon_files.mm core/appkit/quickdraw.mm core/appkit/qddraw.mm core/appkit/ats.mm core/appkit/agl.mm core/appkit/movies.mm core/appkit/controller.mm core/gl/opengl.mm core/audio/hal.mm core/audio/qtmusic.mm)
     # AudioQueue, AudioUnit and OpenAL aren't converted for the big-endian guest yet; the Sound Manager is.
     if(NOT B32_GUEST_ARCH STREQUAL "ppc")
         target_sources(b32core PRIVATE core/audio/audiounit.mm core/audio/audioqueue.mm core/audio/openal.mm core/audio/soundmanager.mm)

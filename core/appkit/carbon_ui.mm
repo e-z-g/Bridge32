@@ -5,6 +5,7 @@
 // Everything here runs on the main thread, as Carbon UI had to.
 
 #include "Carbon.h"
+#include "QuickDraw.h"
 
 #include "core/Log.h"
 #include "core/Runtime.h"
@@ -514,21 +515,35 @@ NSWindowStyleMask styleFor(NSXMLElement *e) {
 
 // A window's handle is big enough for a classic DialogRecord (170 bytes), whose WindowRecord fields a classic
 // (InterfaceLib) program reads directly: windowKind 108, visible 110, hilited 111, nextWindow 144, refCon 152.
-// linkWindows keeps those as the windows are; the port at the start is Bridge32's own (quickdraw.mm).
+// linkWindows keeps the list and the flags as the windows are; the kind and refCon live in the record (a program may
+// write them there itself: Cythera marks its windows with a kind of its own); the port at the start is Bridge32's own (quickdraw.mm).
 constexpr uint32_t kWindowRecordSize = 172, kWindowKind = 108, kWindowVisible = 110, kWindowHilited = 111,
                    kNextWindow = 144, kWindowRefCon = 152;
+NSRect globalBounds(CWindow *w);
+// A window's port: a CGrafPort (QuickDraw.h's layout) at the start of its record, with a PixMap of its own over the
+// screen's pixels (syncWindowPort keeps its bounds at the window's place) and a visRgn and clipRgn.
+GuestAddr newWindowRecord(Runtime &rt) {
+    using namespace b32::appkit;
+    GuestMemory &mem = rt.mem();
+    GuestAddr record = rt.heap().calloc(1, kWindowRecordSize);
+    GuestAddr pixmap = rt.heap().calloc(1, 50), pixmapHandle = rt.heap().alloc(4);
+    mem.write<uint32_t>(pixmapHandle, pixmap);
+    mem.write<uint32_t>(record + kPortPixMap, pixmapHandle);
+    mem.write<uint16_t>(record + kPortVersion, 0xC000);
+    mem.write<int16_t>(record + kWindowKind, 8);  // userKind
+    for (uint32_t field : {kPortVisRgn, kPortClipRgn}) {
+        GuestAddr region = rt.heap().calloc(1, 10), handle = rt.heap().alloc(4);
+        mem.write<uint16_t>(region, 10);
+        const int16_t wide[4] = {-32767, -32767, 32767, 32767};
+        mem.writeArray<int16_t>(region + 2, wide, 4);
+        mem.write<uint32_t>(handle, region);
+        mem.write<uint32_t>(record + field, handle);
+    }
+    return record;
+}
 CWindow *registerWindow(Call &c, NSWindow *ns) {
     auto *window = new CWindow{};
-    // A window is a port: its handle holds a CGrafPort (quickdraw.mm's layout),
-    // drawing on the screen's pixmap, with the content bounds for a portRect.
-    window->handle = c.heap.calloc(1, kWindowRecordSize);
-    c.mem.write<uint32_t>(window->handle + 4, b32::appkit::screenPixMap(c.rt));
-    CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
-    NSRect content = [ns contentRectForFrameRect:ns.frame];
-    c.mem.write<int16_t>(window->handle + 18, int16_t(screen - NSMaxY(content)));
-    c.mem.write<int16_t>(window->handle + 20, int16_t(content.origin.x));
-    c.mem.write<int16_t>(window->handle + 22, int16_t(screen - content.origin.y));
-    c.mem.write<int16_t>(window->handle + 24, int16_t(NSMaxX(content)));
+    window->handle = newWindowRecord(c.rt);
     window->target = makeTarget(c, appTarget(c));
     window->window = ns;
     B32CarbonContent *content2 = [[B32CarbonContent alloc] initWithFrame:ns.contentView.bounds];
@@ -537,12 +552,12 @@ CWindow *registerWindow(Call &c, NSWindow *ns) {
     ns.delegate = responder();
     ns.releasedWhenClosed = NO;
     windows[window->handle] = window;
+    b32::appkit::syncWindowPort(c.rt, window->handle);
     return window;
 }
 
 // The window list as AppKit orders the windows, front first and hidden ones last, written into the WindowRecords;
 // the first window's handle, 0 if none.
-std::unordered_map<GuestAddr, int16_t> windowKinds;
 GuestAddr linkWindows(Call &c) {
     NSArray<NSWindow *> *ordered = NSApp.orderedWindows;
     std::vector<std::pair<NSUInteger, CWindow *>> list;
@@ -554,12 +569,9 @@ GuestAddr linkWindows(Call &c) {
     NSWindow *key = NSApp.keyWindow;
     for (size_t i = 0; i < list.size(); i++) {
         CWindow *w = list[i].second;
-        auto kind = windowKinds.find(w->handle);
-        c.mem.write<int16_t>(w->handle + kWindowKind, kind != windowKinds.end() ? kind->second : w->dialog ? 2 : 8);
         c.mem.write<uint8_t>(w->handle + kWindowVisible, w->window.visible ? 0xFF : 0);
         c.mem.write<uint8_t>(w->handle + kWindowHilited, w->window == key ? 0xFF : 0);
         c.mem.write<uint32_t>(w->handle + kNextWindow, i + 1 < list.size() ? list[i + 1].second->handle : 0);
-        c.mem.write<uint32_t>(w->handle + kWindowRefCon, w->refcon);
     }
     return list.empty() ? 0 : list.front().second->handle;
 }
@@ -581,17 +593,16 @@ void showWindowPixels(Runtime &rt, CWindow *w) {
     if (queued->exchange(true)) return;
     GuestMemory *mem = &rt.mem();
     GuestAddr map = mem->read<uint32_t>(b32::appkit::screenPixMap(rt));
-    GuestAddr handle = w->handle;
     NSView *view = w->content;
     dispatch_async(dispatch_get_main_queue(), ^{
+        NSRect g = globalBounds(w);
         queued->store(false);
         GuestAddr base = mem->read<uint32_t>(map);
         if (!base) return;
         uint32_t rowBytes = mem->read<uint16_t>(map + 4) & 0x3FFF;
         int top = mem->read<int16_t>(map + 6), left = mem->read<int16_t>(map + 8);
         int bottom = mem->read<int16_t>(map + 10), right = mem->read<int16_t>(map + 12);
-        int wt = mem->read<int16_t>(handle + 18), wl = mem->read<int16_t>(handle + 20);
-        int wb = mem->read<int16_t>(handle + 22), wr = mem->read<int16_t>(handle + 24);
+        int wt = int(g.origin.y), wl = int(g.origin.x), wb = int(NSMaxY(g)), wr = int(NSMaxX(g));
         int t = std::max(wt, top), l = std::max(wl, left), b = std::min(wb, bottom), r = std::min(wr, right);
         if (b <= t || r <= l) return;
         size_t width = size_t(r - l), height = size_t(b - t);
@@ -619,7 +630,31 @@ void showWindowPixels(Runtime &rt, CWindow *w) {
 }
 }  // namespace
 }  // namespace (the file's)
+namespace {
+NSRect globalBounds(CWindow *w);
+}
 namespace b32::appkit {
+bool syncWindowPort(Runtime &rt, GuestAddr port) {
+    CWindow *w = windowOf(port);
+    if (!w) return false;
+    GuestMemory &mem = rt.mem();
+    GuestAddr base = screenFramebuffer(rt);
+    GuestAddr screenMap = mem.read<uint32_t>(screenPixMap(rt));
+    GuestAddr map = mem.read<uint32_t>(mem.read<uint32_t>(port + kPortPixMap));
+    if (!screenMap || !map) return true;
+    for (uint32_t i = 0; i < 50; i++) mem.write<uint8_t>(map + i, mem.read<uint8_t>(screenMap + i));
+    mem.write<uint32_t>(map, base);
+    NSRect g = globalBounds(w);
+    PortState st = portState(port);
+    int top = int(g.origin.y), left = int(g.origin.x);
+    for (int i = 0; i < 4; i++) {
+        int v = mem.read<int16_t>(screenMap + 6 + uint32_t(i) * 2) - (i % 2 ? left - st.originH : top - st.originV);
+        mem.write<int16_t>(map + 6 + uint32_t(i) * 2, int16_t(v));
+    }
+    const int16_t rect[4] = {st.originV, st.originH, int16_t(st.originV + int(g.size.height)), int16_t(st.originH + int(g.size.width))};
+    mem.writeArray<int16_t>(port + kPortRect, rect, 4);
+    return true;
+}
 bool showCarbonWindowPort(Runtime &rt, GuestAddr port) {
     CWindow *w = windowOf(port);
     if (!w) return false;
@@ -914,17 +949,11 @@ GuestAddr windowRefForCocoaWindow(Runtime &rt, NSWindow *ns) {
         if (w->window == ns) return handle;
     auto *window = new CWindow{};
     // A port like registerWindow's, without taking over the content view or the delegate.
-    window->handle = rt.heap().calloc(1, kWindowRecordSize);
-    rt.mem().write<uint32_t>(window->handle + 4, b32::appkit::screenPixMap(rt));
-    CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
-    NSRect content = [ns contentRectForFrameRect:ns.frame];
-    rt.mem().write<int16_t>(window->handle + 18, int16_t(screen - NSMaxY(content)));
-    rt.mem().write<int16_t>(window->handle + 20, int16_t(content.origin.x));
-    rt.mem().write<int16_t>(window->handle + 22, int16_t(screen - content.origin.y));
-    rt.mem().write<int16_t>(window->handle + 24, int16_t(NSMaxX(content)));
+    window->handle = newWindowRecord(rt);
     window->window = ns;
     window->content = ns.contentView;
     windows[window->handle] = window;
+    b32::appkit::syncWindowPort(rt, window->handle);
     return window->handle;
 }
 namespace {
@@ -1157,31 +1186,56 @@ B32_THUNK(_CreateWindowFromNib) {
 
 // --- windows ------------------------------------------------------------------------------
 
-// WindowRef NewCWindow(storage, Rect *bounds, title, visible, procID, behind, goAway, refCon)
-B32_THUNK(_NewCWindow) {
+// A classic window: a document window's frame for the standard document definitions (procID 0-15: documentProc,
+// noGrowDocProc, zoomDocProc and their variants), none for the rest (dBoxProc, plainDBox, altDBoxProc and a program's
+// own WDEF, procID 16 x id + variant), whose frames the program or its definition drew.
+GuestAddr newClassicWindow(Call &c, NSRect rect, NSString *title, bool visible, int procID, uint32_t refcon) {
     ensureCarbonApplication();
-    c.args.ptr();
-    NSRect rect = readRect(c, c.args.ptr());
-    GuestAddr titlePtr = c.args.ptr();
-    bool visible = c.args.u32() & 0xff;
-    c.args.u32();
-    c.args.ptr();
-    c.args.u32();
-    GuestAddr refcon = c.args.u32();
-    NSWindow *ns = makeNSWindow(rect, NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable);
-    NSString *title = nil;
-    if (titlePtr) {
-        uint8_t length = c.mem.read<uint8_t>(titlePtr);
-        title = [[NSString alloc] initWithBytes:c.mem.ptr<char>(titlePtr + 1) length:length encoding:NSMacOSRomanStringEncoding];
-    }
+    bool document = (procID >= 0 && procID < 16 && procID != 1 && procID != 2 && procID != 3) || procID == 16;
+    NSWindowStyleMask style = document ? NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
+                                       : NSWindowStyleMaskBorderless;
+    NSWindow *ns = makeNSWindow(rect, style);
     __block CWindow *window = nullptr;
     runOnMainThread(^{
         if (title) ns.title = title;
         window = registerWindow(c, ns);
         window->refcon = refcon;
+        c.mem.write<uint32_t>(window->handle + kWindowRefCon, refcon);
         if (visible) [ns makeKeyAndOrderFront:nil];
     });
-    c.ret(window->handle);
+    return window->handle;
+}
+// WindowRef GetNewCWindow(short id, void *storage, WindowRef behind), GetNewWindow(...): from the 'WIND' resource:
+// bounds 0, procID 8, visible 10, goAway 12, refCon 14, title 18 (a Pascal string), read in the guest's order.
+B32_THUNK(_GetNewCWindow) {
+    int16_t id = int16_t(c.args.u32());
+    GuestAddr handle = b32::appkit::guestResource(c, 'WIND', id);
+    GuestAddr p = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (!p) {
+        log("GetNewCWindow: no 'WIND' %d", id);
+        return c.ret(0);
+    }
+    NSRect rect = readRect(c, p);
+    NSString *title = [[NSString alloc] initWithBytes:c.mem.ptr<char>(p + 19) length:c.mem.read<uint8_t>(p + 18) encoding:NSMacOSRomanStringEncoding];
+    c.ret(newClassicWindow(c, rect, title, c.mem.read<uint16_t>(p + 10) != 0, c.mem.read<int16_t>(p + 8), c.mem.read<uint32_t>(p + 14)));
+}
+B32_THUNK(_GetNewWindow) { thunk__GetNewCWindow(c); }
+// WindowRef NewCWindow(storage, Rect *bounds, title, visible, procID, behind, goAway, refCon)
+B32_THUNK(_NewCWindow) {
+    c.args.ptr();
+    NSRect rect = readRect(c, c.args.ptr());
+    GuestAddr titlePtr = c.args.ptr();
+    bool visible = c.args.u32() & 0xff;
+    int procID = int16_t(c.args.u32());
+    c.args.ptr();
+    c.args.u32();
+    GuestAddr refcon = c.args.u32();
+    NSString *title = nil;
+    if (titlePtr) {
+        uint8_t length = c.mem.read<uint8_t>(titlePtr);
+        title = [[NSString alloc] initWithBytes:c.mem.ptr<char>(titlePtr + 1) length:length encoding:NSMacOSRomanStringEncoding];
+    }
+    c.ret(newClassicWindow(c, rect, title, visible, procID, refcon));
 }
 // OSStatus CreateNewWindow(class, attributes, const Rect *bounds, WindowRef *out)
 B32_THUNK(_CreateNewWindow) {
@@ -1242,6 +1296,23 @@ B32_THUNK(_DisposeWindow) {
     }
     linkWindows(c);
 }
+// void ShowHide(WindowRef, Boolean show): shown or hidden, its place in the order kept.
+B32_THUNK(_ShowHide) {
+    GuestAddr handle = c.args.ptr();
+    bool show = c.args.u32() & 0xFF;
+    if (CWindow *w = windowOf(handle)) {
+        runOnMainThread(^{
+            if (show) [w->window orderFront:nil];
+            else [w->window orderOut:nil];
+        });
+    }
+    linkWindows(c);
+}
+// void BeginUpdate(WindowRef), EndUpdate(WindowRef), ValidRgn(RgnHandle): no update regions are kept here (a window's
+// pixels stay as drawn), so a program's update drawing goes over the whole window.
+B32_THUNK(_BeginUpdate) { c.args.ptr(); }
+B32_THUNK(_EndUpdate) { c.args.ptr(); }
+B32_THUNK(_ValidRgn) { c.args.ptr(); }
 B32_THUNK(_ShowWindow) {
     if (CWindow *w = windowOf(c.args.ptr())) [w->window makeKeyAndOrderFront:nil];
     linkWindows(c);
@@ -1265,32 +1336,40 @@ B32_THUNK(_GetWindowPort) { c.ret(c.args.ptr()); }
 B32_THUNK(_GetWindowFromPort) { c.ret(c.args.ptr()); }
 // void SetPortWindowPort(WindowRef): the window's port, which is the window.
 B32_THUNK(_SetPortWindowPort) { currentPort = c.args.ptr(); }
-// void GetWindowPortBounds(WindowRef, Rect *): the port's local rect, kept in the
-// port itself so an offscreen read of it agrees.
+// void GetWindowPortBounds(WindowRef, Rect *): the port's rect, the content's size at the port's origin.
 B32_THUNK(_GetWindowPortBounds) {
-    CWindow *w = windowOf(c.args.ptr());
-    GuestAddr out = c.args.ptr();
-    if (!w) return;
-    NSSize size = w->content.bounds.size;
-    writeRect(c, out, NSMakeRect(0, 0, size.width, size.height));
-    for (int i = 0; i < 8; i++) c.mem.write<uint8_t>(w->handle + 18 + i, c.mem.read<uint8_t>(out + i));
+    GuestAddr port = c.args.ptr(), out = c.args.ptr();
+    if (!b32::appkit::syncWindowPort(c.rt, port) || !out) return;
+    for (uint32_t i = 0; i < 8; i++) c.mem.write<uint8_t>(out + i, c.mem.read<uint8_t>(port + b32::appkit::kPortRect + i));
 }
 // short GetWindowKind(WindowRef) / void SetWindowKind(WindowRef, short)
 B32_THUNK(_GetWindowKind) {
     CWindow *w = windowOf(c.args.ptr());
-    auto it = w ? windowKinds.find(w->handle) : windowKinds.end();
-    c.ret(uint32_t(it != windowKinds.end() ? it->second : 8));  // userKind
+    c.ret(w ? uint32_t(int32_t(c.mem.read<int16_t>(w->handle + kWindowKind))) : 0);
 }
 B32_THUNK(_SetWindowKind) {
     GuestAddr window = c.args.ptr();
     int16_t kind = c.args.i32();
-    if (windowOf(window)) windowKinds[window] = kind;
+    if (windowOf(window)) c.mem.write<int16_t>(window + kWindowKind, kind);
 }
 // WindowRef FrontWindow(void): the key window, or the front of what's visible.
 // WindowRef LMGetWindowList(void): the first window of the list linkWindows keeps.
 B32_THUNK(_LMGetWindowList) { c.ret(linkWindows(c)); }
 B32_THUNK(_FrontWindow) {
     linkWindows(c);
+#if defined(B32_GUEST_PPC)
+    // The classic rule: the frontmost visible window, whether or not AppKit lets it be key (a borderless one can't:
+    // Cythera's main menu, which takes its clicks only when it is the front window).
+    static const bool trace = getenv("B32_TRACE_WINDOWS") != nullptr;
+    for (NSWindow *ns in NSApp.orderedWindows) {
+        if (!ns.visible) continue;
+        for (auto &[handle, window] : windows)
+            if (window->window == ns) {
+                if (trace) log("FrontWindow: 0x%08x '%s'", handle, ns.title.UTF8String);
+                return c.ret(handle);
+            }
+    }
+#endif
     CWindow *front = nullptr;
     for (auto &[handle, window] : windows) {
         if (!window->window.visible) continue;
@@ -1308,7 +1387,7 @@ B32_THUNK(_SetWRefCon) {
 }
 B32_THUNK(_GetWRefCon) {
     CWindow *w = windowOf(c.args.ptr());
-    c.ret(w ? w->refcon : 0);
+    c.ret(w ? c.mem.read<uint32_t>(w->handle + kWindowRefCon) : 0);
 }
 B32_THUNK(_SetWindowTitleWithCFString) {
     CWindow *w = windowOf(c.args.ptr());
@@ -1387,6 +1466,68 @@ B32_THUNK(_GetWindowGreatestAreaDevice) {
     if (bounds) writeRect(c, bounds, NSMakeRect(0, 0, screen.size.width, screen.size.height));
     c.ret(0);
 }
+// void MoveWindow(WindowRef, short h, short v, Boolean front): the content's top left to (h, v) on the screen.
+B32_THUNK(_MoveWindow) {
+    GuestAddr handle = c.args.ptr();
+    int h = int16_t(c.args.u32()), v = int16_t(c.args.u32());
+    bool front = c.args.u32() & 0xFF;
+    CWindow *w = windowOf(handle);
+    if (!w) return;
+    runOnMainThread(^{
+        NSRect content = [w->window contentRectForFrameRect:w->window.frame];
+        CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
+        content.origin = NSMakePoint(h, screen - v - content.size.height);
+        [w->window setFrame:[w->window frameRectForContentRect:content] display:YES];
+        if (front) [w->window makeKeyAndOrderFront:nil];
+    });
+    b32::appkit::syncWindowPort(c.rt, handle);
+}
+// void SizeWindow(WindowRef, short width, short height, Boolean update): the content that size, its top left kept.
+B32_THUNK(_SizeWindow) {
+    GuestAddr handle = c.args.ptr();
+    int width = int16_t(c.args.u32()), height = int16_t(c.args.u32());
+    c.args.u32();
+    CWindow *w = windowOf(handle);
+    if (!w || width <= 0 || height <= 0) return;
+    runOnMainThread(^{
+        NSRect content = [w->window contentRectForFrameRect:w->window.frame];
+        CGFloat top = NSMaxY(content);
+        content.size = NSMakeSize(width, height);
+        content.origin.y = top - height;
+        [w->window setFrame:[w->window frameRectForContentRect:content] display:YES];
+    });
+    b32::appkit::syncWindowPort(c.rt, handle);
+}
+// void SendBehind(WindowRef, WindowRef behind): behind that window, or to the back (0).
+B32_THUNK(_SendBehind) {
+    CWindow *w = windowOf(c.args.ptr());
+    CWindow *other = windowOf(c.args.ptr());
+    if (!w) return;
+    runOnMainThread(^{
+        if (other) [w->window orderWindow:NSWindowBelow relativeTo:other->window.windowNumber];
+        else [w->window orderBack:nil];
+    });
+}
+// void SetItemMark(MenuRef, short item, CharParameter mark): the menus are AppKit's; the mark isn't shown.
+B32_THUNK(_SetItemMark) {}
+// OSErr AECreateDesc(DescType, const void *data, Size, AEDesc *out): { type, a handle of a copy of the data }.
+B32_THUNK(_AECreateDesc) {
+    uint32_t type = c.args.u32();
+    GuestAddr data = c.args.ptr();
+    int32_t size = c.args.i32();
+    GuestAddr out = c.args.ptr();
+    if (!out) return c.ret(uint32_t(int32_t(-50)));
+    GuestAddr block = c.heap.calloc(1, size > 0 ? uint32_t(size) : 1), handle = c.heap.calloc(1, 4);
+    if (data && size > 0) c.mem.copyIn(block, c.mem.ptr<char>(data), size_t(size));
+    c.mem.write<uint32_t>(handle, block);
+    c.mem.write<uint32_t>(out, type);
+    c.mem.write<uint32_t>(out + 4, handle);
+    c.ret(0);
+}
+B32_THUNK(_AEDisposeDesc) {
+    if (GuestAddr desc = c.args.ptr()) c.mem.write<uint32_t>(desc + 4, 0), c.mem.write<uint32_t>(desc, 'null');
+    c.ret(0);
+}
 B32_THUNK(_SetWindowBounds) {
     CWindow *w = windowOf(c.args.ptr());
     c.args.u32();
@@ -1395,7 +1536,7 @@ B32_THUNK(_SetWindowBounds) {
         CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
         NSRect cocoa = NSMakeRect(rect.origin.x, screen - NSMaxY(rect), rect.size.width, rect.size.height);
         [w->window setFrame:[w->window frameRectForContentRect:cocoa] display:YES];
-        writeRect(c, w->handle + 18, NSMakeRect(0, 0, rect.size.width, rect.size.height));  // the port follows
+        b32::appkit::syncWindowPort(c.rt, w->handle);  // the port follows
     }
     c.ret(0);
 }
@@ -1443,10 +1584,41 @@ B32_THUNK(_GetWindowGroupOfClass) {
 // OSStatus ProcessHICommand(const HICommand *): no standard handler takes it (eventNotHandledErr).
 B32_THUNK(_ProcessHICommand) { c.ret(uint32_t(int32_t(-9874))); }
 B32_THUNK(_SetEventMask) {}  // which classic events are posted: all are
-// OSErr AEInstallEventHandler(AEEventClass, AEEventID, AEEventHandlerUPP, refcon, Boolean isSystem): Apple events
-// (open, quit, print) never reach a guest here, so a handler is accepted and never called; likewise removed.
-B32_THUNK(_AEInstallEventHandler) { c.ret(0); }
-B32_THUNK(_AERemoveEventHandler) { c.ret(0); }
+// OSErr AEInstallEventHandler(AEEventClass, AEEventID, AEEventHandlerUPP, refcon, Boolean isSystem): the handler kept
+// for AEProcessAppleEvent. The one Apple event a guest gets is the launch's Open Application ('aevt' 'oapp'), which
+// a classic program takes from WaitNextEvent as a high-level event and hands to AEProcessAppleEvent; Cythera
+// opens its first window from its 'oapp' handler and waits on its splash without it (the Cythera workspace's
+// systemless notes, upstream-report-oapp-handler.md). Removing one forgets it.
+std::map<std::pair<uint32_t, uint32_t>, std::pair<GuestAddr, uint32_t>> appleEventHandlers;  // (class, id): handler, refcon
+bool launchEventDelivered = false;
+B32_THUNK(_AEInstallEventHandler) {
+    uint32_t cls = c.args.u32(), id = c.args.u32();
+    GuestAddr handler = c.args.ptr();
+    uint32_t refcon = c.args.u32();
+    if (handler) appleEventHandlers[{cls, id}] = {handler, refcon};
+    c.ret(0);
+}
+B32_THUNK(_AERemoveEventHandler) {
+    uint32_t cls = c.args.u32(), id = c.args.u32();
+    appleEventHandlers.erase({cls, id});
+    c.ret(0);
+}
+// The launch's high-level event, once, for WaitNextEvent and GetNextEvent to hand out before anything else when the
+// program has a handler for it: what 23 (kHighLevelEvent), message the class 'aevt', where the ID 'oapp'.
+bool takeLaunchEvent(Call &c, GuestAddr record) {
+    if (launchEventDelivered || !record) return false;
+    bool handled = false;
+    for (auto &[key, value] : appleEventHandlers)
+        if ((key.first == 'aevt' || key.first == '****') && (key.second == 'oapp' || key.second == '****')) handled = true;
+    if (!handled) return false;
+    launchEventDelivered = true;
+    c.mem.write<int16_t>(record, 23);
+    c.mem.write<uint32_t>(record + 2, 'aevt');
+    c.mem.write<uint32_t>(record + 6, uint32_t(NSProcessInfo.processInfo.systemUptime * 60));
+    c.mem.write<uint32_t>(record + 10, 'oapp');
+    c.mem.write<uint16_t>(record + 14, 0);
+    return true;
+}
 B32_THUNK(_DeleteMenu) { c.args.u32(); }  // a menu the Mac menu bar never showed
 B32_THUNK(_YieldToAnyThread) { std::this_thread::yield(); c.ret(0); }
 // OSErr StandardAlert(AlertType, ConstStr255Param error, ConstStr255Param explanation, const AlertStdAlertParamRec *,
@@ -2093,6 +2265,7 @@ B32_THUNK(_WaitNextEvent) {
     c.args.u32();
     GuestAddr record = c.args.ptr();
     uint32_t ticks = c.args.u32();
+    if (takeLaunchEvent(c, record)) return c.ret(1);
     PumpedEvent event = pumpOne(ticks / 60.0);
     if (event.mouse) releaseEvent(c.rt, event.mouse);
     NSPoint where = event.valid ? event.where : globalMouse();
@@ -2110,6 +2283,7 @@ B32_THUNK(_WaitNextEvent) {
 B32_THUNK(_GetNextEvent) {
     c.args.u32();  // every event is asked for
     GuestAddr record = c.args.ptr();
+    if (takeLaunchEvent(c, record)) return c.ret(1);
     PumpedEvent event = pumpOne(0);
     if (event.mouse) releaseEvent(c.rt, event.mouse);
     NSPoint where = event.valid ? event.where : globalMouse();
@@ -2252,7 +2426,49 @@ B32_THUNK(_SetEventLoopTimerNextFireTime) {
 B32_THUNK(_InstallStandardEventHandler) { c.ret(0); }
 B32_THUNK(_IsEventInQueue) { c.ret(0); }
 B32_THUNK(_RemoveEventFromQueue) { c.ret(0); }
-B32_THUNK(_AEProcessAppleEvent) { c.ret(0); }
+// OSErr AEProcessAppleEvent(const EventRecord *): a high-level event's handler called, as
+// handler(const AppleEvent *, AppleEvent *reply, refcon). The AppleEvent is an AEDesc { descriptorType 'aevt',
+// dataHandle } whose handle holds the class and ID, which AEGetAttributePtr reads back.
+B32_THUNK(_AEProcessAppleEvent) {
+    GuestAddr record = c.args.ptr();
+    if (!record || c.mem.read<int16_t>(record) != 23) return c.ret(uint32_t(int32_t(-1708)));  // errAEEventNotHandled
+    uint32_t cls = c.mem.read<uint32_t>(record + 2), id = c.mem.read<uint32_t>(record + 10);
+    auto it = appleEventHandlers.find({cls, id});
+    if (it == appleEventHandlers.end()) it = appleEventHandlers.find({cls, '****'});
+    if (it == appleEventHandlers.end()) it = appleEventHandlers.find({'****', '****'});
+    if (it == appleEventHandlers.end()) return c.ret(uint32_t(int32_t(-1708)));
+    GuestAddr data = c.heap.calloc(1, 8), dataHandle = c.heap.calloc(1, 4), event = c.heap.calloc(1, 8), reply = c.heap.calloc(1, 8);
+    c.mem.write<uint32_t>(data, cls);
+    c.mem.write<uint32_t>(data + 4, id);
+    c.mem.write<uint32_t>(dataHandle, data);
+    c.mem.write<uint32_t>(event, 'aevt');
+    c.mem.write<uint32_t>(event + 4, dataHandle);
+    c.mem.write<uint32_t>(reply, 'null');
+    log("AEProcessAppleEvent: '%c%c%c%c' '%c%c%c%c' to its handler", char(cls >> 24), char(cls >> 16), char(cls >> 8), char(cls),
+        char(id >> 24), char(id >> 16), char(id >> 8), char(id));
+    c.ret(uint32_t(c.cpu.call(it->second.first, {event, reply, it->second.second})));
+}
+// OSErr AEGetAttributePtr(const AppleEvent *, AEKeyword, DescType desired, DescType *typeCode, void *data, Size max,
+// Size *actual): the event's class ('evcl') and ID ('evid'); errAEDescNotFound for any other, which is what a handler
+// checking for missed required parameters ('miss') wants to hear.
+B32_THUNK(_AEGetAttributePtr) {
+    GuestAddr event = c.args.ptr();
+    uint32_t key = c.args.u32();
+    c.args.u32();
+    GuestAddr typeOut = c.args.ptr(), data = c.args.ptr();
+    int32_t max = c.args.i32();
+    GuestAddr actual = c.args.ptr();
+    GuestAddr dataHandle = event ? c.mem.read<uint32_t>(event + 4) : 0;
+    GuestAddr bytes = dataHandle ? c.mem.read<uint32_t>(dataHandle) : 0;
+    if (!bytes || (key != 'evcl' && key != 'evid')) return c.ret(uint32_t(int32_t(-1701)));
+    if (typeOut) c.mem.write<uint32_t>(typeOut, 'type');
+    if (data && max >= 4) c.mem.write<uint32_t>(data, c.mem.read<uint32_t>(bytes + (key == 'evid' ? 4 : 0)));
+    if (actual) c.mem.write<uint32_t>(actual, 4);
+    c.ret(0);
+}
+// OSErr AEGetParamPtr(...), AEGetParamDesc(...): the launch's event has no parameters (errAEDescNotFound).
+B32_THUNK(_AEGetParamPtr) { c.ret(uint32_t(int32_t(-1701))); }
+B32_THUNK(_AEGetParamDesc) { c.ret(uint32_t(int32_t(-1701))); }
 B32_THUNK(_SetWindowResizeLimits) { c.ret(0); }
 B32_THUNK(_CollapseWindow) { c.ret(0); }
 B32_THUNK(_IsWindowInStandardState) { c.ret(0); }
@@ -2439,10 +2655,34 @@ B32_THUNK(_GetCurrentButtonState) { c.ret(pressedButtons()); }
 // UInt32 GetCurrentEventKeyModifiers(void) and GetCurrentKeyModifiers(void): Carbon's modifier bits.
 B32_THUNK(_GetCurrentEventKeyModifiers) { c.ret(carbonModifiers(NSEvent.modifierFlags)); }
 B32_THUNK(_GetCurrentKeyModifiers) { c.ret(carbonModifiers(NSEvent.modifierFlags)); }
+// WindowPartCode FindWindow(Point, WindowRef *): which window is under a point on the screen, front first, and
+// which part: inMenuBar (1) above the menu bar's bottom, inContent (3) in a window's content, inDrag (4) in its title
+// bar, inDesk (0) elsewhere. A Point { v, h } comes by value: one word, v the high half on PowerPC (its memory
+// order), the low half on i386.
 B32_THUNK(_FindWindow) {
-    c.args.u32();
-    c.mem.write<uint32_t>(c.args.ptr(), 0);
-    c.ret(0);
+    uint32_t packed = c.args.u32();
+    GuestAddr out = c.args.ptr();
+#if defined(B32_GUEST_BIG_ENDIAN)
+    int v = int16_t(packed >> 16), h = int16_t(packed);
+#else
+    int v = int16_t(packed), h = int16_t(packed >> 16);
+#endif
+    if (out) c.mem.write<uint32_t>(out, 0);
+    NSArray<NSWindow *> *ordered = NSApp.orderedWindows;
+    CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
+    NSPoint cocoa = NSMakePoint(h, screen - v);
+    for (NSWindow *ns in ordered) {
+        if (!ns.visible || !NSPointInRect(cocoa, ns.frame)) continue;
+        for (auto &[handle, w] : windows) {
+            if (w->window != ns) continue;
+            if (out) c.mem.write<uint32_t>(out, handle);
+            NSRect content = [ns contentRectForFrameRect:ns.frame];
+            static const bool trace = getenv("B32_TRACE_WINDOWS") != nullptr;
+            if (trace) log("FindWindow(%d, %d): 0x%08x '%s'", h, v, handle, ns.title.UTF8String);
+            return c.ret(NSPointInRect(cocoa, content) ? 3 : 4);
+        }
+    }
+    c.ret(v < 22 ? 1 : 0);
 }
 B32_THUNK(_InitCursor) {}
 B32_THUNK(_HideCursor) { [NSCursor hide]; }
@@ -2458,8 +2698,14 @@ B32_THUNK(_GetSystemUIMode) {
     if (b) c.mem.write<uint32_t>(b, 0);
 }
 B32_THUNK(_SysBeep) { NSBeep(); }
+// Boolean StillDown(void), WaitMouseUp(void): whether the button is still held.
+B32_THUNK(_StillDown) { c.ret(pressedButtons() & 1); }
+B32_THUNK(_WaitMouseUp) { c.ret(pressedButtons() & 1); }
+// void CalcMenuSize(MenuRef): AppKit sizes its menus.
+B32_THUNK(_CalcMenuSize) { c.args.ptr(); }
 B32_THUNK(_TickCount) { c.ret(uint32_t(NSProcessInfo.processInfo.systemUptime * 60)); }
 B32_THUNK(_GetDblTime) { c.ret(30); }
+B32_THUNK(_LMGetDoubleTime) { c.ret(30); }  // half a second, in ticks
 
 // void LocalToGlobal(Point *): by where the current port sits on screen.
 B32_THUNK(_LocalToGlobal) {
@@ -2485,11 +2731,8 @@ B32_THUNK(_GetPort) { c.mem.write<uint32_t>(c.args.ptr(), currentPort); }
 B32_THUNK(_SetPortDialogPort) { currentPort = c.args.ptr(); }
 B32_THUNK(_GetPortBounds) {
     GuestAddr port = c.args.ptr(), out = c.args.ptr();
-    if (CWindow *w = windowOf(port)) {
-        writeRect(c, out, NSMakeRect(0, 0, w->content.bounds.size.width, w->content.bounds.size.height));
-    } else {  // an offscreen port: the rect it was made with (quickdraw.mm's layout)
-        for (int i = 0; i < 8; i++) c.mem.write<uint8_t>(out + i, c.mem.read<uint8_t>(port + 18 + i));
-    }
+    b32::appkit::syncWindowPort(c.rt, port);  // a window's: its content's size at its origin
+    for (uint32_t i = 0; i < 8; i++) c.mem.write<uint8_t>(out + i, c.mem.read<uint8_t>(port + b32::appkit::kPortRect + i));
     c.ret(out);
 }
 
@@ -2630,6 +2873,7 @@ CDialog *makeDialog(Call &c, NSSize size, NSString *title, int16_t ditl, AlertIc
     [ns center];
     auto *d = new CDialog{registerWindow(c, ns)};
     d->window->dialog = true;
+    c.mem.write<int16_t>(d->window->handle + kWindowKind, 2);  // dialogKind
     if (icon != kNoIcon) {
         static const OSType types[] = {0, kAlertStopIcon, kAlertNoteIcon, kAlertCautionIcon};
         NSImageView *image = [NSImageView imageViewWithImage:[NSWorkspace.sharedWorkspace iconForFileType:NSFileTypeForHFSTypeCode(types[icon])]];
@@ -2727,6 +2971,7 @@ B32_THUNK(_GetNewDialog) {
     CDialog *d = makeDialog(c, resourceRect(p).size, pascalText(p + 21, p[20]), field16(p + 18), kNoIcon);
     if (!d) return c.ret(0);
     std::memcpy(&d->window->refcon, p + 14, 4);
+    c.mem.write<uint32_t>(d->window->handle + kWindowRefCon, d->window->refcon);
     if (p[10]) [d->window->window makeKeyAndOrderFront:nil];
     c.ret(d->window->handle);
 }
