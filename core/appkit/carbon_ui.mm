@@ -1479,7 +1479,6 @@ bool takeClassicEvent(Call &c, int16_t &what, uint32_t &message, uint16_t &modif
     return false;
 }
 bool takeUpdateEvent(Call &c, uint32_t &message) {
-    if (!c.rt.classicToolbox()) return false;
     linkWindows(c);
     for (NSWindow *ns in NSApp.orderedWindows) {
         if (!ns.visible) continue;
@@ -1835,10 +1834,23 @@ B32_THUNK(_GetWindowRegion) {
     if (w) writeRect(c, out, globalBounds(w));
     c.ret(0);
 }
-// OSStatus InvalWindowRect(WindowRef, const Rect *): drawing is the host's own
+// OSStatus InvalWindowRect(WindowRef, const Rect *), InvalWindowRgn(WindowRef, RgnHandle): the window's update region
+// grows by the rect (its port's coordinates), and WaitNextEvent gives the program an update event for it, as for a
+// classic program (CrossCards draws its board on the update event its New Game asks for so; with no update event
+// its title picture stayed).
 B32_THUNK(_InvalWindowRect) {
-    c.args.ptr();
-    c.args.ptr();
+    GuestAddr window = c.args.ptr(), r = c.args.ptr();
+    if (r) b32::appkit::classicInvalidate(c, window, c.mem.read<int16_t>(r), c.mem.read<int16_t>(r + 2), c.mem.read<int16_t>(r + 4),
+                                          c.mem.read<int16_t>(r + 6));
+    c.ret(0);
+}
+B32_THUNK(_InvalWindowRgn) {
+    GuestAddr window = c.args.ptr(), rgn = c.args.ptr();
+    int b[4];
+    if (rgn) {
+        regionBox(c.mem, rgn, b);
+        if (b[2] > b[0] && b[3] > b[1]) b32::appkit::classicInvalidate(c, window, b[0], b[1], b[2], b[3]);
+    }
     c.ret(0);
 }
 // The Finder decorations a game dresses its window in; nothing to show for them.
@@ -3088,7 +3100,16 @@ PumpedEvent pumpClassic(Call &c, double seconds) {
         event.valid = true, event.what = 1, event.where = NSMakePoint(1, 1);
         return event;
     }
-    if (!c.rt.classicToolbox()) return pumpOne(seconds);
+    if (!c.rt.classicToolbox()) {  // a Carbon program's WaitNextEvent: what the user did, else an update event
+        event = pumpOne(0);
+        if (event.valid || event.mouse) return event;
+        uint32_t message;
+        if (takeUpdateEvent(c, message)) {
+            event.valid = true, event.what = 6, event.message = message, event.where = globalMouse();
+            return event;
+        }
+        return seconds > 0 ? pumpOne(seconds) : event;
+    }
     int16_t what;
     uint32_t message;
     uint16_t modifiers;
@@ -3186,18 +3207,50 @@ B32_THUNK(_OSEventAvail) {
     c.ret(0);
 }
 // Boolean GetNextEvent(EventMask, EventRecord *): WaitNextEvent without waiting
+namespace {
+constexpr uint16_t kUpdateMask = 1 << 6, kActivMask = 1 << 8;
+// An update event in an EventRecord: a window with something in its update region, for a mask with updateMask.
+bool updateEventFor(Call &c, uint16_t mask, GuestAddr record) {
+    uint32_t message;
+    if (!(mask & kUpdateMask) || !takeUpdateEvent(c, message)) return false;
+    if (record) {
+        NSPoint where = globalMouse();
+        c.mem.write<int16_t>(record, 6);
+        c.mem.write<uint32_t>(record + 2, message);
+        c.mem.write<uint32_t>(record + 6, uint32_t(NSProcessInfo.processInfo.systemUptime * 60));
+        c.mem.write<int16_t>(record + 10, int16_t(where.y));
+        c.mem.write<int16_t>(record + 12, int16_t(where.x));
+        c.mem.write<uint16_t>(record + 14, uint16_t(carbonModifiers(NSEvent.modifierFlags)));
+    }
+    return true;
+}
+}  // namespace
+// Boolean GetNextEvent(EventMask, EventRecord *): the next event; a mask of only update and activate events (as
+// CrossCards' update handler asks, until EventAvail says none is left) takes only an update event, leaving what the
+// user did for the main loop.
 B32_THUNK(_GetNextEvent) {
-    c.args.u32();  // every event is asked for
+    uint16_t mask = uint16_t(c.args.u32());
     GuestAddr record = c.args.ptr();
+    if (!(mask & ~(kUpdateMask | kActivMask))) {
+        bool got = updateEventFor(c, mask, record);
+        if (!got && record) c.mem.write<int16_t>(record, 0);
+        c.ret(got ? 1 : 0);
+        return;
+    }
     c.ret(fillEvent(c, record, 0) ? 1 : 0);
 }
 namespace { uint32_t pressedButtons(); }
-// Boolean EventAvail(EventMask, EventRecord *): whether an event waits, without taking it. Nothing is looked at
-// ahead here: a null event with where the pointer is and the keys held, which is what a program polling for
-// the mouse or a modifier reads.
+// Boolean EventAvail(EventMask, EventRecord *): whether an event waits, without taking it. An update event waits
+// while a window's update region has something in it (asked for with updateMask); nothing else is looked at ahead
+// here: a null event with where the pointer is and the keys held, which is what a program polling for the mouse or
+// a modifier reads.
 B32_THUNK(_EventAvail) {
-    c.args.u32();
+    uint16_t mask = uint16_t(c.args.u32());
     GuestAddr record = c.args.ptr();
+    if (updateEventFor(c, mask, record)) {
+        c.ret(1);
+        return;
+    }
     NSPoint where = globalMouse();
     if (record) {
         c.mem.write<int16_t>(record, 0);

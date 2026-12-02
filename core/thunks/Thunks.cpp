@@ -120,11 +120,27 @@ void ThunkTable::dispatch(Runtime &rt, Cpu &cpu, uint32_t index) {
         call.ret(0);
         return;
     }
-    // B32_TRACE_THUNKS=1 logs every import called; any other value only the
-    // imports whose names contain it.
+    // B32_TRACE_THUNKS=1 logs every import called; any other value, the imports whose names contain one of its
+    // comma-separated parts (Update,Inval,WaitNextEvent).
     static const char *trace = getenv("B32_TRACE_THUNKS");
-    if (trace && (!strcmp(trace, "1") || strstr(name, trace)))
-        log("%s from 0x%08x", name, cpu.returnAddress());
+    static const std::vector<std::string> traced = [] {
+        std::vector<std::string> parts;
+        if (const char *t = getenv("B32_TRACE_THUNKS")) {
+            std::string all = t;
+            for (size_t at = 0; at <= all.size();) {
+                size_t comma = all.find(',', at);
+                if (comma == std::string::npos) comma = all.size();
+                if (comma > at) parts.push_back(all.substr(at, comma - at));
+                at = comma + 1;
+            }
+        }
+        return parts;
+    }();
+    if (trace) {
+        bool hit = !strcmp(trace, "1");
+        for (const std::string &part : traced) hit = hit || strstr(name, part.c_str());
+        if (hit) log("%s from 0x%08x", name, cpu.returnAddress());
+    }
     Call call{rt, cpu, rt.mem(), rt.heap(), Args(cpu), name};
     fn(call);
 }

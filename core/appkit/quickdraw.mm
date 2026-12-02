@@ -1001,10 +1001,17 @@ B32_THUNK(_EqualRgn) {
     std::vector<uint8_t> a = regionRecord(c, regionOf(c, c.args.ptr())), b = regionRecord(c, regionOf(c, c.args.ptr()));
     c.ret(b32_region_equal(a.data(), long(a.size()), b.data(), long(b.size())) == 1);
 }
-// void EmptyRect(Rect *)
+// Boolean EmptyRect(const Rect *): whether the rect holds no pixel (bottom <= top or right <= left); the rect is only
+// read (QuickDraw.h). Bridge32 had emptied it and answered nothing, and CrossCards then never drew its board.
 B32_THUNK(_EmptyRect) {
     GuestAddr rect = c.args.ptr();
-    writeRect(c.rt, rect, 0, 0, 0, 0);
+    bool empty = true;
+    if (rect) {
+        int16_t top = c.mem.read<int16_t>(rect), left = c.mem.read<int16_t>(rect + 2);
+        int16_t bottom = c.mem.read<int16_t>(rect + 4), right = c.mem.read<int16_t>(rect + 6);
+        empty = bottom <= top || right <= left;
+    }
+    c.ret(empty ? 1 : 0);
 }
 // void SetEntryColor(PaletteHandle, short entry, const RGBColor *): the palette
 // holds nothing to color.

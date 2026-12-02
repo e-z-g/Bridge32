@@ -335,7 +335,9 @@ uint32_t rgbOfValue(const Surface &s, uint32_t v) {
         uint32_t r = v >> 10 & 31, g = v >> 5 & 31, b = v & 31;
         return (r << 3 | r >> 2) << 16 | (g << 3 | g >> 2) << 8 | (b << 3 | b >> 2);
     }
-    case 1: return v ? 0 : 0xFFFFFF;
+    case 1:  // white and black, or the map's own two colours where it was given them (a 1-bit pixel pattern)
+        if (s.palette && int(v) < s.palette->count) return s.palette->rgb[v];
+        return v ? 0 : 0xFFFFFF;
     default: return s.palette && int(v) < s.palette->count ? s.palette->rgb[v] : 0;
     }
 }
@@ -777,7 +779,10 @@ void blitImage(const Surface &s, const std::vector<uint32_t> &image, int w, int 
     Rect16 d{map.y(dstPic.top), map.x(dstPic.left), map.y(dstPic.bottom), map.x(dstPic.right)};
     int dw = d.right - d.left, dh = d.bottom - d.top, sw = src.right - src.left, sh = src.bottom - src.top;
     if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
-    RegionWalker walk(mask ? *mask : Region{});
+    // The walker keeps a reference: `mask ? *mask : Region{}` would be a copy, gone at the end of the statement (a
+    // masked picture then read freed rows; CrossCards' board crashed so).
+    static const Region none;
+    RegionWalker walk(mask ? *mask : none);
     std::vector<int> spans;
     for (int y = d.top; y < d.bottom; y++) {
         int sy = src.top + (y - d.top) * sh / dh - bounds.top;
@@ -1083,8 +1088,12 @@ B32_THUNK(_FillCRect) {
         GuestAddr map = c.mem.read<uint32_t>(mapHandle);
         Surface tile = surfaceForBits(c.mem, map);
         tile.base = c.mem.read<uint32_t>(dataHandle);
+        // A 1-bit pixel pattern's two colours are its own colour table's (CrossCards' 'ppat' 201, its shadows: two
+        // dark greys), not white and black.
+        if (map && tile.depth == 1 && (c.mem.read<uint16_t>(map + 4) & 0x8000) && c.mem.read<uint32_t>(map + 42))
+            tile.palette = paletteOf(c.mem, c.mem.read<uint32_t>(map + 42));
         int tw = tile.right - tile.left, th = tile.bottom - tile.top;
-        if (map && tile.base && tw > 0 && th > 0 && tile.depth >= 8) {
+        if (map && tile.base && tw > 0 && th > 0 && tile.depth >= 1) {  // any depth: CrossCards' background is 4-bit, its shadows 1-bit
             forClippedSpans(s, r.top + s.dy, r.left + s.dx, r.bottom + s.dy, r.right + s.dx, [&](int y, int x0, int x1) {
                 for (int x = x0; x < x1; x++) {
                     int lx = ((x - s.dx) % tw + tw) % tw, ly = ((y - s.dy) % th + th) % th;
@@ -1096,6 +1105,63 @@ B32_THUNK(_FillCRect) {
         }
     }
     drawShape(c, Verb::Fill, Shape::Rect, r, 0, 0, pattern);
+}
+// void FillCRgn(RgnHandle, PixPatHandle): the region filled with a colour pattern, tiled from the port's origin as
+// FillCRect does (a pixel pattern, type 1), else its black-and-white pattern (CrossCards fills its board's squares
+// so).
+B32_THUNK(_FillCRgn) {
+    Region rgn = readRegion(c.mem, c.args.ptr());
+    GuestAddr pp = c.args.ptr();
+    GuestAddr pat = pp ? c.mem.read<uint32_t>(pp) : 0;
+    uint8_t pattern[8];
+    for (int i = 0; i < 8; i++) pattern[i] = pat ? c.mem.read<uint8_t>(pat + 20 + uint32_t(i)) : 0xFF;
+    GuestAddr mapHandle = pat ? c.mem.read<uint32_t>(pat + 2) : 0, dataHandle = pat ? c.mem.read<uint32_t>(pat + 6) : 0;
+    Surface s;
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    static const bool trace = getenv("B32_TRACE_COPYBITS") != nullptr;
+    if (trace)
+        log("FillCRgn from 0x%08x: region (%d,%d,%d,%d)%s, pattern type %d, map %s, port 0x%08x", c.cpu.returnAddress(), rgn.top, rgn.left,
+            rgn.bottom, rgn.right, rgn.rect ? " a rect" : "", pat ? c.mem.read<int16_t>(pat) : -1, mapHandle ? "yes" : "no", port);
+    if (!rgn.empty() && pat && c.mem.read<int16_t>(pat) == 1 && mapHandle && dataHandle && surfaceForPort(c.rt, port, s)) {
+        GuestAddr map = c.mem.read<uint32_t>(mapHandle);
+        Surface tile = surfaceForBits(c.mem, map);
+        tile.base = c.mem.read<uint32_t>(dataHandle);
+        // A 1-bit pixel pattern's two colours are its own colour table's (CrossCards' 'ppat' 201, its shadows: two
+        // dark greys), not white and black.
+        if (map && tile.depth == 1 && (c.mem.read<uint16_t>(map + 4) & 0x8000) && c.mem.read<uint32_t>(map + 42))
+            tile.palette = paletteOf(c.mem, c.mem.read<uint32_t>(map + 42));
+        int tw = tile.right - tile.left, th = tile.bottom - tile.top;
+        if (trace) {
+            GuestAddr th2 = c.mem.read<uint32_t>(map + 42), t = th2 ? c.mem.read<uint32_t>(th2) : 0;
+            if (t)
+                log("  its colour table 0x%08x: flags %04x, size %d, entries %04x:%04x%04x%04x %04x:%04x%04x%04x; rowBytes %04x", th2,
+                    c.mem.read<uint16_t>(t + 4), c.mem.read<int16_t>(t + 6), c.mem.read<uint16_t>(t + 8), c.mem.read<uint16_t>(t + 10),
+                    c.mem.read<uint16_t>(t + 12), c.mem.read<uint16_t>(t + 14), c.mem.read<uint16_t>(t + 16), c.mem.read<uint16_t>(t + 18),
+                    c.mem.read<uint16_t>(t + 20), c.mem.read<uint16_t>(t + 22), c.mem.read<uint16_t>(map + 4));
+        }
+        if (trace)
+            log("  FillCRgn's pattern: %dx%d at %d bits, base 0x%08x, first pixels %06x %06x %06x", tw, th, tile.depth, tile.base,
+                tile.base ? rgbOfValue(tile, getRaw(tile, tile.left, tile.top)) : 0, tile.base && tw > 1 ? rgbOfValue(tile, getRaw(tile, tile.left + 1, tile.top)) : 0,
+                tile.base && th > 1 ? rgbOfValue(tile, getRaw(tile, tile.left, tile.top + 1)) : 0);
+        if (map && tile.base && tw > 0 && th > 0 && tile.depth >= 1) {  // any depth: CrossCards' background is 4-bit, its shadows 1-bit
+            RegionWalker walk(rgn);
+            std::vector<int> row;
+            for (int y = rgn.top; y < rgn.bottom; y++) {
+                if (rgn.rect) row = {rgn.left, rgn.right};
+                else row = walk.at(y);
+                for (size_t i = 0; i + 1 < row.size(); i += 2)
+                    forClippedSpans(s, y + s.dy, row[i] + s.dx, y + 1 + s.dy, row[i + 1] + s.dx, [&](int py, int x0, int x1) {
+                        for (int x = x0; x < x1; x++) {
+                            int lx = ((x - s.dx) % tw + tw) % tw, ly = ((py - s.dy) % th + th) % th;
+                            putRaw(s, x, py, valueOf(s, rgbOfValue(tile, getRaw(tile, tile.left + lx, tile.top + ly))));
+                        }
+                    });
+            }
+            if (s.window) b32::appkit::showCarbonWindowPort(c.rt, port);
+            return;
+        }
+    }
+    drawRegion(c, Verb::Fill, rgn, pattern);
 }
 // void PaintRgn(RgnHandle), EraseRgn, InvertRgn, FrameRgn, FillRgn(RgnHandle, const Pattern *)
 B32_THUNK(_PaintRgn) { drawRegion(c, Verb::Paint, readRegion(c.mem, c.args.ptr())); }
@@ -1516,6 +1582,22 @@ B32_THUNK(_DrawPicture) {
     GuestAddr pic = c.args.ptr();
     GuestAddr dst = c.args.ptr();
     if (dst) drawPicture(c, pic, readRect(c.mem, dst));
+    // With B32_TRACE_COPYBITS: the picture's frame, size and first opcodes, the destination, and the port.
+    static const bool trace = getenv("B32_TRACE_COPYBITS") != nullptr;
+    if (trace && dst) {
+        GuestAddr p = pic ? c.mem.read<uint32_t>(pic) : 0;
+        Rect16 d = readRect(c.mem, dst);
+        GuestAddr port = b32::appkit::currentQuickDrawPort();
+        Surface s;
+        bool ok = surfaceForPort(c.rt, port, s);
+        log("DrawPicture from 0x%08x: handle 0x%08x (%u bytes, frame %d,%d,%d,%d, bytes 10-17 %02x%02x %02x%02x %02x%02x %02x%02x) -> [%d,%d,%d,%d] port 0x%08x%s base 0x%08x (%d,%d,%d,%d) %d-bit",
+            c.cpu.returnAddress(), pic, p ? c.heap.sizeOf(p) : 0, p ? c.mem.read<int16_t>(p + 2) : 0, p ? c.mem.read<int16_t>(p + 4) : 0,
+            p ? c.mem.read<int16_t>(p + 6) : 0, p ? c.mem.read<int16_t>(p + 8) : 0,
+            p ? c.mem.read<uint8_t>(p + 10) : 0, p ? c.mem.read<uint8_t>(p + 11) : 0, p ? c.mem.read<uint8_t>(p + 12) : 0, p ? c.mem.read<uint8_t>(p + 13) : 0,
+            p ? c.mem.read<uint8_t>(p + 14) : 0, p ? c.mem.read<uint8_t>(p + 15) : 0, p ? c.mem.read<uint8_t>(p + 16) : 0, p ? c.mem.read<uint8_t>(p + 17) : 0,
+            d.top, d.left, d.bottom, d.right, port, ok && s.window ? " (a window)" : "", ok ? s.base : 0, ok ? s.top : 0, ok ? s.left : 0,
+            ok ? s.bottom : 0, ok ? s.right : 0, ok ? s.depth : 0);
+    }
 }
 
 // --- copying -----------------------------------------------------------------------------------------
@@ -1540,7 +1622,8 @@ void copyBits(Call &c, Surface &src, Surface &dst, Rect16 s, Rect16 d, int mode,
         map.resize(size_t(1) << src.depth);
         for (size_t i = 0; i < map.size(); i++) map[i] = valueOf(dst, rgbOfValue(src, uint32_t(i)));
     }
-    RegionWalker walk(maskRgn ? *maskRgn : Region{});
+    static const Region none;  // not `maskRgn ? *maskRgn : Region{}`, a temporary copy the walker would outlive
+    RegionWalker walk(maskRgn ? *maskRgn : none);
     for (int y = d.top; y < d.bottom; y++) {
         if (y < dst.clipTop || y >= dst.clipBottom) continue;
         int sy = s.top + (same ? y - d.top : (y - d.top) * sh / dh);
@@ -1678,6 +1761,24 @@ B32_THUNK(_CopyBits) {
     clipToPort(c, dst);
     Region mask;
     if (maskHandle) mask = readRegion(c.mem, maskHandle);
+    // B32_TRACE_COPYBITS=1: each copy's source and destination (base, bounds, depth), rects and mode, and whether the
+    // source rect is all one colour (a world nothing was drawn in).
+    static const bool trace = getenv("B32_TRACE_COPYBITS") != nullptr;
+    if (trace) {
+        Rect16 sr = readRect(c.mem, srcRect), dr = readRect(c.mem, dstRect);
+        bool flat = true;
+        uint32_t first = 0;
+        for (int y = std::max(sr.top, src.top); y < std::min(sr.bottom, src.bottom) && flat; y += 3)
+            for (int x = std::max(sr.left, src.left); x < std::min(sr.right, src.right); x += 3) {
+                uint32_t v = getRaw(src, x, y);
+                if (y == std::max(sr.top, src.top) && x == std::max(sr.left, src.left)) first = v;
+                else if (v != first) { flat = false; break; }
+            }
+        log("CopyBits from 0x%08x: src 0x%08x (%d,%d,%d,%d) %d-bit [%d,%d,%d,%d] -> dst 0x%08x (%d,%d,%d,%d) %d-bit [%d,%d,%d,%d] mode %d%s%s",
+            c.cpu.returnAddress(), src.base, src.top, src.left, src.bottom, src.right, src.depth, sr.top, sr.left, sr.bottom, sr.right,
+            dst.base, dst.top, dst.left, dst.bottom, dst.right, dst.depth, dr.top, dr.left, dr.bottom, dr.right, mode,
+            maskHandle ? " masked" : "", flat ? " (source all one colour)" : "");
+    }
     copyBits(c, src, dst, readRect(c.mem, srcRect), readRect(c.mem, dstRect), mode, maskHandle ? &mask : nullptr, nullptr, {});
     b32::appkit::showAfterCopyInto(c.rt, dst.base);
 }

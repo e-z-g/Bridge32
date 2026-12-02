@@ -635,6 +635,14 @@ B32_THUNK(_FindFolder) {
     }
     NSString *path = NSSearchPathForDirectoriesInDomains(which, NSUserDomainMask, YES).firstObject;
     if (type == 'pref') path = [path stringByAppendingPathComponent:@"Preferences"];
+    // B32_PREFERENCES=folder: the Preferences folder a test run gives the program instead of the user's, made if
+    // missing, so runs start fresh and leave the user's own preferences alone (CrossCards counted every test run
+    // as a launch toward its shareware reminder, which then came up in the middle of later runs).
+    if (type == 'pref')
+        if (const char *own = getenv("B32_PREFERENCES")) {
+            path = @(own);
+            create = true;
+        }
     if (type == 'temp' || type == 'flnt') path = NSTemporaryDirectory();
     // kFrameworksFolderType, by domain: the system's (kSystemDomain, and kOnAppropriateDisk), the local, or the
     // user's. Unity 2.x's players find OpenAL.framework this way, and without it never opened their sound.
