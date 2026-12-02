@@ -81,33 +81,8 @@ bool PowerCpu::threadState(int flavor, GuestAddr state, GuestAddr countOut) {
 // chain to the old one so a frame chain walks through it. The first eight
 // words go in r3-r10 and the rest on the stack; r12 holds the function's
 // address, which position-independent code uses to find its own data.
-namespace {
-std::mutex cfmCodeLock;
-std::vector<std::pair<GuestAddr, uint32_t>> cfmCode;
-std::atomic<bool> haveCfmCode{false};
-}  // namespace
-
-void PowerCpu::addCfmCode(GuestAddr addr, uint32_t size) {
-    std::lock_guard guard(cfmCodeLock);
-    cfmCode.push_back({addr, size});
-    haveCfmCode = true;
-}
-
-bool PowerCpu::isCfmCode(GuestAddr addr) {
-    if (addr >= layout::kStubBase && addr - layout::kStubBase < layout::kStubRegionSize) return true;
-    std::lock_guard guard(cfmCodeLock);
-    for (const auto &[start, size] : cfmCode)
-        if (addr >= start && addr - start < size) return true;
-    return false;
-}
-
 uint64_t PowerCpu::call(GuestAddr fn, const std::vector<uint32_t> &args, const std::vector<double> &floats) {
     std::vector<uint8_t> saved = saveState();
-    // A CFM function pointer is a transition vector: its code, and the TOC it runs with in r2.
-    if (haveCfmCode && !isCfmCode(fn) && mem().isMapped(fn) && isCfmCode(mem().read<uint32_t>(fn))) {
-        setReg(2, mem().read<uint32_t>(fn + 4));
-        fn = mem().read<uint32_t>(fn);
-    }
     for (size_t i = 0; i < floats.size() && i < 13; i++) setFpr(1 + int(i), floats[i]);
     uint32_t oldSp = reg(SP);
     uint32_t words = args.size() > kRegisterArgs ? uint32_t(args.size()) : kRegisterArgs;

@@ -242,16 +242,6 @@ B32_THUNK(_CFBundleGetFunctionPointerForName) {
     }
     std::string symbol = std::string("_") + name.UTF8String;
     GuestAddr code = c.rt.lookUp(symbol, true);
-#if defined(B32_GUEST_PPC)
-    // A CFM caller calls what it gets through a transition vector, { code, TOC }, without wrapping it itself
-    // (Zoombinis Mountain Rescue's OSXVideoRequest, for ApplicationServices' display calls): it gets one. A variable
-    // asked for so (Bubble Trouble's errno) is given as it is.
-    if (code && b32::PowerCpu::isCfmCode(c.cpu.returnAddress()) && !c.rt.dataSymbol(symbol)) {
-        GuestAddr vector = c.heap.calloc(1, 8);
-        c.mem.write<uint32_t>(vector, code);
-        code = vector;
-    }
-#endif
     c.ret(code);
 }
 

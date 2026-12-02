@@ -5,7 +5,6 @@
 #include "core/cpu/Cpu.h"
 #include "core/loader/MachO.h"
 #if defined(B32_GUEST_PPC)
-#include "core/loader/Pef.h"
 #include <map>
 #endif
 #include "core/mem/GuestHeap.h"
@@ -43,19 +42,9 @@ class Bridge;
 }
 
 class Runtime;
-#if defined(B32_GUEST_PPC)
-// An FSSpec for a file at spec, for a CFM fragment's init block (the AppKit shell's File Manager).
-void pefFileSpec(Runtime &rt, Cpu &cpu, GuestAddr spec, const std::string &path);
-// Opens a CFM program's resource fork as the application's resource file (the AppKit shell's Resource Manager).
-void pefOpenProgramResources(Runtime &rt, const std::string &path);
-#endif
 
 class Runtime {
 public:
-    // A classic Mac OS program (a CFM program importing InterfaceLib, not CarbonLib), which reads the Toolbox's
-    // records (windows, controls, dialogs) directly in its own memory: the classic Window, Control and Dialog
-    // Managers (classicui.mm, carbon_ui.mm) keep those records there for it.
-    bool classicToolbox() const { return classicToolbox_; }
     using CpuFactory = std::function<std::unique_ptr<Cpu>(GuestMemory &, Cpu::SvcHandler)>;
 
     explicit Runtime(CpuFactory makeCpu);
@@ -94,18 +83,6 @@ public:
     // host can't stand in for, such as GCC's libstdc++: a library the guest
     // links that is found here is loaded and run as guest code.
     void addGuestLibraryDir(const std::string &dir) { guestLibraryDirs_.push_back(dir); }
-#if defined(B32_GUEST_PPC)
-    // The Code Fragment Manager's calls (core/thunks/cfm.cpp): a connection to a fragment by name, one the program
-    // loaded or a system library Bridge32 stands in for, and a symbol through it (its class: 2 a transition vector,
-    // 1 data). 0 for none.
-    uint32_t cfmConnect(const std::string &name);
-    GuestAddr cfmSymbol(uint32_t connection, const std::string &symbol, int *symbolClass);
-    // GetDiskFragment: the PEF container at offset (length 0: to the end) of the file's data fork, loaded once and
-    // its init routine run on the calling thread; a connection for cfmSymbol, 0 if it isn't one. *main gets its main.
-    uint32_t cfmLoadFile(Cpu &cpu, const std::string &path, uint32_t offset, uint32_t length, GuestAddr *main);
-    // A fragment's init routine, given a CFragSystem7InitBlock that locates it in the file; its result.
-    int32_t runPefInit(Cpu &cpu, GuestAddr init, const std::string &file);
-#endif
     // A function the app or a guest library loaded so far exports under this name, or 0: for an import that
     // found nothing when its image was bound.
     GuestAddr lateExport(const std::string &symbol);
@@ -193,20 +170,7 @@ private:
     std::unordered_map<GuestAddr, GuestAddr> thisShims_;  // library constructor -> shim returning this
     GuestAddr nextLibraryBase_;
     bool sharedRegionReserved_ = false;  // split-segment libraries' addresses, taken from the heap
-    bool classicToolbox_ = false;
     std::unordered_map<std::string, GuestAddr> data_;
-#if defined(B32_GUEST_PPC)
-    // A CFM program (a PEF container) and the fragments it imports from its own folder (core/loader/Pef.h).
-    bool pef_ = false;
-    std::map<std::string, PefFragment> pefLibraries_;  // by the name the program imports them by
-    std::vector<std::pair<GuestAddr, std::string>> pefInits_;  // the fragments' init routines and files, dependencies first
-    std::unordered_map<std::string, GuestAddr> thunkVectors_;  // a thunk's transition vector, by symbol
-    void loadPef(const std::string &path);
-    GuestAddr thunkVector(const std::string &symbol);
-    const PefFragment *pefLibrary(const std::string &name);
-    PefLoader makePefLoader();
-    std::vector<std::string> cfmConnections_;  // GetSharedLibrary's connections, by number - 1
-#endif
     std::unordered_map<std::string, GuestAddr> strings_;
 };
 

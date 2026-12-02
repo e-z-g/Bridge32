@@ -98,11 +98,6 @@ struct CWindow {
     // the window's own background under the controls (Nanosaur 2's anaglyph calibration window: a picture in a pane
     // among sliders and text, which the black screen behind it hid).
     bool panesOnly = false;
-    // A classic program's window drawn by the program's own window definition (WDEF): a borderless NSWindow over the
-    // structure region the definition computes, the content inset in it by these (points).
-    bool framed = false;
-    int wdefVariant = 0;
-    double insetLeft = 0, insetTop = 0, insetRight = 0, insetBottom = 0;
 };
 struct CEvent {
     uint32_t cls, kind;
@@ -653,11 +648,6 @@ void showWindowPixels(Runtime &rt, CWindow *w) {
     NSView *view = w->content;
     dispatch_async(dispatch_get_main_queue(), ^{
         NSRect g = globalBounds(w);
-        if (w->framed) {  // the content view covers the whole frame, which the window's definition drew
-            NSRect f = w->window.frame;
-            CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
-            g = NSMakeRect(f.origin.x, screen - NSMaxY(f), f.size.width, f.size.height);
-        }
         queued->store(false);
         GuestAddr base = mem->read<uint32_t>(map);
         if (!base) return;
@@ -829,9 +819,6 @@ NSRect readRect(Call &c, GuestAddr in) {
 }
 NSRect globalBounds(CWindow *w) {
     NSRect content = [w->window contentRectForFrameRect:w->window.frame];
-    if (w->framed)
-        content = NSMakeRect(content.origin.x + w->insetLeft, content.origin.y + w->insetBottom,
-                             content.size.width - w->insetLeft - w->insetRight, content.size.height - w->insetTop - w->insetBottom);
     CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
     return NSMakeRect(content.origin.x, screen - NSMaxY(content), content.size.width, content.size.height);
 }
@@ -1297,17 +1284,10 @@ B32_THUNK(_CreateWindowFromNib) {
 
 // --- windows ------------------------------------------------------------------------------
 
-// --- the classic Window Manager, for a classic program (Runtime::classicToolbox) ---------------------------
-// Its WindowRecords keep their regions and definition where the program reads them: strucRgn, contRgn and updateRgn
-// (114, 118, 122, in global coordinates for the first two), windowDefProc (126) and dataHandle (130). A window whose
-// procID names a definition of the program's own (a 'WDEF' of id 128 or more: procID is 16 x id + variant) is drawn
-// by it: Cythera's WDEFs 1000-1003 are six-byte stubs it patches at run time into JMP (4EF9) to a routine descriptor
-// for its MyWDEF (the Cythera workspace's SYSTEMLESS-NOTES.md, 22-23 September), called as
-// WDEF(variant, window, message, param): wDraw 0, wHit 1, wCalcRgns 2, wNew 3, wDispose 4. Such a window is a
-// borderless NSWindow over the structure region wCalcRgns computes, its content inset in it; the definition draws the
-// frame through the Window Manager port, onto the screen's pixels, which the window shows.
+// --- a window's update region ----------------------------------------------------------------------
+// Kept in the window's record (updateRgn, 122, global coordinates), for update events (InvalWindowRect, BeginUpdate).
+// The classic Window Manager (strucRgn, contRgn, a program's own WDEF) is on the cfm branch.
 namespace {
-constexpr int kWDraw = 0, kWHit = 1, kWCalcRgns = 2, kWNew = 3, kWDispose = 4;
 
 void writeRectRegion(GuestMemory &mem, GuestAddr handle, int top, int left, int bottom, int right) {
     GuestAddr r = handle ? mem.read<uint32_t>(handle) : 0;
@@ -1326,158 +1306,13 @@ bool regionEmpty(GuestMemory &mem, GuestAddr handle) {
     return b[2] <= b[0] || b[3] <= b[1];
 }
 
-// The program's definition behind a definition handle: the routine its JMP stub goes to, or 0 (68K code, which
-// isn't run here).
-GuestAddr definitionRoutine(GuestMemory &mem, GuestAddr handle) {
-    GuestAddr code = handle ? mem.read<uint32_t>(handle) : 0;
-    if (!code || mem.read<uint16_t>(code) != 0x4EF9) return 0;
-    return mem.read<uint32_t>(code + 2);
-}
-// The definition called as the Window Manager called it: the Window Manager port clipped to the window's structure
-// (and, while it draws, without the windows in front: ClipAbove, Macintosh Toolbox Essentials p. 4-118).
-uint32_t callWindowDef(Call &c, CWindow *w, int message, uint32_t param) {
-    GuestAddr routine = definitionRoutine(c.mem, c.mem.read<uint32_t>(w->handle + kWindowDefProc));
-    if (!w->framed || !routine) return 0;
-    GuestAddr saved = b32::appkit::currentQuickDrawPort();
-    GuestAddr wmgr = b32::appkit::wmgrPort(c.rt);
-    int sb[4];
-    regionBox(c.mem, c.mem.read<uint32_t>(w->handle + kStrucRgn), sb);
-    std::vector<uint8_t> clip(10);
-    const int fields[5] = {10, sb[0], sb[1], sb[2], sb[3]};
-    for (int i = 0; i < 5; i++) {
-        uint16_t v = uint16_t(fields[i]);
-#if defined(B32_GUEST_BIG_ENDIAN)
-        clip[size_t(i) * 2] = uint8_t(v >> 8), clip[size_t(i) * 2 + 1] = uint8_t(v);
-#else
-        clip[size_t(i) * 2] = uint8_t(v), clip[size_t(i) * 2 + 1] = uint8_t(v >> 8);
-#endif
-    }
-    if (sb[2] > sb[0]) b32::appkit::editPortState(wmgr, [&](b32::appkit::PortState &p) { p.clip = clip; });
-    GuestAddr before = b32::appkit::wmgrDrawingFor;
-    b32::appkit::wmgrDrawingFor = w->handle;
-    uint32_t result = uint32_t(c.cpu.call(routine, {uint32_t(w->wdefVariant), w->handle, uint32_t(message), param}));
-    b32::appkit::wmgrDrawingFor = before;
-    b32::appkit::setCurrentPort(c.rt, saved);
-    return result;
-}
 
-// The window's regions for where it is now: a framed window's from its definition (with its port's portBits.bounds
-// at GrafPort's 8 and 10 for the call: the global origin, which the definition reads there, where a CGrafPort keeps
-// grafVars), and the NSWindow made to cover the structure; any other's from its content and frame.
-void classicRegions(Call &c, CWindow *w) {
-    b32::appkit::syncWindowPort(c.rt, w->handle);
-    NSRect g = globalBounds(w);
-    int top = int(g.origin.y), left = int(g.origin.x), bottom = int(NSMaxY(g)), right = int(NSMaxX(g));
-    writeRectRegion(c.mem, c.mem.read<uint32_t>(w->handle + kContRgn), top, left, bottom, right);
-    if (!w->framed) {
-        NSRect f = w->window.frame;
-        CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
-        writeRectRegion(c.mem, c.mem.read<uint32_t>(w->handle + kStrucRgn), int(screen - NSMaxY(f)), int(f.origin.x),
-                        int(screen - f.origin.y), int(NSMaxX(f)));
-        return;
-    }
-    writeRectRegion(c.mem, c.mem.read<uint32_t>(w->handle + kStrucRgn), top, left, bottom, right);
-    GuestAddr map = c.mem.read<uint32_t>(c.mem.read<uint32_t>(w->handle + b32::appkit::kPortPixMap));
-    uint32_t grafVars = c.mem.read<uint32_t>(w->handle + 8);
-    c.mem.write<int16_t>(w->handle + 8, c.mem.read<int16_t>(map + 6));
-    c.mem.write<int16_t>(w->handle + 10, c.mem.read<int16_t>(map + 8));
-    callWindowDef(c, w, kWCalcRgns, 0);
-    c.mem.write<uint32_t>(w->handle + 8, grafVars);
-    int sb[4], cb[4];
-    regionBox(c.mem, c.mem.read<uint32_t>(w->handle + kStrucRgn), sb);
-    regionBox(c.mem, c.mem.read<uint32_t>(w->handle + kContRgn), cb);
-    static const bool trace = getenv("B32_TRACE_WINDOWS") != nullptr;
-    if (trace)
-        log("wCalcRgns for 0x%08x (content %d,%d,%d,%d): structure %d,%d,%d,%d, content %d,%d,%d,%d", w->handle, top, left, bottom, right,
-            sb[0], sb[1], sb[2], sb[3], cb[0], cb[1], cb[2], cb[3]);
-    if (sb[2] <= sb[0] || sb[3] <= sb[1]) return;
-    w->insetLeft = cb[1] - sb[1], w->insetTop = cb[0] - sb[0], w->insetRight = sb[3] - cb[3], w->insetBottom = sb[2] - cb[2];
-    CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
-    NSRect frame = NSMakeRect(sb[1], screen - sb[2], sb[3] - sb[1], sb[2] - sb[0]);
-    runOnMainThread(^{
-        if (!NSEqualRects(w->window.frame, frame)) [w->window setFrame:frame display:NO];
-    });
-    b32::appkit::syncWindowPort(c.rt, w->handle);
-}
-
-// The classic events the Event Manager makes rather than takes from the user: activate events (8; the modifiers'
-// activeFlag 1 for activating) for windows coming to and leaving the front, update events (6) for visible windows
-// with something in their updateRgn.
-struct ClassicEvent {
-    int16_t what;
-    GuestAddr window;
-    uint16_t modifiers;
-};
-std::deque<ClassicEvent> classicEvents;
-GuestAddr classicFront = 0;
-
-// The window's frame drawn by its definition, and its content painted with its port's background.
-void drawFrame(Call &c, CWindow *w) {
-    static const bool trace = getenv("B32_TRACE_WINDOWS") != nullptr;
-    if (trace && w->framed) log("wDraw 0x%08x: %s", w->handle, w->window.visible ? "visible" : "hidden, not drawn");
-    if (w->framed && w->window.visible) callWindowDef(c, w, kWDraw, 0);
-}
 void invalidate(Call &c, CWindow *w, int top, int left, int bottom, int right) {
     GuestAddr handle = c.mem.read<uint32_t>(w->handle + kUpdateRgn);
     int b[4];
     regionBox(c.mem, handle, b);
     if (b[2] > b[0] && b[3] > b[1]) top = std::min(top, b[0]), left = std::min(left, b[1]), bottom = std::max(bottom, b[2]), right = std::max(right, b[3]);
     writeRectRegion(c.mem, handle, top, left, bottom, right);
-}
-void invalidateAll(Call &c, CWindow *w) {
-    NSRect g = globalBounds(w);
-    invalidate(c, w, int(g.origin.y), int(g.origin.x), int(NSMaxY(g)), int(NSMaxX(g)));
-}
-// A window hidden or gone: the windows that were behind it have its place to update, and their frames redrawn, as
-// PaintBehind did (the screen's pixels are shared, so its pixels would stay).
-void exposeBehind(Call &c, CWindow *gone) {
-    NSRect f = gone->window.frame;
-    CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
-    int top = int(screen - NSMaxY(f)), left = int(f.origin.x), bottom = int(screen - f.origin.y), right = int(NSMaxX(f));
-    for (auto &[handle, w] : windows) {
-        if (w == gone || !w->window.visible) continue;
-        NSRect g = w->window.frame;
-        int t = std::max(top, int(screen - NSMaxY(g))), l = std::max(left, int(g.origin.x));
-        int b = std::min(bottom, int(screen - g.origin.y)), r = std::min(right, int(NSMaxX(g)));
-        if (t >= b || l >= r) continue;
-        NSRect content = globalBounds(w);
-        int ct = std::max(t, int(content.origin.y)), cl = std::max(l, int(content.origin.x));
-        int cb = std::min(b, int(NSMaxY(content))), cr = std::min(r, int(NSMaxX(content)));
-        if (ct < cb && cl < cr) invalidate(c, w, ct, cl, cb, cr);
-        drawFrame(c, w);
-    }
-}
-// The front window changed: deactivate the old one, activate the new, both redrawn by their definitions.
-void noteFront(Call &c) {
-    GuestAddr front = 0;
-    for (NSWindow *ns in NSApp.orderedWindows) {
-        if (!ns.visible) continue;
-        for (auto &[handle, window] : windows)
-            if (window->window == ns) front = handle;
-        if (front) break;
-    }
-    if (front == classicFront) return;
-    linkWindows(c);
-    if (classicFront && windows.count(classicFront)) {
-        classicEvents.push_back({8, classicFront, 0});
-        drawFrame(c, windows[classicFront]);
-    }
-    classicFront = front;
-    if (front) {
-        classicEvents.push_back({8, front, 1});
-        drawFrame(c, windows[front]);
-    }
-}
-// The next event the Event Manager makes, if any.
-bool takeClassicEvent(Call &c, int16_t &what, uint32_t &message, uint16_t &modifiers) {
-    if (!c.rt.classicToolbox()) return false;
-    if (!classicEvents.empty()) {
-        ClassicEvent e = classicEvents.front();
-        classicEvents.pop_front();
-        what = e.what, message = e.window, modifiers = e.modifiers;
-        return true;
-    }
-    return false;
 }
 bool takeUpdateEvent(Call &c, uint32_t &message) {
     linkWindows(c);
@@ -1505,16 +1340,13 @@ void classicInvalidate(Call &c, GuestAddr window, int top, int left, int bottom,
 }
 }  // namespace b32::appkit
 
-// A classic window: a document window's frame for the standard document definitions (procID 0-15: documentProc,
-// noGrowDocProc, zoomDocProc and their variants), none for the rest (dBoxProc, plainDBox, altDBoxProc and a program's
-// own WDEF, procID 16 x id + variant), whose frames the program or its definition drew. For a classic program, a
-// window with a WDEF of its own is set up and drawn by it (above).
+// A window from NewWindow, NewCWindow or 'WIND': a document window's frame for the standard document definitions
+// (procID 0-15: documentProc, noGrowDocProc, zoomDocProc and their variants), none for the rest (dBoxProc, plainDBox,
+// altDBoxProc), whose frames the program drew.
 GuestAddr newClassicWindow(Call &c, NSRect rect, NSString *title, bool visible, int procID, uint32_t refcon) {
     ensureCarbonApplication();
     bool document = (procID >= 0 && procID < 16 && procID != 1 && procID != 2 && procID != 3) || procID == 16;
-    int defID = procID >> 4;
-    GuestAddr wdef = c.rt.classicToolbox() && defID >= 128 ? b32::appkit::guestResource(c, 'WDEF', int16_t(defID)) : 0;
-    NSWindowStyleMask style = document && !wdef ? NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
+    NSWindowStyleMask style = document ? NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
                                                 : NSWindowStyleMaskBorderless;
     NSWindow *ns = makeNSWindow(rect, style);
     __block CWindow *window = nullptr;
@@ -1524,35 +1356,8 @@ GuestAddr newClassicWindow(Call &c, NSRect rect, NSString *title, bool visible, 
         window->refcon = refcon;
         c.mem.write<uint32_t>(window->handle + kWindowRefCon, refcon);
     });
-    if (c.rt.classicToolbox()) {
-        if (title) {
-            NSData *bytes = [title dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
-            GuestAddr titleHandle = c.heap.calloc(1, 4), block = c.heap.calloc(1, 256);
-            c.mem.write<uint8_t>(block, uint8_t(std::min<NSUInteger>(bytes.length, 255)));
-            c.mem.copyIn(block + 1, bytes.bytes, std::min<NSUInteger>(bytes.length, 255));
-            c.mem.write<uint32_t>(titleHandle, block);
-            c.mem.write<uint32_t>(window->handle + 134, titleHandle);  // titleHandle
-        }
-        static const bool trace = getenv("B32_TRACE_WINDOWS") != nullptr;
-        if (trace && defID >= 128) {
-            GuestAddr code = wdef ? c.mem.read<uint32_t>(wdef) : 0;
-            log("window procID %d: WDEF %d handle 0x%08x code 0x%08x first %04x routine 0x%08x", procID, defID, wdef, code,
-                code ? c.mem.read<uint16_t>(code) : 0, definitionRoutine(c.mem, wdef));
-        }
-        if (wdef && definitionRoutine(c.mem, wdef)) {
-            window->framed = true;
-            window->wdefVariant = procID & 15;
-            c.mem.write<uint32_t>(window->handle + kWindowDefProc, wdef);
-            callWindowDef(c, window, kWNew, 0);
-        }
-        classicRegions(c, window);
-    }
     if (visible) {
         runOnMainThread(^{ [ns makeKeyAndOrderFront:nil]; });
-        if (c.rt.classicToolbox()) {
-            invalidateAll(c, window);
-            noteFront(c);
-        }
     }
     return window->handle;
 }
@@ -1637,17 +1442,10 @@ B32_THUNK(_SetWTitle) {
 namespace {
 void disposeWindow(Call &c, GuestAddr handle);
 }
-namespace b32::appkit {
-void disposeClassicWindow(Call &c, GuestAddr handle) { disposeWindow(c, handle); }
-}
 B32_THUNK(_DisposeWindow) { disposeWindow(c, c.args.ptr()); }
 namespace {
 void disposeWindow(Call &c, GuestAddr handle) {
     if (CWindow *w = windowOf(handle)) {
-        if (c.rt.classicToolbox()) {
-            callWindowDef(c, w, kWDispose, 0);
-            if (w->window.visible) exposeBehind(c, w);
-        }
         runOnMainThread(^{ [w->window orderOut:nil]; });
         w->window.delegate = nil;
         for (CControl *control : w->controls) {
@@ -1657,9 +1455,7 @@ void disposeWindow(Call &c, GuestAddr handle) {
         windows.erase(handle);
     }
     linkWindows(c);
-    if (c.rt.classicToolbox()) noteFront(c);
 }
-void showClassic(Call &c, CWindow *w);
 }  // namespace
 // void ShowHide(WindowRef, Boolean show): shown or hidden, its place in the order kept.
 B32_THUNK(_ShowHide) {
@@ -1673,13 +1469,6 @@ B32_THUNK(_ShowHide) {
         });
     }
     linkWindows(c);
-    if (w && c.rt.classicToolbox()) {
-        if (show) showClassic(c, w);
-        else {
-            exposeBehind(c, w);
-            noteFront(c);
-        }
-    }
 }
 // void BeginUpdate(WindowRef), EndUpdate(WindowRef): the program's update drawing goes over the whole window (the
 // visRgn isn't narrowed to the update region); EndUpdate empties the updateRgn. ValidRect, ValidRgn: likewise.
@@ -1704,20 +1493,6 @@ namespace b32::appkit {
 void qdEraseRect(Call &c, int top, int left, int bottom, int right);
 }
 namespace {
-// A classic window shown: its frame drawn, its content painted with its port's background (as the Window Manager
-// painted a window shown), all of it to be updated, and it brought to the front.
-void showClassic(Call &c, CWindow *w) {
-    classicRegions(c, w);
-    linkWindows(c);
-    drawFrame(c, w);
-    GuestAddr saved = b32::appkit::currentQuickDrawPort();
-    b32::appkit::setCurrentPort(c.rt, w->handle);
-    GuestAddr r = w->handle + b32::appkit::kPortRect;
-    b32::appkit::qdEraseRect(c, c.mem.read<int16_t>(r), c.mem.read<int16_t>(r + 2), c.mem.read<int16_t>(r + 4), c.mem.read<int16_t>(r + 6));
-    b32::appkit::setCurrentPort(c.rt, saved);
-    invalidateAll(c, w);
-    noteFront(c);
-}
 }  // namespace
 // A window's user panes draw themselves through their procedures (ControlUserPaneDrawProcPtr: control, part 0).
 namespace {
@@ -1730,23 +1505,16 @@ B32_THUNK(_ShowWindow) {
     CWindow *w = windowOf(c.args.ptr());
     if (w) runOnMainThread(^{ [w->window makeKeyAndOrderFront:nil]; });
     linkWindows(c);
-    if (w && c.rt.classicToolbox()) showClassic(c, w);
     if (w) drawUserPanes(w);
 }
 B32_THUNK(_HideWindow) {
     CWindow *w = windowOf(c.args.ptr());
-    bool wasVisible = w && w->window.visible;
     if (w) runOnMainThread(^{ [w->window orderOut:nil]; });
     linkWindows(c);
-    if (w && c.rt.classicToolbox()) {
-        if (wasVisible) exposeBehind(c, w);
-        noteFront(c);
-    }
 }
 B32_THUNK(_SelectWindow) {
     CWindow *w = windowOf(c.args.ptr());
     if (w) runOnMainThread(^{ [w->window makeKeyAndOrderFront:nil]; });
-    if (w && c.rt.classicToolbox()) noteFront(c);
 }
 // void BringToFront(WindowRef): front of the others; a hidden window stays hidden (AppKit's ordering would show it).
 B32_THUNK(_BringToFront) {
@@ -1754,7 +1522,6 @@ B32_THUNK(_BringToFront) {
     if (w) runOnMainThread(^{
         if (w->window.visible) [w->window orderFront:nil];
     });
-    if (w && c.rt.classicToolbox()) noteFront(c);
 }
 B32_THUNK(_ActivateWindow) { c.ret(0); }
 B32_THUNK(_IsWindowVisible) {
@@ -1919,24 +1686,12 @@ B32_THUNK(_MoveWindow) {
     if (!w) return;
     runOnMainThread(^{
         CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
-        if (w->framed) {  // the frame placed so the content's top left is there
-            NSRect frame = w->window.frame;
-            frame.origin = NSMakePoint(h - w->insetLeft, screen - (v - w->insetTop) - frame.size.height);
-            [w->window setFrame:frame display:YES];
-        } else {
-            NSRect content = [w->window contentRectForFrameRect:w->window.frame];
-            content.origin = NSMakePoint(h, screen - v - content.size.height);
-            [w->window setFrame:[w->window frameRectForContentRect:content] display:YES];
-        }
+        NSRect content = [w->window contentRectForFrameRect:w->window.frame];
+        content.origin = NSMakePoint(h, screen - v - content.size.height);
+        [w->window setFrame:[w->window frameRectForContentRect:content] display:YES];
         if (front) [w->window makeKeyAndOrderFront:nil];
     });
     b32::appkit::syncWindowPort(c.rt, handle);
-    if (c.rt.classicToolbox()) {
-        classicRegions(c, w);
-        drawFrame(c, w);
-        invalidateAll(c, w);
-        if (front) noteFront(c);
-    }
 }
 // void SizeWindow(WindowRef, short width, short height, Boolean update): the content that size, its top left kept.
 B32_THUNK(_SizeWindow) {
@@ -1946,14 +1701,6 @@ B32_THUNK(_SizeWindow) {
     CWindow *w = windowOf(handle);
     if (!w || width <= 0 || height <= 0) return;
     runOnMainThread(^{
-        if (w->framed) {
-            NSRect frame = w->window.frame;
-            CGFloat top = NSMaxY(frame);
-            frame.size = NSMakeSize(width + w->insetLeft + w->insetRight, height + w->insetTop + w->insetBottom);
-            frame.origin.y = top - frame.size.height;
-            [w->window setFrame:frame display:YES];
-            return;
-        }
         NSRect content = [w->window contentRectForFrameRect:w->window.frame];
         CGFloat top = NSMaxY(content);
         content.size = NSMakeSize(width, height);
@@ -1961,11 +1708,6 @@ B32_THUNK(_SizeWindow) {
         [w->window setFrame:[w->window frameRectForContentRect:content] display:YES];
     });
     b32::appkit::syncWindowPort(c.rt, handle);
-    if (c.rt.classicToolbox()) {
-        classicRegions(c, w);
-        drawFrame(c, w);
-        invalidateAll(c, w);
-    }
 }
 namespace { uint32_t pressedButtons(); NSPoint globalMouse(); }
 // void DragWindow(WindowRef, Point start, const Rect *bounds): the window follows the pointer while the button is
@@ -1988,21 +1730,13 @@ B32_THUNK(_DragWindow) {
         runOnMainThread(^{
             CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
             NSRect frame = w->window.frame;
-            frame.origin = NSMakePoint(h - w->insetLeft, screen - (v - w->insetTop) - frame.size.height);
-            if (!w->framed) {
-                NSRect content = [w->window contentRectForFrameRect:frame];
-                frame.origin.x += frame.origin.x - content.origin.x;
-            }
+            frame.origin = NSMakePoint(h, screen - v - frame.size.height);
+            NSRect content = [w->window contentRectForFrameRect:frame];
+            frame.origin.x += frame.origin.x - content.origin.x;
             [w->window setFrameOrigin:frame.origin];
         });
     }
     b32::appkit::syncWindowPort(c.rt, handle);
-    if (c.rt.classicToolbox()) {
-        classicRegions(c, w);
-        drawFrame(c, w);
-        invalidateAll(c, w);
-        noteFront(c);
-    }
 }
 // void SendBehind(WindowRef, WindowRef behind): behind that window, or to the back (0).
 B32_THUNK(_SendBehind) {
@@ -2014,7 +1748,6 @@ B32_THUNK(_SendBehind) {
         if (other) [w->window orderWindow:NSWindowBelow relativeTo:other->window.windowNumber];
         else [w->window orderBack:nil];
     });
-    if (c.rt.classicToolbox()) noteFront(c);
 }
 // void SetItemMark(MenuRef, short item, CharParameter mark): the menus are AppKit's; the mark isn't shown.
 B32_THUNK(_SetItemMark) {}
@@ -2337,41 +2070,33 @@ B32_THUNK(_GetControlOwner) {
     c.ret(control ? control->window->handle : 0);
 }
 B32_THUNK(_GetControlValue) {
-    B32_CLASSIC(GetControlValue);
     getValue(c); 
 }
 B32_THUNK(_GetControl32BitValue) { getValue(c); }
 B32_THUNK(_SetControlValue) {
-    B32_CLASSIC(SetControlValue);
     setValue(c); 
 }
 B32_THUNK(_SetControl32BitValue) { setValue(c); }
 B32_THUNK(_GetControlMinimum) {
-    B32_CLASSIC(GetControlMinimum);
     CControl *control = controlOf(c.args.ptr());
     c.ret(control ? uint32_t(control->minimum) : 0);
 }
 B32_THUNK(_GetControlMaximum) {
-    B32_CLASSIC(GetControlMaximum);
     CControl *control = controlOf(c.args.ptr());
     c.ret(control ? uint32_t(control->maximum) : 0);
 }
 B32_THUNK(_SetControlMinimum) {
-    B32_CLASSIC(SetControlMinimum);
     setMinimum(c); 
 }
 B32_THUNK(_SetControlMaximum) {
-    B32_CLASSIC(SetControlMaximum);
     setMaximum(c); 
 }
 B32_THUNK(_ActivateControl) {
-    B32_CLASSIC(ActivateControl);
     if (CControl *control = controlOf(c.args.ptr()))
         if ([control->view respondsToSelector:@selector(setEnabled:)]) [(NSControl *)control->view setEnabled:YES];
     c.ret(0);
 }
 B32_THUNK(_DeactivateControl) {
-    B32_CLASSIC(DeactivateControl);
     if (CControl *control = controlOf(c.args.ptr()))
         if ([control->view respondsToSelector:@selector(setEnabled:)]) [(NSControl *)control->view setEnabled:NO];
     c.ret(0);
@@ -2381,19 +2106,14 @@ B32_THUNK(_IsControlActive) {
     c.ret(!control || ![control->view respondsToSelector:@selector(isEnabled)] || [(NSControl *)control->view isEnabled]);
 }
 B32_THUNK(_ShowControl) {
-    B32_CLASSIC(ShowControl);
     if (CControl *control = controlOf(c.args.ptr())) ((NSView *)control->view).hidden = NO, control->label.hidden = NO;
 }
 B32_THUNK(_HideControl) {
-    B32_CLASSIC(HideControl);
     if (CControl *control = controlOf(c.args.ptr())) ((NSView *)control->view).hidden = YES, control->label.hidden = YES;
 }
-B32_THUNK(_DisposeControl) {
-    B32_CLASSIC(DisposeControl);}
-B32_THUNK(_Draw1Control) {
-    B32_CLASSIC(Draw1Control);}
+B32_THUNK(_DisposeControl) {}
+B32_THUNK(_Draw1Control) {}
 B32_THUNK(_SetControlAction) {
-    B32_CLASSIC(SetControlAction);
     CControl *control = controlOf(c.args.ptr());
     GuestAddr action = c.args.ptr();
     if (control) control->action = action;
@@ -2446,7 +2166,6 @@ B32_THUNK(_DisposeEventLoopTimerUPP) {}
 
 // OSErr SetControlData(control, part, tag, size, const void *data)
 B32_THUNK(_SetControlData) {
-    B32_CLASSIC(SetControlData);
     CControl *control = controlOf(c.args.ptr());
     c.args.u32();
     uint32_t tag = c.args.u32();
@@ -2465,7 +2184,6 @@ B32_THUNK(_SetControlData) {
 }
 // OSErr GetControlData(control, part, tag, size, void *out, Size *actual)
 B32_THUNK(_GetControlData) {
-    B32_CLASSIC(GetControlData);
     CControl *control = controlOf(c.args.ptr());
     c.args.u32();
     uint32_t tag = c.args.u32();
@@ -3096,8 +2814,8 @@ B32_THUNK(_ReceiveNextEvent) {
 
 // Boolean WaitNextEvent(mask, EventRecord *, sleep ticks, RgnHandle)
 // EventRecord: what (2), message (4), when (4), where {v, h} (4), modifiers (2).
-// The next event for WaitNextEvent and GetNextEvent: for a classic program, an activate event first, then what the
-// user did, then an update event, before waiting; for any other, what the user did.
+// The next event for WaitNextEvent and GetNextEvent: a menu choice in the Mac's menu bar, what the user did, then an
+// update event, before waiting.
 PumpedEvent pumpClassic(Call &c, double seconds) {
     PumpedEvent event;
     // A choice in the Mac's menu bar: a mouse-down in the program's menu bar, for MenuSelect to answer.
@@ -3106,25 +2824,10 @@ PumpedEvent pumpClassic(Call &c, double seconds) {
         event.valid = true, event.what = 1, event.where = NSMakePoint(1, 1);
         return event;
     }
-    if (!c.rt.classicToolbox()) {  // a Carbon program's WaitNextEvent: what the user did, else an update event
-        event = pumpOne(0);
-        if (event.valid || event.mouse) return event;
-        uint32_t message;
-        if (takeUpdateEvent(c, message)) {
-            event.valid = true, event.what = 6, event.message = message, event.where = globalMouse();
-            return event;
-        }
-        return seconds > 0 ? pumpOne(seconds) : event;
-    }
-    int16_t what;
-    uint32_t message;
-    uint16_t modifiers;
-    if (takeClassicEvent(c, what, message, modifiers)) {
-        event.valid = true, event.what = what, event.message = message, event.modifiers = modifiers, event.where = globalMouse();
-        return event;
-    }
+    // What the user did, else an update event.
     event = pumpOne(0);
     if (event.valid || event.mouse) return event;
+    uint32_t message;
     if (takeUpdateEvent(c, message)) {
         event.valid = true, event.what = 6, event.message = message, event.where = globalMouse();
         return event;
@@ -3151,28 +2854,6 @@ bool fillEvent(Call &c, GuestAddr record, double seconds, bool highLevel = true)
 }
 }  // namespace
 namespace b32::appkit {
-// ModalDialog's events: no high-level ones (the launch's Open Application waits for the program's own loop).
-bool nextClassicEvent(Call &c, GuestAddr record, double seconds) { return fillEvent(c, record, seconds, false); }
-GuestAddr makeClassicWindow(Call &c, int top, int left, int bottom, int right, const std::string &title, bool visible, int procID,
-                            uint32_t refcon) {
-    NSString *t = [[NSString alloc] initWithBytes:title.data() length:title.size() encoding:NSMacOSRomanStringEncoding];
-    return newClassicWindow(c, NSMakeRect(left, top, right - left, bottom - top), t, visible, procID, refcon);
-}
-bool isClassicWindow(GuestAddr handle) { return windowOf(handle) != nullptr; }
-void showClassicWindow(Call &c, GuestAddr handle, bool show) {
-    CWindow *w = windowOf(handle);
-    if (!w) return;
-    runOnMainThread(^{
-        if (show) [w->window makeKeyAndOrderFront:nil];
-        else [w->window orderOut:nil];
-    });
-    linkWindows(c);
-    if (show) showClassic(c, w);
-    else {
-        exposeBehind(c, w);
-        noteFront(c);
-    }
-}
 }  // namespace b32::appkit
 B32_THUNK(_WaitNextEvent) {
     c.args.u32();
@@ -3688,18 +3369,6 @@ B32_THUNK(_FindWindow) {
             NSRect content = [ns contentRectForFrameRect:ns.frame];
             static const bool trace = getenv("B32_TRACE_WINDOWS") != nullptr;
             if (trace) log("FindWindow(%d, %d): 0x%08x '%s'", h, v, handle, ns.title.UTF8String);
-            if (w->framed) {  // the definition says which part: wInContent 1, wInDrag 2, wInGrow 3, wInGoAway 4, zoom 5, 6
-                NSRect g = globalBounds(w);
-                if (h >= g.origin.x && h < NSMaxX(g) && v >= g.origin.y && v < NSMaxY(g)) return c.ret(3);
-#if defined(B32_GUEST_BIG_ENDIAN)
-                uint32_t point = uint32_t(uint16_t(v)) << 16 | uint16_t(h);
-#else
-                uint32_t point = uint32_t(uint16_t(h)) << 16 | uint16_t(v);
-#endif
-                static const int parts[7] = {0, 3, 4, 5, 6, 7, 8};
-                uint32_t hit = callWindowDef(c, w, kWHit, point);
-                return c.ret(hit < 7 ? uint32_t(parts[hit]) : 0);
-            }
             return c.ret(NSPointInRect(cocoa, content) ? 3 : 4);
         }
     }
@@ -4171,7 +3840,6 @@ NSText *editorOf(NSView *view) { return [view isKindOfClass:NSTextField.class] ?
 
 // DialogRef GetNewDialog(short dialogID, void *storage, WindowRef behind)
 B32_THUNK(_GetNewDialog) {
-    B32_CLASSIC(GetNewDialog);
     int16_t dialogID = int16_t(c.args.u32());
     Handle dlog = GetResource('DLOG', dialogID);
     if (!dlog || GetHandleSize(dlog) < 21) {
@@ -4189,7 +3857,6 @@ B32_THUNK(_GetNewDialog) {
     c.ret(d->window->handle);
 }
 B32_THUNK(_DisposeDialog) {
-    B32_CLASSIC(DisposeDialog);
     if (CDialog *d = dialogOf(c.args.ptr())) disposeDialog(d);
 }
 // WindowRef GetDialogWindow(DialogRef): a dialog is its window. A standard alert is the host's,
@@ -4215,7 +3882,6 @@ B32_THUNK(_SetDialogCancelItem) {
 }
 // void ModalDialog(ModalFilterUPP, DialogItemIndex *itemHit): runs the frontmost dialog.
 B32_THUNK(_ModalDialog) {
-    B32_CLASSIC(ModalDialog);
     GuestAddr filter = c.args.ptr(), hit = c.args.ptr();
     static bool warned = false;
     if (filter && !warned) {
@@ -4228,12 +3894,11 @@ B32_THUNK(_ModalDialog) {
 // void GetDialogItem(DialogRef, short item, short *type, Handle *handle, Rect *box)
 // DialogItemIndex CountDITL(DialogRef)
 B32_THUNK(_CountDITL) {
-    B32_CLASSIC(CountDITL);
     CDialog *d = dialogOf(c.args.ptr());
     c.ret(d ? uint32_t(d->items.size()) : 0);
 }
-// A Carbon program's HideDialogItem(DialogRef, item), ShowDialogItem, SetDialogItem(DialogRef, item, type, Handle,
-// const Rect *) and HiliteControl(ControlRef, part), for classicui.mm's thunks: on the dialog's views. A hidden
+// HideDialogItem(DialogRef, item), ShowDialogItem, SetDialogItem(DialogRef, item, type, Handle, const Rect *), on the
+// dialog's views; HiliteControl(ControlRef, part) for a control that is a view (classicui.mm's thunk asks). A hidden
 // item's rect is moved 16384 to the right, as the Dialog Manager did, so GetDialogItem shows it hidden.
 namespace {
 void setItemHidden(DItem *item, bool hidden) {
@@ -4241,7 +3906,7 @@ void setItemHidden(DItem *item, bool hidden) {
     if (CControl *control = controlOf(item->handle)) control->label.hidden = hidden;
 }
 }  // namespace
-void b32::appkit::carbon_HideDialogItem(Call &c) {
+B32_THUNK(_HideDialogItem) {
     CDialog *d = dialogOf(c.args.ptr());
     int number = int16_t(c.args.u32());
     DItem *item = itemOf(d, number);
@@ -4251,7 +3916,7 @@ void b32::appkit::carbon_HideDialogItem(Call &c) {
     item->rect.origin.x += 16384;
     setItemHidden(item, true);
 }
-void b32::appkit::carbon_ShowDialogItem(Call &c) {
+B32_THUNK(_ShowDialogItem) {
     CDialog *d = dialogOf(c.args.ptr());
     int number = int16_t(c.args.u32());
     DItem *item = itemOf(d, number);
@@ -4264,7 +3929,7 @@ void b32::appkit::carbon_ShowDialogItem(Call &c) {
 // The item's type and rect taken; its view moved with the rect (hidden while the rect is 8192 or more to the right,
 // how some programs hide an item). A new handle is only logged (B32_TRACE_DIALOGS): a user item's drawing procedure
 // isn't called, and the item keeps its own handle for the calls that take it.
-void b32::appkit::carbon_SetDialogItem(Call &c) {
+B32_THUNK(_SetDialogItem) {
     CDialog *d = dialogOf(c.args.ptr());
     int number = int16_t(c.args.u32());
     DItem *item = itemOf(d, number);
@@ -4287,13 +3952,13 @@ void b32::appkit::carbon_SetDialogItem(Call &c) {
     if (item->view && std::abs(shift.x) < 8192) item->view.frameOrigin = NSMakePoint(item->view.frame.origin.x + shift.x, item->view.frame.origin.y + shift.y);
     setItemHidden(item, false);
 }
-void b32::appkit::carbon_HiliteControl(Call &c) {
-    CControl *control = controlOf(c.args.ptr());
-    int part = int16_t(c.args.u32());
-    if (control && [control->view respondsToSelector:@selector(setEnabled:)]) [(NSControl *)control->view setEnabled:part != 255];
+bool b32::appkit::carbonHiliteControl(GuestAddr handle, int part) {
+    CControl *control = controlOf(handle);
+    if (!control) return false;
+    if ([control->view respondsToSelector:@selector(setEnabled:)]) [(NSControl *)control->view setEnabled:part != 255];
+    return true;
 }
 B32_THUNK(_GetDialogItem) {
-    B32_CLASSIC(GetDialogItem);
     CDialog *d = dialogOf(c.args.ptr());
     DItem *item = itemOf(d, int16_t(c.args.u32()));
     GuestAddr type = c.args.ptr(), handle = c.args.ptr(), box = c.args.ptr();
@@ -4347,7 +4012,6 @@ B32_THUNK(_GetDialogItemAsControl) {
 // CGrafPtr GetDialogPort(DialogRef): a dialog is its window, whose port is the window.
 B32_THUNK(_GetDialogPort) { c.ret(c.args.ptr()); }
 B32_THUNK(_GetDialogItemText) {
-    B32_CLASSIC(GetDialogItemText);
     DItem *item = itemForHandle(c.args.ptr());
     GuestAddr out = c.args.ptr();
     NSString *text = [item->view respondsToSelector:@selector(stringValue)] ? [(id)item->view stringValue] : @"";
@@ -4359,7 +4023,6 @@ B32_THUNK(_GetDialogItemText) {
 }
 // void SetDialogItemText(Handle item, ConstStr255Param text)
 B32_THUNK(_SetDialogItemText) {
-    B32_CLASSIC(SetDialogItemText);
     DItem *item = itemForHandle(c.args.ptr());
     NSString *text = guestPascal(c, c.args.ptr());
     if (!item) return;
@@ -4403,7 +4066,6 @@ B32_THUNK(_GetDialogTextEditHandle) {
 }
 // void TESetSelect(long start, long end, TEHandle): the selection in the focused field.
 B32_THUNK(_TESetSelect) {
-    B32_CLASSIC(TESetSelect);
     int32_t start = c.args.i32(), end = c.args.i32();
     GuestAddr te = c.args.ptr();
     for (auto &[handle, d] : dialogs) {

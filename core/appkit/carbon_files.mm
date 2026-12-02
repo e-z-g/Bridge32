@@ -211,12 +211,6 @@ B32_THUNK(_StandardGetFile) {
 }
 // void StandardGetFilePreview(FileFilterUPP, short, ConstSFTypeListPtr, StandardFileReply *): as StandardGetFile.
 B32_THUNK(_StandardGetFilePreview) { thunk__StandardGetFile(c); }
-#if defined(B32_GUEST_PPC)
-void b32::pefFileSpec(Runtime &rt, Cpu &cpu, GuestAddr spec, const std::string &path) {
-    Call c{rt, cpu, rt.mem(), rt.heap(), Args(cpu), "CFragInitBlock"};
-    writeSpec(c, spec, path);
-}
-#endif
 namespace {
 
 int32_t errnoStatus() { return errno == ENOENT ? kFnfErr : errno == EEXIST ? kDupFNErr : kIoErr; }
@@ -1583,43 +1577,6 @@ ResFileRefNum openResFile(const FSRef *ref, SInt8 permission) {
     return number;
 }
 }  // namespace
-#if defined(B32_GUEST_PPC)
-// A CFM program's own resource fork is the application's resource file, opened at launch and made current, as the
-// Process Manager did (Zoombinis Island Odyssey's alerts and dialogs are there).
-void b32::pefOpenProgramResources(Runtime &, const std::string &path) {
-    FSRef ref;
-    if (FSPathMakeRef(reinterpret_cast<const UInt8 *>(path.c_str()), &ref, nullptr) != noErr) return;
-    ResFileRefNum number = openResFile(&ref, fsRdPerm);
-    if (number > 0) {
-        UseResFile(number);
-        log("the program's resources: file %d", number);
-    }
-    // A packaged program keeps its resources in its bundle, Resources/<program>.rsrc and the localized ones in
-    // Resources/<language>.lproj/*.rsrc, resource files in data forks, which Mac OS X opened for it at launch
-    // (Iconographer's strings and dialogs are there; its own fork holds only 'cfrg' and 'SIZE'). Here the guest's
-    // bundle is under B32Guest, beside its MacOS folder. Opened after the program's fork, so they come first.
-    std::string macos = path.substr(0, path.rfind('/'));
-    std::string resources = macos.substr(0, macos.rfind('/')) + "/Resources";
-    std::string leaf = path.substr(path.rfind('/') + 1);
-    std::vector<std::string> files = {resources + "/" + leaf + ".rsrc"};
-    for (NSString *lproj in @[ @"English.lproj", @"en.lproj" ]) {
-        NSString *dir = [@(resources.c_str()) stringByAppendingPathComponent:lproj];
-        for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil])
-            if ([name.pathExtension isEqualToString:@"rsrc"]) files.push_back([dir stringByAppendingPathComponent:name].fileSystemRepresentation);
-    }
-    for (const std::string &file : files) {
-        FSRef fileRef;
-        HFSUniStr255 dataFork;
-        FSGetDataForkName(&dataFork);
-        ResFileRefNum bundled = -1;
-        if (FSPathMakeRef(reinterpret_cast<const UInt8 *>(file.c_str()), &fileRef, nullptr) == noErr &&
-            FSOpenResourceFile(&fileRef, dataFork.length, dataFork.unicode, fsRdPerm, &bundled) == noErr && bundled > 0) {
-            UseResFile(bundled);
-            log("the bundle's resources %s: file %d", file.c_str(), bundled);
-        }
-    }
-}
-#endif
 // OSErr ResolveAlias(const FSSpec *fromFile, AliasHandle, FSSpec *target, Boolean *wasChanged): by the record's
 // relative part, since the folders it names were the maker's. An AliasRecord (version 2, big-endian; read from
 // Nanosaur 2's skeletons): target name a Str63 at 50, nlvlFrom at 130 (levels up from fromFile to the folder
@@ -1991,26 +1948,6 @@ B32_THUNK(_DisposeCIcon) {
     }
     c.heap.free(handle);
 }
-#if defined(B32_GUEST_PPC)  // a CFM call: PowerPC programs only
-// OSErr GetDiskFragment(const FSSpec *, UInt32 offset, UInt32 length, ConstStr63Param name, CFragLoadOptions,
-//                       CFragConnectionID *, Ptr *mainAddr, Str255 errMessage): the PEF container in the file's data
-// fork, loaded and its init routine run (StarCraft (Carbon) loads its language file, Local, a fragment of type
-// 'Sloc', so); FindSymbol finds its exports. cfragNoLibraryErr (-2804) for a file that isn't one.
-B32_THUNK(_GetDiskFragment) {
-    std::string path = specPath(c, c.args.ptr());
-    uint32_t offset = c.args.u32(), length = c.args.u32();
-    c.args.ptr();  // the fragment's name: the file says which
-    c.args.u32();  // options: loaded once, as kReferenceCFrag does
-    GuestAddr connectionOut = c.args.ptr(), mainOut = c.args.ptr(), message = c.args.ptr();
-    GuestAddr main = 0;
-    uint32_t connection = c.rt.cfmLoadFile(c.cpu, path, offset, length, &main);
-    log("GetDiskFragment(%s, offset %u): %s", path.c_str(), offset, connection ? "loaded" : "not a fragment");
-    if (message) c.mem.write<uint8_t>(message, 0);
-    if (mainOut) c.mem.write<uint32_t>(mainOut, main);
-    if (connectionOut) c.mem.write<uint32_t>(connectionOut, connection);
-    c.ret(connection ? 0 : uint32_t(-2804));
-}
-#endif
 // void GetResInfo(Handle, ResID *id, ResType *type, Str255 name): asked of the host's resource the guest's handle is a
 // copy of (CrossCards reads its scenario files' resources so); a handle that is no resource sets resNotFound.
 B32_THUNK(_GetResInfo) {

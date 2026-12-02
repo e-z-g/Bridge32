@@ -67,11 +67,6 @@ public:
     // The guest's jmp_buf as setjmp (core/arch/ppc/setjmp.cpp) fills it: r1, LR, CR, r2, r13-r31,
     // f14-f31 and v20-v31, the registers a call preserves.
     void saveJmpBuf(GuestAddr buf);
-    // CFM programs (PEF fragments, core/loader/Pef.h): their function pointers are transition vectors,
-    // { code, TOC }. Once a fragment's code is registered, call() given an address outside every code range whose
-    // first word is inside one calls through it as a vector, with r2 set from its second word.
-    static void addCfmCode(GuestAddr addr, uint32_t size);
-    static bool isCfmCode(GuestAddr addr);
     void longjmpTo(GuestAddr buf, uint32_t value) override;
 
 protected:

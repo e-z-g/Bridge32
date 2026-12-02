@@ -1,5 +1,7 @@
-// The classic Control Manager, Dialog Manager and TextEdit, for a classic program (Runtime::classicToolbox), with
-// their records in the program's memory, where it reads and writes them: Cythera clones every control of a dialog
+// The Control Manager's NewControl and GetNewControl, the dialog calls that read a DialogRecord, and TextEdit, with
+// their records in the program's memory, where it reads and writes them. Written for classic programs, whose classic
+// mode (a CFM program's own dialogs and calls) is on the cfm branch; any program that calls these gets them. Cythera
+// clones every control of a dialog
 // with its own control definition, reading the ControlRecord's fields to do it, installs its own procedure for each
 // user item, and runs dialogs from its own event loop through DialogSelect (the Cythera workspace's
 // ghidra-cythera/all.c: FaceADialog, CloneControl, TDialog; its SYSTEMLESS-NOTES.md, 22-23 September). The layouts
@@ -270,21 +272,6 @@ GuestAddr newControl(Call &c, GuestAddr window, const R &rect, const std::string
     return h;
 }
 
-void unlinkControl(Call &c, GuestAddr ctl) {
-    GuestAddr p = ctlRec(c, ctl);
-    GuestAddr window = p ? c.mem.read<uint32_t>(p + kOwner) : 0;
-    if (!window) return;
-    GuestAddr at = window + kControlList;
-    for (int guard = 0; guard < 10000; guard++) {
-        GuestAddr h = c.mem.read<uint32_t>(at);
-        if (!h) return;
-        if (h == ctl) {
-            c.mem.write<uint32_t>(at, c.mem.read<uint32_t>(p + kNextControl));
-            return;
-        }
-        at = ctlRec(c, h) + kNextControl;
-    }
-}
 
 void eraseControl(Call &c, GuestAddr ctl) {
     GuestAddr p = ctlRec(c, ctl);
@@ -573,14 +560,6 @@ void drawDialog(Call &c, GuestAddr dialog) {
     auto items = itemsOf(c, dialog);
     for (size_t i = 0; i < items.size(); i++) drawItem(c, dialog, int(i) + 1, items[i]);
 }
-void redrawItem(Call &c, GuestAddr dialog, int number) {
-    auto items = itemsOf(c, dialog);
-    if (number < 1 || size_t(number) > items.size()) return;
-    InPort in(c, dialog);
-    const Item &item = items[size_t(number) - 1];
-    if ((item.type & 0x7F) == kStatText) b32::appkit::qdEraseRect(c, item.rect.top, item.rect.left, item.rect.bottom, item.rect.right);
-    drawItem(c, dialog, number, item);
-}
 
 // An event for a dialog: true with the item it hits. Update events draw it; activate events show or hide its edit
 // field's insertion point; a click goes to the control under it (tracked) or the edit field; keys to the edit field.
@@ -669,207 +648,19 @@ void classicParamText(const std::string texts[4]) {
 
 // --- the Control Manager calls ---
 
-void classic_DisposeControl(Call &c) {
-    GuestAddr ctl = c.args.ptr();
-    if (!controls.count(ctl)) return;
-    eraseControl(c, ctl);
-    callControlDef(c, ctl, kDispCntl, 0);
-    unlinkControl(c, ctl);
-    controls.erase(ctl);
-}
-void classic_Draw1Control(Call &c) { drawControl(c, c.args.ptr()); }
-void classic_ShowControl(Call &c) {
-    GuestAddr ctl = c.args.ptr(), p = ctlRec(c, ctl);
-    if (!p || c.mem.read<uint8_t>(p + kVis)) return;
-    c.mem.write<uint8_t>(p + kVis, 255);
-    drawControl(c, ctl);
-}
-void classic_HideControl(Call &c) {
-    GuestAddr ctl = c.args.ptr(), p = ctlRec(c, ctl);
-    if (!p || !c.mem.read<uint8_t>(p + kVis)) return;
-    eraseControl(c, ctl);
-    c.mem.write<uint8_t>(p + kVis, 0);
-}
 namespace {
-void setField(Call &c, uint32_t field) {
-    GuestAddr ctl = c.args.ptr(), p = ctlRec(c, ctl);
-    int value = int16_t(c.args.u32());
-    if (!p) return;
-    c.mem.write<int16_t>(p + field, int16_t(value));
-    int min = c.mem.read<int16_t>(p + kMin), max = std::max<int>(min, c.mem.read<int16_t>(p + kMax));
-    c.mem.write<int16_t>(p + kMax, int16_t(max));
-    c.mem.write<int16_t>(p + kValue, int16_t(std::clamp<int>(c.mem.read<int16_t>(p + kValue), min, max)));
-    drawControl(c, ctl);
-}
-void getField(Call &c, uint32_t field) {
-    GuestAddr p = ctlRec(c, c.args.ptr());
-    c.ret(p ? uint32_t(int32_t(c.mem.read<int16_t>(p + field))) : 0);
-}
 }  // namespace
-void classic_SetControlValue(Call &c) { setField(c, kValue); }
-void classic_GetControlValue(Call &c) { getField(c, kValue); }
-void classic_SetControlMinimum(Call &c) { setField(c, kMin); }
-void classic_GetControlMinimum(Call &c) { getField(c, kMin); }
-void classic_SetControlMaximum(Call &c) { setField(c, kMax); }
-void classic_GetControlMaximum(Call &c) { getField(c, kMax); }
-void classic_SetControlAction(Call &c) {
-    GuestAddr p = ctlRec(c, c.args.ptr());
-    GuestAddr action = c.args.ptr();
-    if (p) c.mem.write<uint32_t>(p + kAction, action);
-}
-void classic_GetControlData(Call &c) { c.ret(uint32_t(int32_t(-30584))); }  // errDataNotSupported
-void classic_SetControlData(Call &c) { c.ret(uint32_t(int32_t(-30584))); }
 
 // --- the Dialog Manager calls ---
 
 // DialogRef GetNewDialog(short id, void *storage, WindowRef behind): from 'DLOG' (bounds 0, procID 8, visible 10,
 // goAway 12, refCon 14, itemsID 18, title 20) and its 'DITL', each control item made a control and each text item
 // given a handle of its text.
-void classic_GetNewDialog(Call &c) {
-    int16_t id = int16_t(c.args.u32());
-    GuestAddr res = guestResource(c, 'DLOG', id);
-    GuestAddr p = res ? c.mem.read<uint32_t>(res) : 0;
-    if (!p) {
-        log("GetNewDialog: no 'DLOG' %d", id);
-        return c.ret(0);
-    }
-    R bounds = readR(c.mem, p);
-    int procID = c.mem.read<int16_t>(p + 8);
-    bool visible = c.mem.read<uint8_t>(p + 10);
-    uint32_t refCon = c.mem.read<uint32_t>(p + 14);
-    int16_t itemsID = c.mem.read<int16_t>(p + 18);
-    std::string title = pstring(c.mem, p + 20);
-    GuestAddr dialog = makeClassicWindow(c, bounds.top, bounds.left, bounds.bottom, bounds.right, title, false, procID, refCon);
-    static const bool trace = getenv("B32_TRACE_WINDOWS") != nullptr;
-    if (trace) log("GetNewDialog(%d): 0x%08x", id, dialog);
-    c.mem.write<int16_t>(dialog + 108, 2);  // dialogKind
-    dialogs.insert(dialog);
-    GuestAddr ditl = guestResource(c, 'DITL', itemsID);
-    GuestAddr src = ditl ? c.mem.read<uint32_t>(ditl) : 0;
-    uint32_t size = src ? c.heap.sizeOf(src) : 2;
-    GuestAddr list = newHandle(c, size);
-    if (src) c.mem.copyIn(c.mem.read<uint32_t>(list), c.mem.ptr<char>(src), size);
-    c.mem.write<uint32_t>(dialog + kItems, list);
-    c.mem.write<int16_t>(dialog + kEditField, -1);
-    c.mem.write<int16_t>(dialog + kADefItem, 1);
-    InPort in(c, dialog);
-    auto items = itemsOf(c, dialog);
-    for (size_t i = 0; i < items.size(); i++) {
-        Item &item = items[i];
-        int type = item.type & 0x7F;
-        GuestAddr handle = 0;
-        if (type & kCtrlItem) {
-            int kind = type & 3;
-            if (kind == kResCtrl && item.data.size() >= 2) {
-                int cid = int16_t(uint8_t(item.data[0]) << 8 | uint8_t(item.data[1]));
-                GuestAddr cntl = guestResource(c, 'CNTL', int16_t(cid));
-                GuestAddr q = cntl ? c.mem.read<uint32_t>(cntl) : 0;
-                if (q)
-                    handle = newControl(c, dialog, item.rect, pstring(c.mem, q + 22), c.mem.read<int16_t>(q + 10) != 0, c.mem.read<int16_t>(q + 8),
-                                        c.mem.read<int16_t>(q + 14), c.mem.read<int16_t>(q + 12), c.mem.read<int16_t>(q + 16), c.mem.read<uint32_t>(q + 18));
-            } else {
-                handle = newControl(c, dialog, item.rect, item.data, true, 0, 0, 1, kind, 0);
-            }
-        } else if (type == kStatText || type == kEditText) {
-            handle = newHandle(c, 0);
-            setText(c, handle, item.data);
-            if (type == kEditText && c.mem.read<int16_t>(dialog + kEditField) < 0) {
-                c.mem.write<int16_t>(dialog + kEditField, int16_t(i));
-                GuestAddr te = teNew(c, item.rect, item.rect);
-                teSetText(c, te, item.data);
-                c.mem.write<int16_t>(teRec(c, te) + kSelStart, 0);
-                c.mem.write<uint32_t>(dialog + kTextH, te);
-            }
-        }
-        c.mem.write<uint32_t>(item.at, handle);
-    }
-    if (visible) showClassicWindow(c, dialog, true);
-    c.ret(dialog);
-}
-void classic_DisposeDialog(Call &c) {
-    GuestAddr dialog = c.args.ptr();
-    static const bool trace = getenv("B32_TRACE_WINDOWS") != nullptr;
-    if (trace) log("DisposeDialog(0x%08x)%s", dialog, dialogs.count(dialog) ? "" : ": not a dialog of ours");
-    if (!dialogs.count(dialog)) return;
-    for (const Item &item : itemsOf(c, dialog))
-        if ((item.type & 0x7F) & kCtrlItem) {
-            controls.erase(item.handle);
-        }
-    dialogs.erase(dialog);
-    disposeClassicWindow(c, dialog);
-}
 // void ModalDialog(ModalFilterUPP, DialogItemIndex *itemHit): events taken until the filter, or the dialog's own
 // handling (dialogEvent), says an item was hit; Return or Enter is the default item (1) when the filter doesn't take
 // the key.
-void classic_ModalDialog(Call &c) {
-    GuestAddr filter = c.args.ptr(), itemOut = c.args.ptr();
-    GuestAddr dialog = b32_frontWindow(c);
-    GuestAddr event = c.heap.calloc(1, 16), itemPtr = c.heap.calloc(1, 2);
-    for (int guard = 0; guard < 100000000; guard++) {
-        nextClassicEvent(c, event, 1.0 / 60);
-        c.mem.write<int16_t>(itemPtr, 0);
-        if (filter && (c.cpu.call(filter, {dialog, event, itemPtr}) & 0xFF)) {
-            if (itemOut) c.mem.write<int16_t>(itemOut, c.mem.read<int16_t>(itemPtr));
-            break;
-        }
-        int what = c.mem.read<int16_t>(event);
-        uint32_t message = c.mem.read<uint32_t>(event + 2);
-        if ((what == 3 || what == 5) && ((message & 0xFF) == 13 || (message & 0xFF) == 3)) {
-            if (itemOut) c.mem.write<int16_t>(itemOut, c.mem.read<int16_t>(dialog + kADefItem));
-            break;
-        }
-        if (what == 6 && message != dialog && !dialogs.count(message)) b32_endUpdate(c, message);  // not ours to draw
-        GuestAddr hitDialog = 0;
-        int hit = 0;
-        if (dialogEvent(c, event, hitDialog, hit) && hitDialog == dialog) {
-            if (itemOut) c.mem.write<int16_t>(itemOut, int16_t(hit));
-            break;
-        }
-    }
-    c.heap.free(event);
-    c.heap.free(itemPtr);
-}
 // void GetDialogItem(DialogRef, short item, short *type, Handle *, Rect *)
-void classic_GetDialogItem(Call &c) {
-    GuestAddr dialog = c.args.ptr();
-    int number = int16_t(c.args.u32());
-    GuestAddr typeOut = c.args.ptr(), handleOut = c.args.ptr(), rectOut = c.args.ptr();
-    auto items = itemsOf(c, dialog);
-    if (number < 1 || size_t(number) > items.size()) return;
-    const Item &item = items[size_t(number) - 1];
-    if (typeOut) c.mem.write<int16_t>(typeOut, int16_t(item.type));
-    if (handleOut) c.mem.write<uint32_t>(handleOut, item.handle);
-    if (rectOut) writeR(c.mem, rectOut, item.rect);
-}
 // void GetDialogItemText(Handle, Str255), SetDialogItemText(Handle, ConstStr255Param): the item redrawn.
-void classic_GetDialogItemText(Call &c) {
-    GuestAddr h = c.args.ptr(), out = c.args.ptr();
-    if (out) writePascal(c.mem, out, textOf(c, h));
-}
-void classic_SetDialogItemText(Call &c) {
-    GuestAddr h = c.args.ptr(), in = c.args.ptr();
-    std::string text = pstring(c.mem, in);
-    setText(c, h, text);
-    for (GuestAddr dialog : dialogs) {
-        auto items = itemsOf(c, dialog);
-        for (size_t i = 0; i < items.size(); i++)
-            if (items[i].handle == h) {
-                GuestAddr te = c.mem.read<uint32_t>(dialog + kTextH);
-                if ((items[i].type & 0x7F) == kEditText && te && c.mem.read<int16_t>(dialog + kEditField) == int(i)) teSetText(c, te, text);
-                redrawItem(c, dialog, int(i) + 1);
-                return;
-            }
-    }
-}
-void classic_CountDITL(Call &c) { c.ret(uint32_t(itemsOf(c, c.args.ptr()).size())); }
-void classic_TESetSelect(Call &c) {
-    int start = c.args.i32(), end = c.args.i32();
-    GuestAddr te = c.args.ptr(), p = teRec(c, te);
-    if (!p) return;
-    int length = c.mem.read<int16_t>(p + kTELength);
-    c.mem.write<int16_t>(p + kSelStart, int16_t(std::clamp(start, 0, length)));
-    c.mem.write<int16_t>(p + kSelEnd, int16_t(std::clamp(end, 0, length)));
-}
 
 }  // namespace b32::appkit
 
@@ -934,22 +725,12 @@ B32_THUNK(_TrackControl) {
 }
 // void HiliteControl(ControlRef, ControlPartCode): 0 normal, 255 dimmed, a part hilited.
 B32_THUNK(_HiliteControl) {
-    if (!c.rt.classicToolbox()) return b32::appkit::carbon_HiliteControl(c);
     GuestAddr ctl = c.args.ptr(), p = ctlRec(c, ctl);
     int part = int16_t(c.args.u32());
+    if (b32::appkit::carbonHiliteControl(ctl, part)) return;  // a dialog's or a nib's control, a view
     if (!p || c.mem.read<uint8_t>(p + kHilite) == uint8_t(part)) return;
     c.mem.write<uint8_t>(p + kHilite, uint8_t(part));
     drawControl(c, ctl, part == 255 ? 0 : part);
-}
-void b32::appkit::classic_ActivateControl(Call &c) {
-    GuestAddr ctl = c.args.ptr(), p = ctlRec(c, ctl);
-    if (p && c.mem.read<uint8_t>(p + kHilite) == 255) c.mem.write<uint8_t>(p + kHilite, 0), drawControl(c, ctl);
-    c.ret(0);
-}
-void b32::appkit::classic_DeactivateControl(Call &c) {
-    GuestAddr ctl = c.args.ptr(), p = ctlRec(c, ctl);
-    if (p && c.mem.read<uint8_t>(p + kHilite) != 255) c.mem.write<uint8_t>(p + kHilite, 255), drawControl(c, ctl);
-    c.ret(0);
 }
 B32_THUNK(_IdleControls) { c.args.ptr(); }
 // void MoveControl(ControlRef, short h, short v), SizeControl(ControlRef, short w, short h): redrawn where it is.
@@ -1045,57 +826,6 @@ B32_THUNK(_GetAuxWin) {
 B32_THUNK(_HGetState) {
     c.args.ptr();
     c.ret(0);
-}
-B32_THUNK(_HSetState) {}
-// void SetDialogItem(DialogRef, short item, short type, Handle, const Rect *)
-B32_THUNK(_SetDialogItem) {
-    if (!c.rt.classicToolbox()) return b32::appkit::carbon_SetDialogItem(c);
-    GuestAddr dialog = c.args.ptr();
-    int number = int16_t(c.args.u32()), type = int16_t(c.args.u32());
-    GuestAddr handle = c.args.ptr(), rect = c.args.ptr();
-    auto items = itemsOf(c, dialog);
-    if (number < 1 || size_t(number) > items.size()) return;
-    GuestAddr at = items[size_t(number) - 1].at;
-    c.mem.write<uint32_t>(at, handle);
-    if (rect) writeR(c.mem, at + 4, readR(c.mem, rect));
-    c.mem.write<uint8_t>(at + 12, uint8_t(type));
-    // A control put in from elsewhere (CloneControl) belongs to this dialog now.
-    if ((type & 0x7F) & kCtrlItem)
-        if (GuestAddr p = ctlRec(c, handle)) c.mem.write<uint32_t>(p + kOwner, dialog);
-}
-// void HideDialogItem(DialogRef, short), ShowDialogItem(DialogRef, short): the item moved 16384 to the right and
-// back, as the Dialog Manager did; a control hidden or shown with it.
-B32_THUNK(_HideDialogItem) {
-    if (!c.rt.classicToolbox()) return b32::appkit::carbon_HideDialogItem(c);
-    GuestAddr dialog = c.args.ptr();
-    int number = int16_t(c.args.u32());
-    auto items = itemsOf(c, dialog);
-    if (number < 1 || size_t(number) > items.size()) return;
-    Item item = items[size_t(number) - 1];
-    if (item.rect.left >= 8192) return;
-    InPort in(c, dialog);
-    if ((item.type & 0x7F) & kCtrlItem) {
-        GuestAddr p = ctlRec(c, item.handle);
-        if (p && c.mem.read<uint8_t>(p + kVis)) eraseControl(c, item.handle), c.mem.write<uint8_t>(p + kVis, 0);
-    } else {
-        b32::appkit::qdEraseRect(c, item.rect.top, item.rect.left, item.rect.bottom, item.rect.right);
-    }
-    item.rect.left += 16384, item.rect.right += 16384;
-    writeR(c.mem, item.at + 4, item.rect);
-}
-B32_THUNK(_ShowDialogItem) {
-    if (!c.rt.classicToolbox()) return b32::appkit::carbon_ShowDialogItem(c);
-    GuestAddr dialog = c.args.ptr();
-    int number = int16_t(c.args.u32());
-    auto items = itemsOf(c, dialog);
-    if (number < 1 || size_t(number) > items.size()) return;
-    Item item = items[size_t(number) - 1];
-    if (item.rect.left < 8192) return;
-    item.rect.left -= 16384, item.rect.right -= 16384;
-    writeR(c.mem, item.at + 4, item.rect);
-    if ((item.type & 0x7F) & kCtrlItem)
-        if (GuestAddr p = ctlRec(c, item.handle)) c.mem.write<uint8_t>(p + kVis, 255);
-    redrawItem(c, dialog, number);
 }
 // void DrawDialog(DialogRef), UpdateDialog(DialogRef, RgnHandle)
 B32_THUNK(_DrawDialog) { drawDialog(c, c.args.ptr()); }
