@@ -1578,9 +1578,16 @@ B32_THUNK(_DecompressImage) {
 B32_THUNK(_GraphicsImportSetQuality) { c.ret(0); }
 
 // --- NSQuickDrawView's port and CopyBits ----------------------------------------------------------------------
-// A view's port (-[NSQuickDrawView qdPort]) has 32-bit pixels of the guest's own, the view's size, which the guest
-// draws into or CopyBits copies into (Allegro 4's windowed driver: Pyjamarama), shown as the view's layer after each
-// copy and QDFlushPortBuffer. Pixels are the guest's: 32-bit xRGB in the guest's byte order.
+// A view's port (-[NSQuickDrawView qdPort]) has 32-bit pixels of the guest's own, which the guest draws into or
+// CopyBits copies into (Allegro 4's windowed driver: Pyjamarama), shown as the view's layer after each copy and
+// QDFlushPortBuffer. Pixels are the guest's: 32-bit xRGB in the guest's byte order.
+// On Mac OS X the port is its window's, and its pixels, locked with LockPortBits, are the whole window, title bar
+// included, from the window's top: the PixMap's bounds start above the port's rect by the title bar's height. Allegro
+// writes into them so (base address plus (the window frame's height - the game's) rows, qzwindow.m's
+// prepare_window_for_animation and osx_update_dirty_lines), so a buffer of only the view's height had the picture
+// written a title bar's height past its end, over the next heap blocks: the port itself, and the game thread's
+// packfiles, bitmaps and palette (Pyjamarama's crashes at different places from run to run). The pixels here are
+// laid out the same way: rows for the window's frame above the view's, and the view's area shown.
 
 #include "core/objc/Bridge.h"
 #include "core/objc/Dispatch.h"
@@ -1591,8 +1598,9 @@ namespace {
 
 struct ViewPort {
     NSView *view;
-    GuestAddr base;
-    uint32_t width, height, rowBytes;
+    GuestAddr base;                    // the buffer's first row: the window frame's top
+    uint32_t width, height, rowBytes;  // the view's area
+    uint32_t above;                    // rows above the view's area: the frame's height less the view's
 };
 std::mutex viewPortsLock;
 std::unordered_map<GuestAddr, ViewPort> viewPorts;        // port -> its view and pixels
@@ -1610,18 +1618,24 @@ GuestAddr viewPortOf(Runtime &rt, NSView *view) {
     NSSize size = view.bounds.size;
     if (size.width < 1 || size.height < 1) size = view.window.contentView.bounds.size;
     uint32_t width = std::max<uint32_t>(1, uint32_t(size.width)), height = std::max<uint32_t>(1, uint32_t(size.height));
+    // The rows above the view: the window's frame as the guest will be told it ([NSWindow frame]), less the view.
+    uint32_t above = 0;
+    if (NSWindow *window = view.window) above = uint32_t(std::max<CGFloat>(0, window.frame.size.height - size.height));
+    // A further margin below, so a window that grows after this doesn't take the picture past the buffer again.
+    constexpr uint32_t kMarginRows = 64;
     uint32_t rowBytes = width * 4;
-    GuestAddr base = rt.heap().calloc(height, rowBytes);
-    GuestAddr bounds = rt.heap().calloc(1, 8);
-    writeRect(rt, bounds, 0, 0, int16_t(height), int16_t(width));
-    GuestAddr viewMap = newPixMapHandle(rt, base, rowBytes, bounds, 32);
+    GuestAddr base = rt.heap().calloc(above + height + kMarginRows, rowBytes);
+    GuestAddr mapBounds = rt.heap().calloc(1, 8), portRect = rt.heap().calloc(1, 8);
+    writeRect(rt, mapBounds, -int16_t(above), 0, int16_t(height), int16_t(width));
+    writeRect(rt, portRect, 0, 0, int16_t(height), int16_t(width));
+    GuestAddr viewMap = newPixMapHandle(rt, base, rowBytes, mapBounds, 32);
     markHostOrder(rt, viewMap);
-    GuestAddr port = newWorldPort(rt, viewMap, bounds);
-    viewPorts[port] = {view, base, width, height, rowBytes};
+    GuestAddr port = newWorldPort(rt, viewMap, portRect);
+    viewPorts[port] = {view, base, width, height, rowBytes, above};
     portOfView[(__bridge void *)view] = port;
     showPending[port] = new std::atomic<bool>(false);
     [view retain];
-    log("NSQuickDrawView port 0x%08x: %ux%u", port, width, height);
+    log("NSQuickDrawView port 0x%08x: %ux%u, %u rows of window frame above", port, width, height, above);
     return port;
 }
 
@@ -1649,7 +1663,7 @@ void showViewPort(Runtime &rt, GuestAddr port) {
     dispatch_async(dispatch_get_main_queue(), ^{
         pending->store(false);
         size_t bytes = size_t(vp.rowBytes) * vp.height;
-        CFDataRef data = CFDataCreate(nullptr, mem->ptr<UInt8>(vp.base), CFIndex(bytes));
+        CFDataRef data = CFDataCreate(nullptr, mem->ptr<UInt8>(vp.base + vp.above * vp.rowBytes), CFIndex(bytes));
         CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
         CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
 #if defined(B32_GUEST_BIG_ENDIAN)
