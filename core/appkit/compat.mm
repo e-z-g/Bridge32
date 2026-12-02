@@ -36,6 +36,8 @@
 // as the weak reference it is meant to be.
 #include <objc/runtime.h>
 
+#include "core/Log.h"
+
 #include <cstring>
 #include <initializer_list>
 
@@ -72,6 +74,73 @@ void cellControlViewDidMoveToWindow(id, SEL, id) {}
 [[maybe_unused]] const bool cellsTakeControlViewMoves = [] {
     class_addMethod([NSCell class], sel_registerName("_controlViewDidMoveToWindow:"),
                     reinterpret_cast<IMP>(cellControlViewDidMoveToWindow), "v@:@");
+    return true;
+}();
+}  // namespace
+
+// Interface Builder's text view placeholder of Mac OS X 10.0-10.1 nibs, NSTextTemplate (version 454) < NSViewTemplate
+// (46) < NSView (41), which today's AppKit lacks: Chess's and MacJanitor's nibs stopped loading ("class error for
+// 'NSTextTemplate': class not loaded"). Its archive, read with tools/mac/typedstream.py from Chess's objects.nib:
+// NSView's seven groups, then NSViewTemplate's class name ("NSText") and one more object, then NSTextTemplate's text
+// colour, font, alignment (i), background colour, minimum and maximum sizes (ff, ff), one object and eleven one-byte
+// flags. The template decodes NSView's part itself, reads the rest in that order, and an NSTextView made with its
+// frame, resizing, font and colours takes its place in the archive (replaceObject:withObject:) and in its superview.
+namespace {
+id textTemplateInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
+    static auto viewInit = reinterpret_cast<id (*)(id, SEL, NSCoder *)>(class_getMethodImplementation([NSView class], @selector(initWithCoder:)));
+    self = viewInit(self, _cmd, coder);
+    if (!self) return nil;
+    NSInteger version = [coder versionForClassName:@"NSTextTemplate"];
+    if (version != 454) b32::log("NSTextTemplate version %ld, not the 454 this was read from; read as that", long(version));
+    id className = nil, other = nil, textColor = nil, font = nil, background = nil, delegate = nil;
+    int alignment = 0;
+    float minWidth = 0, minHeight = 0, maxWidth = 0, maxHeight = 0;
+    char flags[11] = {};
+    [coder decodeValueOfObjCType:@encode(id) at:&className];
+    [coder decodeValueOfObjCType:@encode(id) at:&other];
+    [coder decodeValueOfObjCType:@encode(id) at:&textColor];
+    [coder decodeValueOfObjCType:@encode(id) at:&font];
+    [coder decodeValueOfObjCType:"i" at:&alignment];
+    [coder decodeValueOfObjCType:@encode(id) at:&background];
+    [coder decodeValuesOfObjCTypes:"ff", &minWidth, &minHeight];
+    [coder decodeValuesOfObjCTypes:"ff", &maxWidth, &maxHeight];
+    [coder decodeValueOfObjCType:@encode(id) at:&delegate];
+    for (char &flag : flags) [coder decodeValueOfObjCType:"c" at:&flag];
+    NSView *placeholder = (NSView *)self;
+    NSTextView *text = [[NSTextView alloc] initWithFrame:placeholder.frame];
+    text.autoresizingMask = placeholder.autoresizingMask;
+    text.minSize = NSMakeSize(minWidth, minHeight);
+    text.maxSize = NSMakeSize(maxWidth, maxHeight);
+    text.verticallyResizable = YES;
+    if ([font isKindOfClass:[NSFont class]]) text.font = font;
+    if ([textColor isKindOfClass:[NSColor class]]) text.textColor = textColor;
+    if ([background isKindOfClass:[NSColor class]]) text.backgroundColor = background;
+    text.alignment = alignment == 1 ? NSTextAlignmentRight : alignment == 2 ? NSTextAlignmentCenter : NSTextAlignmentLeft;
+    text.editable = flags[0] != 0;
+    text.selectable = flags[1] != 0;
+    text.richText = flags[2] != 0;
+    if ([coder respondsToSelector:@selector(replaceObject:withObject:)]) [(NSUnarchiver *)coder replaceObject:self withObject:text];
+    // The archive gave the placeholder its superview (the superview's own list of subviews is still being decoded,
+    // and will hold the text view): the text view is put in the superview, and the placeholder's link to it cleared,
+    // as AppKit won't free a view that still has one.
+    if (NSView *superview = placeholder.superview) {
+        [superview addSubview:text];
+        if (Ivar link = class_getInstanceVariable([NSView class], "_superview")) object_setIvar(placeholder, link, nil);
+    }
+    [className release], [other release], [textColor release], [font release], [background release], [delegate release];
+    [self release];
+    return text;
+}
+[[maybe_unused]] const bool textTemplatesKnown = [] {
+    if (objc_getClass("NSTextTemplate")) return true;
+    Class viewTemplate = objc_getClass("NSViewTemplate");
+    if (!viewTemplate) {
+        viewTemplate = objc_allocateClassPair([NSView class], "NSViewTemplate", 0);
+        objc_registerClassPair(viewTemplate);
+    }
+    Class textTemplate = objc_allocateClassPair(viewTemplate, "NSTextTemplate", 0);
+    class_addMethod(textTemplate, @selector(initWithCoder:), reinterpret_cast<IMP>(textTemplateInitWithCoder), "@@:@");
+    objc_registerClassPair(textTemplate);
     return true;
 }();
 }  // namespace
