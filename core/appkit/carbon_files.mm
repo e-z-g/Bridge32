@@ -140,13 +140,40 @@ namespace {
 std::string programFolder() {
     return [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents/B32Guest/MacOS"].fileSystemRepresentation;
 }
+std::string forkPath(const std::string &path);
+// A file's 32 bytes of Finder info (type, creator, flags...): its own, else, for a file of the wrapped program, the
+// copy make-app.sh kept in B32Guest/FinderInfo before it stripped the bundle's extended attributes for signing
+// (CrossCards found no scenario files: every file of its folder had type 0). False if there is none.
+bool finderInfoOf(const std::string &path, uint8_t finder[32]) {
+    std::memset(finder, 0, 32);
+    if (getxattr(path.c_str(), "com.apple.FinderInfo", finder, 32, 0, 0) >= 16) return true;
+    NSString *contents = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents"];
+    NSString *full = @(path.c_str());
+    if (![full hasPrefix:contents]) return false;
+    NSString *relative = [full substringFromIndex:contents.length + 1];
+    if ([relative hasPrefix:@"B32Guest/"]) relative = [relative substringFromIndex:9];
+    NSString *saved = [[contents stringByAppendingPathComponent:@"B32Guest/FinderInfo"] stringByAppendingPathComponent:relative];
+    FILE *f = fopen(saved.fileSystemRepresentation, "rb");
+    if (!f) return false;
+    size_t n = fread(finder, 1, 32, f);
+    fclose(f);
+    return n >= 16;
+}
+// The size of a file's resource fork: its own, else that of the plain-file copy make-app.sh kept in B32Guest/Forks.
+ssize_t resourceForkSize(const std::string &path) {
+    ssize_t size = getxattr(path.c_str(), "com.apple.ResourceFork", nullptr, 0, 0, 0);
+    if (size > 0) return size;
+    std::string fork = forkPath(path);
+    struct stat st{};
+    return !fork.empty() && ::stat(fork.c_str(), &st) == 0 ? ssize_t(st.st_size) : 0;
+}
 void finishReply(Call &c, GuestAddr reply, const std::string &path, bool replacing) {
     for (uint32_t i = 0; i < 88; i++) c.mem.write<uint8_t>(reply + i, 0);
     if (path.empty()) return;
     c.mem.write<uint8_t>(reply, 1);
     c.mem.write<uint8_t>(reply + 1, replacing ? 1 : 0);
     uint8_t finder[32] = {};
-    if (getxattr(path.c_str(), "com.apple.FinderInfo", finder, sizeof finder, 0, 0) >= 4) c.mem.copyIn(reply + 2, finder, 4);
+    if (finderInfoOf(path, finder)) c.mem.copyIn(reply + 2, finder, 4);
     writeSpec(c, reply + 6, path);
 }
 std::string runPanel(bool save, NSString *prompt, NSString *name) {
@@ -361,9 +388,10 @@ B32_THUNK(_PBGetCatInfoSync) {
         c.mem.write<uint16_t>(pb + 52, uint16_t(std::min<NSUInteger>(entries.count, 0xFFFF)));
     } else {
         uint8_t finder[32] = {};
-        if (getxattr(path.c_str(), "com.apple.FinderInfo", finder, sizeof finder, 0, 0) >= 16)
-            c.mem.copyIn(pb + 32, finder, 16);
-        ssize_t rsrc = getxattr(path.c_str(), "com.apple.ResourceFork", nullptr, 0, 0, 0);
+        bool known = finderInfoOf(path, finder);
+        if (known) c.mem.copyIn(pb + 32, finder, 16);
+        if (trace) log("  type '%.4s', creator '%.4s'%s", reinterpret_cast<char *>(finder), reinterpret_cast<char *>(finder + 4), known ? "" : " (no Finder info)");
+        ssize_t rsrc = resourceForkSize(path);
         c.mem.write<uint32_t>(pb + 54, uint32_t(st.st_size));
         c.mem.write<uint32_t>(pb + 58, uint32_t((st.st_size + 511) & ~off_t(511)));
         c.mem.write<uint32_t>(pb + 64, rsrc > 0 ? uint32_t(rsrc) : 0);
@@ -688,7 +716,7 @@ B32_THUNK(_HGetFInfo) {
     struct stat st{};
     if (::stat(path.c_str(), &st) != 0) return c.ret(uint32_t(kFnfErr));
     uint8_t finder[32] = {};
-    getxattr(path.c_str(), "com.apple.FinderInfo", finder, sizeof finder, 0, 0);
+    finderInfoOf(path, finder);
     if (out) c.mem.copyIn(out, finder, 16);
     c.ret(0);
 }
@@ -700,7 +728,7 @@ B32_THUNK(_HSetFInfo) {
     struct stat st{};
     if (::stat(path.c_str(), &st) != 0) return c.ret(uint32_t(kFnfErr));
     uint8_t finder[32] = {};
-    getxattr(path.c_str(), "com.apple.FinderInfo", finder, sizeof finder, 0, 0);
+    finderInfoOf(path, finder);
     if (in) std::memcpy(finder, c.mem.ptr<uint8_t>(in), 16);
     setxattr(path.c_str(), "com.apple.FinderInfo", finder, sizeof finder, 0, 0);
     c.ret(0);
@@ -1955,6 +1983,18 @@ B32_THUNK(_GetResInfo) {
     if (typeOut) c.mem.write<uint32_t>(typeOut, type);
     if (nameOut)
         for (int i = 0; i <= name[0]; i++) c.mem.write<uint8_t>(nameOut + uint32_t(i), name[i]);
+}
+// void SetResInfo(Handle, ResID, ConstStr255Param name): the host's resource the guest's handle is a copy of, renumbered
+// or renamed (a null name leaves the name) (CrossCards).
+B32_THUNK(_SetResInfo) {
+    GuestAddr guest = c.args.ptr();
+    ResID id = ResID(int16_t(c.args.u32()));
+    GuestAddr namePtr = c.args.ptr();
+    Handle host = hostHandleOf(guest);
+    if (!host) return;
+    Str255 name = {0};
+    if (namePtr) rawPascal(c, namePtr, name);
+    SetResInfo(host, id, namePtr ? name : nullptr);
 }
 // short GetResFileAttrs(short refNum), void SetResFileAttrs(short refNum, short attrs): the host's.
 B32_THUNK(_GetResFileAttrs) { c.ret(uint32_t(int32_t(GetResFileAttrs(ResFileRefNum(int16_t(c.args.u32())))))); }

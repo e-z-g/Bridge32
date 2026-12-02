@@ -988,6 +988,19 @@ void qdFontMetrics(Call &c, int &ascent, int &descent, int &leading) {
 // --- the calls -------------------------------------------------------------------------------------
 
 // void PaintRect(const Rect *), FrameRect, EraseRect, InvertRect, FillRect(const Rect *, const Pattern *)
+// void SetCPixel(short h, short v, const RGBColor *): one pixel of the current port set to the colour (the nearest
+// the port has), inside its clip; the port's own colours are left as they are (Bubble Trouble).
+B32_THUNK(_SetCPixel) {
+    int h = int16_t(c.args.u32()), v = int16_t(c.args.u32());
+    GuestAddr color = c.args.ptr();
+    Surface s;
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    if (!color || !surfaceForPort(c.rt, port, s)) return;
+    if (v < s.clipTop || v >= s.clipBottom || h < s.clipLeft || h >= s.clipRight) return;
+    QDColor rgb{c.mem.read<uint16_t>(color), c.mem.read<uint16_t>(color + 2), c.mem.read<uint16_t>(color + 4)};
+    putRaw(s, h, v, valueOf(s, rgbOf(rgb)));
+    if (s.window) b32::appkit::showCarbonWindowPort(c.rt, port);
+}
 B32_THUNK(_PaintRect) { drawShape(c, Verb::Paint, Shape::Rect, readRect(c.mem, c.args.ptr())); }
 B32_THUNK(_FrameRect) { drawShape(c, Verb::Frame, Shape::Rect, readRect(c.mem, c.args.ptr())); }
 B32_THUNK(_EraseRect) { drawShape(c, Verb::Erase, Shape::Rect, readRect(c.mem, c.args.ptr())); }

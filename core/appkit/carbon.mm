@@ -840,6 +840,12 @@ B32_THUNK(_GetFNum) {
     c.args.ptr();
     if (GuestAddr out = c.args.ptr()) c.mem.write<int16_t>(out, 1);
 }
+// FMFontFamily FMGetFontFamilyFromName(ConstStr255Param): as GetFNum, the application font (1) for every name.
+B32_THUNK(_FMGetFontFamilyFromName) {
+    c.args.ptr();
+    c.ret(1);
+}
+B32_THUNK(_NewNMUPP) { c.ret(c.args.ptr()); }
 // UniversalProcPtr NewRoutineDescriptor(ProcPtr, ProcInfoType, ISAType): on PowerPC a routine descriptor is only
 // the procedure (the 68k emulator's mixed mode isn't here). void DisposeRoutineDescriptor(UniversalProcPtr).
 B32_THUNK(_NewRoutineDescriptor) { c.ret(c.args.ptr()); }

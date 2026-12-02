@@ -2503,6 +2503,18 @@ CMenu *menuOf(GuestAddr handle) {
     return it == menus.end() ? nullptr : it->second;
 }
 std::map<int16_t, GuestAddr> menusById;  // GetMenu's, GetNewMBar's and InsertMenu's menus by MenuID
+// A menu of the model under a handle to a MenuInfo record (menuID 0, ..., enableFlags 10, the title at 14), known by
+// its id: GetMenu's, NewMenu's.
+GuestAddr registerMenu(Call &c, CMenu *menu, int16_t id, const uint8_t *infoBytes, size_t infoLength) {
+    GuestAddr record = c.heap.calloc(1, 512);
+    if (infoBytes) c.mem.copyIn(record, infoBytes, std::min<size_t>(infoLength, 512));
+    else c.mem.write<int16_t>(record, id);
+    menu->handle = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(menu->handle, record);
+    menus[menu->handle] = menu;
+    menusById[id] = menu->handle;
+    return menu->handle;
+}
 // A menu from its 'MENU' resource (see GetMenu), known by its id; an empty one if there is no such resource.
 GuestAddr menuFromResource(Call &c, int16_t id) {
     if (auto it = menusById.find(id); it != menusById.end()) return it->second;
@@ -2535,15 +2547,8 @@ GuestAddr menuFromResource(Call &c, int16_t id) {
     // A handle to a MenuInfo record, as programs of the time read it through the handle (menuID 0, menuWidth 2,
     // menuHeight 4, menuProc 6, enableFlags 10, menuData, the title, 14): the resource's first bytes, the title
     // included, else the id alone. StarCraft (Carbon) read a field at 0x3c through a handle that held 0.
-    GuestAddr record = c.heap.calloc(1, 512);
-    if (found) c.mem.copyIn(record, r.data(), std::min<size_t>(r.size(), 14 + 1 + size_t(r[14])));
-    else c.mem.write<int16_t>(record, id);
-    menu->handle = c.heap.calloc(1, 4);
-    c.mem.write<uint32_t>(menu->handle, record);
-    menus[menu->handle] = menu;
-    menusById[id] = menu->handle;
     if (!found) log("GetMenu(%d): no 'MENU' resource; an empty menu", id);
-    return menu->handle;
+    return registerMenu(c, menu, id, found ? r.data() : nullptr, found ? std::min<size_t>(r.size(), 14 + 1 + size_t(r[14])) : 0);
 }
 NSMenuItem *itemOf(CMenu *menu, int index) {  // 1-based
     return menu && index >= 1 && index <= menu->menu.numberOfItems ? [menu->menu itemAtIndex:index - 1] : nil;
@@ -2580,12 +2585,10 @@ B32_THUNK(_AppendMenuItemTextWithCFString) {
 // void AppendMenu(MenuRef, ConstStr255Param data): Mac Roman items separated by ';' or a return. Of the
 // metacharacters, '(' first disables an item; '^', '!', '<' and '/' and the character after each (icon,
 // mark, style, key) are left out. Nanosaur 2 fills its screen-size pop-up this way.
-B32_THUNK(_AppendMenu) {
-    CMenu *menu = menuOf(c.args.ptr());
-    GuestAddr data = c.args.ptr();
-    if (!menu || !data) return;
-    uint8_t length = c.mem.read<uint8_t>(data);
-    std::string bytes(c.mem.ptr<char>(data + 1), length);
+namespace {
+// The items of an AppendMenu string (see AppendMenu), made into menu items in order.
+std::vector<NSMenuItem *> menuItemsOf(const std::string &bytes) {
+    std::vector<NSMenuItem *> out;
     size_t start = 0;
     while (start <= bytes.size()) {
         size_t end = bytes.find_first_of(";\r", start);
@@ -2602,10 +2605,31 @@ B32_THUNK(_AppendMenu) {
         NSMenuItem *item = text == "-" ? [NSMenuItem separatorItem]
                                        : [[[NSMenuItem alloc] initWithTitle:title ?: @"" action:nil keyEquivalent:@""] autorelease];
         if (disabled) item.enabled = NO;
-        [menu->menu addItem:item];
+        out.push_back(item);
         if (end == std::string::npos) break;
         start = end + 1;
     }
+    return out;
+}
+}  // namespace
+// void InsertMenuItem(MenuRef, ConstStr255Param, MenuItemIndex after): AppendMenu's items, put after that item (0:
+// first) (Bubble Trouble lists its levels so).
+B32_THUNK(_InsertMenuItem) {
+    CMenu *menu = menuOf(c.args.ptr());
+    GuestAddr data = c.args.ptr();
+    int after = c.args.i32() & 0xffff;
+    if (!menu || !data) return;
+    std::string bytes(c.mem.ptr<char>(data + 1), c.mem.read<uint8_t>(data));
+    NSInteger at = std::min<NSInteger>(after, menu->menu.numberOfItems);
+    for (NSMenuItem *item : menuItemsOf(bytes)) [menu->menu insertItem:item atIndex:at++];
+}
+B32_THUNK(_AppendMenu) {
+    CMenu *menu = menuOf(c.args.ptr());
+    GuestAddr data = c.args.ptr();
+    if (!menu || !data) return;
+    uint8_t length = c.mem.read<uint8_t>(data);
+    std::string bytes(c.mem.ptr<char>(data + 1), length);
+    for (NSMenuItem *item : menuItemsOf(bytes)) [menu->menu addItem:item];
 }
 // OSStatus GetIndMenuItemWithCommandID(MenuRef, MenuCommand, UInt32 index, MenuRef *outMenu, MenuItemIndex *outIndex):
 // the index-th item (from 1) carrying that command, in the menu or, for none, in every menu; menuItemNotFoundErr
@@ -2676,11 +2700,19 @@ B32_THUNK(_GetMenuHandle) {
 // Menu Manager's menus aren't shown (see GetMenu).
 // MenuRef NewMenu(MenuID, ConstStr255Param title): a handle standing for the menu, as GetMenu gives.
 B32_THUNK(_NewMenu) {
-    c.args.u32();
-    c.args.ptr();
-    GuestAddr handle = c.heap.calloc(1, 4);
-    c.mem.write<uint32_t>(handle, c.heap.calloc(1, 64));
-    c.ret(handle);
+    int16_t id = int16_t(c.args.u32());
+    GuestAddr titlePtr = c.args.ptr();
+    uint8_t info[14 + 256] = {};
+    info[0] = uint8_t(uint16_t(id) >> 8), info[1] = uint8_t(id);
+    info[10] = info[11] = info[12] = info[13] = 0xFF;  // every item enabled
+    uint8_t length = titlePtr ? c.mem.read<uint8_t>(titlePtr) : 0;
+    info[14] = length;
+    if (length) std::memcpy(info + 15, c.mem.ptr<uint8_t>(titlePtr + 1), length);
+    auto *menu = new CMenu;
+    NSString *title = [[[NSString alloc] initWithBytes:info + 15 length:length encoding:NSMacOSRomanStringEncoding] autorelease];
+    menu->menu = [[NSMenu alloc] initWithTitle:title ?: @""];
+    menu->menu.autoenablesItems = NO;
+    c.ret(registerMenu(c, menu, id, info, 15 + length));
 }
 B32_THUNK(_InsertMenu) {}
 B32_THUNK(_DrawMenuBar) {}
@@ -2697,12 +2729,45 @@ B32_THUNK(_GetMenu) {
     int16_t id = int16_t(c.args.u32());
     c.ret(menuFromResource(c, id));
 }
-B32_THUNK(_GetMenuItemText) {
-    c.args.ptr();
-    c.args.u32();
-    if (GuestAddr out = c.args.ptr()) c.mem.write<uint8_t>(out, 0);
+// OSStatus HMGetHelpMenu(MenuRef *, MenuItemIndex *firstCustomItem): the Help menu (kHMHelpMenuID, -16490,
+// MacHelp.h), empty, made once, for a program to add its items to (CrossCards).
+B32_THUNK(_HMGetHelpMenu) {
+    GuestAddr menuOut = c.args.ptr(), firstOut = c.args.ptr();
+    constexpr int16_t kHelpMenuID = -16490;
+    GuestAddr handle;
+    if (auto it = menusById.find(kHelpMenuID); it != menusById.end()) {
+        handle = it->second;
+    } else {
+        auto *menu = new CMenu;
+        menu->menu = [[NSMenu alloc] initWithTitle:@"Help"];
+        menu->menu.autoenablesItems = NO;
+        const uint8_t info[19] = {0xBF, 0x96, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 4, 'H', 'e', 'l', 'p'};
+        handle = registerMenu(c, menu, kHelpMenuID, info, sizeof info);
+    }
+    CMenu *menu = menuOf(handle);
+    if (menuOut) c.mem.write<uint32_t>(menuOut, handle);
+    if (firstOut) c.mem.write<uint16_t>(firstOut, uint16_t(menu ? menu->menu.numberOfItems + 1 : 1));
+    c.ret(0);
 }
-B32_THUNK(_SetMenuItemText) {}
+// void GetMenuItemText(MenuRef, MenuItemIndex, Str255), SetMenuItemText(MenuRef, MenuItemIndex, ConstStr255Param):
+// the item's title, in Mac Roman (CrossCards keeps its scenarios' names in a pop-up menu and reads the chosen one).
+B32_THUNK(_GetMenuItemText) {
+    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    GuestAddr out = c.args.ptr();
+    if (!out) return;
+    NSData *bytes = [(item ? item.title : @"") dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
+    uint8_t length = uint8_t(std::min<NSUInteger>(bytes.length, 255));
+    c.mem.write<uint8_t>(out, length);
+    c.mem.copyIn(out + 1, bytes.bytes, length);
+}
+B32_THUNK(_SetMenuItemText) {
+    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    GuestAddr text = c.args.ptr();
+    if (!item || !text) return;
+    NSString *title = [[[NSString alloc] initWithBytes:c.mem.ptr<char>(text + 1) length:c.mem.read<uint8_t>(text)
+                                              encoding:NSMacOSRomanStringEncoding] autorelease];
+    item.title = title ?: @"";
+}
 B32_THUNK(_MenuSelect) { c.ret(0); }
 B32_THUNK(_GetMenuItemCommandID) {
     NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);

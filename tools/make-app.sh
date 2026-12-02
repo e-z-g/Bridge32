@@ -115,6 +115,13 @@ if [ -d "$input/Contents" ]; then
         mkdir -p "$out/Contents/B32Guest/Forks/$(dirname "$relative")"
         cat "$guest/Contents/$relative/..namedfork/rsrc" > "$out/Contents/B32Guest/Forks/$relative"
     done
+    # So does Finder info (type, creator, flags), which classic programs look for their files by: 32 bytes a file in
+    # B32Guest/FinderInfo (CrossCards lists its Scenarios folder for files of type 'CCsc').
+    (cd "$guest/Contents" && find . -type f -xattrname com.apple.FinderInfo) | while IFS= read -r file; do
+        relative=${file#./}
+        mkdir -p "$out/Contents/B32Guest/FinderInfo/$(dirname "$relative")"
+        xattr -px com.apple.FinderInfo "$guest/Contents/$relative" | xxd -r -p > "$out/Contents/B32Guest/FinderInfo/$relative"
+    done
     # codesign refuses a bundle with extended attributes, which old apps have.
     xattr -crs "$out"  # -s: on links themselves (a Steam copy's dangling data link: DEFCON)
     codesign --force --sign - "$out"
