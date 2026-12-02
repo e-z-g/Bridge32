@@ -1184,7 +1184,33 @@ void giveTurn(uint32_t id) {
 // Yields the turn and takes it back once another thread has had it, or straight away if none is waiting; on the
 // application's thread, its own work also runs meanwhile (at most every 5 ms): work queued for the main thread and one
 // turn of its run loop (its dispatch queue: the screen's refresh), as yielding let everything else run.
+// A thread's switch procedures (SetThreadSwitcher): called with (ThreadID, param) on its own thread as it gives up the
+// turn (out) and once it has it back (in). Storm (StarCraft's library) keeps its thin threads' state so.
+struct Switchers {
+    GuestAddr in = 0, inParam = 0, out = 0, outParam = 0;
+};
+std::map<uint32_t, Switchers> switchers;  // by ThreadID, under managedLock
+void callSwitcher(uint32_t id, bool in) {
+    GuestAddr proc = 0, param = 0;
+    {
+        std::lock_guard guard(managedLock);
+        auto it = switchers.find(id);
+        if (it == switchers.end()) return;
+        proc = in ? it->second.in : it->second.out;
+        param = in ? it->second.inParam : it->second.outParam;
+    }
+    if (Cpu *cpu = proc ? Runtime::currentCpu() : nullptr) cpu->call(proc, {id, param});
+}
 void yieldHere() {
+    runDeferredHere();  // completions of this thread's asynchronous calls, while it still holds the turn
+    uint32_t self;
+    bool holds;
+    {
+        std::lock_guard guard(managedLock);
+        self = currentThreadIdLocked();
+        holds = turnsTaken && turnHolder == self;
+    }
+    if (holds) callSwitcher(self, false);
     {
         std::unique_lock guard(managedLock);
         uint32_t id = currentThreadIdLocked();
@@ -1198,6 +1224,7 @@ void yieldHere() {
             std::this_thread::yield();
         }
     }
+    if (holds) callSwitcher(self, true);
     if (!pthread_main_np()) return;
     static std::chrono::steady_clock::time_point last;
     auto now = std::chrono::steady_clock::now();
@@ -1363,7 +1390,10 @@ B32_THUNK(_GetCurrentThread) {
 B32_THUNK(_SetThreadState) {
     uint32_t id = c.args.u32();
     uint16_t state = uint16_t(c.args.u32());
+    // A thread stopping itself hands over the turn, as a yield does: its asynchronous calls' completions first
+    // (Storm's ReadFile starts a read, then stops its thread until the completion routine wakes it).
     c.args.u32();
+    if (state == kStoppedThreadState) runDeferredHere();
     std::unique_lock guard(managedLock);
     uint32_t self = currentThreadIdLocked();
     if (id == kCurrentThreadID) id = self;
@@ -1405,6 +1435,38 @@ B32_THUNK(_DisposeThread) {
         giveTurn(self);
         turnChanged.wait(guard, [] { return false; });
     }
+    c.ret(0);
+}
+// OSErr ThreadCurrentStackSpace(ThreadID, UInt32 *freeStack): the room left, as a fixed 256 KB (guest threads'
+// stacks are larger than a classic thread's; Storm only checks there is some).
+B32_THUNK(_ThreadCurrentStackSpace) {
+    c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 256 * 1024);
+    c.ret(0);
+}
+// The Thread Manager's other UPPs: the procedure itself.
+B32_THUNK(_NewThreadTerminationUPP) { c.ret(c.args.ptr()); }
+B32_THUNK(_DisposeThreadTerminationUPP) { c.args.ptr(); }
+B32_THUNK(_DisposeThreadSwitchUPP) { c.args.ptr(); }
+// OSErr SetThreadTerminator(ThreadID, ThreadTerminationUPP, void *param): kept, not yet called (Storm sets one for
+// the application thread, which ends with the program).
+B32_THUNK(_SetThreadTerminator) {
+    uint32_t id = c.args.u32();
+    GuestAddr proc = c.args.ptr();
+    log("SetThreadTerminator(%u, 0x%08x): not called at the thread's end", id, proc);
+    c.ret(0);
+}
+// OSErr SetThreadSwitcher(ThreadID, ThreadSwitchUPP, void *param, Boolean inOrOut): true for the procedure called as
+// the thread gets the turn, false for the one called as it gives it up.
+B32_THUNK(_SetThreadSwitcher) {
+    uint32_t id = c.args.u32();
+    GuestAddr proc = c.args.ptr(), param = c.args.ptr();
+    bool in = c.args.u32() & 0xFF;
+    std::lock_guard guard(managedLock);
+    if (id == kCurrentThreadID) id = currentThreadIdLocked();
+    Switchers &s = switchers[id];
+    if (in) s.in = proc, s.inParam = param;
+    else s.out = proc, s.outParam = param;
     c.ret(0);
 }
 // void ThreadBeginCritical(void), ThreadEndCritical(void): only one thread has the turn anyway.

@@ -2388,6 +2388,10 @@ B32_THUNK(_GetControlPopupMenuHandle) {
 }
 #define B32_IDENTITY_UPP(symbol) B32_THUNK(symbol) { c.ret(c.args.ptr()); }
 B32_IDENTITY_UPP(_NewControlActionUPP)
+B32_IDENTITY_UPP(_NewSICompletionUPP)
+B32_IDENTITY_UPP(_NewIOCompletionUPP)
+B32_IDENTITY_UPP(_NewOTNotifyUPP)
+B32_IDENTITY_UPP(_NewThreadSwitchUPP)
 B32_IDENTITY_UPP(_NewControlUserPaneDrawUPP)
 B32_IDENTITY_UPP(_NewEventHandlerUPP)
 B32_IDENTITY_UPP(_NewAEEventHandlerUPP)
@@ -3497,6 +3501,14 @@ NSView *makeItemView(uint8_t type, NSRect rect, NSString *text, int item) {
         return b;
     }
     case kStaticTextItem: {
+        // ^0 to ^3 are ParamText's strings, in an alert's message and any dialog's static text (CrossCards',
+        // Bubble Trouble's and StarCraft's start-up alerts said only "^0" without them).
+        for (int i = 0; i < 4; i++) {
+            const std::string &param = b32::appkit::classicParamTextOf(i);
+            NSString *with = [[NSString alloc] initWithBytes:param.data() length:param.size() encoding:NSMacOSRomanStringEncoding];
+            text = [text stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"^%d", i] withString:with ?: @""];
+            [with release];
+        }
         NSTextField *label = [NSTextField wrappingLabelWithString:text];
         label.font = [NSFont systemFontOfSize:12];
         label.frame = NSMakeRect(rect.origin.x, rect.origin.y, rect.size.width, rect.size.height + 4);

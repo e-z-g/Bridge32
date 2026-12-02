@@ -5,8 +5,13 @@
 #include "core/mem/Layout.h"
 #include "core/objc/Bridge.h"
 
+#include <atomic>
 #include <dirent.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <map>
+#include <memory>
+#include <pthread.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #if defined(B32_GUEST_PPC)
@@ -32,6 +37,37 @@ std::vector<std::function<void()>> mainWork;
 void postMainThreadWork(std::function<void()> work) {
     std::lock_guard guard(mainWorkLock);
     mainWork.push_back(std::move(work));
+}
+namespace {
+struct Deferred {
+    std::function<void(bool)> work;
+    std::shared_ptr<std::atomic<bool>> taken;
+};
+std::mutex deferredLock;
+std::map<pthread_t, std::vector<Deferred>> deferred;  // by the thread that made the call
+}  // namespace
+void deferToYield(std::function<void(bool)> work, std::chrono::milliseconds delay) {
+    auto taken = std::make_shared<std::atomic<bool>>(false);
+    {
+        std::lock_guard guard(deferredLock);
+        deferred[pthread_self()].push_back({work, taken});
+    }
+    static dispatch_queue_t late = dispatch_queue_create("b32.deferred-late", DISPATCH_QUEUE_SERIAL);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(delay.count()) * NSEC_PER_MSEC), late, ^{
+        if (!taken->exchange(true)) work(false);
+    });
+}
+void runDeferredHere() {
+    std::vector<Deferred> now;
+    {
+        std::lock_guard guard(deferredLock);
+        auto it = deferred.find(pthread_self());
+        if (it == deferred.end()) return;
+        now.swap(it->second);
+        deferred.erase(it);
+    }
+    for (auto &d : now)
+        if (!d.taken->exchange(true)) d.work(true);
 }
 bool runMainThreadWork() {
     std::vector<std::function<void()>> now;
@@ -577,6 +613,50 @@ uint32_t Runtime::cfmConnect(const std::string &name) {
     return uint32_t(cfmConnections_.size());
 }
 
+int32_t Runtime::runPefInit(Cpu &cpu, GuestAddr init, const std::string &file) {
+    GuestAddr block = heap_->calloc(1, 40), spec = heap_->calloc(1, 70);
+    pefFileSpec(*this, cpu, spec, file);
+    struct stat st{};
+    ::stat(file.c_str(), &st);
+    std::string leaf = file.substr(file.rfind('/') + 1);
+    GuestAddr name = heap_->calloc(1, 256);
+    mem_->write<uint8_t>(name, uint8_t(std::min<size_t>(leaf.size(), 255)));
+    mem_->copyIn(name + 1, leaf.data(), std::min<size_t>(leaf.size(), 255));
+    mem_->write<uint32_t>(block + 12, 1);  // kDataForkCFragLocator
+    mem_->write<uint32_t>(block + 16, spec);
+    mem_->write<uint32_t>(block + 24, uint32_t(st.st_size));
+    mem_->write<uint32_t>(block + 28, name);
+    int32_t error = int32_t(cpu.call(init, {block}));
+    if (error) log("%s's init routine returned %d", leaf.c_str(), error);
+    return error;
+}
+
+uint32_t Runtime::cfmLoadFile(Cpu &cpu, const std::string &path, uint32_t offset, uint32_t length, GuestAddr *main) {
+    // Known by its file and place, so asking again gives the same connection and runs nothing twice.
+    std::string key = "file:" + path + "@" + std::to_string(offset);
+    const PefFragment *fragment = nullptr;
+    GuestAddr init = 0;
+    {
+        std::lock_guard guard(openLock_);
+        if (auto it = pefLibraries_.find(key); it != pefLibraries_.end()) {
+            fragment = &it->second;
+        } else {
+            if (access(path.c_str(), R_OK) != 0 || !PefLoader::isPef(path)) return 0;
+            PefFragment loaded = makePefLoader().load(path, offset, length);
+            for (const auto &range : loaded.code) PowerCpu::addCfmCode(range.addr, range.size);
+            init = loaded.init;
+            fragment = &(pefLibraries_[key] = std::move(loaded));
+        }
+    }
+    if (init) runPefInit(cpu, init, path);
+    if (main) *main = fragment->main;
+    std::lock_guard guard(openLock_);
+    for (size_t i = 0; i < cfmConnections_.size(); i++)
+        if (cfmConnections_[i] == key) return uint32_t(i + 1);
+    cfmConnections_.push_back(key);
+    return uint32_t(cfmConnections_.size());
+}
+
 GuestAddr Runtime::cfmSymbol(uint32_t connection, const std::string &symbol, int *symbolClass) {
     std::string library;
     {
@@ -702,22 +782,7 @@ int Runtime::run(const std::vector<std::string> &argv, const std::vector<std::st
         // connectionID, then the locator { where (1, the data fork), FSSpec *, offset, length } (16 bytes), then
         // libName (a Pascal string) and a reserved word (Miles Carbon Library reads its FSSpec at +16).
         if (pef_) {
-            for (const auto &[init, file] : pefInits_) {
-                GuestAddr block = heap_->calloc(1, 40), spec = heap_->calloc(1, 70);
-                pefFileSpec(*this, *cpu_, spec, file);
-                struct stat st{};
-                ::stat(file.c_str(), &st);
-                std::string leaf = file.substr(file.rfind('/') + 1);
-                GuestAddr name = heap_->calloc(1, 256);
-                mem_->write<uint8_t>(name, uint8_t(std::min<size_t>(leaf.size(), 255)));
-                mem_->copyIn(name + 1, leaf.data(), std::min<size_t>(leaf.size(), 255));
-                mem_->write<uint32_t>(block + 12, 1);  // kDataForkCFragLocator
-                mem_->write<uint32_t>(block + 16, spec);
-                mem_->write<uint32_t>(block + 24, uint32_t(st.st_size));
-                mem_->write<uint32_t>(block + 28, name);
-                int32_t error = int32_t(cpu_->call(init, {block}));
-                if (error) log("%s's init routine returned %d", leaf.c_str(), error);
-            }
+            for (const auto &[init, file] : pefInits_) runPefInit(*cpu_, init, file);
             return int32_t(cpu_->call(image_.entry, {}));
         }
 #endif

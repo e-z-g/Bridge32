@@ -33,6 +33,8 @@ void classic_ActivateControl(Call &c);
 void classic_DeactivateControl(Call &c);
 // ParamText's four strings, for static text items (^0 to ^3).
 void classicParamText(const std::string texts[4]);
+// One of them (0-3), as ParamText last set it: Mac Roman bytes.
+const std::string &classicParamTextOf(int i);
 
 // carbon_ui.mm's, for classicui.mm.
 GuestAddr makeClassicWindow(Call &c, int top, int left, int bottom, int right, const std::string &title, bool visible, int procID,

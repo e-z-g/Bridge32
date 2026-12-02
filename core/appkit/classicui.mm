@@ -662,6 +662,7 @@ bool dialogEvent(Call &c, GuestAddr event, GuestAddr &dialog, int &itemHit) {
 
 namespace b32::appkit {
 
+const std::string &classicParamTextOf(int i) { return paramTexts[i & 3]; }
 void classicParamText(const std::string texts[4]) {
     for (int i = 0; i < 4; i++) paramTexts[i] = texts[i];
 }

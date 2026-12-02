@@ -853,16 +853,25 @@ B32_THUNK(_PBReadAsync) {
     int16_t result = c.mem.read<int16_t>(pb + 16);
     c.mem.write<int16_t>(pb + 16, 1);
     c.ret(0);
-    static dispatch_queue_t completions = dispatch_queue_create("b32.file-completions", DISPATCH_QUEUE_SERIAL);
+    // ioResult and the completion together stand for the interrupt-time end of the read: nothing of the program may
+    // run between them. A caller that waits for ioResult with the block in its own stack frame (Storm's ReadFile,
+    // StarCraft (Carbon)) returned, and reused the frame, before its completion routine read the block, when the
+    // two were done from another queue one after the other. So they are done on the calling thread at its next
+    // Thread Manager yield or self-stop, while it holds the turn (Storm's reader stops its thread to wait, Bink's
+    // yields), else from a
+    // queue of their own after 100 ms, as before.
     GuestMemory *mem = &c.mem;
-    dispatch_async(completions, ^{
+    deferToYield([mem, pb, result](bool onCaller) {
         mem->write<int16_t>(pb + 16, result);
         static const bool trace = getenv("B32_TRACE_FILES") != nullptr;
         GuestAddr completion = mem->read<uint32_t>(pb + 12);
-        if (trace) log("PBReadAsync 0x%08x done (%d), completion 0x%08x", pb, result, completion);
-        if (completion) Runtime::threadCpu().call(completion, {pb});
-        if (trace && completion) log("PBReadAsync 0x%08x completion returned", pb);
-    });
+        if (trace) log("PBReadAsync 0x%08x done (%d), completion 0x%08x%s", pb, result, completion, onCaller ? " at a yield" : " late");
+        if (!completion) return;
+        Cpu *cpu = onCaller ? Runtime::currentCpu() : nullptr;
+        if (cpu) cpu->call(completion, {pb});
+        else Runtime::threadCpu().call(completion, {pb});
+        if (trace) log("PBReadAsync 0x%08x completion returned", pb);
+    }, std::chrono::milliseconds(100));
 }
 // OSErr PBStatusSync(ParmBlkPtr) / PBControlSync(ParmBlkPtr): a driver's status and control calls (CntrlParam:
 // ioCRefNum 24, csCode 26, csParam 28). The one driver asked about is the screen's (its GDevice's gdRefNum),
@@ -1010,6 +1019,18 @@ B32_THUNK(_ResolveAliasFile) {
     GuestAddr spec = c.args.ptr();
     c.args.u32();
     GuestAddr isFolder = c.args.ptr(), wasAliased = c.args.ptr();
+    std::string path = specPath(c, spec);
+    if (wasAliased) c.mem.write<uint8_t>(wasAliased, 0);
+    if (isFolder) c.mem.write<uint8_t>(isFolder, isDirectory(path) ? 1 : 0);
+    c.ret(exists(path) ? kNoErr : uint32_t(int32_t(-43)));  // fnfErr
+}
+// OSErr ResolveAliasFileWithMountFlags(FSSpec *, Boolean resolveChains, Boolean *targetIsFolder, Boolean *wasAliased,
+// unsigned long mountFlags): ResolveAliasFile's answer, the mount flags having nothing to mount (StarCraft (Carbon)).
+B32_THUNK(_ResolveAliasFileWithMountFlags) {
+    GuestAddr spec = c.args.ptr();
+    c.args.u32();
+    GuestAddr isFolder = c.args.ptr(), wasAliased = c.args.ptr();
+    c.args.u32();
     std::string path = specPath(c, spec);
     if (wasAliased) c.mem.write<uint8_t>(wasAliased, 0);
     if (isFolder) c.mem.write<uint8_t>(isFolder, isDirectory(path) ? 1 : 0);
@@ -1790,6 +1811,47 @@ B32_THUNK(_HOpenResFile) {
 B32_THUNK(_HPurge) {}
 B32_THUNK(_LoadResource) {}
 B32_THUNK(_ReleaseResource) {}
+#if defined(B32_GUEST_PPC)  // a CFM call: PowerPC programs only
+// OSErr GetDiskFragment(const FSSpec *, UInt32 offset, UInt32 length, ConstStr63Param name, CFragLoadOptions,
+//                       CFragConnectionID *, Ptr *mainAddr, Str255 errMessage): the PEF container in the file's data
+// fork, loaded and its init routine run (StarCraft (Carbon) loads its language file, Local, a fragment of type
+// 'Sloc', so); FindSymbol finds its exports. cfragNoLibraryErr (-2804) for a file that isn't one.
+B32_THUNK(_GetDiskFragment) {
+    std::string path = specPath(c, c.args.ptr());
+    uint32_t offset = c.args.u32(), length = c.args.u32();
+    c.args.ptr();  // the fragment's name: the file says which
+    c.args.u32();  // options: loaded once, as kReferenceCFrag does
+    GuestAddr connectionOut = c.args.ptr(), mainOut = c.args.ptr(), message = c.args.ptr();
+    GuestAddr main = 0;
+    uint32_t connection = c.rt.cfmLoadFile(c.cpu, path, offset, length, &main);
+    log("GetDiskFragment(%s, offset %u): %s", path.c_str(), offset, connection ? "loaded" : "not a fragment");
+    if (message) c.mem.write<uint8_t>(message, 0);
+    if (mainOut) c.mem.write<uint32_t>(mainOut, main);
+    if (connectionOut) c.mem.write<uint32_t>(connectionOut, connection);
+    c.ret(connection ? 0 : uint32_t(-2804));
+}
+#endif
+// void GetResInfo(Handle, ResID *id, ResType *type, Str255 name): asked of the host's resource the guest's handle is a
+// copy of (CrossCards reads its scenario files' resources so); a handle that is no resource sets resNotFound.
+B32_THUNK(_GetResInfo) {
+    GuestAddr guest = c.args.ptr(), idOut = c.args.ptr(), typeOut = c.args.ptr(), nameOut = c.args.ptr();
+    Handle host = hostHandleOf(guest);
+    if (!host) return;
+    ResID id = 0;
+    ResType type = 0;
+    Str255 name = {0};
+    GetResInfo(host, &id, &type, name);
+    if (idOut) c.mem.write<int16_t>(idOut, id);
+    if (typeOut) c.mem.write<uint32_t>(typeOut, type);
+    if (nameOut)
+        for (int i = 0; i <= name[0]; i++) c.mem.write<uint8_t>(nameOut + uint32_t(i), name[i]);
+}
+// short GetResFileAttrs(short refNum), void SetResFileAttrs(short refNum, short attrs): the host's.
+B32_THUNK(_GetResFileAttrs) { c.ret(uint32_t(int32_t(GetResFileAttrs(ResFileRefNum(int16_t(c.args.u32())))))); }
+B32_THUNK(_SetResFileAttrs) {
+    ResFileRefNum number = ResFileRefNum(int16_t(c.args.u32()));
+    SetResFileAttrs(number, ResFileAttributes(int16_t(c.args.u32())));
+}
 B32_THUNK(_HLock) {}
 B32_THUNK(_HLockHi) {}
 B32_THUNK(_HNoPurge) {}

@@ -1351,6 +1351,11 @@ B32_THUNK(_Gestalt) {
                                              // before it opens QuickTime Music's tune player)
     case 'cpu ': value = 0x108; break;       // a G3 (gestaltCPU750): no AltiVec, which a program told G4 may use
     case 'cfrg': value = 1; break;       // the Code Fragment Manager is present
+    // The Display Manager (Gestalt.h: 'dplv' its version, 'dply' its attributes, bit 0 present): StarCraft (Carbon)
+    // asks for 'dply' at start and otherwise says "requires Display Manager 2.0 or greater". The version is given as
+    // 2.0, at least what it wants whether it reads it as 0x200 or 0x20000.
+    case 'dplv': value = 0x00020000; break;
+    case 'dply': value = 1 << 0; break;
     case 'thds': value = 7; break;       // the Thread Manager is present (0), with specific-match support (1), and
                                          // its PowerPC library, ThreadsLib (2), which a CFM program asks for
     case 'qd  ': value = 0x0230; break;  // 32-bit Color QuickDraw (CrossCards wants colour)

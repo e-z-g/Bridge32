@@ -850,6 +850,20 @@ B32_THUNK(_UnloadScrap) { c.ret(0); }
 B32_THUNK(_MoreMasterPointers) { c.args.u32(); }
 // The Dialog Manager's UPPs: the procedure itself.
 B32_THUNK(_NewModalFilterUPP) { c.ret(c.args.ptr()); }
+// Boolean InvokeModalFilterUPP(DialogRef, EventRecord *, DialogItemIndex *, ModalFilterUPP): the filter itself, called.
+B32_THUNK(_InvokeModalFilterUPP) {
+    GuestAddr dialog = c.args.ptr(), event = c.args.ptr(), itemHit = c.args.ptr(), filter = c.args.ptr();
+    c.ret(filter ? uint32_t(c.cpu.call(filter, {dialog, event, itemHit}) & 0xFF) : 0);
+}
+// Boolean StdFilterProc(DialogRef, EventRecord *, DialogItemIndex *): the Dialog Manager's own handling (Return and
+// Escape for the default and cancel buttons) is done by the dialog's host window here, so the standard filter has
+// nothing left to do: false, the event not handled (StarCraft (Carbon)'s Startup Options filter calls it).
+B32_THUNK(_StdFilterProc) {
+    c.args.ptr();
+    c.args.ptr();
+    c.args.ptr();
+    c.ret(0);
+}
 B32_THUNK(_NewUserItemUPP) { c.ret(c.args.ptr()); }
 B32_THUNK(_DisposeModalFilterUPP) { c.args.ptr(); }
 B32_THUNK(_DisposeUserItemUPP) { c.args.ptr(); }
@@ -859,6 +873,31 @@ B32_THUNK(_BlockMoveData) {
     GuestAddr src = c.args.ptr(), dst = c.args.ptr();
     int32_t count = c.args.i32();
     if (count > 0) std::memmove(c.mem.ptr<void>(dst), c.mem.ptr<void>(src), size_t(count));
+}
+// void BlockZero(void *dst, Size count): StarCraft (Carbon) clears its buffers with it.
+B32_THUNK(_BlockZero) {
+    GuestAddr dst = c.args.ptr();
+    int32_t count = c.args.i32();
+    if (count > 0) std::memset(c.mem.ptr<void>(dst), 0, size_t(count));
+}
+// Boolean BitTst(const void *bytes, long bit), void BitSet(...), void BitClr(...): the Toolbox numbers bits from the
+// high bit of the first byte (bit 0) down (CrossCards).
+B32_THUNK(_BitTst) {
+    GuestAddr bytes = c.args.ptr();
+    int32_t bit = c.args.i32();
+    c.ret((c.mem.read<uint8_t>(bytes + uint32_t(bit >> 3)) >> (7 - (bit & 7))) & 1);
+}
+B32_THUNK(_BitSet) {
+    GuestAddr bytes = c.args.ptr();
+    int32_t bit = c.args.i32();
+    GuestAddr at = bytes + uint32_t(bit >> 3);
+    c.mem.write<uint8_t>(at, uint8_t(c.mem.read<uint8_t>(at) | (0x80 >> (bit & 7))));
+}
+B32_THUNK(_BitClr) {
+    GuestAddr bytes = c.args.ptr();
+    int32_t bit = c.args.i32();
+    GuestAddr at = bytes + uint32_t(bit >> 3);
+    c.mem.write<uint8_t>(at, uint8_t(c.mem.read<uint8_t>(at) & ~(0x80 >> (bit & 7))));
 }
 // void LongSecondsToDate(const LongDateTime *seconds (64 bits), LongDateRec *): era, year, month, day, hour,
 // minute, second, day of week, day of year, week of year, pm, and three reserved, as shorts.

@@ -17,6 +17,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <chrono>
 #include <unordered_map>
 #include <vector>
 
@@ -28,6 +29,13 @@ namespace b32 {
 void postMainThreadWork(std::function<void()> work);
 // On the main thread: runs what is waiting. False if there was nothing.
 bool runMainThreadWork();
+// Work that stands for an interrupt-time routine (an asynchronous call's completion), held for the guest thread that
+// made the call and run there at its next Thread Manager yield, while it holds the turn, so no guest thread runs
+// between its parts; if that thread hasn't yielded within the delay, `late` runs it from elsewhere. The work is told
+// whether it is on the thread that made the call.
+void deferToYield(std::function<void(bool onCaller)> work, std::chrono::milliseconds delay);
+// At a yield: the calling thread's deferred work.
+void runDeferredHere();
 
 
 namespace objc {
@@ -92,6 +100,11 @@ public:
     // 1 data). 0 for none.
     uint32_t cfmConnect(const std::string &name);
     GuestAddr cfmSymbol(uint32_t connection, const std::string &symbol, int *symbolClass);
+    // GetDiskFragment: the PEF container at offset (length 0: to the end) of the file's data fork, loaded once and
+    // its init routine run on the calling thread; a connection for cfmSymbol, 0 if it isn't one. *main gets its main.
+    uint32_t cfmLoadFile(Cpu &cpu, const std::string &path, uint32_t offset, uint32_t length, GuestAddr *main);
+    // A fragment's init routine, given a CFragSystem7InitBlock that locates it in the file; its result.
+    int32_t runPefInit(Cpu &cpu, GuestAddr init, const std::string &file);
 #endif
     // A function the app or a guest library loaded so far exports under this name, or 0: for an import that
     // found nothing when its image was bound.
