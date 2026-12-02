@@ -1051,6 +1051,16 @@ B32_THUNK(_DirCreate) {
     if (result == kNoErr && out) c.mem.write<int32_t>(out, idForPath(path));
     c.ret(uint32_t(result));
 }
+// OSErr FSpDirCreate(const FSSpec *, ScriptCode, long *createdDirID): DirCreate for an FSSpec (MacMAME makes its
+// folders so).
+B32_THUNK(_FSpDirCreate) {
+    std::string path = specPath(c, c.args.ptr());
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    int result = ::mkdir(path.c_str(), 0755) == 0 ? kNoErr : errnoStatus();
+    if (result == kNoErr && out) c.mem.write<int32_t>(out, idForPath(path));
+    c.ret(uint32_t(result));
+}
 // OSErr PBDirCreateSync(HParmBlkPtr): DirCreate in a parameter block, ioNamePtr 18, ioVRefNum 22, ioDirID 48 (the
 // parent going in, the new folder's id coming out), ioResult 16.
 B32_THUNK(_PBDirCreateSync) {
@@ -1575,6 +1585,30 @@ void b32::pefOpenProgramResources(Runtime &, const std::string &path) {
     if (number > 0) {
         UseResFile(number);
         log("the program's resources: file %d", number);
+    }
+    // A packaged program keeps its resources in its bundle, Resources/<program>.rsrc and the localized ones in
+    // Resources/<language>.lproj/*.rsrc, resource files in data forks, which Mac OS X opened for it at launch
+    // (Iconographer's strings and dialogs are there; its own fork holds only 'cfrg' and 'SIZE'). Here the guest's
+    // bundle is under B32Guest, beside its MacOS folder. Opened after the program's fork, so they come first.
+    std::string macos = path.substr(0, path.rfind('/'));
+    std::string resources = macos.substr(0, macos.rfind('/')) + "/Resources";
+    std::string leaf = path.substr(path.rfind('/') + 1);
+    std::vector<std::string> files = {resources + "/" + leaf + ".rsrc"};
+    for (NSString *lproj in @[ @"English.lproj", @"en.lproj" ]) {
+        NSString *dir = [@(resources.c_str()) stringByAppendingPathComponent:lproj];
+        for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil])
+            if ([name.pathExtension isEqualToString:@"rsrc"]) files.push_back([dir stringByAppendingPathComponent:name].fileSystemRepresentation);
+    }
+    for (const std::string &file : files) {
+        FSRef fileRef;
+        HFSUniStr255 dataFork;
+        FSGetDataForkName(&dataFork);
+        ResFileRefNum bundled = -1;
+        if (FSPathMakeRef(reinterpret_cast<const UInt8 *>(file.c_str()), &fileRef, nullptr) == noErr &&
+            FSOpenResourceFile(&fileRef, dataFork.length, dataFork.unicode, fsRdPerm, &bundled) == noErr && bundled > 0) {
+            UseResFile(bundled);
+            log("the bundle's resources %s: file %d", file.c_str(), bundled);
+        }
     }
 }
 #endif

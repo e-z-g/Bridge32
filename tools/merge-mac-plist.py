@@ -32,6 +32,14 @@ def main():
     merged["B32GuestExecutable"] = sys.argv[4] if len(sys.argv) > 4 else guest["CFBundleExecutable"]
     if "LSMinimumSystemVersion" in guest:
         merged["B32GuestSDKVersion"] = guest["LSMinimumSystemVersion"]
+    # An old Apple application keeps its com.apple. identifier, which today's Launch Services knows and refuses to
+    # open at an old version (kLSIncompatibleApplicationVersionErr, -10664: Mac OS X 10.1's Calculator, Chess and
+    # Stickies). The wrapper gets one of its own, which also keeps the old app's preferences apart from today's;
+    # the original is kept.
+    identifier = guest.get("CFBundleIdentifier", "")
+    if identifier.lower().startswith("com.apple."):
+        merged["B32GuestBundleIdentifier"] = identifier
+        merged["CFBundleIdentifier"] = "local.bridge32." + identifier
     merged.update({k: shell[k] for k in FROM_SHELL if k in shell})
     merged.setdefault("NSPrincipalClass", "NSApplication")
     with open(out_path, "wb") as f:

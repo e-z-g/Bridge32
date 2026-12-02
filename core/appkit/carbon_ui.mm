@@ -1784,6 +1784,8 @@ B32_THUNK(_SetWindowKind) {
 // WindowRef FrontWindow(void): the key window, or the front of what's visible.
 // WindowRef LMGetWindowList(void): the first window of the list linkWindows keeps.
 B32_THUNK(_LMGetWindowList) { c.ret(linkWindows(c)); }
+// WindowRef GetWindowList(void): the same first window (SimpleText walks the list from it).
+B32_THUNK(_GetWindowList) { c.ret(linkWindows(c)); }
 B32_THUNK(_FrontWindow) {
     linkWindows(c);
 #if defined(B32_GUEST_PPC)
@@ -2116,6 +2118,9 @@ B32_THUNK(_DeleteMenu) { c.args.u32(); }  // a menu the Mac menu bar never showe
 B32_THUNK(_YieldToAnyThread) { std::this_thread::yield(); c.ret(0); }
 // OSErr StandardAlert(AlertType, ConstStr255Param error, ConstStr255Param explanation, const AlertStdAlertParamRec *,
 // DialogItemIndex *hit): shown as an NSAlert on the main thread (B32_AUTO_OK answers it), item 1 answered.
+namespace {
+NSString *withParamText(NSString *text);  // below, with the dialog items
+}  // namespace
 B32_THUNK(_StandardAlert) {
     c.args.u32();
     GuestAddr errorText = c.args.ptr(), explanationText = c.args.ptr();
@@ -2126,7 +2131,7 @@ B32_THUNK(_StandardAlert) {
         return [[[NSString alloc] initWithBytes:c.mem.ptr<char>(p + 1) length:c.mem.read<uint8_t>(p)
                                        encoding:NSMacOSRomanStringEncoding] autorelease] ?: @"";
     };
-    NSString *title = pstring(errorText), *text = pstring(explanationText);
+    NSString *title = withParamText(pstring(errorText)), *text = withParamText(pstring(explanationText));
     log("StandardAlert: %s / %s", title.UTF8String, text.UTF8String);
     runOnMainThread(^{
         NSAlert *alert = [[[NSAlert alloc] init] autorelease];
@@ -2381,6 +2386,18 @@ B32_THUNK(_GetControlBounds) {
     GuestAddr out = c.args.ptr();
     if (control) writeRect(c, out, ((NSView *)control->view).frame);
     c.ret(out);
+}
+// void SetControlBounds(ControlRef, const Rect *): the control's frame, as GetControlBounds reads it (Iconographer).
+B32_THUNK(_SetControlBounds) {
+    CControl *control = controlOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    if (control && rect) ((NSView *)control->view).frame = readRect(c, rect);
+}
+// OSErr SetControlFontStyle(ControlRef, const ControlFontStyleRec *): the host's controls keep the system font.
+B32_THUNK(_SetControlFontStyle) {
+    c.args.ptr();
+    c.args.ptr();
+    c.ret(0);
 }
 B32_THUNK(_GetControlPopupMenuHandle) {
     CControl *control = controlOf(c.args.ptr());
@@ -2715,6 +2732,8 @@ B32_THUNK(_NewMenu) {
     c.ret(registerMenu(c, menu, id, info, 15 + length));
 }
 B32_THUNK(_InsertMenu) {}
+// void InvalMenuBar(void): the menu bar is drawn when it changes, as DrawMenuBar (Snake Quest).
+B32_THUNK(_InvalMenuBar) {}
 B32_THUNK(_DrawMenuBar) {}
 B32_THUNK(_ClearMenuBar) {}
 B32_THUNK(_DisableItem) {}
@@ -3664,6 +3683,18 @@ B32DialogResponder *dialogResponder() {
     return shared;
 }
 
+// ^0 to ^3 replaced by ParamText's strings, as the Dialog Manager does in static text: an alert's message, any
+// dialog's static text, and StandardAlert's, which was made of static text items (CrossCards', Bubble Trouble's and
+// StarCraft's start-up alerts said only "^0" without them; Turing Time's REALbasic runtime error too).
+NSString *withParamText(NSString *text) {
+    for (int i = 0; i < 4; i++) {
+        const std::string &param = b32::appkit::classicParamTextOf(i);
+        NSString *with = [[NSString alloc] initWithBytes:param.data() length:param.size() encoding:NSMacOSRomanStringEncoding];
+        text = [text stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"^%d", i] withString:with ?: @""];
+        [with release];
+    }
+    return text;
+}
 NSView *makeItemView(uint8_t type, NSRect rect, NSString *text, int item) {
     switch (type & ~kItemDisabled) {
     case kButtonItem: {
@@ -3682,14 +3713,7 @@ NSView *makeItemView(uint8_t type, NSRect rect, NSString *text, int item) {
         return b;
     }
     case kStaticTextItem: {
-        // ^0 to ^3 are ParamText's strings, in an alert's message and any dialog's static text (CrossCards',
-        // Bubble Trouble's and StarCraft's start-up alerts said only "^0" without them).
-        for (int i = 0; i < 4; i++) {
-            const std::string &param = b32::appkit::classicParamTextOf(i);
-            NSString *with = [[NSString alloc] initWithBytes:param.data() length:param.size() encoding:NSMacOSRomanStringEncoding];
-            text = [text stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"^%d", i] withString:with ?: @""];
-            [with release];
-        }
+        text = withParamText(text);
         NSTextField *label = [NSTextField wrappingLabelWithString:text];
         label.font = [NSFont systemFontOfSize:12];
         label.frame = NSMakeRect(rect.origin.x, rect.origin.y, rect.size.width, rect.size.height + 4);
@@ -3897,6 +3921,16 @@ B32_THUNK(_GetDialogKeyboardFocusItem) {
             if (editorOf(d->items[i].view)) return c.ret(uint32_t(i + 1));
     c.ret(uint32_t(-1));
 }
+// OSErr GetDialogItemAsControl(DialogRef, DialogItemIndex, ControlRef *): a dialog's items here are the host's views,
+// not Control Manager controls: errItemNotControl (-30596, MacErrors.h), the control 0 (Iconographer).
+B32_THUNK(_GetDialogItemAsControl) {
+    c.args.ptr();
+    c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(-30596));
+}
+// CGrafPtr GetDialogPort(DialogRef): a dialog is its window, whose port is the window.
+B32_THUNK(_GetDialogPort) { c.ret(c.args.ptr()); }
 B32_THUNK(_GetDialogItemText) {
     B32_CLASSIC(GetDialogItemText);
     DItem *item = itemForHandle(c.args.ptr());

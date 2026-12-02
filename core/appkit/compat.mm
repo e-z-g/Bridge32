@@ -76,6 +76,16 @@ void cellControlViewDidMoveToWindow(id, SEL, id) {}
 }();
 }  // namespace
 
+// -[NSWindow _setHasShadow:], private in Mac OS X 10.1's AppKit and gone since, which Stickies calls on its windows:
+// -setHasShadow:.
+namespace {
+void windowSetHasShadowPrivate(id self, SEL, BOOL flag) { [(NSWindow *)self setHasShadow:flag]; }
+[[maybe_unused]] const bool windowsTakeOldShadowCall = [] {
+    class_addMethod([NSWindow class], sel_registerName("_setHasShadow:"), reinterpret_cast<IMP>(windowSetHasShadowPrivate), "v@:c");
+    return true;
+}();
+}  // namespace
+
 // NSBundle objects lived as long as the process on the systems of the time: Foundation kept every one it
 // made, and frameworks took one without retaining it and released it later (Xcode 3's smart group
 // bindings hold their bundle so). Today's Foundation can free a bundle nothing else holds, so every one
