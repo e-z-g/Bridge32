@@ -3322,8 +3322,22 @@ B32_THUNK(_FindWindow) {
     c.ret(v < 22 ? 1 : 0);
 }
 B32_THUNK(_InitCursor) {}
-B32_THUNK(_HideCursor) { [NSCursor hide]; }
-B32_THUNK(_ShowCursor) { [NSCursor unhide]; }
+// void HideCursor(void), ShowCursor(void): AppKit's hides, counted (the anaglyph calibration panel shows the cursor
+// over itself by undoing as many as the program has outstanding: core/gl/anaglyph.mm).
+namespace {
+std::atomic<int> cursorHides{0};
+}
+namespace b32::appkit {
+int cursorHideCount() { return cursorHides; }
+}  // namespace b32::appkit
+B32_THUNK(_HideCursor) {
+    cursorHides++;
+    [NSCursor hide];
+}
+B32_THUNK(_ShowCursor) {
+    if (cursorHides > 0) cursorHides--;
+    [NSCursor unhide];
+}
 B32_THUNK(_SetSystemUIMode) { c.ret(0); }
 // OSStatus BeginAppModalStateForWindow / EndAppModalStateForWindow(window): the alert's own run loop
 // already keeps the application's other windows quiet.

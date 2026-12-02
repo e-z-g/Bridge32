@@ -39,6 +39,10 @@
 
 using namespace b32;
 
+namespace b32::appkit {
+int cursorHideCount();  // carbon_ui.mm: the program's HideCursor calls not yet balanced by ShowCursor
+}
+
 namespace {
 struct Setting {
     NSString *key;
@@ -138,22 +142,27 @@ bool sawRedOnly = false, sawBlueOnly = false;  // in the frame being drawn
     [self showValues];
     NSView *content = self.panel.contentView;
     [content addTrackingArea:[[[NSTrackingArea alloc] initWithRect:NSZeroRect
-                                                           options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways |
+                                                           options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveAlways |
                                                                    NSTrackingInVisibleRect
                                                              owner:self
                                                           userInfo:nil] autorelease]];
     [self.panel orderFrontRegardless];
 }
-// AppKit counts hides: as many are undone as it takes to show the cursor (at most 64), and as many done again.
-- (void)mouseEntered:(NSEvent *)event {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    while (!CGCursorIsVisible() && unhidden < 64) {
+// AppKit counts hides: the program's outstanding ones are undone while the pointer is over the panel (again as it
+// moves, for any the program adds meanwhile), and as many done again as it leaves. CGCursorIsVisible can't say:
+// it reported the cursor visible while the program had it hidden.
+- (void)showCursor {
+    while (unhidden < b32::appkit::cursorHideCount() && unhidden < 256) {
         [NSCursor unhide];
         unhidden++;
     }
-#pragma clang diagnostic pop
     [NSCursor.arrowCursor set];
+}
+- (void)mouseEntered:(NSEvent *)event {
+    [self showCursor];
+}
+- (void)mouseMoved:(NSEvent *)event {
+    [self showCursor];
 }
 - (void)mouseExited:(NSEvent *)event {
     for (; unhidden > 0; unhidden--) [NSCursor hide];
