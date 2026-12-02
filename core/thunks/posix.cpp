@@ -591,6 +591,20 @@ B32_THUNK(_basename) {
     c.mem.write<uint8_t>(out + length, 0);
     c.ret(out);
 }
+// char *dirname(char *): the path's folder, in a buffer of its own as basename's (Giana's Return finds its data from
+// its program's folder so).
+B32_THUNK(_dirname) {
+    GuestAddr path = c.args.ptr();
+    char buffer[PATH_MAX];
+    strlcpy(buffer, path ? c.mem.cstr(path) : "", sizeof buffer);
+    const char *dir = ::dirname(buffer);
+    static GuestAddr out = 0;
+    if (!out) out = c.heap.alloc(PATH_MAX);
+    size_t length = std::min(std::strlen(dir), size_t(PATH_MAX - 1));
+    c.mem.writeArray<uint8_t>(out, reinterpret_cast<const uint8_t *>(dir), length);
+    c.mem.write<uint8_t>(out + length, 0);
+    c.ret(out);
+}
 // clock_t times(struct tms *): four clock_t, 32-bit on i386, in CLK_TCK units.
 B32_THUNK(_times) {
     GuestAddr out = c.args.ptr();

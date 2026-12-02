@@ -630,6 +630,9 @@ B32_THUNK(_SubAbsoluteFromAbsolute) {
     c.mem.write<uint64_t>(out, a > b ? a - b : 0);
 }
 // UInt32 MPProcessors(void): the processors a Multiprocessing Services task could use.
+// Boolean _MPIsFullyInitialized(void) (Multiprocessing.h): the Multiprocessing Services are ready (Penny Arcade
+// Adventures' engine asks before each use; unanswered it asked thousands of times a second).
+B32_THUNK(__MPIsFullyInitialized) { c.ret(1); }
 B32_THUNK(_MPProcessors) {
     unsigned n = std::thread::hardware_concurrency();
     c.ret(uint32_t(n ? std::min(n, 4u) : 1));

@@ -766,6 +766,18 @@ B32_THUNK(_isdigit) { c.ret(uint32_t(std::isdigit(c.args.i32()))); }
 B32_THUNK(_isalnum) { c.ret(uint32_t(std::isalnum(c.args.i32()))); }
 B32_THUNK(_isspace) { c.ret(uint32_t(std::isspace(c.args.i32()))); }
 B32_THUNK(_iswspace) { c.ret(uint32_t(std::iswspace(wint_t(c.args.u32())))); }
+// The other wide-character class and case calls (AirportMania's console registry lowers its names with towlower; with
+// none, every name became empty and its duplicate-name assertion fired).
+B32_THUNK(_towlower) { c.ret(uint32_t(std::towlower(wint_t(c.args.u32())))); }
+B32_THUNK(_towupper) { c.ret(uint32_t(std::towupper(wint_t(c.args.u32())))); }
+B32_THUNK(_iswalpha) { c.ret(uint32_t(std::iswalpha(wint_t(c.args.u32())))); }
+B32_THUNK(_iswdigit) { c.ret(uint32_t(std::iswdigit(wint_t(c.args.u32())))); }
+B32_THUNK(_iswalnum) { c.ret(uint32_t(std::iswalnum(wint_t(c.args.u32())))); }
+B32_THUNK(_iswupper) { c.ret(uint32_t(std::iswupper(wint_t(c.args.u32())))); }
+B32_THUNK(_iswlower) { c.ret(uint32_t(std::iswlower(wint_t(c.args.u32())))); }
+B32_THUNK(_iswpunct) { c.ret(uint32_t(std::iswpunct(wint_t(c.args.u32())))); }
+B32_THUNK(_iswprint) { c.ret(uint32_t(std::iswprint(wint_t(c.args.u32())))); }
+B32_THUNK(_iswxdigit) { c.ret(uint32_t(std::iswxdigit(wint_t(c.args.u32())))); }
 
 // char *strnstr(const char *big, const char *little, size_t len)
 B32_THUNK(_strnstr) {

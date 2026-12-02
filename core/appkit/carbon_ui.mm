@@ -593,16 +593,22 @@ GuestAddr newWindowRecord(Runtime &rt) {
     }
     return record;
 }
+void runOnMainThread(void (^work)(void));
 CWindow *registerWindow(Call &c, NSWindow *ns) {
     auto *window = new CWindow{};
     window->handle = newWindowRecord(c.rt);
     window->target = makeTarget(c, appTarget(c));
     window->window = ns;
-    B32CarbonContent *content2 = [[B32CarbonContent alloc] initWithFrame:ns.contentView.bounds];
-    ns.contentView = content2;
-    window->content = content2;
-    ns.delegate = responder();
-    ns.releasedWhenClosed = NO;
+    // AppKit's part on the main thread, whichever thread the program makes its window on (Penny Arcade Adventures calls
+    // CreateNewWindow from its game thread, and AppKit stopped it: "NSWindow geometry should only be modified on the
+    // main thread").
+    runOnMainThread(^{
+        B32CarbonContent *content2 = [[B32CarbonContent alloc] initWithFrame:ns.contentView.bounds];
+        ns.contentView = content2;
+        window->content = content2;
+        ns.delegate = responder();
+        ns.releasedWhenClosed = NO;
+    });
     windows[window->handle] = window;
     b32::appkit::syncWindowPort(c.rt, window->handle);
     return window;
@@ -1524,6 +1530,11 @@ B32_THUNK(_BringToFront) {
     });
 }
 B32_THUNK(_ActivateWindow) { c.ret(0); }
+// Boolean IsWindowCollapsed(WindowRef): whether it is in the Dock (AirportMania asks every frame).
+B32_THUNK(_IsWindowCollapsed) {
+    CWindow *w = windowOf(c.args.ptr());
+    c.ret(w && w->window.miniaturized ? 1 : 0);
+}
 B32_THUNK(_IsWindowVisible) {
     CWindow *w = windowOf(c.args.ptr());
     c.ret(w && w->window.visible);
@@ -1946,6 +1957,14 @@ B32_THUNK(_PMPaperGetName) {
 B32_THUNK(_HiliteWindow) { c.args.ptr(); c.args.u32(); }
 // OSStatus PMServerCreatePrinterList(PMServer, CFArrayRef *): there are none (kPMNoPrinter's -30872 is not an
 // error a caller expects here, so an empty list).
+// OSStatus PMPrinterGetPaperList(PMPrinter, CFArrayRef *): no printer, so no papers: an empty list (Lazarus programs
+// list them as they start; with nothing written there they read garbage and stopped).
+B32_THUNK(_PMPrinterGetPaperList) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, bridge(c).toGuest([[NSArray alloc] init]));
+    c.ret(0);
+}
 B32_THUNK(_PMServerCreatePrinterList) {
     c.args.ptr();
     GuestAddr out = c.args.ptr();

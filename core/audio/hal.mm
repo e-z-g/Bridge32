@@ -174,6 +174,9 @@ bool deviceProperty(Call &c, bool isInput, uint32_t property, std::vector<uint8_
         for (uint32_t value : values) put(value);
     };
     switch (property) {
+    case kAudioDevicePropertyDeviceIsAlive:  // 'livn' (SDL_mixer's CoreAudio driver asks it, through AudioDeviceGetProperty)
+        scalar(uint32_t(1));
+        return true;
     case kAudioDevicePropertyDeviceNameCFString:
         scalar(c.rt.bridge().toGuest((__bridge id)CFSTR("Default Output")));
         return true;

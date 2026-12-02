@@ -1033,6 +1033,25 @@ B32_THUNK(_CFAllocatorAllocate) {
     c.args.u32();
     c.ret(c.heap.alloc(std::max<uint32_t>(c.args.u32(), 1)));
 }
+// void *CFAllocatorReallocate(CFAllocatorRef, void *ptr, CFIndex newsize, CFOptionFlags): guest heap memory as
+// CFAllocatorAllocate's; a null ptr allocates, a size of 0 frees (CFAllocator.h). LÖVE 0.7's PhysFS asks it.
+B32_THUNK(_CFAllocatorReallocate) {
+    c.args.u32();
+    GuestAddr p = c.args.ptr();
+    int32_t size = c.args.i32();
+    if (size <= 0) {
+        if (p) c.heap.free(p);
+        return c.ret(0);
+    }
+    if (!p) return c.ret(c.heap.alloc(uint32_t(size)));
+    uint32_t old = c.heap.sizeOf(p);
+    GuestAddr q = c.heap.alloc(uint32_t(size));
+    if (q) {
+        c.mem.copyIn(q, c.mem.ptr<char>(p), std::min<uint32_t>(old, uint32_t(size)));
+        c.heap.free(p);
+    }
+    c.ret(q);
+}
 B32_THUNK(_CFAllocatorDeallocate) {
     c.args.u32();
     if (GuestAddr p = c.args.ptr()) c.heap.free(p);
