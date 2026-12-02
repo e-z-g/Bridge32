@@ -122,6 +122,24 @@ void postKey(NSEventType type, uint16_t code) {
     NSString *chars = byCode[@(code)] ?: @"";
     NSEvent *e = [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
                               windowNumber:w.windowNumber context:nil characters:chars charactersIgnoringModifiers:chars isARepeat:NO keyCode:code];
+    // A posted Return didn't reach a Carbon dialog's default button (CrossCards' New Game: the dialog the key and modal
+    // window, a name field focused), so a scripted key that a button of the window has as its key equivalent clicks
+    // that button, as the user's key would; a key no button has goes to the queue as before.
+    if (type == NSEventTypeKeyDown && w && chars.length) {
+        NSMutableArray<NSView *> *views = [NSMutableArray arrayWithObject:w.contentView];
+        while (views.count) {
+            NSView *v = views.lastObject;
+            [views removeLastObject];
+            [views addObjectsFromArray:v.subviews];
+            if (![v isKindOfClass:NSButton.class]) continue;
+            NSButton *button = (NSButton *)v;
+            if (button.enabled && !button.hidden && [button.keyEquivalent isEqualToString:chars] && !button.keyEquivalentModifierMask) {
+                log("scripted key %u clicks '%s' in '%s'", code, button.title.UTF8String, w.title.UTF8String);
+                [button performClick:nil];
+                return;
+            }
+        }
+    }
     [NSApp postEvent:e atStart:NO];
 }
 void after(double seconds, void (^block)()) {
@@ -142,7 +160,8 @@ void scheduleScriptedInput() {
             uint16_t code = uint16_t(held[0].intValue);
             double hold = held.count > 1 ? held[1].doubleValue : 0.1;
             after(when, ^{
-                log("scripted key %u for %.1f s", code, hold);
+                log("scripted key %u for %.1f s (to %p '%s'; key window %p; modal %p; active %d)", code, hold, inputWindow(),
+                    inputWindow().title.UTF8String, NSApp.keyWindow, NSApp.modalWindow, NSApp.active);
                 postKey(NSEventTypeKeyDown, code);
                 after(hold, ^{ postKey(NSEventTypeKeyUp, code); });
             });

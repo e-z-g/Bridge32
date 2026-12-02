@@ -3921,6 +3921,12 @@ void disposeDialog(CDialog *d) {
 int16_t runDialog(CDialog *d) {
     d->hit = 0;
     NSWindow *ns = d->window->window;
+    // ModalDialog's standard filter: Return and Enter are a click on item 1 when the program named no default button
+    // (CrossCards' New Game dialog never does).
+    bool hasDefault = false;
+    for (DItem &item : d->items)
+        if ([item.view isKindOfClass:NSButton.class] && [((NSButton *)item.view).keyEquivalent isEqualToString:@"\r"]) hasDefault = true;
+    if (!hasDefault) setDefaultItem(d, 1, @"\r");
     while (!d->hit) {
         [ns makeKeyAndOrderFront:nil];
         [NSApp runModalForWindow:ns];
