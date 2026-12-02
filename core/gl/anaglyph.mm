@@ -14,6 +14,13 @@
 //   and the pass solves for the L' and R' that make those the pictures meant, in linear light (the pixels' values taken
 //   as a 2.2 power). Light can't be taken away below black, so black is lifted first, by the larger share, enough that
 //   no result is below zero: the price is some contrast.
+// - Grey eyes. A game's B&W mode may grey only its textures, so each eye's picture is one channel of a coloured scene
+//   (a red light bright for one eye and dark for the other), which the eyes can't fuse. With B32AnaglyphMono on (the
+//   default), a frame that starts with the red-and-blue clear of such a mode (colour mask red and blue, then glClear)
+//   has each eye drawn in full colour into a buffer of its own instead: a red-only mask draws to the left eye's, a
+//   blue-only one to the right eye's, any other mask back to the window. At the present the two are turned to grey
+//   (luminance in linear light) and put in red and blue as below. Nanosaur 2 sets its masks only in OGL_DrawScene
+//   (and green-only in Exit2D).
 // - A test pattern, shown in place of the game's picture while calibrating: a circle only the red-filter eye should
 //   see, a square only the blue-filter eye should see, and grey bars both see, for comparing the eyes' brightness.
 //
@@ -36,6 +43,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <unordered_map>
 
 using namespace b32;
 
@@ -62,8 +70,76 @@ struct Setting {
 };
 Setting gainRed{@"B32AnaglyphGainRed", 1, 0.2f, 1}, gainBlue{@"B32AnaglyphGainBlue", 1, 0.2f, 1};
 Setting ghostBlue{@"B32AnaglyphGhostBlue", 0, 0, 0.5f}, ghostRed{@"B32AnaglyphGhostRed", 0, 0, 0.5f};
+Setting mono{@"B32AnaglyphMono", 1, 0, 1};
 std::atomic<bool> showPattern{getenv("B32_ANAGLYPH_PATTERN") != nullptr};  // B32_ANAGLYPH_PATTERN=1: on from the start
 bool sawRedOnly = false, sawBlueOnly = false;  // in the frame being drawn
+
+// The eyes' own buffers, for grey eyes: a colour texture and a depth and stencil buffer each, the drawable's size.
+enum class Eye { None, Both, Left, Right };
+Eye eye = Eye::None;                    // where drawing goes now: Both between the frame's start and its clear
+bool drewLeft = false, drewRight = false;  // in this frame
+// The pass's OpenGL objects, made in each context that draws (Nanosaur 2 makes a new context for some scenes, the
+// wormhole's among them, and an object's number in one context names nothing in another).
+struct GLObjects {
+    GLuint program = 0, texture = 0;
+    int textureW = 0, textureH = 0;
+    GLuint eyeFramebuffer[2] = {0, 0}, eyeTexture[2] = {0, 0}, eyeDepth[2] = {0, 0};
+    int eyeW = 0, eyeH = 0;
+};
+GLObjects &objects() {
+    static std::unordered_map<CGLContextObj, GLObjects> byContext;
+    return byContext[CGLGetCurrentContext()];
+}
+bool drawableSize(int &w, int &h);
+void checkGL(const char *where);
+bool makeEyeBuffers() {
+    GLObjects &o = objects();
+    int w, h;
+    if (!drawableSize(w, h)) return false;
+    if (o.eyeFramebuffer[0] && w == o.eyeW && h == o.eyeH) return true;
+    if (!o.eyeFramebuffer[0]) {
+        glGenFramebuffersEXT(2, o.eyeFramebuffer);
+        glGenTextures(2, o.eyeTexture);
+        glGenRenderbuffersEXT(2, o.eyeDepth);
+    }
+    GLint oldTexture = 0, oldRenderbuffer = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE_ARB, &oldTexture);
+    glGetIntegerv(GL_RENDERBUFFER_BINDING_EXT, &oldRenderbuffer);
+    bool ok = true;
+    for (int i = 0; i < 2; i++) {
+        glBindTexture(GL_TEXTURE_RECTANGLE_ARB, o.eyeTexture[i]);
+        glTexParameteri(GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_RECTANGLE_ARB, 0, GL_RGBA8, w, h, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, nullptr);
+        glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, o.eyeDepth[i]);
+        glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, GL_DEPTH24_STENCIL8_EXT, w, h);
+        glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, o.eyeFramebuffer[i]);
+        glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_RECTANGLE_ARB, o.eyeTexture[i], 0);
+        glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_DEPTH_ATTACHMENT_EXT, GL_RENDERBUFFER_EXT, o.eyeDepth[i]);
+        glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_STENCIL_ATTACHMENT_EXT, GL_RENDERBUFFER_EXT, o.eyeDepth[i]);
+        ok = ok && glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT) == GL_FRAMEBUFFER_COMPLETE_EXT;
+    }
+    glBindTexture(GL_TEXTURE_RECTANGLE_ARB, GLuint(oldTexture));
+    glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, GLuint(oldRenderbuffer));
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, 0);
+    checkGL("making the eyes' buffers");
+    o.eyeW = w, o.eyeH = h;
+    log("anaglyph: grey eyes drawn into buffers of their own, %d x %d%s", w, h, ok ? "" : " (incomplete: not used)");
+    if (!ok) o.eyeFramebuffer[0] = 0;
+    return ok;
+}
+// B32_ANAGLYPH_DEBUG=1: an OpenGL error at a step of the eyes' buffers, logged with where it was found.
+void checkGL(const char *where) {
+    static const bool debug = getenv("B32_ANAGLYPH_DEBUG") != nullptr;
+    if (!debug) return;
+    for (GLenum e; (e = glGetError()) != GL_NO_ERROR;) log("anaglyph: GL error 0x%04x at %s", e, where);
+}
+// Drawing to an eye's buffer (0 left, 1 right) or, with -1, to the window.
+void drawTo(int which) {
+    checkGL("before switching buffers");
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, which < 0 ? 0 : objects().eyeFramebuffer[which]);
+    checkGL(which < 0 ? "switching to the window" : which ? "switching to the right eye" : "switching to the left eye");
+}
 }  // namespace
 
 // The calibration panel. It floats above the game, full-screen window included (which is at the main menu's level
@@ -108,7 +184,7 @@ bool sawRedOnly = false, sawBlueOnly = false;  // in the frame being drawn
 - (void)show {
     self.sliders = [NSMutableArray array];
     self.values = [NSMutableArray array];
-    self.panel = [[[NSPanel alloc] initWithContentRect:NSMakeRect(40, 40, 420, 480)
+    self.panel = [[[NSPanel alloc] initWithContentRect:NSMakeRect(40, 40, 420, 510)
                                              styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskUtilityWindow |
                                                        NSWindowStyleMaskNonactivatingPanel
                                                backing:NSBackingStoreBuffered
@@ -126,12 +202,17 @@ bool sawRedOnly = false, sawBlueOnly = false;  // in the frame being drawn
                @"is gone. Use the least that does it: more makes black lighter.\n"
                @"4. Untick the pattern and play. Leave the game's own Red Level and Blue Level (in its Calibrate window) "
                @"at the top: these sliders do the balancing."
-             at:NSMakeRect(16, 312, 390, 158)
+             at:NSMakeRect(16, 342, 390, 158)
           small:YES];
     self.patternBox = [NSButton checkboxWithTitle:@"Show test pattern" target:self action:@selector(patternChanged:)];
-    self.patternBox.frame = NSMakeRect(14, 280, 300, 22);
+    self.patternBox.frame = NSMakeRect(14, 310, 300, 22);
     self.patternBox.state = showPattern ? NSControlStateValueOn : NSControlStateValueOff;
     [self.panel.contentView addSubview:self.patternBox];
+    NSButton *monoBox = [NSButton checkboxWithTitle:@"Make both eyes grey (from the full colour picture)" target:self
+                                             action:@selector(monoChanged:)];
+    monoBox.frame = NSMakeRect(14, 282, 390, 22);
+    monoBox.state = mono.get() > 0.5f ? NSControlStateValueOn : NSControlStateValueOff;
+    [self.panel.contentView addSubview:monoBox];
     [self row:@"Brightness of the red-filter eye" y:224 tag:0 setting:gainRed];
     [self row:@"Brightness of the blue-filter eye" y:170 tag:1 setting:gainBlue];
     [self row:@"Blue seen through the red filter" y:116 tag:2 setting:ghostBlue];
@@ -175,6 +256,9 @@ bool sawRedOnly = false, sawBlueOnly = false;  // in the frame being drawn
     [self setting:slider.tag].set(float(slider.doubleValue / 100));
     [self showValues];
 }
+- (void)monoChanged:(NSButton *)box {
+    mono.set(box.state == NSControlStateValueOn ? 1 : 0);
+}
 - (void)patternChanged:(NSButton *)box {
     showPattern = box.state == NSControlStateValueOn;
 }
@@ -213,9 +297,9 @@ GLuint compile(GLenum type, const char *source) {
 const char *const kVertex = "void main() { gl_Position = gl_Vertex; }\n";
 const char *const kFragment =
     "#extension GL_ARB_texture_rectangle : enable\n"
-    "uniform sampler2DRect frame;\n"
+    "uniform sampler2DRect frame, left, right;\n"
     "uniform vec2 size;\n"
-    "uniform float a, b, lift, gainRed, gainBlue, pattern;\n"
+    "uniform float a, b, lift, gainRed, gainBlue, pattern, grey;\n"
     // The test pattern's two pictures, as the game's would be (values, not light): a circle in the left third for
     // the red-filter eye, a square in the right third for the blue-filter eye, and between them six bars from black to
     // white for both.
@@ -230,12 +314,20 @@ const char *const kFragment =
     "    float v = clamp(bar / 5.0, 0.0, 1.0);\n"
     "    return vec2(v, v);\n"
     "}\n"
+    // Luminance in linear light (Rec. 709 weights).
+    "float luminance(vec3 c) { return dot(pow(c, vec3(2.2)), vec3(0.2126, 0.7152, 0.0722)); }\n"
     "void main() {\n"
-    "    vec3 c = texture2DRect(frame, gl_FragCoord.xy).rgb;\n"
-    "    vec2 values = pattern > 0.5 ? testPattern(gl_FragCoord.xy) : c.rb;\n"
-    "    float green = pattern > 0.5 ? 0.0 : c.g;\n"
-    "    vec2 lr = pow(values, vec2(2.2)) * vec2(gainRed, gainBlue);\n"
-    "    lr = lift + (1.0 - lift) * lr;\n"
+    "    vec2 lr;\n"
+    "    float green = 0.0;\n"
+    "    if (pattern > 0.5) lr = pow(testPattern(gl_FragCoord.xy), vec2(2.2));\n"
+    "    else if (grey > 0.5) lr = vec2(luminance(texture2DRect(left, gl_FragCoord.xy).rgb),\n"
+    "                                   luminance(texture2DRect(right, gl_FragCoord.xy).rgb));\n"
+    "    else {\n"
+    "        vec3 c = texture2DRect(frame, gl_FragCoord.xy).rgb;\n"
+    "        lr = pow(c.rb, vec2(2.2));\n"
+    "        green = c.g;\n"
+    "    }\n"
+    "    lr = lift + (1.0 - lift) * lr * vec2(gainRed, gainBlue);\n"
     "    float d = 1.0 - a * b;\n"
     "    vec2 o = vec2(lr.x - a * lr.y, lr.y - b * lr.x) / d;\n"
     "    o = pow(clamp(o, 0.0, 1.0), vec2(1.0 / 2.2));\n"
@@ -268,49 +360,66 @@ bool drawableSize(int &w, int &h) {
 }  // namespace
 
 namespace b32::gl {
-// Called before a present: the pass, on a frame drawn through both masks, when a setting is off its neutral value or
-// the pattern is on.
+// Called before a present: the pass, on a frame drawn through both masks (or with the eyes in their own buffers), when
+// a setting is off its neutral value, the eyes are grey or the pattern is on.
 void anaglyphBeforePresent() {
-    bool anaglyph = sawRedOnly && sawBlueOnly;
+    bool grey = drewLeft && drewRight;
+    bool anaglyph = grey || (sawRedOnly && sawBlueOnly);
     sawRedOnly = sawBlueOnly = false;
+    drewLeft = drewRight = false;
+    if (eye != Eye::None) {  // the window's again for whatever follows
+        drawTo(-1);
+        eye = Eye::None;
+    }
     if (!anaglyph) return;
     showPanelOnce();
     float a = ghostBlue.get(), b = ghostRed.get(), gr = gainRed.get(), gb = gainBlue.get();
     bool pattern = showPattern;
-    if (a <= 0 && b <= 0 && gr >= 1 && gb >= 1 && !pattern) return;
+    if (!grey && a <= 0 && b <= 0 && gr >= 1 && gb >= 1 && !pattern) return;
     int w, h;
     if (!drawableSize(w, h)) return;
 
-    static GLuint program = 0, texture = 0;
-    static int textureW = 0, textureH = 0;
+    GLObjects &o = objects();
+    GLuint &program = o.program, &texture = o.texture;
+    int &textureW = o.textureW, &textureH = o.textureH;
     if (!program) {
         program = glCreateProgram();
         glAttachShader(program, compile(GL_VERTEX_SHADER, kVertex));
         glAttachShader(program, compile(GL_FRAGMENT_SHADER, kFragment));
         glLinkProgram(program);
         glGenTextures(1, &texture);
-        log("anaglyph pass: at %d x %d (eyes %.2f, %.2f; ghosts blue %.2f, red %.2f)", w, h, gr, gb, a, b);
+        log("anaglyph pass: at %d x %d (eyes %.2f, %.2f; ghosts blue %.2f, red %.2f; grey %d)", w, h, gr, gb, a, b, grey);
     }
-    GLint oldProgram = 0, oldActive = 0, oldTexture = 0, oldDraw = 0, oldRead = 0;
+    GLint oldProgram = 0, oldActive = 0, oldTexture[3] = {0, 0, 0}, oldDraw = 0, oldRead = 0;
     glGetIntegerv(GL_CURRENT_PROGRAM, &oldProgram);
     glGetIntegerv(GL_ACTIVE_TEXTURE, &oldActive);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_EXT, &oldDraw);
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_EXT, &oldRead);
     glPushAttrib(GL_ALL_ATTRIB_BITS);
     glPushClientAttrib(GL_CLIENT_ALL_ATTRIB_BITS);
-    glActiveTexture(GL_TEXTURE0);
-    glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE_ARB, &oldTexture);
+    for (int unit = 0; unit < 3; unit++) {
+        glActiveTexture(GLenum(GL_TEXTURE0 + unit));
+        glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE_ARB, &oldTexture[unit]);
+    }
     glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, 0);
 
-    glBindTexture(GL_TEXTURE_RECTANGLE_ARB, texture);
-    glReadBuffer(GL_BACK);
-    if (w != textureW || h != textureH) {
-        glTexParameteri(GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glCopyTexImage2D(GL_TEXTURE_RECTANGLE_ARB, 0, GL_RGB8, 0, 0, w, h, 0);
-        textureW = w, textureH = h;
-    } else {
-        glCopyTexSubImage2D(GL_TEXTURE_RECTANGLE_ARB, 0, 0, 0, 0, 0, w, h);
+    if (grey) {  // the eyes' own pictures, on units 1 and 2
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_RECTANGLE_ARB, o.eyeTexture[0]);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_RECTANGLE_ARB, o.eyeTexture[1]);
+    } else {  // the window's picture as presented, on unit 0
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_RECTANGLE_ARB, texture);
+        glReadBuffer(GL_BACK);
+        if (w != textureW || h != textureH) {
+            glTexParameteri(GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glCopyTexImage2D(GL_TEXTURE_RECTANGLE_ARB, 0, GL_RGB8, 0, 0, w, h, 0);
+            textureW = w, textureH = h;
+        } else {
+            glCopyTexSubImage2D(GL_TEXTURE_RECTANGLE_ARB, 0, 0, 0, 0, 0, w, h);
+        }
     }
 
     glDisable(GL_DEPTH_TEST), glDisable(GL_BLEND), glDisable(GL_CULL_FACE), glDisable(GL_SCISSOR_TEST);
@@ -320,6 +429,8 @@ void anaglyphBeforePresent() {
     glViewport(0, 0, w, h);
     glUseProgram(program);
     glUniform1i(glGetUniformLocation(program, "frame"), 0);
+    glUniform1i(glGetUniformLocation(program, "left"), 1);
+    glUniform1i(glGetUniformLocation(program, "right"), 2);
     glUniform2f(glGetUniformLocation(program, "size"), float(w), float(h));
     glUniform1f(glGetUniformLocation(program, "a"), a);
     glUniform1f(glGetUniformLocation(program, "b"), b);
@@ -327,26 +438,64 @@ void anaglyphBeforePresent() {
     glUniform1f(glGetUniformLocation(program, "gainRed"), gr);
     glUniform1f(glGetUniformLocation(program, "gainBlue"), gb);
     glUniform1f(glGetUniformLocation(program, "pattern"), pattern ? 1.0f : 0.0f);
+    glUniform1f(glGetUniformLocation(program, "grey"), grey ? 1.0f : 0.0f);
     glBegin(GL_QUADS);
     glVertex2f(-1, -1), glVertex2f(1, -1), glVertex2f(1, 1), glVertex2f(-1, 1);
     glEnd();
 
+    checkGL("the pass");
     glUseProgram(GLuint(oldProgram));
-    glBindTexture(GL_TEXTURE_RECTANGLE_ARB, GLuint(oldTexture));
+    for (int unit = 0; unit < 3; unit++) {
+        glActiveTexture(GLenum(GL_TEXTURE0 + unit));
+        glBindTexture(GL_TEXTURE_RECTANGLE_ARB, GLuint(oldTexture[unit]));
+    }
     glPopClientAttrib();
     glPopAttrib();
     glActiveTexture(GLenum(oldActive));
-    glBindFramebufferEXT(GL_DRAW_FRAMEBUFFER_EXT, GLuint(oldDraw));
-    glBindFramebufferEXT(GL_READ_FRAMEBUFFER_EXT, GLuint(oldRead));
+    if (!grey) {  // a program's own framebuffers back as they were (the eyes' buffers end with the frame)
+        glBindFramebufferEXT(GL_DRAW_FRAMEBUFFER_EXT, GLuint(oldDraw));
+        glBindFramebufferEXT(GL_READ_FRAMEBUFFER_EXT, GLuint(oldRead));
+    }
 }
 }  // namespace b32::gl
 
 // void glColorMask(red, green, blue, alpha): noted for the pass (a red-only and a blue-only mask in one frame
-// make it an anaglyph frame).
+// make it an anaglyph frame), and with grey eyes, where drawing goes: red and blue (the frame's start) to both eyes'
+// buffers for the clear that follows, red only to the left eye's and blue only to the right eye's, each with every
+// channel written; any other mask back to the window as it is given.
 B32_THUNK(_glColorMask) {
     GLboolean r = GLboolean(c.args.u32() & 0xFF), g = GLboolean(c.args.u32() & 0xFF), b = GLboolean(c.args.u32() & 0xFF),
               alpha = GLboolean(c.args.u32() & 0xFF);
-    if (r && !g && !b) sawRedOnly = true;
-    if (!r && !g && b) sawBlueOnly = true;
+    bool redOnly = r && !g && !b, blueOnly = !r && !g && b, redAndBlue = r && !g && b;
+    if (redOnly) sawRedOnly = true;
+    if (blueOnly) sawBlueOnly = true;
+    if (redAndBlue && mono.get() > 0.5f && makeEyeBuffers()) {
+        eye = Eye::Both;
+        drawTo(0);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, alpha);
+        return;
+    }
+    if (eye != Eye::None && (redOnly || blueOnly)) {
+        eye = redOnly ? Eye::Left : Eye::Right;
+        (redOnly ? drewLeft : drewRight) = true;
+        drawTo(redOnly ? 0 : 1);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, alpha);
+        return;
+    }
+    if (eye != Eye::None) {
+        eye = Eye::None;
+        drawTo(-1);
+    }
     glColorMask(r, g, b, alpha);
+}
+// void glClear(mask): between the frame's start and the first eye, both eyes' buffers are cleared.
+B32_THUNK(_glClear) {
+    GLbitfield mask = c.args.u32();
+    checkGL("before glClear");
+    if (eye == Eye::Both) {
+        drawTo(1);
+        glClear(mask);
+        drawTo(0);
+    }
+    glClear(mask);
 }

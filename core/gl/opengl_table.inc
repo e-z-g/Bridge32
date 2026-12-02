@@ -57,7 +57,7 @@
     {"glCheckFramebufferStatus", "u:u"},
     {"glCheckFramebufferStatusEXT", "u:u"},
     {"glClampColorARB", "v:uu"},
-    {"glClear", "v:u"},
+    // glClear is a thunk of its own in anaglyph.mm (both eyes' buffers cleared at an anaglyph frame's start).
     {"glClearAccum", "v:ffff"},
     {"glClearColor", "v:ffff"},
     {"glClearColorIiEXT", "v:iiii"},
