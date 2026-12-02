@@ -73,6 +73,9 @@ struct PortState {
     GuestAddr backPixPat = 0;  // BackPixPat's: erasing paints with it
 };
 PortState portState(GuestAddr port);
+// A 'PICT' resource's bytes (as its file holds them) drawn at width x height on white, as RGB rows: a Carbon
+// dialog's picture items (CrossCards' registration dialog is all picture but its buttons).
+bool renderPicture(Call &c, const std::vector<uint8_t> &pict, int width, int height, std::vector<uint8_t> &rgb);
 // SetPort's work: the current port, also written to the program's qd.thePort (quickdraw.mm).
 void setCurrentPort(Runtime &rt, GuestAddr port);
 // Changes a port's state under QuickDraw's lock.

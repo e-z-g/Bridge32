@@ -3816,6 +3816,28 @@ NSString *withParamText(NSString *text) {
     }
     return text;
 }
+// A picture item: its 'PICT' (the item's data is the resource id; the host may have swapped the DITL's bytes, so the
+// other order is tried when no picture has the first) drawn at the item's size, as an image (CrossCards' registration
+// dialog, its About box and its end-of-trial notice keep their text in pictures, and showed only their buttons).
+NSView *pictureItemView(Call &c, const uint8_t *data, NSRect rect) {
+    std::vector<uint8_t> pict;
+    int16_t id = int16_t(data[0] << 8 | data[1]), swapped = int16_t(data[1] << 8 | data[0]);
+    if (!b32::appkit::resourceBytes('PICT', id, pict) && !b32::appkit::resourceBytes('PICT', swapped, pict)) return nil;
+    int width = int(rect.size.width), height = int(rect.size.height);
+    std::vector<uint8_t> rgb;
+    if (!b32::appkit::renderPicture(c, pict, width, height, rgb)) return nil;
+    NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:width pixelsHigh:height
+                                                                  bitsPerSample:8 samplesPerPixel:3 hasAlpha:NO isPlanar:NO
+                                                                 colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:width * 3
+                                                                   bitsPerPixel:24] autorelease];
+    std::memcpy(rep.bitmapData, rgb.data(), rgb.size());
+    NSImage *image = [[[NSImage alloc] initWithSize:NSMakeSize(width, height)] autorelease];
+    [image addRepresentation:rep];
+    NSImageView *view = [NSImageView imageViewWithImage:image];
+    view.imageScaling = NSImageScaleAxesIndependently;
+    view.frame = rect;
+    return view;
+}
 NSView *makeItemView(uint8_t type, NSRect rect, NSString *text, int item) {
     switch (type & ~kItemDisabled) {
     case kButtonItem: {
@@ -3885,6 +3907,7 @@ CDialog *makeDialog(Call &c, NSSize size, NSString *title, int16_t ditl, AlertIc
         uint8_t length = p[13];
         NSString *text = (item.type & ~kItemDisabled) == kControlItem ? @"" : pascalText(p + 14, length);
         item.view = makeItemView(item.type, item.rect, text, i);
+        if ((item.type & ~kItemDisabled) == 64 && length >= 2) item.view = pictureItemView(c, p + 14, item.rect);  // kPicItem
         if (item.view) [d->window->content addSubview:item.view];
         dialogItemHandles[item.handle] = {d, i};
         d->items.push_back(item);
@@ -3918,9 +3941,28 @@ void disposeDialog(CDialog *d) {
 }
 
 // Shows `d` modally until an enabled item is hit, and returns that item.
+// A dialog's place in the screen's pixels erased to white as it comes up, as a window's content was on a Mac: the
+// program's drawing in its port (user items) is shown over them, and before this the pixels were whatever the window
+// behind had drawn there (CrossCards' About box showed its title picture through it).
+void eraseDialogPixels(CDialog *d) {
+    Runtime &rt = runtime();
+    GuestMemory &mem = rt.mem();
+    GuestAddr map = mem.read<uint32_t>(b32::appkit::screenPixMap(rt));
+    GuestAddr base = map ? mem.read<uint32_t>(map) : 0;
+    if (!base) return;
+    uint32_t rowBytes = mem.read<uint16_t>(map + 4) & 0x3FFF;
+    int top = mem.read<int16_t>(map + 6), left = mem.read<int16_t>(map + 8);
+    int bottom = mem.read<int16_t>(map + 10), right = mem.read<int16_t>(map + 12);
+    NSRect g = globalBounds(d->window);
+    int t = std::max(int(g.origin.y), top), l = std::max(int(g.origin.x), left);
+    int b = std::min(int(NSMaxY(g)), bottom), r = std::min(int(NSMaxX(g)), right);
+    for (int y = t; y < b; y++)
+        std::memset(mem.ptr<uint8_t>(base + uint32_t(y - top) * rowBytes + uint32_t(l - left) * 4), 0xFF, size_t(std::max(r - l, 0)) * 4);
+}
 int16_t runDialog(CDialog *d) {
     d->hit = 0;
     NSWindow *ns = d->window->window;
+    eraseDialogPixels(d);
     // ModalDialog's standard filter: Return and Enter are a click on item 1 when the program named no default button
     // (CrossCards' New Game dialog never does).
     bool hasDefault = false;

@@ -902,13 +902,18 @@ bool pictureBits(Reader &rd, int op, const Surface &s, const PictureMap &map, co
 // Draws a picture (PicHandle) into the current port's dstRect. Version 2 pictures (and version 1 bits): their
 // pixel opcodes, with the colour, pen and comment opcodes read past; a shape opcode or one not known ends the
 // picture, logged once.
+void drawPictureOn(Call &c, GuestAddr handle, Rect16 dst, Surface &s, const PortState &st);
 void drawPicture(Call &c, GuestAddr handle, Rect16 dst) {
-    GuestAddr pic = handle ? c.mem.read<uint32_t>(handle) : 0;
-    if (!pic) return;
     GuestAddr port = b32::appkit::currentQuickDrawPort();
     Surface s;
     if (!surfaceForPort(c.rt, port, s)) return;
-    PortState st = b32::appkit::portState(port);
+    drawPictureOn(c, handle, dst, s, b32::appkit::portState(port));
+    if (s.window) b32::appkit::showCarbonWindowPort(c.rt, port);
+}
+// The same onto any surface, with a port's state (its colours, for transfer modes).
+void drawPictureOn(Call &c, GuestAddr handle, Rect16 dst, Surface &s, const PortState &st) {
+    GuestAddr pic = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (!pic) return;
     // The picture's length: the handle's block (its first word is only the low 16 bits).
     uint32_t size = c.heap.sizeOf(pic);
     if (size < 12) return;
@@ -952,10 +957,41 @@ void drawPicture(Call &c, GuestAddr handle, Rect16 dst) {
         }
     }
 done:
-    if (s.window) b32::appkit::showCarbonWindowPort(c.rt, port);
+    return;
 }
 
 }  // namespace
+
+namespace b32::appkit {
+bool renderPicture(Call &c, const std::vector<uint8_t> &pict, int width, int height, std::vector<uint8_t> &rgb) {
+    if (width <= 0 || height <= 0 || pict.size() < 12) return false;
+    GuestAddr bytes = c.heap.alloc(uint32_t(pict.size())), handle = c.heap.calloc(1, 4);
+    c.mem.copyIn(bytes, pict.data(), pict.size());
+    c.mem.write<uint32_t>(handle, bytes);
+    uint32_t rowBytes = uint32_t(width) * 4;
+    GuestAddr pixels = c.heap.alloc(rowBytes * uint32_t(height));
+    Surface s;
+    s.mem = &c.mem;
+    s.base = pixels, s.rowBytes = rowBytes, s.depth = 32;
+    s.top = 0, s.left = 0, s.bottom = height, s.right = width;
+    s.clipTop = 0, s.clipLeft = 0, s.clipBottom = height, s.clipRight = width;
+    uint32_t white = valueOf(s, 0xFFFFFF);
+    for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++) putRaw(s, x, y, white);
+    drawPictureOn(c, handle, Rect16{0, 0, height, width}, s, PortState{});
+    rgb.resize(size_t(width) * size_t(height) * 3);
+    for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++) {
+            uint32_t v = rgbOfValue(s, getRaw(s, x, y));
+            uint8_t *out = &rgb[(size_t(y) * size_t(width) + size_t(x)) * 3];
+            out[0] = uint8_t(v >> 16), out[1] = uint8_t(v >> 8), out[2] = uint8_t(v);
+        }
+    c.heap.free(pixels);
+    c.heap.free(bytes);
+    c.heap.free(handle);
+    return true;
+}
+}  // namespace b32::appkit
 
 // For the List Manager (listmgr.mm): a rect of the current port erased or inverted, and text drawn at the pen.
 namespace b32::appkit {
