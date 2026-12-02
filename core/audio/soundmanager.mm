@@ -51,7 +51,13 @@ struct Format {
 struct Channel {
     GuestAddr guest = 0;
     bool ownsMemory = false;
-    std::mutex lock;
+    // `lock` keeps the bookkeeping (generation, counts, callbacks), and is all the queue's own callback (bufferDone)
+    // takes. `queueLock` is held by whatever waits on the queue (AudioQueueReset, AudioQueueDispose with immediate,
+    // which wait for its callbacks) or gives it buffers, and never while waiting for `lock`'s holder: holding `lock`
+    // across AudioQueueReset deadlocked against bufferDone until AudioToolbox's own wait gave up, seconds later
+    // (Nanosaur 2 froze for about ten seconds at a time in play, its quietCmd in AudioQueueReset). `queue` changes
+    // only with both held.
+    std::mutex lock, queueLock;
     AudioQueueRef queue = nullptr;
     Format format;
     uint64_t enqueued = 0, completed = 0;  // buffers given to the queue, and played
@@ -140,14 +146,20 @@ void fireDue(Channel *ch) {
     }
 }
 
-// Makes the channel's queue play `format`, starting it afresh if it played another.
+// Makes the channel's queue play `format`, starting it afresh if it played another. With `queueLock` held and
+// `lock` not: the old queue is disposed with `lock` free for its callbacks.
 bool ensureQueue(Channel *ch, Format format) {
     if (ch->queue && ch->format == format) return true;
     if (ch->queue) {
-        AudioQueueDispose(ch->queue, true);
-        ch->queue = nullptr;
-        ch->generation++;
-        ch->completed = ch->enqueued;
+        AudioQueueRef old;
+        {
+            std::lock_guard guard(ch->lock);
+            old = ch->queue;
+            ch->queue = nullptr;
+            ch->generation++;
+            ch->completed = ch->enqueued;
+        }
+        AudioQueueDispose(old, true);
     }
     AudioStreamBasicDescription asbd{};
     asbd.mSampleRate = format.rate;
@@ -157,17 +169,19 @@ bool ensureQueue(Channel *ch, Format format) {
     asbd.mBitsPerChannel = 16;
     asbd.mBytesPerFrame = asbd.mBytesPerPacket = 2 * format.channels;
     asbd.mFramesPerPacket = 1;
-    if (AudioQueueNewOutput(&asbd, bufferDone, ch, nullptr, nullptr, 0, &ch->queue) != noErr) {
-        ch->queue = nullptr;
-        return false;
-    }
+    AudioQueueRef fresh = nullptr;
+    if (AudioQueueNewOutput(&asbd, bufferDone, ch, nullptr, nullptr, 0, &fresh) != noErr) return false;
     // Varispeed, so rateCmd and rateMultiplierCmd change the pitch with the speed, as they did.
     UInt32 on = 1, varispeed = kAudioQueueTimePitchAlgorithm_Varispeed;
-    AudioQueueSetProperty(ch->queue, kAudioQueueProperty_EnableTimePitch, &on, sizeof on);
-    AudioQueueSetProperty(ch->queue, kAudioQueueProperty_TimePitchAlgorithm, &varispeed, sizeof varispeed);
-    ch->format = format;
-    applyControls(ch);
-    AudioQueueStart(ch->queue, nullptr);
+    AudioQueueSetProperty(fresh, kAudioQueueProperty_EnableTimePitch, &on, sizeof on);
+    AudioQueueSetProperty(fresh, kAudioQueueProperty_TimePitchAlgorithm, &varispeed, sizeof varispeed);
+    {
+        std::lock_guard guard(ch->lock);
+        ch->queue = fresh;
+        ch->format = format;
+        applyControls(ch);
+    }
+    AudioQueueStart(fresh, nullptr);
     return true;
 }
 
@@ -222,7 +236,7 @@ OSErr enqueueSamples(Channel *ch, Format format, GuestAddr samples, uint32_t fra
     GuestMemory &mem = memory();
     if (!format.channels || format.channels > 8 || !(bits == 8 || bits == 16) || format.rate <= 0) return kBadFormat;
     if (!frames) return noErr;
-    std::lock_guard guard(ch->lock);
+    std::lock_guard queueGuard(ch->queueLock);
     if (!ensureQueue(ch, format)) return kBadFormat;
     uint32_t count = frames * format.channels, bytes = count * 2;
     AudioQueueBufferRef buffer = nullptr;
@@ -239,6 +253,7 @@ OSErr enqueueSamples(Channel *ch, Format format, GuestAddr samples, uint32_t fra
             out[i] = int16_t((unsignedSamples ? int(raw[i]) - 128 : int(int8_t(raw[i]))) << 8);
     }
     buffer->mAudioDataByteSize = bytes;
+    std::lock_guard guard(ch->lock);
     buffer->mUserData = new Tag{ch, ch->generation, doubleBuffer};
     if (AudioQueueEnqueueBuffer(ch->queue, buffer, 0, nullptr) != noErr) {
         delete static_cast<Tag *>(buffer->mUserData);
@@ -297,12 +312,16 @@ void refillDouble(Channel *ch, int index, uint32_t generation) {
     });
 }
 
-// What hasn't played is dropped; callbacks still to come don't come.
+// What hasn't played is dropped; callbacks still to come don't come. The queue is reset with `lock` free: the reset
+// waits for the queue's callbacks, which take it.
 void silence(Channel *ch) {
-    std::lock_guard guard(ch->lock);
-    ch->callbacks.clear();
-    ch->generation++;
-    ch->completed = ch->enqueued;
+    std::lock_guard queueGuard(ch->queueLock);
+    {
+        std::lock_guard guard(ch->lock);
+        ch->callbacks.clear();
+        ch->generation++;
+        ch->completed = ch->enqueued;
+    }
     if (ch->queue) {
         AudioQueueReset(ch->queue);
         AudioQueueStart(ch->queue, nullptr);
