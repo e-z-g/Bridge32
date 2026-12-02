@@ -37,6 +37,12 @@ void classicParamText(const std::string texts[4]);
 const std::string &classicParamTextOf(int i);
 
 // carbon_ui.mm's, for classicui.mm.
+// A Carbon program's dialog items and controls, which are views: HideDialogItem, ShowDialogItem, SetDialogItem,
+// HiliteControl (classicui.mm's thunks hand a Carbon program's call to these).
+void carbon_HideDialogItem(Call &c);
+void carbon_ShowDialogItem(Call &c);
+void carbon_SetDialogItem(Call &c);
+void carbon_HiliteControl(Call &c);
 GuestAddr makeClassicWindow(Call &c, int top, int left, int bottom, int right, const std::string &title, bool visible, int procID,
                             uint32_t refcon);
 bool nextClassicEvent(Call &c, GuestAddr record, double seconds);

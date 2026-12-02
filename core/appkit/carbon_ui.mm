@@ -59,7 +59,7 @@ constexpr uint32_t kMouseDeltaParam = fourCC("mdta"), kWindowMouseLocationParam 
                    kMouseChordParam = fourCC("chor"), kWheelAxisParam = fourCC("mwax"), kWheelDeltaParam = fourCC("mwdl");
 constexpr uint32_t kTypeHIPoint = fourCC("hipt"), kTypeQDPoint = fourCC("QDpt");
 
-enum class Kind { Button, CheckBox, StaticText, EditText, Popup, Box, Separator, Bar, Arrows, Pane, Image, RadioGroup, Slider };
+enum class Kind { Button, CheckBox, StaticText, EditText, Popup, Box, Separator, Bar, Arrows, Pane, Image, RadioGroup, Slider, Tabs };
 
 struct Handler {
     GuestAddr function, user, ref;
@@ -85,6 +85,7 @@ struct CControl {
     GuestAddr action, refcon;
     CMenu *menu;
     GuestAddr drawProc;  // a user pane's drawing procedure (SetControlData's kControlUserPaneDrawProcTag)
+    NSView *label = nil;  // a dialog's popup's title, or its tab control's frame: hidden and shown with the control
 };
 struct CWindow {
     GuestAddr handle, target;
@@ -2229,6 +2230,7 @@ void refreshValue(CControl *control) {
     switch (control->kind) {
     case Kind::CheckBox: control->value = ((NSButton *)control->view).state == NSControlStateValueOn; break;
     case Kind::Popup: control->value = int32_t(((NSPopUpButton *)control->view).indexOfSelectedItem) + 1; break;
+    case Kind::Tabs: control->value = int32_t(((NSSegmentedControl *)control->view).selectedSegment) + 1; break;
     case Kind::Arrows: control->value = ((NSStepper *)control->view).intValue; break;
     case Kind::Slider: control->value = ((NSSlider *)control->view).intValue; break;
     case Kind::RadioGroup: {
@@ -2249,6 +2251,10 @@ void applyValue(CControl *control) {
             [(NSPopUpButton *)control->view selectItemAtIndex:control->value - 1];
         break;
     case Kind::Arrows: ((NSStepper *)control->view).intValue = control->value; break;
+    case Kind::Tabs:
+        if (control->value >= 1 && control->value <= NSInteger(((NSSegmentedControl *)control->view).segmentCount))
+            ((NSSegmentedControl *)control->view).selectedSegment = control->value - 1;
+        break;
     case Kind::Slider: ((NSSlider *)control->view).intValue = control->value; break;
     case Kind::Bar: ((NSProgressIndicator *)control->view).doubleValue = control->value; break;
     case Kind::RadioGroup: {
@@ -2376,11 +2382,11 @@ B32_THUNK(_IsControlActive) {
 }
 B32_THUNK(_ShowControl) {
     B32_CLASSIC(ShowControl);
-    if (CControl *control = controlOf(c.args.ptr())) ((NSView *)control->view).hidden = NO;
+    if (CControl *control = controlOf(c.args.ptr())) ((NSView *)control->view).hidden = NO, control->label.hidden = NO;
 }
 B32_THUNK(_HideControl) {
     B32_CLASSIC(HideControl);
-    if (CControl *control = controlOf(c.args.ptr())) ((NSView *)control->view).hidden = YES;
+    if (CControl *control = controlOf(c.args.ptr())) ((NSView *)control->view).hidden = YES, control->label.hidden = YES;
 }
 B32_THUNK(_DisposeControl) {
     B32_CLASSIC(DisposeControl);}
@@ -3844,7 +3850,16 @@ NSString *guestPascal(Call &c, GuestAddr p) {
             return;
         }
 }
-- (void)pressed:(NSButton *)sender { [self hitItem:sender.tag inWindow:sender.window]; }
+- (void)pressed:(NSButton *)sender {
+    // The Dialog Manager doesn't change a check box or radio button item when it is clicked: the program does, on
+    // ModalDialog's item hit, with SetControlValue. AppKit has already changed it (and a radio button's siblings), so
+    // the window's check boxes and radio buttons are put back to what the program set.
+    auto it = controlByView.find(sender);
+    if (it != controlByView.end() && it->second->kind == Kind::CheckBox && it->second->window)
+        for (CControl *other : it->second->window->controls)
+            if (other->kind == Kind::CheckBox) applyValue(other);
+    [self hitItem:sender.tag inWindow:sender.window];
+}
 - (void)controlTextDidChange:(NSNotification *)note {
     NSTextField *field = note.object;
     [self hitItem:field.tag inWindow:field.window];
@@ -3929,6 +3944,83 @@ NSView *makeItemView(uint8_t type, NSRect rect, NSString *text, int item) {
     }
 }
 
+// A control item's view from its 'CNTL' (the item's data is the resource id, in either byte order as for pictures; the
+// resource's bytes are big-endian: rect, value, visible, max, min, procID, refCon, title). Two of the Appearance
+// Manager's controls are made (ControlDefinitions.h): tabs (procID 128-135; the value is the 'tab#' id, whose
+// entries are an icon suite id, a name and 6 reserved bytes), as a segmented control over a box; and the popup
+// button (procID 400-415; the minimum is the 'MENU' id and the maximum the title's width, as StarCraft's CNTLs and
+// MENUs pair up), as a title and a pop-up button. Others (a program's own CDEF) show nothing. `out` gets the
+// control's kind and its value, minimum and maximum after creation.
+NSView *controlItemView(const uint8_t *data, NSRect rect, int item, CControl *out, NSView *content) {
+    out->kind = Kind::Pane;
+    std::vector<uint8_t> cntl;
+    int16_t id = int16_t(data[0] << 8 | data[1]), swapped = int16_t(data[1] << 8 | data[0]);
+    if (!b32::appkit::resourceBytes('CNTL', id, cntl) && !b32::appkit::resourceBytes('CNTL', swapped, cntl)) return nil;
+    if (cntl.size() < 22) return nil;
+    auto be16 = [](const std::vector<uint8_t> &b, size_t at) { return int16_t(b[at] << 8 | b[at + 1]); };
+    auto pstr = [](const std::vector<uint8_t> &b, size_t at) -> NSString * {
+        if (at >= b.size()) return @"";
+        size_t length = std::min<size_t>(b[at], b.size() - at - 1);
+        return [[[NSString alloc] initWithBytes:b.data() + at + 1 length:length encoding:NSMacOSRomanStringEncoding] autorelease] ?: @"";
+    };
+    int16_t value = be16(cntl, 8), maximum = be16(cntl, 12), minimum = be16(cntl, 14), procID = be16(cntl, 16);
+    NSString *title = pstr(cntl, 22);
+    if (procID >= 128 && procID <= 135) {
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        std::vector<uint8_t> tabs;
+        if (value && b32::appkit::resourceBytes('tab#', value, tabs) && tabs.size() >= 4) {
+            size_t at = 4;
+            for (int i = 0, count = be16(tabs, 2); i < count && at + 3 <= tabs.size(); i++) {
+                [names addObject:pstr(tabs, at + 2)];
+                at += 3 + tabs[at + 2] + 6;
+            }
+        }
+        NSBox *box = [[[NSBox alloc] initWithFrame:NSMakeRect(rect.origin.x, rect.origin.y + 11, rect.size.width, rect.size.height - 11)] autorelease];
+        box.titlePosition = NSNoTitle;
+        [content addSubview:box];
+        NSSegmentedControl *tabsView = [NSSegmentedControl segmentedControlWithLabels:names trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                                target:dialogResponder() action:@selector(pressed:)];
+        [tabsView sizeToFit];
+        NSSize size = tabsView.frame.size;
+        tabsView.frame = NSMakeRect(NSMidX(rect) - size.width / 2, rect.origin.y, size.width, size.height);
+        tabsView.selectedSegment = 0;
+        tabsView.tag = item;
+        out->kind = Kind::Tabs, out->value = 1, out->minimum = 1, out->maximum = int32_t(names.count), out->label = box;
+        return tabsView;
+    }
+    if (procID >= 400 && procID <= 415) {
+        // 'MENU': id, width, height, procID, filler, enable flags, title; then each item's text and 4 bytes, to a 0
+        std::vector<uint8_t> menu;
+        NSPopUpButton *popup = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
+        if (b32::appkit::resourceBytes('MENU', minimum, menu) && menu.size() > 14) {
+            size_t at = 14 + 1 + menu[14];
+            while (at < menu.size() && menu[at]) {
+                NSString *text = pstr(menu, at);
+                if ([text isEqualToString:@"-"]) [popup.menu addItem:NSMenuItem.separatorItem];
+                else [popup addItemWithTitle:text];
+                at += 1 + menu[at] + 4;
+            }
+        }
+        CGFloat titleWidth = maximum > 0 && maximum < rect.size.width ? maximum : 0;
+        if (title.length) {
+            NSTextField *label = [NSTextField labelWithString:title];
+            label.font = [NSFont systemFontOfSize:12];
+            [label sizeToFit];
+            if (!titleWidth) titleWidth = label.frame.size.width + 4;
+            label.frame = NSMakeRect(rect.origin.x, rect.origin.y + (rect.size.height - label.frame.size.height) / 2, titleWidth, label.frame.size.height);
+            [content addSubview:label];
+            out->label = label;
+        }
+        popup.frame = NSMakeRect(rect.origin.x + titleWidth, rect.origin.y - 2, rect.size.width - titleWidth, rect.size.height + 4);
+        popup.target = dialogResponder();
+        popup.action = @selector(pressed:);
+        popup.tag = item;
+        out->kind = Kind::Popup, out->value = 1, out->minimum = 1, out->maximum = int32_t(popup.numberOfItems);
+        return popup;
+    }
+    return nil;
+}
+
 // A dialog from item list `ditl` in a window whose content is `size`, centered on the main screen.
 CDialog *makeDialog(Call &c, NSSize size, NSString *title, int16_t ditl, AlertIcon icon) {
     Handle list = GetResource('DITL', ditl);
@@ -3961,6 +4053,27 @@ CDialog *makeDialog(Call &c, NSSize size, NSString *title, int16_t ditl, AlertIc
         NSString *text = (item.type & ~kItemDisabled) == kControlItem ? @"" : pascalText(p + 14, length);
         item.view = makeItemView(item.type, item.rect, text, i);
         if ((item.type & ~kItemDisabled) == 64 && length >= 2) item.view = pictureItemView(c, p + 14, item.rect);  // kPicItem
+        // Buttons, check boxes, radio buttons and control items are controls, the item's handle the ControlRef, so the
+        // Control Manager's calls reach them (StarCraft's Startup Options set, hide and dim them so).
+        uint8_t kind = item.type & ~kItemDisabled;
+        CControl *control = nullptr;
+        if (kind == kControlItem && length >= 2) {
+            control = new CControl{};
+            item.view = controlItemView(p + 14, item.rect, i, control, d->window->content);
+        } else if ((kind == kButtonItem || kind == kCheckItem || kind == kRadioItem) && item.view) {
+            control = new CControl{};
+            control->kind = kind == kButtonItem ? Kind::Button : Kind::CheckBox;
+            control->maximum = 1;
+        }
+        if (control) {
+            control->handle = item.handle;
+            control->target = makeTarget(c, d->window->target);
+            control->window = d->window;
+            control->view = item.view;
+            if (item.view) controlByView[item.view] = control;
+            controls[item.handle] = control;
+            d->window->controls.push_back(control);
+        }
         if (item.view) [d->window->content addSubview:item.view];
         dialogItemHandles[item.handle] = {d, i};
         d->items.push_back(item);
@@ -4066,6 +4179,7 @@ B32_THUNK(_GetNewDialog) {
         return c.ret(0);
     }
     const uint8_t *p = reinterpret_cast<const uint8_t *>(*dlog);
+    log("Dialog Manager: 'DLOG' %d, items 'DITL' %d", dialogID, field16(p + 18));
     // bounds, procID, visible, goAway, refCon, items, title
     CDialog *d = makeDialog(c, resourceRect(p).size, pascalText(p + 21, p[20]), field16(p + 18), kNoIcon);
     if (!d) return c.ret(0);
@@ -4117,6 +4231,66 @@ B32_THUNK(_CountDITL) {
     B32_CLASSIC(CountDITL);
     CDialog *d = dialogOf(c.args.ptr());
     c.ret(d ? uint32_t(d->items.size()) : 0);
+}
+// A Carbon program's HideDialogItem(DialogRef, item), ShowDialogItem, SetDialogItem(DialogRef, item, type, Handle,
+// const Rect *) and HiliteControl(ControlRef, part), for classicui.mm's thunks: on the dialog's views. A hidden
+// item's rect is moved 16384 to the right, as the Dialog Manager did, so GetDialogItem shows it hidden.
+namespace {
+void setItemHidden(DItem *item, bool hidden) {
+    item->view.hidden = hidden;
+    if (CControl *control = controlOf(item->handle)) control->label.hidden = hidden;
+}
+}  // namespace
+void b32::appkit::carbon_HideDialogItem(Call &c) {
+    CDialog *d = dialogOf(c.args.ptr());
+    int number = int16_t(c.args.u32());
+    DItem *item = itemOf(d, number);
+    static const bool trace = getenv("B32_TRACE_DIALOGS") != nullptr;
+    if (trace) log("HideDialogItem(%d)%s", number, item && item->rect.origin.x >= 8192 ? " (hidden)" : "");
+    if (!item || item->rect.origin.x >= 8192) return;
+    item->rect.origin.x += 16384;
+    setItemHidden(item, true);
+}
+void b32::appkit::carbon_ShowDialogItem(Call &c) {
+    CDialog *d = dialogOf(c.args.ptr());
+    int number = int16_t(c.args.u32());
+    DItem *item = itemOf(d, number);
+    static const bool trace = getenv("B32_TRACE_DIALOGS") != nullptr;
+    if (trace) log("ShowDialogItem(%d)%s", number, item && item->rect.origin.x >= 8192 ? " (hidden)" : "");
+    if (!item || item->rect.origin.x < 8192) return;
+    item->rect.origin.x -= 16384;
+    setItemHidden(item, false);
+}
+// The item's type and rect taken; its view moved with the rect (hidden while the rect is 8192 or more to the right,
+// how some programs hide an item). A new handle is only logged (B32_TRACE_DIALOGS): a user item's drawing procedure
+// isn't called, and the item keeps its own handle for the calls that take it.
+void b32::appkit::carbon_SetDialogItem(Call &c) {
+    CDialog *d = dialogOf(c.args.ptr());
+    int number = int16_t(c.args.u32());
+    DItem *item = itemOf(d, number);
+    int type = int16_t(c.args.u32());
+    GuestAddr handle = c.args.ptr(), rect = c.args.ptr();
+    static const bool trace = getenv("B32_TRACE_DIALOGS") != nullptr;
+    if (trace) log("SetDialogItem(%d): type %d, handle 0x%08x (was 0x%08x)", number, type, handle, item ? item->handle : 0);
+    if (!item) return;
+    item->type = uint8_t(type);
+    if (!rect) return;
+    NSRect r = readRect(c, rect);
+    if (NSEqualRects(r, item->rect)) return;
+    bool hidden = r.origin.x >= 8192;
+    NSPoint shift = NSMakePoint(r.origin.x - item->rect.origin.x, r.origin.y - item->rect.origin.y);
+    item->rect = r;
+    if (hidden) {
+        setItemHidden(item, true);
+        return;
+    }
+    if (item->view && std::abs(shift.x) < 8192) item->view.frameOrigin = NSMakePoint(item->view.frame.origin.x + shift.x, item->view.frame.origin.y + shift.y);
+    setItemHidden(item, false);
+}
+void b32::appkit::carbon_HiliteControl(Call &c) {
+    CControl *control = controlOf(c.args.ptr());
+    int part = int16_t(c.args.u32());
+    if (control && [control->view respondsToSelector:@selector(setEnabled:)]) [(NSControl *)control->view setEnabled:part != 255];
 }
 B32_THUNK(_GetDialogItem) {
     B32_CLASSIC(GetDialogItem);

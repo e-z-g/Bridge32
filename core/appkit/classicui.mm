@@ -934,6 +934,7 @@ B32_THUNK(_TrackControl) {
 }
 // void HiliteControl(ControlRef, ControlPartCode): 0 normal, 255 dimmed, a part hilited.
 B32_THUNK(_HiliteControl) {
+    if (!c.rt.classicToolbox()) return b32::appkit::carbon_HiliteControl(c);
     GuestAddr ctl = c.args.ptr(), p = ctlRec(c, ctl);
     int part = int16_t(c.args.u32());
     if (!p || c.mem.read<uint8_t>(p + kHilite) == uint8_t(part)) return;
@@ -1048,6 +1049,7 @@ B32_THUNK(_HGetState) {
 B32_THUNK(_HSetState) {}
 // void SetDialogItem(DialogRef, short item, short type, Handle, const Rect *)
 B32_THUNK(_SetDialogItem) {
+    if (!c.rt.classicToolbox()) return b32::appkit::carbon_SetDialogItem(c);
     GuestAddr dialog = c.args.ptr();
     int number = int16_t(c.args.u32()), type = int16_t(c.args.u32());
     GuestAddr handle = c.args.ptr(), rect = c.args.ptr();
@@ -1064,6 +1066,7 @@ B32_THUNK(_SetDialogItem) {
 // void HideDialogItem(DialogRef, short), ShowDialogItem(DialogRef, short): the item moved 16384 to the right and
 // back, as the Dialog Manager did; a control hidden or shown with it.
 B32_THUNK(_HideDialogItem) {
+    if (!c.rt.classicToolbox()) return b32::appkit::carbon_HideDialogItem(c);
     GuestAddr dialog = c.args.ptr();
     int number = int16_t(c.args.u32());
     auto items = itemsOf(c, dialog);
@@ -1081,6 +1084,7 @@ B32_THUNK(_HideDialogItem) {
     writeR(c.mem, item.at + 4, item.rect);
 }
 B32_THUNK(_ShowDialogItem) {
+    if (!c.rt.classicToolbox()) return b32::appkit::carbon_ShowDialogItem(c);
     GuestAddr dialog = c.args.ptr();
     int number = int16_t(c.args.u32());
     auto items = itemsOf(c, dialog);
