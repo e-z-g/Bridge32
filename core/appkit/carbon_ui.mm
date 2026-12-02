@@ -2502,6 +2502,49 @@ CMenu *menuOf(GuestAddr handle) {
     auto it = menus.find(handle);
     return it == menus.end() ? nullptr : it->second;
 }
+std::map<int16_t, GuestAddr> menusById;  // GetMenu's, GetNewMBar's and InsertMenu's menus by MenuID
+// A menu from its 'MENU' resource (see GetMenu), known by its id; an empty one if there is no such resource.
+GuestAddr menuFromResource(Call &c, int16_t id) {
+    if (auto it = menusById.find(id); it != menusById.end()) return it->second;
+    auto *menu = new CMenu;
+    std::vector<uint8_t> r;
+    NSString *title = @"";
+    auto text = [](const uint8_t *p, size_t n) {
+        return [[[NSString alloc] initWithBytes:p length:n encoding:NSMacOSRomanStringEncoding] autorelease] ?: @"";
+    };
+    size_t at = 14;
+    bool found = b32::appkit::resourceBytes('MENU', id, r) && r.size() > 14;
+    if (found && at + 1 + r[at] <= r.size()) {
+        title = text(&r[at + 1], r[at]);
+        at += 1 + r[at];
+    }
+    menu->menu = [[NSMenu alloc] initWithTitle:title];
+    menu->menu.autoenablesItems = NO;
+    uint32_t enabled = found ? uint32_t(r[10]) << 24 | uint32_t(r[11]) << 16 | uint32_t(r[12]) << 8 | r[13] : 0xFFFFFFFF;
+    for (int index = 1; found && at < r.size() && r[at] != 0 && at + 1 + r[at] + 4 <= r.size(); index++) {
+        std::string raw(reinterpret_cast<const char *>(&r[at + 1]), r[at]);
+        uint8_t key = r[at + 1 + r[at] + 1];
+        at += 1 + r[at] + 4;
+        NSMenuItem *item = raw == "-" ? [NSMenuItem separatorItem]
+                                      : [[[NSMenuItem alloc] initWithTitle:text(reinterpret_cast<const uint8_t *>(raw.data()), raw.size())
+                                                                    action:nil
+                                                             keyEquivalent:key > 0x20 && key < 0x7F ? [NSString stringWithFormat:@"%c", tolower(key)] : @""] autorelease];
+        if (index < 32 && !(enabled & (1u << index))) item.enabled = NO;  // bit 0 is the menu's own
+        [menu->menu addItem:item];
+    }
+    // A handle to a MenuInfo record, as programs of the time read it through the handle (menuID 0, menuWidth 2,
+    // menuHeight 4, menuProc 6, enableFlags 10, menuData, the title, 14): the resource's first bytes, the title
+    // included, else the id alone. StarCraft (Carbon) read a field at 0x3c through a handle that held 0.
+    GuestAddr record = c.heap.calloc(1, 512);
+    if (found) c.mem.copyIn(record, r.data(), std::min<size_t>(r.size(), 14 + 1 + size_t(r[14])));
+    else c.mem.write<int16_t>(record, id);
+    menu->handle = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(menu->handle, record);
+    menus[menu->handle] = menu;
+    menusById[id] = menu->handle;
+    if (!found) log("GetMenu(%d): no 'MENU' resource; an empty menu", id);
+    return menu->handle;
+}
 NSMenuItem *itemOf(CMenu *menu, int index) {  // 1-based
     return menu && index >= 1 && index <= menu->menu.numberOfItems ? [menu->menu itemAtIndex:index - 1] : nil;
 }
@@ -2564,6 +2607,57 @@ B32_THUNK(_AppendMenu) {
         start = end + 1;
     }
 }
+// OSStatus GetIndMenuItemWithCommandID(MenuRef, MenuCommand, UInt32 index, MenuRef *outMenu, MenuItemIndex *outIndex):
+// the index-th item (from 1) carrying that command, in the menu or, for none, in every menu; menuItemNotFoundErr
+// (-5622, MacErrors.h) with the outputs 0 when there is none (StarCraft (Carbon) reads them either way).
+B32_THUNK(_GetIndMenuItemWithCommandID) {
+    GuestAddr handle = c.args.ptr();
+    uint32_t command = c.args.u32(), wanted = c.args.u32();
+    GuestAddr menuOut = c.args.ptr(), indexOut = c.args.ptr();
+    if (menuOut) c.mem.write<uint32_t>(menuOut, 0);
+    if (indexOut) c.mem.write<uint16_t>(indexOut, 0);
+    uint32_t seen = 0;
+    for (auto &[h, menu] : menus) {
+        if (handle && h != handle) continue;
+        for (NSInteger i = 0; i < menu->menu.numberOfItems; i++)
+            if (uint32_t([menu->menu itemAtIndex:i].tag) == command && command && ++seen == std::max<uint32_t>(wanted, 1)) {
+                if (menuOut) c.mem.write<uint32_t>(menuOut, h);
+                if (indexOut) c.mem.write<uint16_t>(indexOut, uint16_t(i + 1));
+                return c.ret(0);
+            }
+    }
+    c.ret(uint32_t(-5622));
+}
+// void DeleteMenuItem(MenuRef, MenuItemIndex)
+B32_THUNK(_DeleteMenuItem) {
+    CMenu *menu = menuOf(c.args.ptr());
+    int index = c.args.i32() & 0xffff;
+    if (itemOf(menu, index)) [menu->menu removeItemAtIndex:index - 1];
+}
+// void DisposeMenu(MenuRef): forgotten, with its id.
+B32_THUNK(_DisposeMenu) {
+    GuestAddr handle = c.args.ptr();
+    for (auto it = menusById.begin(); it != menusById.end();)
+        it = it->second == handle ? menusById.erase(it) : std::next(it);
+    menus.erase(handle);
+}
+// OSErr SetMenuItemCommandKey(MenuRef, MenuItemIndex, Boolean virtualKey, UInt16 key): a character key becomes the
+// item's key equivalent; a virtual key code is left.
+B32_THUNK(_SetMenuItemCommandKey) {
+    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    bool isVirtual = c.args.u32() & 0xff;
+    uint16_t key = uint16_t(c.args.u32());
+    if (item && !isVirtual && key > 0x20 && key < 0x7F) item.keyEquivalent = [NSString stringWithFormat:@"%c", tolower(key)];
+    c.ret(0);
+}
+// Boolean IsMenuItemEnabled(MenuRef, MenuItemIndex): item 0 is the menu itself.
+B32_THUNK(_IsMenuItemEnabled) {
+    CMenu *menu = menuOf(c.args.ptr());
+    int index = c.args.i32() & 0xffff;
+    if (index == 0) return c.ret(menu ? 1 : 0);
+    NSMenuItem *item = itemOf(menu, index);
+    c.ret(item && item.enabled ? 1 : 0);
+}
 B32_THUNK(_CheckMenuItem) {
     NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
     item.state = (c.args.u32() & 0xff) ? NSControlStateValueOn : NSControlStateValueOff;
@@ -2572,7 +2666,12 @@ B32_THUNK(_EnableMenuItem) { itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff)
 B32_THUNK(_DisableMenuItem) { itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff).enabled = NO; }
 B32_THUNK(_EnableMenuCommand) {}
 B32_THUNK(_DisableMenuCommand) {}
-B32_THUNK(_GetMenuHandle) { c.ret(0); }
+// MenuRef GetMenuHandle(MenuID): a menu GetMenu, GetNewMBar or InsertMenu made known by its id, else 0.
+B32_THUNK(_GetMenuHandle) {
+    int16_t id = int16_t(c.args.u32());
+    auto it = menusById.find(id);
+    c.ret(it == menusById.end() ? 0 : it->second);
+}
 // void InsertMenu(MenuRef, MenuID before), DrawMenuBar(void), DisableItem/EnableItem(MenuRef, UInt16): the classic
 // Menu Manager's menus aren't shown (see GetMenu).
 // MenuRef NewMenu(MenuID, ConstStr255Param title): a handle standing for the menu, as GetMenu gives.
@@ -2590,11 +2689,13 @@ B32_THUNK(_DisableItem) {}
 B32_THUNK(_EnableItem) {}
 // MenuRef GetMenu(short id): the classic Menu Manager's menus aren't shown (a game's full-screen window hides the
 // menu bar); a handle to an empty MenuInfo stands for one, its items' text empty and any text set dropped.
+// MenuRef GetMenu(short id): the 'MENU' resource (Menus.r: id, two filler words, procID, a filler word, the enable
+// flags, the title, then each item's title, icon, key, mark and style, ending with a 0 byte) as a menu of the model
+// the Carbon calls here work on, known by its id for GetMenuHandle. Not shown in the menu bar yet. A menu not found
+// gives an empty one, as before.
 B32_THUNK(_GetMenu) {
-    c.args.u32();
-    GuestAddr handle = c.heap.calloc(1, 4);
-    c.mem.write<uint32_t>(handle, c.heap.calloc(1, 64));
-    c.ret(handle);
+    int16_t id = int16_t(c.args.u32());
+    c.ret(menuFromResource(c, id));
 }
 B32_THUNK(_GetMenuItemText) {
     c.args.ptr();
@@ -3098,7 +3199,13 @@ B32_THUNK(_ParamText) {
         if (p && c.mem.isMapped(p)) params[i] = std::string(c.mem.ptr<char>(p + 1), c.mem.read<uint8_t>(p));
         text += (i ? " | " : "") + params[i];
     }
-    log("ParamText: %s", text.c_str());
+    std::string frames;  // where the message came from: the error's reporter and who called it
+    for (uint32_t ret : c.cpu.frameChain(6)) {
+        char one[12];
+        std::snprintf(one, sizeof one, " %08x", ret);
+        frames += one;
+    }
+    log("ParamText: %s (from 0x%08x; frames%s)", text.c_str(), c.cpu.returnAddress(), frames.c_str());
     b32::appkit::classicParamText(params);
 }
 // CursHandle GetCursor(short id): a blank 16 x 16 cursor (Cursor: data 32, mask 32, hotSpot 4), as the arrow is
@@ -3111,10 +3218,19 @@ B32_THUNK(_GetCursor) {
 }
 // Handle GetNewMBar(short id), void SetMenuBar(Handle): a menu bar list stands for nothing here; menus a program
 // builds itself (NewMenu, InsertMenu) are the ones shown.
+// MenuBarHandle GetNewMBar(short id): the 'MBAR' resource's menus (a count, then the ids), each loaded as GetMenu
+// loads it; the handle holds the count and the menus' handles.
 B32_THUNK(_GetNewMBar) {
-    c.args.u32();
-    GuestAddr handle = c.heap.calloc(1, 4);
-    c.mem.write<uint32_t>(handle, c.heap.calloc(1, 4));
+    int16_t id = int16_t(c.args.u32());
+    std::vector<uint8_t> bar;
+    uint32_t count = 0;
+    if (b32::appkit::resourceBytes('MBAR', id, bar) && bar.size() >= 2) count = uint32_t(bar[0] << 8 | bar[1]);
+    count = std::min<uint32_t>(count, uint32_t((bar.size() - 2) / 2));
+    GuestAddr list = c.heap.calloc(1, 4 + count * 4), handle = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(list, count);
+    for (uint32_t i = 0; i < count; i++)
+        c.mem.write<uint32_t>(list + 4 + i * 4, menuFromResource(c, int16_t(bar[2 + i * 2] << 8 | bar[3 + i * 2])));
+    c.mem.write<uint32_t>(handle, list);
     c.ret(handle);
 }
 B32_THUNK(_SetMenuBar) { c.args.ptr(); }
@@ -3701,6 +3817,21 @@ B32_THUNK(_GetDialogItem) {
     if (box) writeRect(c, box, item ? item->rect : NSZeroRect);
 }
 // void GetDialogItemText(Handle item, Str255 text)
+// OSStatus SetDialogTracksCursor(DialogRef, Boolean): the host's text fields show their own cursor.
+B32_THUNK(_SetDialogTracksCursor) {
+    c.args.ptr();
+    c.args.u32();
+    c.ret(0);
+}
+// DialogItemIndex GetDialogKeyboardFocusItem(DialogRef): the edit item whose field is being edited, else -1 (StarCraft
+// (Carbon)'s Startup Options filter asks on every event).
+B32_THUNK(_GetDialogKeyboardFocusItem) {
+    CDialog *d = dialogOf(c.args.ptr());
+    if (d)
+        for (size_t i = 0; i < d->items.size(); i++)
+            if (editorOf(d->items[i].view)) return c.ret(uint32_t(i + 1));
+    c.ret(uint32_t(-1));
+}
 B32_THUNK(_GetDialogItemText) {
     B32_CLASSIC(GetDialogItemText);
     DItem *item = itemForHandle(c.args.ptr());
@@ -3722,12 +3853,39 @@ B32_THUNK(_SetDialogItemText) {
     if ([item->view isKindOfClass:NSButton.class]) ((NSButton *)item->view).title = text;
     else if ([item->view isKindOfClass:NSTextField.class]) ((NSTextField *)item->view).stringValue = text;
 }
-// TEHandle GetDialogTextEditHandle(DialogRef): the dialog's one TextEdit record, which the
-// focused edit field uses.
+// TEHandle GetDialogTextEditHandle(DialogRef): the dialog's one TextEdit record, which the focused edit field uses: a
+// handle to a TERec (TextEdit.h, 68k alignment: selStart 32, selEnd 34, active 36, teLength 60, hText 62, nLines 94)
+// filled from the focused field each time it is asked for, its text in hText. StarCraft (Carbon) reads teLength
+// through it.
 B32_THUNK(_GetDialogTextEditHandle) {
     CDialog *d = dialogOf(c.args.ptr());
-    if (d && !d->textEdit) d->textEdit = c.heap.calloc(1, 8);
-    c.ret(d ? d->textEdit : 0);
+    if (!d) return c.ret(0);
+    if (!d->textEdit) {
+        d->textEdit = c.heap.calloc(1, 4);
+        c.mem.write<uint32_t>(d->textEdit, c.heap.calloc(1, 128));
+    }
+    GuestAddr record = c.mem.read<uint32_t>(d->textEdit);
+    NSText *editor = nil;
+    for (DItem &item : d->items)
+        if ((editor = editorOf(item.view))) break;
+    NSData *bytes = [(editor ? editor.string : @"") dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
+    uint32_t length = uint32_t(std::min<NSUInteger>(bytes.length, 32767));
+    GuestAddr text = c.mem.read<uint32_t>(record + 62);
+    if (!text) {
+        text = c.heap.calloc(1, 4);
+        c.mem.write<uint32_t>(record + 62, text);
+    }
+    GuestAddr old = c.mem.read<uint32_t>(text), fresh = c.heap.alloc(std::max<uint32_t>(length, 1));
+    c.mem.copyIn(fresh, bytes.bytes, length);
+    c.mem.write<uint32_t>(text, fresh);
+    if (old) c.heap.free(old);
+    NSRange selection = editor ? editor.selectedRange : NSMakeRange(0, 0);
+    c.mem.write<int16_t>(record + 32, int16_t(std::min<NSUInteger>(selection.location, 32767)));
+    c.mem.write<int16_t>(record + 34, int16_t(std::min<NSUInteger>(NSMaxRange(selection), 32767)));
+    c.mem.write<int16_t>(record + 36, editor ? 1 : 0);
+    c.mem.write<int16_t>(record + 60, int16_t(length));
+    c.mem.write<int16_t>(record + 94, 1);
+    c.ret(d->textEdit);
 }
 // void TESetSelect(long start, long end, TEHandle): the selection in the focused field.
 B32_THUNK(_TESetSelect) {

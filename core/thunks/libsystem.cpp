@@ -683,6 +683,16 @@ B32_THUNK(_mach_error) {
 }
 // Scheduling hints for guest threads aren't passed on.
 B32_THUNK(_thread_policy_set) { c.ret(0); }
+// kern_return_t thread_policy_get(thread, flavor, policy_info, mach_msg_type_number_t *count, boolean_t *get_default):
+// the defaults (RezLib looks it up beside thread_policy_set).
+B32_THUNK(_thread_policy_get) {
+    c.args.u32();
+    c.args.u32();
+    c.args.ptr();
+    c.args.ptr();
+    if (GuestAddr isDefault = c.args.ptr()) c.mem.write<uint32_t>(isDefault, 1);
+    c.ret(0);
+}
 // Guest memory isn't described by host VM regions; engines asking for their
 // own stack bounds fall back to pthread_get_stackaddr_np.
 B32_THUNK(_vm_region_64) { c.ret(1 /* KERN_INVALID_ADDRESS */); }

@@ -164,6 +164,29 @@ void displayList(Call &c, bool active) {
 }  // namespace
 B32_THUNK(_CGGetActiveDisplayList) { displayList(c, true); }
 B32_THUNK(_CGGetOnlineDisplayList) { displayList(c, false); }
+// CGError CGGetDisplaysWithRect(CGRect, uint32_t max, CGDirectDisplayID *displays, uint32_t *count): the rect comes as
+// four 32-bit floats in argument words (a struct by value), asked of the host (RezLib, Bubble Trouble's resolution
+// library, finds its screen so).
+B32_THUNK(_CGGetDisplaysWithRect) {
+    float f[4];
+    for (float &v : f) {
+        uint32_t bits = c.args.u32();
+        std::memcpy(&v, &bits, 4);
+    }
+    uint32_t maximum = c.args.u32();
+    GuestAddr out = c.args.ptr(), count = c.args.ptr();
+    std::vector<CGDirectDisplayID> ids(std::max<uint32_t>(maximum, 1));
+    uint32_t n = 0;
+    CGError error = CGGetDisplaysWithRect(CGRectMake(f[0], f[1], f[2], f[3]), maximum, ids.data(), &n);
+    if (out) c.mem.writeArray<uint32_t>(out, ids.data(), std::min(n, maximum));
+    if (count) c.mem.write<uint32_t>(count, n);
+    c.ret(uint32_t(error));
+}
+// size_t CGDisplayBitsPerPixel(display): 32, the depth the screen's pixels have here.
+B32_THUNK(_CGDisplayBitsPerPixel) {
+    c.args.u32();
+    c.ret(32);
+}
 // CGError CGGetDisplayTransferByTable(display, capacity, red[], green[], blue[], uint32_t *sampleCount)
 B32_THUNK(_CGGetDisplayTransferByTable) {
     uint32_t display = c.args.u32(), capacity = c.args.u32();

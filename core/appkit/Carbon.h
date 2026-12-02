@@ -10,6 +10,8 @@
 @class NSView;
 @class NSWindow;
 
+#include <vector>
+
 namespace b32 {
 
 class Runtime;
@@ -83,6 +85,10 @@ void pumpCarbonEvents(double seconds);
 // For a frame being presented: runs the queue for a guest that doesn't pull events itself, so its window
 // stays live. A guest that pulls its own (ReceiveNextEvent, WaitNextEvent) is left them, keys included.
 void pumpForPresent();
+
+// The current resource chain's resource of that type and id, as its file holds it (for a big-endian guest, not the
+// host's byte-swapped copy of Apple's own types): false if there is none.
+bool resourceBytes(uint32_t type, int16_t id, std::vector<uint8_t> &out);
 
 }  // namespace b32::appkit
 

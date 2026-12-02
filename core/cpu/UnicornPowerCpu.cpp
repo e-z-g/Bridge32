@@ -212,6 +212,10 @@ void UnicornPowerCpu::restoreState(const std::vector<uint8_t> &state) {
     valid_ = 0;
 }
 
+void UnicornPowerCpu::codeChanged(uint32_t addr, uint32_t size) {
+    if (size) uc_ctl_remove_cache(uc_, addr, uint64_t(addr) + size);
+}
+
 uint32_t UnicornPowerCpu::runUntilSvc() {
     for (;;) {
         fault_.reset();

@@ -48,6 +48,7 @@
 #include <chrono>
 #include <pthread.h>
 #include <condition_variable>
+#include <atomic>
 #include <mutex>
 #include <ctime>
 #include <unordered_map>
@@ -883,6 +884,30 @@ B32_THUNK(_MPCreateTask) {
 }
 // MPTaskID MPCurrentTaskID(void): the task a thread is; a thread MPCreateTask didn't start is a task too,
 // numbered the first time it asks.
+// Task-specific storage (Multiprocessing.h): MPAllocateTaskStorageIndex(TaskStorageIndex *), MPSetTaskStorageValue(index,
+// value), MPGetTaskStorageValue(index), MPDeallocateTaskStorageIndex(index). Each host thread a guest runs on is a task
+// here, so a value is the thread's own; an index nothing set gives 0 (Bubble Trouble keeps per-task data so).
+namespace {
+std::atomic<uint32_t> nextTaskStorageIndex{1};
+thread_local std::unordered_map<uint32_t, uint32_t> taskStorage;
+}  // namespace
+B32_THUNK(_MPAllocateTaskStorageIndex) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, nextTaskStorageIndex++);
+    c.ret(0);
+}
+B32_THUNK(_MPDeallocateTaskStorageIndex) {
+    c.args.u32();
+    c.ret(0);
+}
+B32_THUNK(_MPSetTaskStorageValue) {
+    uint32_t index = c.args.u32();
+    taskStorage[index] = c.args.u32();
+    c.ret(0);
+}
+B32_THUNK(_MPGetTaskStorageValue) {
+    auto it = taskStorage.find(c.args.u32());
+    c.ret(it == taskStorage.end() ? 0 : it->second);
+}
 B32_THUNK(_MPCurrentTaskID) {
     if (!currentTask) {
         GuestAddr self = startedGuestThread();

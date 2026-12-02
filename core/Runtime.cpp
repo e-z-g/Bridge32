@@ -563,7 +563,9 @@ const PefFragment *Runtime::pefLibrary(const std::string &name) {
     if (std::find(loading.begin(), loading.end(), name) != loading.end()) return nullptr;
     // By file name first; else by a library member of that name in a file's 'cfrg' resource, read from the file's
     // resource fork or the wrapped copy's plain-file copy of it (B32Guest/Forks, beside MacOS), loaded from where in
-    // the data fork the member says (never an application member: a program isn't its own library).
+    // the data fork the member says (never an application member: a program isn't its own library). The program's
+    // own file is searched too: it may carry a library beside itself (Bubble Trouble's RezLib is the second member
+    // of its 'cfrg', at 657504 in its data fork).
     struct Found {
         std::string file;
         uint32_t offset = 0, length = 0;
@@ -574,7 +576,7 @@ const PefFragment *Runtime::pefLibrary(const std::string &name) {
         if (!d) return found;
         while (dirent *e = readdir(d)) {
             std::string file = dir + "/" + e->d_name;
-            if (e->d_name[0] == '.' || !PefLoader::isPef(file) || file == image_.path) continue;
+            if (e->d_name[0] == '.' || !PefLoader::isPef(file)) continue;
             std::string forks = dir.substr(0, dir.rfind('/')) + "/Forks/" + dir.substr(dir.rfind('/') + 1) + "/" + e->d_name;
             for (const std::string &fork : {forks, file + "/..namedfork/rsrc"})
                 for (const PefLoader::Member &member : PefLoader::fragmentMembers(fork))
@@ -674,7 +676,7 @@ GuestAddr Runtime::cfmSymbol(uint32_t connection, const std::string &symbol, int
 
 void Runtime::loadPef(const std::string &path) {
     pef_ = true;
-    image_.path = path;  // known while its imports are resolved (pefLibrary skips the program's own file)
+    image_.path = path;  // known while its imports are resolved
     PefFragment program = makePefLoader().load(path);
     bool interfaceLib = false, carbonLib = false;
     for (const std::string &library : program.libraries) {

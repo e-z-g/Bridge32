@@ -2,6 +2,7 @@
 // 64-bit Carbon dropped. A directory ID is an index into a table of host paths,
 // with 2 as the root; files are host descriptors.
 
+#include "Carbon.h"
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/thunks/Thunks.h"
@@ -968,6 +969,26 @@ B32_THUNK(_GetEOF) {
     c.mem.write<int32_t>(out, int32_t(st.st_size));
     c.ret(0);
 }
+// OSErr PBFlushFileSync(ParmBlkPtr): the file's writes to disk (ioRefNum 24); ioResult set.
+B32_THUNK(_PBFlushFileSync) {
+    GuestAddr pb = c.args.ptr();
+    int fd = c.mem.read<int16_t>(pb + 24);
+    int16_t result = ::fsync(fd) == 0 ? int16_t(kNoErr) : int16_t(-51);  // rfNumErr
+    c.mem.write<int16_t>(pb + 16, result);
+    c.ret(uint32_t(int32_t(result)));
+}
+// OSErr AllocContig(short refNum, long *count), Allocate(...): room set aside for a file to grow into; a file here
+// grows as it is written, so there is nothing to set aside and the count stands.
+B32_THUNK(_AllocContig) {
+    c.args.u32();
+    c.args.ptr();
+    c.ret(0);
+}
+B32_THUNK(_Allocate) {
+    c.args.u32();
+    c.args.ptr();
+    c.ret(0);
+}
 B32_THUNK(_SetEOF) {
     int fd = int16_t(c.args.u32());
     c.ret(uint32_t(::ftruncate(fd, c.args.i32()) == 0 ? kNoErr : kIoErr));
@@ -1811,6 +1832,95 @@ B32_THUNK(_HOpenResFile) {
 B32_THUNK(_HPurge) {}
 B32_THUNK(_LoadResource) {}
 B32_THUNK(_ReleaseResource) {}
+bool b32::appkit::resourceBytes(uint32_t type, int16_t id, std::vector<uint8_t> &out) {
+    Handle h = GetResource(type, id);
+    if (!h) return false;
+    Size size = GetHandleSize(h);
+#if defined(B32_GUEST_BIG_ENDIAN)
+    if (rawResource(h, out) && Size(out.size()) == size) return true;
+#endif
+    out.assign(reinterpret_cast<const uint8_t *>(*h), reinterpret_cast<const uint8_t *>(*h) + size);
+    return true;
+}
+// CIconHandle GetCIcon(short id): the 'cicn' resource (Icons.r) made into a CIcon (Icons.h): iconPMap (a PixMap, 0),
+// iconMask (a BitMap, 50), iconBMap (a BitMap, 64), iconData (78, a handle to the pixel image) and from 82 the mask's
+// and the bitmap's data. In the resource the same header is followed by the mask's data, the bitmap's, the colour
+// table (ctSeed, ctFlags, ctSize, then ctSize + 1 entries of value, red, green, blue) and the pixel image. The colour
+// table becomes the PixMap's pmTable handle; the base addresses are filled in (handles don't move here). The fields
+// are written one by one, in the guest's byte order. Bubble Trouble shows one in its preferences dialog and stops if
+// it can't load it.
+B32_THUNK(_GetCIcon) {
+    int16_t id = int16_t(c.args.u32());
+    Handle res = GetResource('cicn', id);
+    if (!res) return c.ret(0);
+    HLock(res);
+    const uint8_t *r = reinterpret_cast<const uint8_t *>(*res);
+    uint32_t size = uint32_t(GetHandleSize(res));
+#if defined(B32_GUEST_BIG_ENDIAN)
+    std::vector<uint8_t> raw;  // the fork's own bytes, as toGuestHandle gives them
+    if (rawResource(res, raw) && raw.size() == size) r = raw.data();
+#endif
+    // The host's Resource Manager turns a 'cicn' it knows into the host's byte order (its fields and colour table; the
+    // mask, bitmap and pixel bytes stay), where the fork's own bytes aren't to be had: told apart by the PixMap's
+    // rowBytes flag (0x8000), in the first byte in the Mac's order and the second in the host's.
+    bool hostOrder = size > 5 && !(r[4] & 0x80) && (r[5] & 0x80);
+    auto u16 = [&](uint32_t at) {
+        if (at + 2 > size) return uint16_t(0);
+        return hostOrder ? uint16_t(r[at + 1] << 8 | r[at]) : uint16_t(r[at] << 8 | r[at + 1]);
+    };
+    auto u32 = [&](uint32_t at) {
+        if (at + 4 > size) return 0u;
+        return hostOrder ? uint32_t(u16(at + 2)) << 16 | u16(at) : uint32_t(u16(at)) << 16 | u16(at + 2);
+    };
+    int height = int16_t(u16(10)) - int16_t(u16(6));
+    uint32_t pmRowBytes = u16(4) & 0x3FFF, maskRowBytes = u16(54), bmapRowBytes = u16(68);
+    uint32_t maskBytes = maskRowBytes * uint32_t(std::max(height, 0)), bmapBytes = bmapRowBytes * uint32_t(std::max(height, 0));
+    uint32_t ct = 82 + maskBytes + bmapBytes;
+    uint32_t entries = uint32_t(u16(ct + 6)) + 1, ctBytes = 8 + entries * 8;
+    uint32_t pixels = ct + ctBytes, pixelBytes = pmRowBytes * uint32_t(std::max(height, 0));
+    if (height <= 0 || pixels + pixelBytes > size) {
+        log("GetCIcon(%d): a 'cicn' of %u bytes that doesn't add up", id, size);
+        HUnlock(res);
+        return c.ret(0);
+    }
+    GuestAddr record = c.heap.calloc(1, 82 + maskBytes + bmapBytes), handle = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(handle, record);
+    // the PixMap: rowBytes, bounds, pmVersion, packType, packSize, hRes, vRes, pixelType, pixelSize, cmpCount, cmpSize,
+    // planeBytes
+    c.mem.write<uint16_t>(record + 4, u16(4));
+    for (uint32_t at = 6; at < 42; at += 2) c.mem.write<uint16_t>(record + at, u16(at));
+    // the two BitMaps' rowBytes and bounds
+    for (uint32_t at : {54u, 56u, 58u, 60u, 62u, 68u, 70u, 72u, 74u, 76u}) c.mem.write<uint16_t>(record + at, u16(at));
+    c.mem.copyIn(record + 82, r + 82, maskBytes + bmapBytes);
+    GuestAddr table = c.heap.calloc(1, ctBytes), tableHandle = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(table, u32(ct));
+    for (uint32_t at = 4; at < ctBytes; at += 2) c.mem.write<uint16_t>(table + at, u16(ct + at));
+    c.mem.write<uint32_t>(tableHandle, table);
+    c.mem.write<uint32_t>(record + 42, tableHandle);
+    GuestAddr image = c.heap.calloc(1, pixelBytes), imageHandle = c.heap.calloc(1, 4);
+    c.mem.copyIn(image, r + pixels, pixelBytes);
+    c.mem.write<uint32_t>(imageHandle, image);
+    c.mem.write<uint32_t>(record + 78, imageHandle);
+    c.mem.write<uint32_t>(record, image);                         // iconPMap.baseAddr
+    c.mem.write<uint32_t>(record + 50, record + 82);              // iconMask.baseAddr
+    c.mem.write<uint32_t>(record + 64, record + 82 + maskBytes);  // iconBMap.baseAddr
+    HUnlock(res);
+    c.ret(handle);
+}
+// void DisposeCIcon(CIconHandle): the record, its colour table and its pixels.
+B32_THUNK(_DisposeCIcon) {
+    GuestAddr handle = c.args.ptr();
+    if (!handle) return;
+    if (GuestAddr record = c.mem.read<uint32_t>(handle)) {
+        for (uint32_t at : {42u, 78u})
+            if (GuestAddr h = c.mem.read<uint32_t>(record + at)) {
+                c.heap.free(c.mem.read<uint32_t>(h));
+                c.heap.free(h);
+            }
+        c.heap.free(record);
+    }
+    c.heap.free(handle);
+}
 #if defined(B32_GUEST_PPC)  // a CFM call: PowerPC programs only
 // OSErr GetDiskFragment(const FSSpec *, UInt32 offset, UInt32 length, ConstStr63Param name, CFragLoadOptions,
 //                       CFragConnectionID *, Ptr *mainAddr, Str255 errMessage): the PEF container in the file's data

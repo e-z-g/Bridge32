@@ -33,6 +33,7 @@ public:
 
 protected:
     uint32_t runUntilSvc() override;
+    void codeChanged(uint32_t addr, uint32_t size) override;
     void requestHalt() override;
 
 private:

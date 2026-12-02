@@ -240,11 +240,13 @@ B32_THUNK(_CFBundleGetFunctionPointerForName) {
         c.ret(0);
         return;
     }
-    GuestAddr code = c.rt.lookUp(std::string("_") + name.UTF8String, true);
+    std::string symbol = std::string("_") + name.UTF8String;
+    GuestAddr code = c.rt.lookUp(symbol, true);
 #if defined(B32_GUEST_PPC)
     // A CFM caller calls what it gets through a transition vector, { code, TOC }, without wrapping it itself
-    // (Zoombinis Mountain Rescue's OSXVideoRequest, for ApplicationServices' display calls): it gets one.
-    if (code && b32::PowerCpu::isCfmCode(c.cpu.returnAddress())) {
+    // (Zoombinis Mountain Rescue's OSXVideoRequest, for ApplicationServices' display calls): it gets one. A variable
+    // asked for so (Bubble Trouble's errno) is given as it is.
+    if (code && b32::PowerCpu::isCfmCode(c.cpu.returnAddress()) && !c.rt.dataSymbol(symbol)) {
         GuestAddr vector = c.heap.calloc(1, 8);
         c.mem.write<uint32_t>(vector, code);
         code = vector;
@@ -791,6 +793,25 @@ B32_THUNK(_GetToolTrapAddress) { c.ret(trapAddress(uint16_t(c.args.u32()))); }
 B32_THUNK(_GetOSTrapAddress) { c.ret(trapAddress(uint16_t(c.args.u32()))); }
 B32_THUNK(_NGetTrapAddress) { c.ret(trapAddress(uint16_t(c.args.u32()))); }
 B32_THUNK(_GetToolboxTrapAddress) { c.ret(trapAddress(uint16_t(c.args.u32()))); }
+// void NSetTrapAddress(UniversalProcPtr, UInt16 trap, TrapType), SetToolTrapAddress, SetOSTrapAddress: there are no
+// traps to patch here; the program's routine is never called by the system (Bubble Trouble looks the call up).
+B32_THUNK(_NSetTrapAddress) {
+    c.args.ptr();
+    c.args.u32();
+    c.args.u32();
+}
+// OSErr HoldMemory(void *, unsigned long), UnholdMemory(...): guest memory is never paged out, so there is nothing to
+// hold.
+B32_THUNK(_HoldMemory) {
+    c.args.ptr();
+    c.args.u32();
+    c.ret(0);
+}
+B32_THUNK(_UnholdMemory) {
+    c.args.ptr();
+    c.args.u32();
+    c.ret(0);
+}
 // void UppercaseText(Ptr, short length, ScriptCode): in place, ASCII and Mac Roman's accented letters as the
 // Roman script's uppercase tables would.
 B32_THUNK(_UppercaseText) {
@@ -873,6 +894,27 @@ B32_THUNK(_BlockMoveData) {
     GuestAddr src = c.args.ptr(), dst = c.args.ptr();
     int32_t count = c.args.i32();
     if (count > 0) std::memmove(c.mem.ptr<void>(dst), c.mem.ptr<void>(src), size_t(count));
+}
+// void MakeDataExecutable(void *address, unsigned long count): code written into memory, to be run: the JIT drops what
+// it compiled from there before (Bubble Trouble compiles its sprite drawing routines).
+B32_THUNK(_MakeDataExecutable) {
+    GuestAddr address = c.args.ptr();
+    uint32_t count = c.args.u32();
+    c.cpu.codeChanged(address, count);
+}
+// void SetStdCProcs(CQDProcs *): the twenty drawing procedures (QuickDraw.h), all 0 here: a port's procedures
+// aren't called by Bridge32's QuickDraw, which draws itself, so the standard ones are no procedure.
+B32_THUNK(_SetStdCProcs) {
+    if (GuestAddr procs = c.args.ptr())
+        for (uint32_t i = 0; i < 20; i++) c.mem.write<uint32_t>(procs + i * 4, 0);
+}
+B32_THUNK(_NewQDRectUPP) { c.ret(c.args.ptr()); }
+B32_THUNK(_NewQDRgnUPP) { c.ret(c.args.ptr()); }
+// OSStatus ICStart(ICInstance *, OSType creator): Internet Config isn't here: icConfigNotFoundErr (-674,
+// InternetConfig.h), so a program goes on without its settings (Bubble Trouble asks for its helper applications).
+B32_THUNK(_ICStart) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(-674));
 }
 // void BlockZero(void *dst, Size count): StarCraft (Carbon) clears its buffers with it.
 B32_THUNK(_BlockZero) {
@@ -1137,4 +1179,10 @@ B32_THUNK(___keymgr_dwarf2_register_sections) {}
 B32_THUNK(_GetDateTime) {
     GuestAddr out = c.args.ptr();
     if (out) c.mem.write<uint32_t>(out, uint32_t(int64_t(time(nullptr)) + 2082844800));
+}
+// OSErr ReadDateTime(unsigned long *): the clock as GetDateTime gives it (Bubble Trouble times its loading with it).
+B32_THUNK(_ReadDateTime) {
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, uint32_t(int64_t(time(nullptr)) + 2082844800));
+    c.ret(0);
 }

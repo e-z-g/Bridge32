@@ -352,6 +352,9 @@ B32_MACH_FAILS(_vm_remap)
 B32_MACH_FAILS(_vm_region_recurse_64)
 B32_MACH_FAILS(_vm_read)
 B32_THUNK(_mach_port_deallocate) { c.ret(KERN_SUCCESS); }
+// mach_port_t mach_task_self(void): the function System.framework exports beside the mach_task_self_ variable the
+// macro reads (Bubble Trouble's CFM code looks it up by name and stops without it).
+B32_THUNK(_mach_task_self) { c.ret(mach_task_self()); }
 B32_THUNK(_mach_thread_self) { c.ret(mach_thread_self()); }
 B32_THUNK(_mach_host_self) { c.ret(mach_host_self()); }
 B32_THUNK(_mach_error_string) { c.ret(c.rt.internString(::mach_error_string(c.args.i32()))); }

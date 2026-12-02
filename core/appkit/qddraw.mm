@@ -1661,6 +1661,21 @@ B32_THUNK(_CopyDeepMask) {
     b32::appkit::showAfterCopyInto(c.rt, dst.base);
 }
 
+// void PlotCIcon(const Rect *, CIconHandle): the icon's pixels (iconPMap, its baseAddr the image GetCIcon gave it)
+// through its mask (iconMask) into the current port, scaled to the rect.
+B32_THUNK(_PlotCIcon) {
+    GuestAddr rect = c.args.ptr(), handle = c.args.ptr();
+    GuestAddr record = handle ? c.mem.read<uint32_t>(handle) : 0;
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    if (!rect || !record || !port) return;
+    Surface dst;
+    if (!surfaceForPort(c.rt, port, dst)) return;
+    Surface src = surfaceForBits(c.mem, record), mask = surfaceForBits(c.mem, record + 50);
+    Rect16 bounds = readRect(c.mem, record + 6), maskBounds = readRect(c.mem, record + 56);
+    copyBits(c, src, dst, bounds, readRect(c.mem, rect), kSrcCopy, nullptr, &mask, maskBounds);
+    b32::appkit::showAfterCopyInto(c.rt, dst.base);
+}
+
 // PixPatHandle NewPixPat(void): a full-colour pattern (patType 1) with a PixMap (patMap 2) and an empty data
 // handle (patData 6) for the program to fill, patXData 10, patXValid 14 (-1), patXMap 16, pat1Data 20 (black).
 namespace {

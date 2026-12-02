@@ -69,6 +69,10 @@ public:
     // Ends a host function that returned a struct through a hidden pointer
     // (arch::structReturnedInMemory), for ABIs where the callee pops it.
     virtual void popStructPointer() {}
+    // Code the guest's memory now holds at [addr, addr + size) where code was compiled before (MakeDataExecutable):
+    // a JIT drops what it compiled there. Writes the guest makes itself are noticed without this; bytes put there
+    // from the host side are not.
+    virtual void codeChanged(uint32_t addr, uint32_t size) { (void)addr, (void)size; }
 
     // The word a method stub (arch::writeMethodStub) left for its thunk.
     virtual uint32_t stubContext() const = 0;
