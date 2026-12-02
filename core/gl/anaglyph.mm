@@ -21,13 +21,19 @@
 //   blue-only one to the right eye's, any other mask back to the window. At the present the two are turned to grey
 //   (luminance in linear light) and put in red and blue as below. Nanosaur 2 sets its masks only in OGL_DrawScene
 //   (and green-only in Exit2D).
+// - Depth. Where the two pictures line up is the screen's plane: nearer things come out of the screen, further ones
+//   sink into it. Nanosaur 2 puts it close to its cameras (200 units, with the eyes 35 apart), so nearly the whole scene
+//   sinks. Sliding the red picture right and the blue one left by B32AnaglyphForward (a share of the width, 0 to 0.1;
+//   0 when not set) moves the plane deeper and brings the scene forward; the strip each slide uncovers at an edge is
+//   black.
 // - A test pattern, shown in place of the game's picture while calibrating: a circle only the red-filter eye should
 //   see, a square only the blue-filter eye should see, and grey bars both see, for comparing the eyes' brightness.
 //
-// Green is left as it is. The settings are the app's defaults B32AnaglyphGainRed and B32AnaglyphGainBlue (0.2 to 1,
-// 1 when not set) and B32AnaglyphGhostBlue (a) and B32AnaglyphGhostRed (b) (0 to 0.5, 0 when not set); at those
-// values nothing changes. B32_ANAGLYPH_TUNE=1 shows a panel to set them while wearing the glasses, with the pattern's
-// switch and the steps (B32_ANAGLYPH_PATTERN=1 starts with the pattern on). Frames drawn without both masks (any other mode) are left alone.
+// Green is left as it is. The settings are the app's defaults: B32AnaglyphForward (above), B32AnaglyphMono (above),
+// B32AnaglyphGainRed and B32AnaglyphGainBlue (0.2 to 1, 1 when not set), and B32AnaglyphGhostBlue (a) and
+// B32AnaglyphGhostRed (b) (0 to 0.5, 0 when not set); at the neutral values only grey eyes change anything.
+// B32_ANAGLYPH_TUNE=1 shows a panel to set them while wearing the glasses, with the pattern's switch and the steps
+// (B32_ANAGLYPH_PATTERN=1 starts with the pattern on). Frames drawn without both masks (any other mode) are left alone.
 //
 // The game's own levels are applied before this (Nanosaur 2 bakes its Red and Blue Level into the textures as they
 // load), so the pattern, which they don't touch, matches play when they are at their highest.
@@ -71,6 +77,7 @@ struct Setting {
 Setting gainRed{@"B32AnaglyphGainRed", 1, 0.2f, 1}, gainBlue{@"B32AnaglyphGainBlue", 1, 0.2f, 1};
 Setting ghostBlue{@"B32AnaglyphGhostBlue", 0, 0, 0.5f}, ghostRed{@"B32AnaglyphGhostRed", 0, 0, 0.5f};
 Setting mono{@"B32AnaglyphMono", 1, 0, 1};
+Setting forward{@"B32AnaglyphForward", 0, 0, 0.1f};
 std::atomic<bool> showPattern{getenv("B32_ANAGLYPH_PATTERN") != nullptr};  // B32_ANAGLYPH_PATTERN=1: on from the start
 bool sawRedOnly = false, sawBlueOnly = false;  // in the frame being drawn
 
@@ -178,13 +185,14 @@ void drawTo(int which) {
     case 0: return gainRed;
     case 1: return gainBlue;
     case 2: return ghostBlue;
+    case 4: return forward;
     default: return ghostRed;
     }
 }
 - (void)show {
     self.sliders = [NSMutableArray array];
     self.values = [NSMutableArray array];
-    self.panel = [[[NSPanel alloc] initWithContentRect:NSMakeRect(40, 40, 420, 510)
+    self.panel = [[[NSPanel alloc] initWithContentRect:NSMakeRect(40, 40, 420, 564)
                                              styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskUtilityWindow |
                                                        NSWindowStyleMaskNonactivatingPanel
                                                backing:NSBackingStoreBuffered
@@ -202,17 +210,18 @@ void drawTo(int which) {
                @"is gone. Use the least that does it: more makes black lighter.\n"
                @"4. Untick the pattern and play. Leave the game's own Red Level and Blue Level (in its Calibrate window) "
                @"at the top: these sliders do the balancing."
-             at:NSMakeRect(16, 342, 390, 158)
+             at:NSMakeRect(16, 396, 390, 158)
           small:YES];
     self.patternBox = [NSButton checkboxWithTitle:@"Show test pattern" target:self action:@selector(patternChanged:)];
-    self.patternBox.frame = NSMakeRect(14, 310, 300, 22);
+    self.patternBox.frame = NSMakeRect(14, 364, 300, 22);
     self.patternBox.state = showPattern ? NSControlStateValueOn : NSControlStateValueOff;
     [self.panel.contentView addSubview:self.patternBox];
     NSButton *monoBox = [NSButton checkboxWithTitle:@"Make both eyes grey (from the full colour picture)" target:self
                                              action:@selector(monoChanged:)];
-    monoBox.frame = NSMakeRect(14, 282, 390, 22);
+    monoBox.frame = NSMakeRect(14, 336, 390, 22);
     monoBox.state = mono.get() > 0.5f ? NSControlStateValueOn : NSControlStateValueOff;
     [self.panel.contentView addSubview:monoBox];
+    [self row:@"Bring the scene forward, out of the screen" y:278 tag:4 setting:forward];
     [self row:@"Brightness of the red-filter eye" y:224 tag:0 setting:gainRed];
     [self row:@"Brightness of the blue-filter eye" y:170 tag:1 setting:gainBlue];
     [self row:@"Blue seen through the red filter" y:116 tag:2 setting:ghostBlue];
@@ -249,8 +258,10 @@ void drawTo(int which) {
     for (; unhidden > 0; unhidden--) [NSCursor hide];
 }
 - (void)showValues {
-    for (NSUInteger i = 0; i < self.values.count; i++)
-        self.values[i].stringValue = [NSString stringWithFormat:@"%.0f%%", [self setting:NSInteger(i)].get() * 100];
+    for (NSUInteger i = 0; i < self.values.count; i++) {
+        float v = [self setting:self.sliders[i].tag].get() * 100;
+        self.values[i].stringValue = [NSString stringWithFormat:v < 10 && self.sliders[i].tag == 4 ? @"%.1f%%" : @"%.0f%%", v];
+    }
 }
 - (void)moved:(NSSlider *)slider {
     [self setting:slider.tag].set(float(slider.doubleValue / 100));
@@ -264,7 +275,7 @@ void drawTo(int which) {
 }
 - (void)reset:(id)sender {
     for (NSUInteger i = 0; i < self.sliders.count; i++) {
-        Setting &s = [self setting:NSInteger(i)];
+        Setting &s = [self setting:self.sliders[i].tag];
         s.set(s.fallback);
         self.sliders[i].doubleValue = s.fallback * 100;
     }
@@ -299,7 +310,7 @@ const char *const kFragment =
     "#extension GL_ARB_texture_rectangle : enable\n"
     "uniform sampler2DRect frame, left, right;\n"
     "uniform vec2 size;\n"
-    "uniform float a, b, lift, gainRed, gainBlue, pattern, grey;\n"
+    "uniform float a, b, lift, gainRed, gainBlue, pattern, grey, shift;\n"
     // The test pattern's two pictures, as the game's would be (values, not light): a circle in the left third for
     // the red-filter eye, a square in the right third for the blue-filter eye, and between them six bars from black to
     // white for both.
@@ -320,12 +331,17 @@ const char *const kFragment =
     "    vec2 lr;\n"
     "    float green = 0.0;\n"
     "    if (pattern > 0.5) lr = pow(testPattern(gl_FragCoord.xy), vec2(2.2));\n"
-    "    else if (grey > 0.5) lr = vec2(luminance(texture2DRect(left, gl_FragCoord.xy).rgb),\n"
-    "                                   luminance(texture2DRect(right, gl_FragCoord.xy).rgb));\n"
+    // The red picture slid right and the blue one left by half the shift each; past an edge, black.
     "    else {\n"
-    "        vec3 c = texture2DRect(frame, gl_FragCoord.xy).rgb;\n"
-    "        lr = pow(c.rb, vec2(2.2));\n"
-    "        green = c.g;\n"
+    "        vec2 pl = gl_FragCoord.xy - vec2(shift * 0.5, 0.0), pr = gl_FragCoord.xy + vec2(shift * 0.5, 0.0);\n"
+    "        float inl = pl.x >= 0.0 ? 1.0 : 0.0, inr = pr.x < size.x ? 1.0 : 0.0;\n"
+    "        if (grey > 0.5) lr = vec2(luminance(texture2DRect(left, pl).rgb) * inl,\n"
+    "                                  luminance(texture2DRect(right, pr).rgb) * inr);\n"
+    "        else {\n"
+    "            vec3 c = texture2DRect(frame, gl_FragCoord.xy).rgb;\n"
+    "            lr = pow(vec2(texture2DRect(frame, pl).r * inl, texture2DRect(frame, pr).b * inr), vec2(2.2));\n"
+    "            green = c.g;\n"
+    "        }\n"
     "    }\n"
     "    lr = lift + (1.0 - lift) * lr * vec2(gainRed, gainBlue);\n"
     "    float d = 1.0 - a * b;\n"
@@ -373,9 +389,9 @@ void anaglyphBeforePresent() {
     }
     if (!anaglyph) return;
     showPanelOnce();
-    float a = ghostBlue.get(), b = ghostRed.get(), gr = gainRed.get(), gb = gainBlue.get();
+    float a = ghostBlue.get(), b = ghostRed.get(), gr = gainRed.get(), gb = gainBlue.get(), fwd = forward.get();
     bool pattern = showPattern;
-    if (!grey && a <= 0 && b <= 0 && gr >= 1 && gb >= 1 && !pattern) return;
+    if (!grey && a <= 0 && b <= 0 && gr >= 1 && gb >= 1 && fwd <= 0 && !pattern) return;
     int w, h;
     if (!drawableSize(w, h)) return;
 
@@ -439,6 +455,7 @@ void anaglyphBeforePresent() {
     glUniform1f(glGetUniformLocation(program, "gainBlue"), gb);
     glUniform1f(glGetUniformLocation(program, "pattern"), pattern ? 1.0f : 0.0f);
     glUniform1f(glGetUniformLocation(program, "grey"), grey ? 1.0f : 0.0f);
+    glUniform1f(glGetUniformLocation(program, "shift"), fwd * float(w));
     glBegin(GL_QUADS);
     glVertex2f(-1, -1), glVertex2f(1, -1), glVertex2f(1, 1), glVertex2f(-1, 1);
     glEnd();
