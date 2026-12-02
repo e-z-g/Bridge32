@@ -62,7 +62,7 @@ bool isApplicationClass(id receiver) { return object_isClass(receiver) && [(Clas
 
 B32_DATA(_NSApp, 4) {}
 
-// B32_CLICKS="seconds:x,y seconds:x,y-x2,y2 seconds:@x,y seconds:kCODE ...": input for a test run with no one at the
+// B32_CLICKS="seconds:x,y seconds:x,y-x2,y2 seconds:@x,y seconds:kCODE seconds:mN,I ...": input for a test run with no one at the
 // screen, posted into the application's own event queue (nothing outside it is moved or pressed). A point is
 // in the frontmost window's content, from its top left, in points: a click there, or a drag between two
 // points over a quarter second; @x,y is a click at a point of the screen, in whichever window is there; kCODE presses and lets go of the key with that virtual key code (36 Return,
@@ -145,6 +145,26 @@ void scheduleScriptedInput() {
                 log("scripted key %u for %.1f s", code, hold);
                 postKey(NSEventTypeKeyDown, code);
                 after(hold, ^{ postKey(NSEventTypeKeyUp, code); });
+            });
+            continue;
+        }
+        // mN,I: item I (from 1) of the menu bar's Nth menu (the application menu is 0) chosen, as a click there would,
+        // through the menu's own action (a program's menus in the Mac's menu bar: core/appkit/carbon_ui.mm); the bar's
+        // titles are logged.
+        if ([what hasPrefix:@"m"]) {
+            NSArray<NSString *> *at = [[what substringFromIndex:1] componentsSeparatedByString:@","];
+            if (at.count != 2) continue;
+            NSInteger menuIndex = at[0].integerValue, itemIndex = at[1].integerValue;
+            after(when, ^{
+                NSMutableString *titles = [NSMutableString string];
+                for (NSMenuItem *top in NSApp.mainMenu.itemArray) [titles appendFormat:@" '%@'", top.submenu.title ?: top.title];
+                log("scripted menu choice %ld,%ld; the menu bar:%s", long(menuIndex), long(itemIndex), titles.UTF8String);
+                if (menuIndex < 0 || menuIndex >= NSApp.mainMenu.numberOfItems) return;
+                NSMenu *menu = [NSApp.mainMenu itemAtIndex:menuIndex].submenu;
+                if (!menu || itemIndex < 1 || itemIndex > menu.numberOfItems) return;
+                [menu.delegate menuNeedsUpdate:menu];
+                log("  choosing '%s'", [menu itemAtIndex:itemIndex - 1].title.UTF8String);
+                [menu performActionForItemAtIndex:itemIndex - 1];
             });
             continue;
         }

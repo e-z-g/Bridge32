@@ -2114,7 +2114,6 @@ bool takeLaunchEvent(Call &c, GuestAddr record) {
     c.mem.write<uint16_t>(record + 14, 0);
     return true;
 }
-B32_THUNK(_DeleteMenu) { c.args.u32(); }  // a menu the Mac menu bar never showed
 B32_THUNK(_YieldToAnyThread) { std::this_thread::yield(); c.ret(0); }
 // OSErr StandardAlert(AlertType, ConstStr255Param error, ConstStr255Param explanation, const AlertStdAlertParamRec *,
 // DialogItemIndex *hit): shown as an NSAlert on the main thread (B32_AUTO_OK answers it), item 1 answered.
@@ -2570,6 +2569,91 @@ GuestAddr menuFromResource(Call &c, int16_t id) {
 NSMenuItem *itemOf(CMenu *menu, int index) {  // 1-based
     return menu && index >= 1 && index <= menu->menu.numberOfItems ? [menu->menu itemAtIndex:index - 1] : nil;
 }
+// The program's menu bar (SetMenuBar, InsertMenu, DeleteMenu), shown in the Mac's menu bar after the application
+// menu on DrawMenuBar and InvalMenuBar. A choice there comes back as the Menu Manager gave it: the next event is a
+// mouse-down in the menu bar (FindWindow answers inMenuBar for it), and MenuSelect returns the menu's id in the high
+// half and the item in the low half (CrossCards waits at its title screen for File, New Game). Command keys reach the
+// same items through AppKit's key equivalents.
+std::vector<GuestAddr> menuBar;
+std::atomic<uint32_t> pendingMenuChoice{0};  // set on the main thread when an item is chosen, taken by the next event
+uint32_t lastMenuChoice = 0;                  // what MenuSelect and MenuChoice give, once the event has gone
+bool menuBarShown = false;
+int16_t menuIdOf(GuestAddr handle) {
+    GuestAddr record = handle ? runtime().mem().read<uint32_t>(handle) : 0;
+    return record ? runtime().mem().read<int16_t>(record) : 0;
+}
+}  // namespace
+
+@interface B32MenuBarTarget : NSObject <NSMenuDelegate>
+@end
+@implementation B32MenuBarTarget
+- (void)chose:(NSMenuItem *)item {
+    for (auto &[handle, menu] : menus)
+        if (menu->menu == item.menu) {
+            uint32_t index = uint32_t([item.menu indexOfItem:item] + 1);
+            pendingMenuChoice = uint32_t(uint16_t(menuIdOf(handle))) << 16 | (index & 0xFFFF);
+            // WaitNextEvent may be waiting for the next AppKit event, which a choice made inside AppKit's menu isn't:
+            // one of the application's own is posted to end the wait, and the program's next call gets the choice.
+            [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0
+                                               timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0]
+                     atStart:NO];
+            return;
+        }
+}
+- (void)menuNeedsUpdate:(NSMenu *)menu {  // items added since the bar was shown
+    for (NSMenuItem *item in menu.itemArray)
+        if (!item.isSeparatorItem && !item.submenu && !item.action) item.target = self, item.action = @selector(chose:);
+}
+@end
+
+namespace {
+B32MenuBarTarget *menuBarTarget() {
+    static B32MenuBarTarget *target = [[B32MenuBarTarget alloc] init];
+    return target;
+}
+void showMenuBar() {
+    std::vector<CMenu *> shown;
+    for (GuestAddr handle : menuBar)
+        if (CMenu *menu = menuOf(handle)) shown.push_back(menu);
+    runOnMainThread(^{
+        if (menuBarShown)  // a menu belongs to one menu item at a time: let go of the last bar's
+            for (NSMenuItem *top in NSApp.mainMenu.itemArray) top.submenu = nil;
+        NSMenu *bar = [[[NSMenu alloc] initWithTitle:@""] autorelease];
+        NSMenuItem *appItem = [[[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""] autorelease];
+        NSMenu *appMenu = [[[NSMenu alloc] initWithTitle:@""] autorelease];
+        // Quit without Command-Q, which a program's own Quit item has.
+        [appMenu addItemWithTitle:[NSString stringWithFormat:@"Quit %@", NSProcessInfo.processInfo.processName] action:@selector(terminate:)
+                    keyEquivalent:@""];
+        appItem.submenu = appMenu;
+        [bar addItem:appItem];
+        for (CMenu *menu : shown) {
+            NSString *title = menu->menu.title;
+            if (title.length == 1 && [title characterAtIndex:0] == 0x14) title = @"\uF8FF";  // the Apple menu's title
+            NSMenuItem *top = [[[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""] autorelease];
+            menu->menu.delegate = menuBarTarget();
+            menu->menu.title = title;
+            [menuBarTarget() menuNeedsUpdate:menu->menu];
+            top.submenu = menu->menu;
+            [bar addItem:top];
+        }
+        NSApp.mainMenu = bar;
+        menuBarShown = true;
+        // A program sets its menu bar before the application has finished launching, and the launch puts a menu
+        // of its own in its place (CrossCards' six menus were gone a second later): the last bar is put back then.
+        static NSMenu *lastBar = nil;
+        [lastBar release];
+        lastBar = [bar retain];
+        static bool watching = false;
+        if (!watching) {
+            watching = true;
+            [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidFinishLaunchingNotification object:nil queue:nil
+                                                        usingBlock:^(NSNotification *) {
+                                                            if (lastBar) NSApp.mainMenu = lastBar;
+                                                        }];
+        }
+        log("the menu bar: %zu of the program's menus", shown.size());
+    });
+}
 }  // namespace
 
 B32_THUNK(_CountMenuItems) {
@@ -2731,11 +2815,27 @@ B32_THUNK(_NewMenu) {
     menu->menu.autoenablesItems = NO;
     c.ret(registerMenu(c, menu, id, info, 15 + length));
 }
-B32_THUNK(_InsertMenu) {}
-// void InvalMenuBar(void): the menu bar is drawn when it changes, as DrawMenuBar (Snake Quest).
-B32_THUNK(_InvalMenuBar) {}
-B32_THUNK(_DrawMenuBar) {}
-B32_THUNK(_ClearMenuBar) {}
+// void DeleteMenu(MenuID): out of the menu bar.
+B32_THUNK(_DeleteMenu) {
+    int16_t id = int16_t(c.args.u32());
+    menuBar.erase(std::remove_if(menuBar.begin(), menuBar.end(), [&](GuestAddr h) { return menuIdOf(h) == id; }), menuBar.end());
+}
+// void InsertMenu(MenuRef, MenuID before): into the menu bar before the menu of that id, at the end for 0 or an id not
+// there; -1 makes it a hierarchical menu, which isn't shown.
+B32_THUNK(_InsertMenu) {
+    GuestAddr handle = c.args.ptr();
+    int16_t before = int16_t(c.args.u32());
+    if (before == -1 || !handle || std::find(menuBar.begin(), menuBar.end(), handle) != menuBar.end()) return;
+    auto at = std::find_if(menuBar.begin(), menuBar.end(), [&](GuestAddr h) { return before && menuIdOf(h) == before; });
+    menuBar.insert(at, handle);
+}
+// void InvalMenuBar(void): the menu bar drawn again, as DrawMenuBar (Snake Quest).
+B32_THUNK(_InvalMenuBar) { showMenuBar(); }
+B32_THUNK(_DrawMenuBar) { showMenuBar(); }
+B32_THUNK(_ClearMenuBar) {
+    menuBar.clear();
+    showMenuBar();
+}
 B32_THUNK(_DisableItem) {}
 B32_THUNK(_EnableItem) {}
 // MenuRef GetMenu(short id): the classic Menu Manager's menus aren't shown (a game's full-screen window hides the
@@ -2787,7 +2887,14 @@ B32_THUNK(_SetMenuItemText) {
                                               encoding:NSMacOSRomanStringEncoding] autorelease];
     item.title = title ?: @"";
 }
-B32_THUNK(_MenuSelect) { c.ret(0); }
+// long MenuSelect(Point): the item chosen in the Mac's menu bar that made the mouse-down being handled (menu id high,
+// item low), else 0. long MenuChoice(void): the same.
+B32_THUNK(_MenuSelect) {
+    c.args.u32();
+    uint32_t choice = lastMenuChoice;
+    lastMenuChoice = 0;
+    c.ret(choice);
+}
 B32_THUNK(_GetMenuItemCommandID) {
     NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
     GuestAddr out = c.args.ptr();
@@ -2975,6 +3082,12 @@ B32_THUNK(_ReceiveNextEvent) {
 // user did, then an update event, before waiting; for any other, what the user did.
 PumpedEvent pumpClassic(Call &c, double seconds) {
     PumpedEvent event;
+    // A choice in the Mac's menu bar: a mouse-down in the program's menu bar, for MenuSelect to answer.
+    if (uint32_t choice = pendingMenuChoice.exchange(0)) {
+        lastMenuChoice = choice;
+        event.valid = true, event.what = 1, event.where = NSMakePoint(1, 1);
+        return event;
+    }
     if (!c.rt.classicToolbox()) return pumpOne(seconds);
     int16_t what;
     uint32_t message;
@@ -3317,7 +3430,15 @@ B32_THUNK(_GetNewMBar) {
     c.mem.write<uint32_t>(handle, list);
     c.ret(handle);
 }
-B32_THUNK(_SetMenuBar) { c.args.ptr(); }
+// void SetMenuBar(MenuBarHandle): the bar GetNewMBar made (a count, then the menus' handles) becomes the menu bar.
+B32_THUNK(_SetMenuBar) {
+    GuestAddr handle = c.args.ptr();
+    GuestAddr list = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (!list) return;
+    menuBar.clear();
+    uint32_t count = std::min<uint32_t>(c.mem.read<uint32_t>(list), 64);
+    for (uint32_t i = 0; i < count; i++) menuBar.push_back(c.mem.read<uint32_t>(list + 4 + i * 4));
+}
 // short GetWVariant(WindowRef): the window definition's variant, 0 (a document window).
 B32_THUNK(_GetWVariant) {
     c.args.ptr();
@@ -3911,6 +4032,25 @@ B32_THUNK(_SetDialogTracksCursor) {
     c.args.ptr();
     c.args.u32();
     c.ret(0);
+}
+// void SelectDialogItemText(DialogRef, DialogItemIndex, short start, short end): the edit item's field takes the
+// focus with that range of its text selected (CrossCards' New Game dialog).
+B32_THUNK(_SelectDialogItemText) {
+    CDialog *d = dialogOf(c.args.ptr());
+    int item = c.args.i32() & 0xffff;
+    int start = int16_t(c.args.u32()), end = int16_t(c.args.u32());
+    DItem *it = itemOf(d, item);
+    if (!it || ![it->view isKindOfClass:NSTextField.class]) return;
+    NSTextField *field = (NSTextField *)it->view;
+    runOnMainThread(^{
+        [field.window makeFirstResponder:field];
+        if (NSText *editor = field.currentEditor) {
+            NSUInteger length = editor.string.length;
+            NSUInteger from = std::min<NSUInteger>(NSUInteger(std::max(start, 0)), length);
+            NSUInteger to = std::min<NSUInteger>(NSUInteger(std::max(end, 0)), length);
+            editor.selectedRange = NSMakeRange(from, to > from ? to - from : 0);
+        }
+    });
 }
 // DialogItemIndex GetDialogKeyboardFocusItem(DialogRef): the edit item whose field is being edited, else -1 (StarCraft
 // (Carbon)'s Startup Options filter asks on every event).
