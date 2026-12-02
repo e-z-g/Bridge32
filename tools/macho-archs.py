@@ -17,7 +17,7 @@ def archs(path):
         head = f.read(12)
         if len(head) < 8:
             return []
-        if head == b"Joy!peffpwpc":  # a PowerPC PEF container (a CFM program), which the cfm branch's PowerPC guest loads
+        if head == b"Joy!peffpwpc":  # a PowerPC PEF container (a CFM program), which Bridge32's PowerPC guest loads
             return ["ppc"]
         head = head[:8]
         f.seek(8)  # the fat table follows the first eight bytes
