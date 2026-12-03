@@ -13,6 +13,7 @@
 #import <AppKit/AppKit.h>
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl.h>
+#include <map>
 #include <OpenGL/glext.h>
 #include <dlfcn.h>
 
@@ -371,6 +372,25 @@ B32_THUNK(_glGetString) {
     c.ret(copy);
 }
 
+// const GLubyte *glGetStringi(GLenum name, GLuint index): the host's (OpenGL 3, so looked up by name: the SDK's gl.h
+// doesn't declare it), each answer copied into guest memory once. Unity 5 players on a core context list the
+// extensions so; without it they called 0 and aborted ("Receiving unhandled NULL exception": PAC-MAN 256).
+B32_THUNK(_glGetStringi) {
+    ensureCurrentContext();
+    GLenum name = c.args.u32();
+    GLuint index = c.args.u32();
+    using Fn = const GLubyte *(*)(GLenum, GLuint);
+    static auto getStringi = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "glGetStringi"));
+    static std::map<std::pair<GLenum, GLuint>, GuestAddr> strings;
+    auto key = std::make_pair(name, index);
+    if (auto it = strings.find(key); it != strings.end()) return c.ret(it->second);
+    const char *s = getStringi ? reinterpret_cast<const char *>(getStringi(name, index)) : nullptr;
+    if (!s) return c.ret(0);
+    GuestAddr copy = c.rt.internString(s);
+    strings[key] = copy;
+    c.ret(copy);
+}
+
 // The ARB and ATI names of calls that became core, which the host's OpenGL still exports but the SDK's
 // headers (and so the generated table) no longer declare. Doom 3 looks them up by name.
 const CFunction kExtensionNames[] = {
@@ -693,11 +713,99 @@ void unmapBuffer(Call &c) {
 }  // namespace
 B32_THUNK(_glMapBuffer) { mapBuffer(c, glMapBuffer); }
 B32_THUNK(_glMapBufferARB) { mapBuffer(c, glMapBuffer); }
-B32_THUNK(_glMapBufferRange) {
-    log("glMapBufferRange isn't supported; the guest gets NULL and must fall back");
-    c.ret(0);
+// void *glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access): a shadow of the range,
+// as glMapBuffer's (the host's call, OpenGL 3, looked up by name), written back by glUnmapBuffer, or a part at a time by
+// glFlushMappedBufferRange(target, offset, length) when the range was mapped for explicit flushing. Unity 5 players
+// map their dynamic vertex buffers so, and called 0 when it answered NULL (PAC-MAN 256).
+namespace {
+using MapRange = void *(*)(GLenum, intptr_t, intptr_t, GLbitfield);
+using FlushRange = void (*)(GLenum, intptr_t, intptr_t);
+MapRange hostMapBufferRange() {
+    static auto fn = reinterpret_cast<MapRange>(dlsym(RTLD_DEFAULT, "glMapBufferRange"));
+    return fn;
 }
+}  // namespace
+B32_THUNK(_glMapBufferRange) {
+    uint32_t target = c.args.u32();
+    int32_t offset = c.args.i32(), length = c.args.i32();
+    uint32_t access = c.args.u32();
+    void *host = hostMapBufferRange() && length > 0 ? hostMapBufferRange()(target, offset, length, access) : nullptr;
+    if (!host) return c.ret(0);
+    GuestAddr shadow = c.heap.alloc(uint32_t(length));
+    // What the guest doesn't write keeps the buffer's contents (or whatever the mapping holds, when it invalidates).
+    c.mem.copyIn(shadow, host, uint32_t(length));
+    std::lock_guard guard(mappingsLock);
+    mappings[target] = {host, shadow, uint32_t(length)};
+    c.ret(shadow);
+}
+static void thunkFlushMappedBufferRange(Call &c) {
+    uint32_t target = c.args.u32();
+    int32_t offset = c.args.i32(), length = c.args.i32();
+    {
+        std::lock_guard guard(mappingsLock);
+        if (auto it = mappings.find(target); it != mappings.end() && offset >= 0 && length > 0 &&
+                                              uint32_t(offset) + uint32_t(length) <= it->second.size)
+            std::memcpy(static_cast<char *>(it->second.host) + offset, c.mem.ptr<char>(it->second.shadow + uint32_t(offset)), size_t(length));
+    }
+    static auto flush = reinterpret_cast<FlushRange>(dlsym(RTLD_DEFAULT, "glFlushMappedBufferRange"));
+    if (flush) flush(target, offset, length);
+}
+// Sync objects (OpenGL 3.2), which the generated table leaves out (a GLsync is a pointer, the timeouts 64-bit): a
+// GLsync is the host's sync object as a handle (CTable's hostHandle), the host's calls looked up by name. Unity 5
+// players on a core context fence every frame (glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0): PAC-MAN 256 called 0).
+namespace {
+template <typename Fn> Fn glByName(const char *name) { return reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, name)); }
+}  // namespace
+// GLsync glFenceSync(GLenum condition, GLbitfield flags)
+B32_THUNK(_glFenceSync) {
+    uint32_t condition = c.args.u32(), flags = c.args.u32();
+    static auto fn = glByName<void *(*)(GLenum, GLbitfield)>("glFenceSync");
+    void *sync = fn ? fn(condition, flags) : nullptr;
+    c.ret(sync ? hostHandle(sync) : 0);
+}
+// GLenum glClientWaitSync(GLsync, GLbitfield flags, GLuint64 timeout)
+B32_THUNK(_glClientWaitSync) {
+    void *sync = hostPointer(c.args.u32());
+    uint32_t flags = c.args.u32();
+    uint64_t timeout = c.args.u64();
+    static auto fn = glByName<GLenum (*)(void *, GLbitfield, uint64_t)>("glClientWaitSync");
+    c.ret(fn && sync ? fn(sync, flags, timeout) : 0x911D);  // GL_WAIT_FAILED with none
+}
+// void glWaitSync(GLsync, GLbitfield flags, GLuint64 timeout)
+B32_THUNK(_glWaitSync) {
+    void *sync = hostPointer(c.args.u32());
+    uint32_t flags = c.args.u32();
+    uint64_t timeout = c.args.u64();
+    static auto fn = glByName<void (*)(void *, GLbitfield, uint64_t)>("glWaitSync");
+    if (fn && sync) fn(sync, flags, timeout);
+}
+// void glDeleteSync(GLsync), GLboolean glIsSync(GLsync)
+B32_THUNK(_glDeleteSync) {
+    void *sync = hostPointer(c.args.u32());
+    static auto fn = glByName<void (*)(void *)>("glDeleteSync");
+    if (fn && sync) fn(sync);
+}
+B32_THUNK(_glIsSync) {
+    void *sync = hostPointer(c.args.u32());
+    static auto fn = glByName<GLboolean (*)(void *)>("glIsSync");
+    c.ret(fn && sync ? fn(sync) : 0);
+}
+// void glGetSynciv(GLsync, GLenum pname, GLsizei bufSize, GLsizei *length, GLint *values)
+B32_THUNK(_glGetSynciv) {
+    void *sync = hostPointer(c.args.u32());
+    uint32_t pname = c.args.u32();
+    int32_t bufSize = c.args.i32();
+    GuestAddr length = c.args.ptr(), values = c.args.ptr();
+    static auto fn = glByName<void (*)(void *, GLenum, GLsizei, GLsizei *, GLint *)>("glGetSynciv");
+    std::vector<GLint> got(size_t(std::max(bufSize, 0)) + 1);
+    GLsizei n = 0;
+    if (fn && sync && bufSize > 0) fn(sync, pname, bufSize, &n, got.data());
+    if (length) c.mem.write<int32_t>(length, n);
+    for (GLsizei i = 0; i < n && values; i++) c.mem.write<int32_t>(values + uint32_t(i) * 4, got[size_t(i)]);
+}
+
 // These take the generated table's place (it registers first in this file), so the shadow goes back first.
 static void thunkUnmapBuffer(Call &c) { unmapBuffer(c); }
 static int unmapRegistration = (ThunkRegistry::all()["_glUnmapBuffer"] = thunkUnmapBuffer,
-                                ThunkRegistry::all()["_glUnmapBufferARB"] = thunkUnmapBuffer, 0);
+                                ThunkRegistry::all()["_glUnmapBufferARB"] = thunkUnmapBuffer,
+                                ThunkRegistry::all()["_glFlushMappedBufferRange"] = thunkFlushMappedBufferRange, 0);

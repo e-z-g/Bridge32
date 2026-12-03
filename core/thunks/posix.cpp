@@ -1255,6 +1255,7 @@ B32_THUNK(_syslog) {
 B32_THUNK(__Exit) {
     int status = c.args.i32();
     if (ForkChild *child = forkChild) return child->exited(c, status);
+    log("guest called _Exit(%d) from 0x%08x", status, c.cpu.returnAddress());
     c.rt.exit(status);
 }
 

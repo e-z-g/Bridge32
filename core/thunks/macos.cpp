@@ -110,7 +110,17 @@ B32_THUNK(___bzero) {
     GuestAddr p = c.args.ptr();
     std::memset(c.mem.ptr<void>(p), 0, c.args.u32());
 }
-B32_THUNK(_raise) { c.ret(uint32_t(::raise(c.args.i32()))); }
+// int raise(int sig): as kill(getpid(), sig) below, so a handler of the guest's runs; logged, as a signal with no
+// handler ends the process with nothing else said.
+B32_THUNK(_raise) {
+    int sig = c.args.i32();
+    log("guest raised signal %d from 0x%08x", sig, c.cpu.returnAddress());
+    if (sig > 0 && sig < 32) {
+        GuestAddr handler = Cpu::signalAction(sig).handler;
+        if (handler == 1 || c.cpu.deliverSignal(sig)) return c.ret(0);
+    }
+    c.ret(uint32_t(::raise(sig)));
+}
 // The guest's rounding state belongs to the emulated FPU, which stays at the default.
 B32_THUNK(_fegetenv) { c.ret(0); }
 B32_THUNK(_fesetenv) { c.ret(0); }

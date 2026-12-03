@@ -5,6 +5,7 @@
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/thunks/Format.h"
+#include "core/thunks/CTable.h"
 
 #import <Foundation/Foundation.h>
 #include <cstring>
@@ -921,4 +922,15 @@ B32_OVERRIDE_WHEN(tracingFileManager, "fileExistsAtPath:") {
     BOOL exists = [(NSFileManager *)o.receiver fileExistsAtPath:path];
     b32::log("fileExistsAtPath(%s) = %d", [path description].UTF8String, exists);
     o.c.ret(exists ? 1u : 0u);
+}
+
+// --- CGL objects across the bridge ------------------------------------------------------------------------------
+// A guest holds a CGL context or pixel format as the handle the CGL thunks gave it (core/appkit/agl.mm: hostHandle),
+// not as a pointer; these AppKit methods take the CGL object itself, so the handle is turned into it (the getters that
+// give one, -CGLContextObj and -CGLPixelFormatObj, are core/gl/opengl.mm's).
+// Unity 5 players make their context with CGLCreateContext and wrap it so: -initWithCGLContextObj: given the handle as
+// a pointer made a context with no pixel format, and its -setView: crashed the process (PAC-MAN 256).
+B32_OVERRIDE("initWithCGLContextObj:", "initWithCGLPixelFormatObj:") {
+    void *object = b32::hostPointer(o.args.u32());
+    returnObject(o, send(o, object));
 }

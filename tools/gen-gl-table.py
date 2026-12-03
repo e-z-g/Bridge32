@@ -12,7 +12,9 @@ import re
 import subprocess
 
 SDK = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
-HEADERS = [f"{SDK}/System/Library/Frameworks/OpenGL.framework/Headers/{h}" for h in ("gl.h", "glext.h")]
+# gl3.h and gl3ext.h for the core profile's calls (OpenGL 3.2-4.1: glColorMaski, glBlendEquationi...), which Unity 5
+# players on a core context use; a name already declared in the first two keeps its first declaration.
+HEADERS = [f"{SDK}/System/Library/Frameworks/OpenGL.framework/Headers/{h}" for h in ("gl.h", "glext.h", "gl3.h", "gl3ext.h")]
 
 # Vertex array pointers and index pointers: offsets when a buffer is bound.
 ARRAY = {"glVertexPointer", "glNormalPointer", "glColorPointer", "glIndexPointer", "glTexCoordPointer",
@@ -22,7 +24,7 @@ ELEMENT = {"glDrawElements", "glDrawRangeElements", "glDrawRangeElementsEXT", "g
            "glDrawRangeElementsBaseVertex", "glDrawElementsInstancedBaseVertex", "glDrawElementsInstancedARB",
            "glDrawElementsInstancedEXT", "glDrawElementsInstanced"}
 SKIP = {"glMapBuffer", "glMapBufferARB", "glMapBufferRange", "glMapObjectBufferATI", "glCompileShader", "glShaderSource",
-        "glCompileShaderARB", "glShaderSourceARB", "glProgramStringARB"}
+        "glCompileShaderARB", "glShaderSourceARB", "glProgramStringARB", "glGetStringi"}
 
 INTEGER = {"GLint": "i", "GLsizei": "i", "GLshort": "i", "GLbyte": "i", "GLclampx": "i", "GLfixed": "i",
            "GLenum": "u", "GLuint": "u", "GLbitfield": "u", "GLboolean": "u", "GLubyte": "u", "GLushort": "u",
@@ -61,7 +63,8 @@ ARRAY_POSITION.update({"glNormalPointer": 2, "glIndexPointer": 2, "glEdgeFlagPoi
 ELEMENT_POSITION = {n: 3 for n in ELEMENT}
 ELEMENT_POSITION.update({"glDrawRangeElements": 5, "glDrawRangeElementsEXT": 5, "glDrawRangeElementsBaseVertex": 5})
 
-proto = re.compile(r"^extern\s+([\w\s*]+?)\s*\b(gl[A-Z]\w+)\s*\(([^)]*)\)", re.M)
+# gl.h and glext.h declare "extern void glFoo (...)", gl3.h "GLAPI void APIENTRY glFoo (...)".
+proto = re.compile(r"^(?:extern|GLAPI)\s+([\w\s*]+?)\s*(?:\bAPIENTRY\s+)?\b(gl[A-Z]\w+)\s*\(([^)]*)\)", re.M)
 seen, skipped, rows = set(), [], []
 for header in HEADERS:
     for ret, name, args in proto.findall(open(header).read()):
