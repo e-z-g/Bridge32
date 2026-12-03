@@ -80,6 +80,11 @@ if [ -d "$input/Contents" ]; then
     mkdir -p "$(dirname "$out")"
     rm -rf "$out"
     cp -R "$shell_app" "$out"
+    # B32_LINK_GUEST=1: the guest isn't copied. Its folders are linked from the wrapper after signing (below), so the
+    # wrapper is the shell and a plist, made in a moment whatever the guest's size, and the guest runs from where it
+    # is (the Bridge32 Launcher's way: a program's own files, resource forks and Finder info are read in place).
+    link=${B32_LINK_GUEST:-}
+    if [ -z "$link" ]; then
     mkdir -p "$out/Contents/B32Guest/MacOS" "$out/Contents/Resources"
     # Clones where the disk can: guests are often gigabytes.
     clone() { cp -cR "$1" "$2" 2>/dev/null || cp -R "$1" "$2"; }
@@ -107,8 +112,10 @@ if [ -d "$input/Contents" ]; then
            [ -e "$out/Contents/$(basename "$dir")" ] || ln -s "B32Guest/$(basename "$dir")" "$out/Contents/$(basename "$dir")" ;;
         esac
     done
+    fi
     python3 -I "$here/merge-mac-plist.py" "$guest/Contents/Info.plist" "$root/app/mac/Info.plist" "$out/Contents/Info.plist" "$executable"
     [ -n "$chdir_flag" ] && /usr/libexec/PlistBuddy -c "Add :B32GuestChdir bool true" "$out/Contents/Info.plist"
+    if [ -z "$link" ]; then
     # Resource forks go alongside as plain files, since signing can't take them.
     (cd "$guest/Contents" && find . -type f -xattrname com.apple.ResourceFork) | while IFS= read -r file; do
         relative=${file#./}
@@ -122,9 +129,38 @@ if [ -d "$input/Contents" ]; then
         mkdir -p "$out/Contents/B32Guest/FinderInfo/$(dirname "$relative")"
         xattr -px com.apple.FinderInfo "$guest/Contents/$relative" | xxd -r -p > "$out/Contents/B32Guest/FinderInfo/$relative"
     done
+    fi
     # codesign refuses a bundle with extended attributes, which old apps have.
     xattr -crs "$out"  # -s: on links themselves (a Steam copy's dangling data link: DEFCON)
     codesign --force --sign - "$out"
+    if [ -n "$link" ]; then
+        # Linked after signing (a link out of the bundle is something codesign refuses to seal): the guest's MacOS,
+        # Resources (the wrapper's own: the shell has none), Frameworks and any other folder beside them, laid out as
+        # the copies would be, and whatever sits beside Contents.
+        g=$(cd "$guest" && pwd -P)
+        mkdir -p "$out/Contents/B32Guest"
+        ln -s "$g/Contents/MacOS" "$out/Contents/B32Guest/MacOS"
+        [ -d "$g/Contents/Resources" ] && ln -s "$g/Contents/Resources" "$out/Contents/Resources"
+        ln -s ../Resources "$out/Contents/B32Guest/Resources"
+        if [ -d "$g/Contents/Frameworks" ]; then
+            ln -s "$g/Contents/Frameworks" "$out/Contents/B32Guest/Frameworks"
+            ln -s B32Guest/Frameworks "$out/Contents/Frameworks"
+        fi
+        for dir in "$g/Contents"/*/; do
+            name=$(basename "$dir")
+            case "$name" in
+            MacOS | Resources | Frameworks | _CodeSignature) ;;
+            *) ln -s "${dir%/}" "$out/Contents/B32Guest/$name"
+               [ -e "$out/Contents/$name" ] || ln -s "B32Guest/$name" "$out/Contents/$name" ;;
+            esac
+        done
+        for item in "$g"/*; do
+            [ "$(basename "$item")" = Contents ] || ln -s "$item" "$out/$(basename "$item")"
+        done
+        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$out"
+        echo "$out"
+        exit 0
+    fi
     # The guest's Frameworks are found through the bundle too (an Adobe AIR app's launcher looks for its runtime at
     # [NSBundle mainBundle]'s Frameworks/Adobe AIR.framework: Osada); after signing, which would check the code in it.
     [ -d "$out/Contents/B32Guest/Frameworks" ] && [ ! -e "$out/Contents/Frameworks" ] && ln -s B32Guest/Frameworks "$out/Contents/Frameworks"
