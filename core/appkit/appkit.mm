@@ -292,6 +292,57 @@ bool assumeActive(id receiver) {
 }
 }  // namespace
 B32_OVERRIDE_WHEN(assumeActive, "isActive") { o.c.ret(1u); }
+// -[NSView getRectsBeingDrawn:(const NSRect **)rects count:(NSInteger *)count]: the host's list of rects is its own
+// memory, in doubles; the guest gets them as its own NSRects (four floats each) in a block of its memory kept for
+// the purpose, valid until the next call, as the real list is valid during -drawRect:. Adobe AIR's view asks.
+namespace {
+bool isView(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSView class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isView, "getRectsBeingDrawn:count:") {
+    GuestAddr rectsOut = o.args.ptr(), countOut = o.args.ptr();
+    const NSRect *rects = nullptr;
+    NSInteger count = 0;
+    [(NSView *)o.receiver getRectsBeingDrawn:&rects count:&count];
+    static std::mutex lock;
+    static GuestAddr block = 0;
+    static uint32_t capacity = 0;
+    std::lock_guard guard(lock);
+    if (count > 0 && uint32_t(count) > capacity) {
+        if (block) o.c.heap.free(block);
+        capacity = uint32_t(count) + 16;
+        block = o.c.heap.alloc(capacity * 16);
+    }
+    for (NSInteger i = 0; i < count; i++) {
+        const float r[4] = {float(rects[i].origin.x), float(rects[i].origin.y), float(rects[i].size.width), float(rects[i].size.height)};
+        o.c.mem.writeArray<float>(block + uint32_t(i) * 16, r, 4);
+    }
+    if (rectsOut) o.c.mem.write<uint32_t>(rectsOut, count > 0 ? block : 0);
+    if (countOut) o.c.mem.write<uint32_t>(countOut, uint32_t(count));
+}
+// -[NSNib initWithContentsOfURL:] (deprecated in 10.8) now throws "Deprecated in 10.8." The nib's data, flat or a
+// nib folder's keyedobjects.nib, goes to -initWithNibData:bundle: with the bundle the nib is in. Adobe AIR's runtime
+// loads its MainMenu.nib this way.
+namespace {
+bool isNibBeingMade(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSNib class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isNibBeingMade, "initWithContentsOfURL:") {
+    NSURL *url = o.bridge.toHost(o.args.ptr());
+    NSString *path = url.path;
+    BOOL folder = NO;
+    if (!path || ![NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&folder]) {
+        [(NSNib *)o.receiver release];
+        o.c.ret(0u);
+        return;
+    }
+    NSData *data = [NSData dataWithContentsOfFile:folder ? [path stringByAppendingPathComponent:@"keyedobjects.nib"] : path];
+    NSBundle *bundle = nil;
+    for (NSString *dir = path.stringByDeletingLastPathComponent; dir.length > 1; dir = dir.stringByDeletingLastPathComponent)
+        if ([@[ @"app", @"framework", @"bundle", @"plugin" ] containsObject:dir.pathExtension]) {
+            bundle = [NSBundle bundleWithPath:dir];
+            break;
+        }
+    o.c.ret(o.bridge.toGuest(data ? [(NSNib *)o.receiver initWithNibData:data bundle:bundle] : nil));
+}
 // -[NSApplication isRunning] for a guest's own subclass (GLUT's GLUTApplication): the guest marks itself running
 // by writing NSApplication's _running ivar where 10.5's AppKit kept it, which today's never reads, and GLUT's
 // main loop ran once and returned (Super Hexagon). It is running until it is told to stop.
@@ -468,6 +519,14 @@ B32_OVERRIDE_WHEN_SUPER(assumeActiveWindow, "makeKeyWindow") {
 namespace {
 bool isWindow(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSWindow class]]; }
 }  // namespace
+// -[NSWindow graphicsContext] is nil for a layer-backed window, which every window is now; inside -drawRect: the context
+// to draw in is the current one, which AppKit sets up for the view. Adobe AIR's view draws its frame into the
+// window's context and drew nothing.
+B32_OVERRIDE_WHEN(isWindow, "graphicsContext") {
+    NSGraphicsContext *context = [(NSWindow *)o.receiver graphicsContext];
+    if (!context) context = NSGraphicsContext.currentContext;
+    o.c.ret(o.bridge.toGuest(context));
+}
 // +[NSEvent mouseLocation] and -[NSWindow mouseLocationOutsideOfEventStream] follow the scripted pointer during a
 // B32_CLICKS run (SDL 1.2 places a click where these say, not where its event does). An NSPoint of two floats
 // comes back in eax and edx.

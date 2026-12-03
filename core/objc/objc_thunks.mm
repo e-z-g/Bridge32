@@ -242,6 +242,24 @@ B32_THUNK(_object_getClass) {
     GuestAddr obj = c.args.ptr();
     c.ret(obj ? c.mem.read<uint32_t>(obj) : 0);
 }
+// Class object_setClass(id, Class): the object's isa, and the host object behind it moves to the new class's host
+// class when that is no larger, so its memory still holds it. Adobe AIR turns AppKit's menu items into its own
+// subclass this way (its NSMenuItem(EvilIsaSwizzling) category).
+B32_THUNK(_object_setClass) {
+    GuestAddr obj = c.args.ptr(), cls = c.args.ptr();
+    if (!obj || !cls) {
+        c.ret(0);
+        return;
+    }
+    GuestAddr old = c.mem.read<uint32_t>(obj);
+    ClassInfo *info = bridge(c).classInfo(cls);
+    if (info && info->host)
+        if (id host = bridge(c).toHost(obj); host && object_getClass(host) != info->host &&
+                                           class_getInstanceSize(info->host) <= class_getInstanceSize(object_getClass(host)))
+            object_setClass(host, info->host);
+    c.mem.write<uint32_t>(obj, cls);
+    c.ret(old);
+}
 // const char *object_getClassName(id): its class's name, from the bridge's record of the class, or the host
 // object's own (Dream Meanies' cocos2d asks).
 B32_THUNK(_object_getClassName) {

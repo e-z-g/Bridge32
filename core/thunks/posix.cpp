@@ -40,6 +40,7 @@
 #include <mach-o/dyld.h>
 #include <ctime>
 #include <cwchar>
+#include <map>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -645,6 +646,7 @@ B32_THUNK(_getdomainname) {
 }
 B32_THUNK(_atexit) { c.ret(0); }     // the process exits without running guest atexit handlers
 B32_THUNK(_signal) { c.ret(0); }     // SIG_DFL: guest signal handlers aren't installed
+B32_THUNK(_sigignore) { c.ret(0); }  // int sigignore(int): as signal(sig, SIG_IGN), which has no effect here either
 B32_THUNK(___fixunsdfdi) {
     double d = c.args.f64();
     c.ret64(d <= 0 ? 0 : d >= 18446744073709551615.0 ? UINT64_MAX : uint64_t(d));
@@ -1609,3 +1611,99 @@ B32_THUNK(_globfree) {
     c.mem.write<uint32_t>(g, 0);
     c.mem.write<uint32_t>(g + 16, 0);
 }
+
+// System V shared memory, within this process: a segment is a block of guest memory, made at its first shmat
+// and the same block at every later one. Nothing else attaches to it, as nothing else runs the guest's code. Adobe
+// AIR's runtime asks for one at start.
+namespace {
+struct ShmSegment {
+    uint32_t size = 0;
+    GuestAddr block = 0;
+    uint32_t attached = 0;
+    bool removed = false;
+};
+std::mutex shmLock;
+std::map<int32_t, ShmSegment> shmSegments;
+std::map<int32_t, int32_t> shmByKey;
+int32_t nextShmId = 0x5100;
+}  // namespace
+// int shmget(key_t, size_t, int flags): IPC_PRIVATE (0) is always new; another key finds its segment unless
+// IPC_CREAT | IPC_EXCL (01000 | 02000) asks for a new one.
+B32_THUNK(_shmget) {
+    int32_t key = c.args.i32();
+    uint32_t size = c.args.u32();
+    int32_t flags = c.args.i32();
+    std::lock_guard guard(shmLock);
+    if (key != 0)
+        if (auto it = shmByKey.find(key); it != shmByKey.end()) {
+            if ((flags & 03000) == 03000) {
+                c.ret(uint32_t(-1));
+                return;
+            }
+            c.ret(uint32_t(it->second));
+            return;
+        }
+    if (key != 0 && !(flags & 01000)) {
+        c.ret(uint32_t(-1));
+        return;
+    }
+    int32_t id = nextShmId++;
+    shmSegments[id].size = size;
+    if (key != 0) shmByKey[key] = id;
+    c.ret(uint32_t(id));
+}
+// void *shmat(int, const void *, int): the segment's block, zeroed when first made.
+B32_THUNK(_shmat) {
+    int32_t id = c.args.i32();
+    std::lock_guard guard(shmLock);
+    auto it = shmSegments.find(id);
+    if (it == shmSegments.end()) {
+        c.ret(uint32_t(-1));
+        return;
+    }
+    ShmSegment &segment = it->second;
+    if (!segment.block) segment.block = c.heap.calloc(1, std::max(segment.size, 1u));
+    segment.attached++;
+    c.ret(segment.block);
+}
+// int shmdt(const void *): a segment marked removed goes when nothing has it attached.
+B32_THUNK(_shmdt) {
+    GuestAddr addr = c.args.ptr();
+    std::lock_guard guard(shmLock);
+    for (auto it = shmSegments.begin(); it != shmSegments.end(); ++it)
+        if (it->second.block == addr) {
+            if (it->second.attached) it->second.attached--;
+            if (it->second.removed && !it->second.attached) {
+                c.heap.free(addr);
+                shmSegments.erase(it);
+            }
+            c.ret(0);
+            return;
+        }
+    c.ret(uint32_t(-1));
+}
+// int shmctl(int, int cmd, struct shmid_ds *): IPC_RMID (0) marks the segment to go at its last shmdt; IPC_STAT (2)
+// gives its size (shm_segsz, after the 24-byte ipc_perm of i386) and attach count (shm_nattch, at 32).
+B32_THUNK(_shmctl) {
+    int32_t id = c.args.i32(), cmd = c.args.i32();
+    GuestAddr buf = c.args.ptr();
+    std::lock_guard guard(shmLock);
+    auto it = shmSegments.find(id);
+    if (it == shmSegments.end()) {
+        c.ret(uint32_t(-1));
+        return;
+    }
+    if (cmd == 0) {
+        it->second.removed = true;
+        if (!it->second.attached) {
+            if (it->second.block) c.heap.free(it->second.block);
+            shmSegments.erase(it);
+        }
+    } else if (cmd == 2 && buf) {
+        for (uint32_t i = 0; i < 64; i += 4) c.mem.write<uint32_t>(buf + i, 0);
+        c.mem.write<uint32_t>(buf + 24, it->second.size);
+        c.mem.write<uint16_t>(buf + 32, uint16_t(it->second.attached));
+    }
+    c.ret(0);
+}
+B32_THUNK(_shmctl$UNIX2003) { thunk__shmctl(c); }

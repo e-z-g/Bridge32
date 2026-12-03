@@ -242,7 +242,13 @@ HostCall &hostCall(const std::string &types, const char *selName, const std::str
     static std::unordered_map<std::string, std::unique_ptr<HostCall>> cache;
     // Selectors that take or return long long or int64_t (encodeInt64:forKey:):
     // the only 'q's that stay 64-bit until the signature database exists.
-    bool wide = std::strstr(selName, "LongLong") != nullptr || std::strstr(selName, "Int64") != nullptr;
+    // And Foundation's that are unsigned long long on i386 too, whose 'Q' the name doesn't show: Adobe AIR sizes
+    // its application descriptor with -seekToEndOfFile, and with half of it lost read nothing ("Application
+    // descriptor could not be found").
+    static const std::unordered_set<std::string> wideSelectors = {
+        "seekToEndOfFile", "offsetInFile", "seekToFileOffset:", "truncateFileAtOffset:", "fileSize", "physicalMemory"};
+    bool wide = std::strstr(selName, "LongLong") != nullptr || std::strstr(selName, "Int64") != nullptr ||
+                wideSelectors.count(selName);
     std::string key = (wide ? "W" : "N") + types;
     // Which doubles are CGFloats depends on the guest's encoding, or else the selector.
     if (types.find('d') != std::string::npos) key += guestTypes ? "|" + *guestTypes : std::string("/") + selName;
@@ -552,6 +558,10 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
             std::string hex;
             for (size_t k = 0; k < words.size() && k < 4; k++) hex += (k ? " " : "") + std::to_string(int32_t(words[k])) + "/" + floatText(words[k]);
             log("    arg %zu '%c'%s: %zu word(s): %s", i, t.code, t.cgfloat ? " (CGFloat)" : "", words.size(), hex.c_str());
+            // A string argument's text, which names what a path lookup or a key was.
+            if (t.code == '@' && words[0])
+                if (id object = toHost(words[0]); [object isKindOfClass:[NSString class]])
+                    log("      \"%s\"", [(NSString *)object UTF8String]);
         }
         storage[i].resize(std::max<size_t>(t.hostSize(), 8));
         if (!bytes) bytes = argumentBytes(t, words);

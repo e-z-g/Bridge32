@@ -1081,6 +1081,30 @@ B32_THUNK(_GetCurrentProcess) {
     }
     c.ret(0);
 }
+// CFDictionaryRef ProcessInformationCopyDictionary(const ProcessSerialNumber *, UInt32 infoToReturn): this process,
+// whatever the number (the process list is this process alone, as GetNextProcess has it), with the keys
+// Processes.h lists. Adobe AIR's runtime reads it at start and went on with NULL.
+B32_THUNK(_ProcessInformationCopyDictionary) {
+    NSBundle *bundle = NSBundle.mainBundle;
+    NSDictionary *info = bundle.infoDictionary;
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    d[@"PSN"] = @(2LL);
+    d[@"Flavor"] = @(3);
+    d[@"Attributes"] = @(0);
+    d[@"pid"] = @(long(getpid()));
+    d[@"LSBackgroundOnly"] = @NO;
+    d[@"LSUIElement"] = @NO;
+    d[@"IsHiddenAttr"] = @NO;
+    d[@"IsCheckedInAttr"] = @YES;
+    d[@"RequiresCarbon"] = @NO;
+    d[@"LSUIPresentationMode"] = @(short(0));
+    d[@"FileType"] = @"APPL";
+    if (NSString *creator = info[@"CFBundleSignature"]) d[@"FileCreator"] = creator;
+    if (bundle.bundlePath) d[@"BundlePath"] = bundle.bundlePath;
+    for (NSString *key in @[ (NSString *)kCFBundleExecutableKey, (NSString *)kCFBundleNameKey, (NSString *)kCFBundleIdentifierKey ])
+        if (id value = info[key]) d[key] = value;
+    c.ret(c.rt.bridge().toGuest([d copy]));
+}
 // OSErr GetNextProcess(ProcessSerialNumber *): the process list is this process alone, {0, kCurrentProcess},
 // then procNotFound (Nanosaur 2 walks it looking for Little Snitch).
 B32_THUNK(_GetNextProcess) {

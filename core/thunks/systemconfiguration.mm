@@ -18,6 +18,9 @@ void *systemConfiguration() { return RTLD_DEFAULT; }
 constexpr CFunction kReachability[] = {
     {"SCNetworkReachabilityCreateWithName", "o:op"},
     {"SCNetworkReachabilityGetFlags", "B:op"},  // SCNetworkReachabilityFlags is 32-bit in both ABIs
+    // CFDictionaryRef SCDynamicStoreCopyProxies(SCDynamicStoreRef): the host's proxy settings (Adobe AIR asks).
+    {"SCDynamicStoreCopyProxies", "o:o"},
+    {"SCError", "i:"},
 };
 }  // namespace
 
@@ -47,9 +50,24 @@ B32_THUNK(_CNCopySupportedInterfaces) { c.ret(0); }
 B32_THUNK(_CNCopyCurrentNetworkInfo) { c.ret(0); }
 
 // SCDynamicStoreRef SCDynamicStoreCreate(CFAllocatorRef, CFStringRef name, SCDynamicStoreCallBack, SCDynamicStoreContext *):
-// the guest gets no session with configd, as a sandboxed process doesn't.
-B32_THUNK(_SCDynamicStoreCreate) { c.ret(0); }
-B32_THUNK(_SCDynamicStoreCopyValue) { c.ret(0); }
+// a session with configd to read from. The callback isn't passed on: changes aren't delivered to the guest. (It was
+// NULL, as a sandboxed process gets; Adobe AIR's runtime CFReleases the store it made without testing it, and crashed.)
+B32_THUNK(_SCDynamicStoreCreate) {
+    c.args.ptr();
+    id name = c.rt.bridge().toHost(c.args.ptr());
+    CFStringRef title = name && [name isKindOfClass:[NSString class]] ? (CFStringRef)name : CFSTR("Bridge32");
+    SCDynamicStoreRef store = SCDynamicStoreCreate(nullptr, title, nullptr, nullptr);
+    c.ret(c.rt.bridge().toGuest((id)store));
+}
+// CFPropertyListRef SCDynamicStoreCopyValue(SCDynamicStoreRef, CFStringRef key)
+B32_THUNK(_SCDynamicStoreCopyValue) {
+    auto store = (SCDynamicStoreRef)c.rt.bridge().toHost(c.args.ptr());
+    id key = c.rt.bridge().toHost(c.args.ptr());
+    CFPropertyListRef value = key ? SCDynamicStoreCopyValue(store, (CFStringRef)key) : nullptr;
+    c.ret(value ? c.rt.bridge().toGuest((id)value) : 0);
+}
+// CFStringRef SCDynamicStoreKeyCreateProxies(CFAllocatorRef)
+B32_THUNK(_SCDynamicStoreKeyCreateProxies) { c.ret(c.rt.bridge().toGuest((id)SCDynamicStoreKeyCreateProxies(nullptr))); }
 
 // Boolean SCNetworkCheckReachabilityByName(const char *nodename, SCNetworkConnectionFlags *flags): answered,
 // with no flags (not reachable), so a game's update check (Nanosaur 2's) goes on without the network.

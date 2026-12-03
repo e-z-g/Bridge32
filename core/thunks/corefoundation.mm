@@ -52,6 +52,9 @@ constexpr CFunction kCoreFoundation[] = {
     {"CFSetGetTypeID", "z:"}, {"CFDateGetTypeID", "z:"}, {"CFNullGetTypeID", "z:"}, {"CFURLGetTypeID", "z:"},
     {"CFBooleanGetValue", "B:o"}, {"CFNumberIsFloatType", "B:o"}, {"CFEqual", "B:oo"}, {"CFHash", "z:o"},
     {"CFURLCreateWithFileSystemPath", "o:ooiu"}, {"CFBundleGetMainBundle", "o:"},
+    // CFURLRef CFURLCreateAbsoluteURLWithBytes(CFAllocatorRef, const UInt8 *, CFIndex, CFStringEncoding, CFURLRef base,
+    // Boolean useCompatibilityMode): Adobe AIR makes its content's URL with it.
+    {"CFURLCreateAbsoluteURLWithBytes", "o:opzuou"},
     {"CFBundleCopyResourceURL", "o:oooo"}, {"CFBundleCopyResourcesDirectoryURL", "o:o"},
     {"CFLocaleCopyCurrent", "o:"}, {"CFLocaleGetIdentifier", "o:o"}, {"CFLocaleGetSystem", "o:"},
     // Strings, locales, time zones, calendars and formatters (Adobe AIR).
@@ -1037,8 +1040,13 @@ struct GuestSource {
     GuestAddr info, schedule, cancel, perform;
 };
 
+// B32_TRACE_SOURCES=1 logs where each guest source is scheduled and the first performs.
+const bool traceSources = getenv("B32_TRACE_SOURCES") != nullptr;
 void sourceScheduled(void *data, CFRunLoopRef runLoop, CFRunLoopMode mode) {
     auto *s = static_cast<GuestSource *>(data);
+    if (traceSources)
+        log("run loop source %p (perform 0x%08x) scheduled in %s on the %s run loop", s, s->perform,
+            [(NSString *)mode UTF8String], runLoop == CFRunLoopGetMain() ? "main" : "a thread's");
     objc::Bridge &b = *objc::Bridge::shared();
     if (s->schedule) Runtime::threadCpu().call(s->schedule, {s->info, b.toGuest((id)runLoop), b.toGuest((id)mode)});
 }
@@ -1049,6 +1057,8 @@ void sourceCancelled(void *data, CFRunLoopRef runLoop, CFRunLoopMode mode) {
 }
 void sourcePerformed(void *data) {
     auto *s = static_cast<GuestSource *>(data);
+    static std::atomic<int> traced{0};
+    if (traceSources && traced++ < 5) log("run loop source %p performed (main thread %d)", s, int(pthread_main_np()));
     if (s->perform) Runtime::threadCpu().call(s->perform, {s->info});
 }
 }  // namespace

@@ -146,11 +146,14 @@ bool Bridge::isShadowClass(Class c) {
 
 namespace {
 // The innermost bundle directory around a library: Foo.framework/Versions/A/Foo,
-// Bar.plugin/Contents/MacOS/Bar; "" for a bare dylib.
+// Bar.plugin/Contents/MacOS/Bar; "" for a bare dylib. A version folder is no bundle, dot or not: Adobe AIR's is
+// Versions/1.0, and the runtime, given that as its bundle's path, looked for Versions/1.0/Versions/1.0/Resources.
 std::string bundleDirectoryOf(const std::string &path) {
     for (size_t slash = path.rfind('/'); slash != std::string::npos && slash > 0; slash = path.rfind('/', slash - 1)) {
         std::string dir = path.substr(0, slash);
-        std::string name = dir.substr(dir.rfind('/') + 1);
+        size_t parentSlash = dir.rfind('/');
+        std::string name = dir.substr(parentSlash + 1);
+        if (parentSlash != std::string::npos && parentSlash >= 9 && dir.compare(parentSlash - 9, 9, "/Versions") == 0) continue;
         if (size_t dot = name.find('.'); dot != std::string::npos && dot > 0) return dir;
     }
     return {};
