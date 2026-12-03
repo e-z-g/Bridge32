@@ -636,6 +636,15 @@ B32_OVERRIDE_WHEN(isEventWithOwnDelta, "deltaX", "deltaY") {
     o.c.retF32(float(delta));
 }
 B32_OVERRIDE_WHEN(isWindow, "windowRef") { o.c.ret(b32::appkit::windowRefForCocoaWindow(o.c.rt, (NSWindow *)o.receiver)); }
+// -[NSScreen setFrame:]: SDL 1.2's own category, which stores a full-screen mode's size straight into NSScreen's
+// private _frame (4 bytes into the object) so that -frame reports the mode. Run on the guest's 16-byte proxy of the
+// host screen, it wrote past the proxy into the next heap block: Super Crate Box's new NSOpenGLContext proxy got the
+// mode's height (640.0) as its isa. The screen keeps its frame: a mode here is a view of that size, never a display
+// change.
+namespace {
+bool isScreen(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSScreen class]]; }
+}  // namespace
+B32_OVERRIDE_OVER_GUEST(isScreen, "setFrame:") {}
 
 // B32_DUMP_WINDOW=1: every 5 seconds the app's frontmost visible window is drawn into b32-window.png in the
 // temporary folder, so a Mac app can be checked without a screen (or a window the system won't capture), as UIKit

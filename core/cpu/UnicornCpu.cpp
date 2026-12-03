@@ -101,6 +101,22 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
     uc_hook hook;
     check(uc_hook_add(uc_, &hook, UC_HOOK_MEM_UNMAPPED, reinterpret_cast<void *>(onUnmapped), this, 1, 0),
           "unmapped hook");
+    // B32_WATCH=start-end: each guest write that touches these bytes is logged with its eip, address, size and value
+    // (to find what overwrites an object). Writes from host code, a thunk's, are not seen.
+    if (const char *watch = getenv("B32_WATCH")) {
+        char *end = nullptr;
+        uint64_t start = std::strtoull(watch, &end, 0), last = start;
+        if (end && *end == '-') last = std::strtoull(end + 1, nullptr, 0);
+        uc_hook watchHook;
+        check(uc_hook_add(uc_, &watchHook, UC_HOOK_MEM_WRITE, reinterpret_cast<void *>(+[](uc_engine *uc, uc_mem_type, uint64_t address, int size, int64_t value, void *) {
+                  uint32_t eip = 0;
+                  uc_reg_read(uc, UC_X86_REG_EIP, &eip);
+                  log("watch: write of %d bytes at %08llx = 0x%llx from eip %08x", size, (unsigned long long)address,
+                      (unsigned long long)value, eip);
+              }),
+              this, start, last),
+              "watch hook");
+    }
     // B32_PEEK=addr,addr,...: each time the guest reaches one of these addresses, log eip, esp, ebp, eax, ecx,
     // edx and the sixteen words below ebp (a function's locals), to see when a value goes wrong.
     if (const char *peek = getenv("B32_PEEK")) {

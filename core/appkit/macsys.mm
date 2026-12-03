@@ -215,11 +215,13 @@ NSDictionary *modeDictionary(size_t width, size_t height, double refresh) {
 }  // namespace
 // The modes offered, for CGDisplayAvailableModes and 10.6's CGDisplayMode calls (SDL 2's) alike: the sizes games of
 // the day offered, up to the screen's, and the screen's own, as dictionaries. A host mode (none is handed out now)
-// is read as itself.
+// is read as itself. The 16:10 sizes 1024 x 640 and 1152 x 720 are there because SDL 1.2 takes the smallest mode
+// that holds the size asked for, and a program may lay out its picture against that mode's height: Super Crate Box's
+// GameMaker runner asks for 960 x 640, and with 1024 x 768 its surfaces' viewports were 128 rows too high.
 namespace {
 NSArray *modeList(CGDirectDisplayID display) {
     size_t screenWidth = CGDisplayPixelsWide(display), screenHeight = CGDisplayPixelsHigh(display);
-    static const size_t sizes[][2] = {{640, 480}, {800, 600}, {1024, 768}, {1152, 864}, {1280, 720}, {1280, 800},
+    static const size_t sizes[][2] = {{640, 480}, {800, 600}, {1024, 640}, {1024, 768}, {1152, 720}, {1152, 864}, {1280, 720}, {1280, 800},
                                       {1280, 960}, {1280, 1024}, {1440, 900}, {1600, 1200}, {1680, 1050}, {1920, 1080},
                                       {1920, 1200}};
     static NSMutableDictionary<NSNumber *, NSArray *> *lists = [[NSMutableDictionary alloc] init];

@@ -29,11 +29,18 @@ using namespace b32::objc;
 @public
     Bridge *bridge;
     uint32_t handle;
+    const char *className;  // set only under B32_TRACE_DEALLOC
 }
 @end
 
 @implementation B32Sentinel
 - (void)dealloc {
+    // B32_TRACE_DEALLOC=Name: the host backtrace when an object whose class name contains Name, and which has a guest
+    // half, is destroyed (who released it).
+    if (className) {
+        log("dealloc of %s (handle %u); host backtrace:", className, handle);
+        for (NSString *frame in NSThread.callStackSymbols) log("    %s", frame.UTF8String);
+    }
     bridge->destroyGuestHalf(handle);
     [super dealloc];
 }
@@ -1070,6 +1077,8 @@ GuestAddr Bridge::allocObject(id object, ClassInfo *isa, uint32_t size) {
         B32Sentinel *sentinel = [[B32Sentinel alloc] init];
         sentinel->bridge = this;
         sentinel->handle = handle;
+        static const char *traceDealloc = getenv("B32_TRACE_DEALLOC");
+        if (traceDealloc && std::strstr(object_getClassName(object), traceDealloc)) sentinel->className = object_getClassName(object);
         objc_setAssociatedObject(object, &sentinelKey, sentinel, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [sentinel release];
     }

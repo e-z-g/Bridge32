@@ -465,9 +465,9 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
     // B32_TRACE_SENDS=1 logs every guest-to-host message.
     static const bool trace = getenv("B32_TRACE_SENDS") != nullptr;
     if (trace)
-        log("guest -> host %c[%s %s]%s (thread %x, from 0x%08x)", object_isClass(recv) ? '+' : '-',
-            object_getClassName(recv), name, superInfo ? " (super)" : "", pthread_mach_thread_np(pthread_self()),
-            c.cpu.returnAddress());
+        log("guest -> host %c[%s %s]%s (receiver 0x%08x host %p, thread %x, from 0x%08x)", object_isClass(recv) ? '+' : '-',
+            object_getClassName(recv), name, superInfo ? " (super)" : "", receiver, (void *)recv,
+            pthread_mach_thread_np(pthread_self()), c.cpu.returnAddress());
 
     // A guest method behind a trampoline (a guest category on a host class)
     // runs here in the guest, as the guest's own runtime would run it, rather
