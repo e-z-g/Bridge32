@@ -1140,6 +1140,23 @@ NSView *carbonFullScreenView(int &width, int &height) {
         [window makeKeyAndOrderFront:nil];
         [window makeFirstResponder:gameView];
     } else {
+        // A later mode of another size (SDL 1.2 sets its video mode again, Lazarus GameMaker runners at 640 x 480 and
+        // then the room's size): the picture takes the new size; it kept the first, and the game drew a 1024 x 768
+        // picture of which 640 x 480 was kept (Stench Mechanics).
+        int wantW = width > 0 ? width : requestedWidth, wantH = height > 0 ? height : requestedHeight;
+        if (wantW > 0 && wantH > 0 && (wantW != int(gameSize.width) || wantH != int(gameSize.height))) {
+            gameSize = NSMakeSize(wantW, wantH);
+            if (gameView == window.contentView) {
+                [window setContentSize:NSMakeSize(wantW, wantH)];
+                [window center];
+            } else {
+                NSRect screen = NSScreen.mainScreen.frame;
+                double scale = std::min(screen.size.width / wantW, screen.size.height / wantH);
+                NSSize fitted = NSMakeSize(std::floor(wantW * scale), std::floor(wantH * scale));
+                gameView.frame = NSMakeRect(std::floor((screen.size.width - fitted.width) / 2),
+                                            std::floor((screen.size.height - fitted.height) / 2), fitted.width, fitted.height);
+            }
+        }
         width = int(gameSize.width);
         height = int(gameSize.height);
     }

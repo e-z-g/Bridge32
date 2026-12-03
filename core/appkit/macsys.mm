@@ -288,6 +288,7 @@ B32_THUNK(_CGDisplaySwitchToMode) {
     NSDictionary *mode = bridge(c).toHost(c.args.ptr());
     NSNumber *width = mode[@"Width"], *height = mode[@"Height"];
     if (width && height) appkit::setRequestedDisplaySize(width.intValue, height.intValue);
+    if (getenv("B32_TRACE_WINDOWS")) log("CGDisplaySwitchToMode %d x %d", width.intValue, height.intValue);
     c.ret(0);
 }
 B32_THUNK(_CGDisplayCurrentMode) {
@@ -326,6 +327,7 @@ B32_THUNK(_CGDisplayBestModeForParameters) {
     size_t width = c.args.u32(), height = c.args.u32();
     GuestAddr exact = c.args.ptr();
     if (exact) c.mem.write<uint32_t>(exact, 1);
+    if (getenv("B32_TRACE_WINDOWS")) log("CGDisplayBestModeForParameters %zu x %zu", width, height);
     c.ret(bridge(c).toGuest(modeDictionary(width, height, 60)));
 }
 // Display palettes, gamma and direct framebuffer access, gone from 64-bit

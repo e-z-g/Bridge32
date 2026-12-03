@@ -527,6 +527,13 @@ void snapshotIfAsked() {
     GLint viewport[4];
     glGetIntegerv(GL_VIEWPORT, viewport);
     int w = viewport[2], h = viewport[3];
+    // A context with a backing size of its own (a full-screen picture at the game's mode) is read whole.
+    if (CGLContextObj cgl = CGLGetCurrentContext()) {
+        GLint enabled = 0, size[2] = {0, 0};
+        CGLIsEnabled(cgl, kCGLCESurfaceBackingSize, &enabled);
+        if (enabled && CGLGetParameter(cgl, kCGLCPSurfaceBackingSize, size) == kCGLNoError && size[0] > 0 && size[1] > 0)
+            w = size[0], h = size[1];
+    }
     GLint binding = 0;
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &binding);
     NSOpenGLContext *current = [NSOpenGLContext currentContext];
