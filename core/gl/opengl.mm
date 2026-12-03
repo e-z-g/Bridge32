@@ -319,6 +319,7 @@ void dumpTexture(GLsizei width, GLsizei height, GLenum format, GLenum type, cons
         uint8_t *o = &rgba[i * 4];
         if (type == GL_UNSIGNED_BYTE && format == GL_RGBA) std::memcpy(o, b + i * 4, 4);
         else if (type == GL_UNSIGNED_BYTE && format == GL_RGB) o[0] = b[i * 3], o[1] = b[i * 3 + 1], o[2] = b[i * 3 + 2], o[3] = 255;
+        else if (type == GL_UNSIGNED_BYTE && format == GL_BGR) o[0] = b[i * 3 + 2], o[1] = b[i * 3 + 1], o[2] = b[i * 3], o[3] = 255;
         else if (type == GL_UNSIGNED_BYTE && format == GL_ALPHA) o[0] = o[1] = o[2] = 255, o[3] = b[i];
         else if (type == GL_UNSIGNED_BYTE && format == GL_LUMINANCE) o[0] = o[1] = o[2] = b[i], o[3] = 255;
         else if (type == GL_UNSIGNED_SHORT_4_4_4_4) o[0] = uint8_t((s[i] >> 12 & 15) * 17), o[1] = uint8_t((s[i] >> 8 & 15) * 17), o[2] = uint8_t((s[i] >> 4 & 15) * 17), o[3] = uint8_t((s[i] & 15) * 17);
@@ -349,6 +350,8 @@ B32_THUNK(_glTexImage2D) {
     GLenum format = c.args.u32(), type = c.args.u32();
     GuestAddr pixels = c.args.ptr();
     const void *data = pixels ? c.mem.ptr<void>(pixels) : nullptr;
+    static const bool trace = getenv("B32_TRACE_TEXIMAGE") != nullptr;
+    if (trace) log("glTexImage2D target 0x%x level %d internal 0x%x %dx%d format 0x%x type 0x%x pixels 0x%08x", target, level, internal, width, height, format, type, pixels);
     if (level == 0) dumpTexture(width, height, format, type, data);
     glTexImage2D(target, level, internal, width, height, border, format, type, data);
 }
@@ -516,8 +519,11 @@ void countPresent() {
 }
 void snapshotIfAsked() {
     static const char *path = getenv("B32_GL_SNAPSHOT");
+    // B32_GL_SNAPSHOT_EVERY=n (default 60): a game that presents in pairs (a picture drawn offscreen, then shown) has
+    // every even frame the same kind; an odd interval catches both.
+    static const int every = getenv("B32_GL_SNAPSHOT_EVERY") ? std::max(1, atoi(getenv("B32_GL_SNAPSHOT_EVERY"))) : 60;
     static int frames = 0;
-    if (!path || ++frames % 60) return;
+    if (!path || ++frames % every) return;
     GLint viewport[4];
     glGetIntegerv(GL_VIEWPORT, viewport);
     int w = viewport[2], h = viewport[3];
@@ -535,12 +541,16 @@ void snapshotIfAsked() {
     NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:w pixelsHigh:h bitsPerSample:8
         samplesPerPixel:3 hasAlpha:NO isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:w * 3 bitsPerPixel:24];
     std::vector<uint8_t> flipped(size_t(w) * h * 3);
+    // What is presented is the window's own framebuffer, whatever the game has bound (Super Crate Box presents with
+    // its offscreen one still bound).
+    if (binding) glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glReadBuffer(GL_BACK);
     GLint alignment = 4;
     glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, flipped.data());
     glPixelStorei(GL_PACK_ALIGNMENT, alignment);
+    if (binding) glBindFramebuffer(GL_FRAMEBUFFER, GLuint(binding));
     for (int y = 0; y < h; y++) std::memcpy(rep.bitmapData + y * w * 3, flipped.data() + (h - 1 - y) * w * 3, size_t(w) * 3);
     [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(path) atomically:YES];
     [rep release];
