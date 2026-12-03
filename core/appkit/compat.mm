@@ -145,6 +145,22 @@ id textTemplateInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
 }();
 }  // namespace
 
+// -[NSButtonCell setMouseIsOver:], private in the AppKit of the time and gone since, which Plants vs. Zombies' own
+// button cells call on their superclass: taken and ignored (the hover look is the cell's own drawing).
+namespace {
+// So with -setDisabledImage:, the image a cell of the time showed when disabled: kept with the cell, not drawn.
+void buttonCellSetMouseIsOver(id, SEL, BOOL) {}
+char disabledImageKey;
+void buttonCellSetDisabledImage(id self, SEL, id image) { objc_setAssociatedObject(self, &disabledImageKey, image, OBJC_ASSOCIATION_RETAIN); }
+id buttonCellDisabledImage(id self, SEL) { return objc_getAssociatedObject(self, &disabledImageKey); }
+[[maybe_unused]] const bool buttonCellsTakeMouseIsOver = [] {
+    class_addMethod([NSButtonCell class], sel_registerName("setMouseIsOver:"), reinterpret_cast<IMP>(buttonCellSetMouseIsOver), "v@:c");
+    class_addMethod([NSButtonCell class], sel_registerName("setDisabledImage:"), reinterpret_cast<IMP>(buttonCellSetDisabledImage), "v@:@");
+    class_addMethod([NSButtonCell class], sel_registerName("disabledImage"), reinterpret_cast<IMP>(buttonCellDisabledImage), "@@:");
+    return true;
+}();
+}  // namespace
+
 // -[NSWindow _setHasShadow:], private in Mac OS X 10.1's AppKit and gone since, which Stickies calls on its windows:
 // -setHasShadow:.
 namespace {

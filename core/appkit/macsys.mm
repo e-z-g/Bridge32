@@ -252,6 +252,13 @@ B32_THUNK(_CGDisplayCopyAllDisplayModes) {
 B32_THUNK(_CGDisplayCopyDisplayMode) { c.ret(bridge(c).toGuest([modeList(c.args.u32()).lastObject retain])); }
 B32_THUNK(_CGDisplayModeGetWidth) { c.ret(uint32_t(modeValue(bridge(c).toHost(c.args.ptr()), @"Width"))); }
 B32_THUNK(_CGDisplayModeGetHeight) { c.ret(uint32_t(modeValue(bridge(c).toHost(c.args.ptr()), @"Height"))); }
+// uint32_t CGDisplayModeGetIOFlags(CGDisplayModeRef): every mode here is valid and safe (IOGraphicsTypes.h:
+// kDisplayModeValidFlag 1, kDisplayModeSafeFlag 2); the screen's own, the last, is the default too (4).
+B32_THUNK(_CGDisplayModeGetIOFlags) {
+    id mode = bridge(c).toHost(c.args.ptr());
+    bool screens = [mode isKindOfClass:[NSDictionary class]] && [modeList(CGMainDisplayID()).lastObject isEqual:mode];
+    c.ret(0x1 | 0x2 | (screens ? 0x4 : 0));
+}
 B32_THUNK(_CGDisplayModeGetRefreshRate) { c.retF64(modeValue(bridge(c).toHost(c.args.ptr()), @"RefreshRate")); }
 B32_THUNK(_CGDisplayModeRetain) {
     GuestAddr mode = c.args.ptr();
@@ -1242,6 +1249,12 @@ B32_THUNK(_IODestroyPlugInInterface) { c.ret(kIOReturnSuccess); }
 B32_THUNK(_IOHIDManagerCreate) {
     static id manager = [[NSObject alloc] init];
     c.ret(bridge(c).toGuest(manager));
+}
+// CFSetRef IOHIDManagerCopyDevices(IOHIDManagerRef): no devices, an empty set at +1 (Unity 4 and 5 players count
+// it; NULL stopped Expendabros, PAC-MAN 256 and shadowbug).
+B32_THUNK(_IOHIDManagerCopyDevices) {
+    c.args.ptr();
+    c.ret(bridge(c).toGuest([[NSSet alloc] init]));
 }
 B32_NOTHING(_IOHIDManagerClose)
 B32_NOTHING(_IOHIDManagerOpen)

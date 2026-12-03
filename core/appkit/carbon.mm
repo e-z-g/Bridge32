@@ -1178,9 +1178,12 @@ B32_THUNK(_SetMovieBox) {
 }
 B32_THUNK(_ExitToShell) { c.rt.exit(0); }
 
-// What crt1 from before 10.5 looks at: hooks it calls when they're set.
-B32_DATA(_mach_init_routine, 4) {}
-B32_DATA(__cthread_init_routine, 4) {}
+// What crt1 from before 10.5 looks at: the hooks it calls. Its __start checks only that each variable is there, then
+// calls what it holds, so each holds a function that does nothing: holding 0, Xtra (a Xojo
+// program) called 0 before its own code ran.
+B32_THUNK(__b32_crt_hook) {}  // the function they hold: a name of Bridge32's own (crt.cpp's are PowerPC only)
+B32_DATA(_mach_init_routine, 4) { rt.mem().write<uint32_t>(addr, rt.thunks().stubFor("__b32_crt_hook")); }
+B32_DATA(__cthread_init_routine, 4) { rt.mem().write<uint32_t>(addr, rt.thunks().stubFor("__b32_crt_hook")); }
 B32_DATA(_bootstrap_port, 4) {}
 B32_THUNK(___keymgr_dwarf2_register_sections) {}
 

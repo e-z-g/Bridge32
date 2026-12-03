@@ -254,6 +254,8 @@ B32_THUNK(_aglSetDrawable) {
     }
     c.ret(1);
 }
+// GLboolean aglSetWindowRef(ctx, WindowRef): as aglSetDrawable with the window's port, which a window is here.
+B32_THUNK(_aglSetWindowRef) { thunk__aglSetDrawable(c); }
 // AGLDrawable aglGetDrawable(AGLContext): the port it was given, or 0.
 B32_THUNK(_aglGetDrawable) {
     auto it = drawables.find(c.args.u32());

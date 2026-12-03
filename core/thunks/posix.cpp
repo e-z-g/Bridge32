@@ -263,37 +263,51 @@ B32_THUNK(_opendir) {
 }
 
 namespace {
-void readDirectory(Call &c, bool inode64) {
-    GuestAddr handle = c.args.ptr();
+// The next entry of the guest's directory written at `into` (the directory's own entry for readdir, the caller's for
+// readdir_r): false at the end.
+bool nextEntry(Call &c, GuestAddr handle, bool inode64, GuestAddr *into) {
     GuestDir d;
     {
         std::lock_guard guard(dirsLock);
         d = dirs.at(handle);
     }
+    if (!*into) *into = d.entry;
+    GuestAddr entry = *into;
     struct dirent *e = ::readdir(d.host);
-    if (!e) {
-        c.ret(0);
-        return;
-    }
+    if (!e) return false;
     if (inode64) {
-        c.mem.copyIn(d.entry, e, sizeof *e);
+        c.mem.copyIn(entry, e, sizeof *e);
     } else {
         constexpr uint32_t kOldNameMax = 255;
         uint32_t length = std::min<uint32_t>(e->d_namlen, kOldNameMax);
-        c.mem.write<uint32_t>(d.entry, uint32_t(e->d_ino));
-        c.mem.write<uint16_t>(d.entry + 4, uint16_t(((8 + length + 1) + 3) & ~3u));
-        c.mem.write<uint8_t>(d.entry + 6, e->d_type);
-        c.mem.write<uint8_t>(d.entry + 7, uint8_t(length));
-        c.mem.copyIn(d.entry + 8, e->d_name, length);
-        c.mem.write<uint8_t>(d.entry + 8 + length, 0);
+        c.mem.write<uint32_t>(entry, uint32_t(e->d_ino));
+        c.mem.write<uint16_t>(entry + 4, uint16_t(((8 + length + 1) + 3) & ~3u));
+        c.mem.write<uint8_t>(entry + 6, e->d_type);
+        c.mem.write<uint8_t>(entry + 7, uint8_t(length));
+        c.mem.copyIn(entry + 8, e->d_name, length);
+        c.mem.write<uint8_t>(entry + 8 + length, 0);
     }
-    c.ret(d.entry);
+    return true;
+}
+void readDirectory(Call &c, bool inode64) {
+    GuestAddr handle = c.args.ptr(), entry = 0;
+    c.ret(nextEntry(c, handle, inode64, &entry) ? entry : 0);
+}
+// int readdir_r(DIR *, struct dirent *entry, struct dirent **result): into the caller's entry; *result is it, or
+// NULL at the end; 0 (Mirror Stage lists its chapters so, and asked for ever when it was missing).
+void readDirectoryInto(Call &c, bool inode64) {
+    GuestAddr handle = c.args.ptr(), entry = c.args.ptr(), result = c.args.ptr();
+    bool more = entry && nextEntry(c, handle, inode64, &entry);
+    if (result) c.mem.write<uint32_t>(result, more ? entry : 0);
+    c.ret(0);
 }
 }  // namespace
 
 B32_THUNK(_readdir) { readDirectory(c, kPlainInode64); }
+B32_THUNK(_readdir_r) { readDirectoryInto(c, kPlainInode64); }
 #if defined(B32_GUEST_MAC) && !defined(B32_GUEST_BIG_ENDIAN)  // its entry is the host's struct, copied as it is
 B32_THUNK(_readdir$INODE64) { readDirectory(c, true); }
+B32_THUNK(_readdir_r$INODE64) { readDirectoryInto(c, true); }
 #endif
 
 // int scandir(const char *dir, struct dirent ***names, int (*select)(struct dirent *),

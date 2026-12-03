@@ -2069,6 +2069,102 @@ B32_THUNK(_GetControlByID) {
     c.mem.write<uint32_t>(out, 0);
     c.ret(uint32_t(kControlNotFound));
 }
+// --- HIView: a window's controls as views (HIView.h) ---------------------------------------------------------------
+// The root view is the window's content view, a control made for it the first time it is asked for; the others are
+// the window's controls. Rects are HIRects (four floats), in the view's parent's coordinates for the frame, its own
+// for the bounds. (The Great Jitters asks for the root and finds its controls by ID; Lazarus programs use more.)
+namespace {
+std::unordered_map<GuestAddr, CControl *> rootViews;  // by window
+CControl *rootViewOf(Call &c, CWindow *w) {
+    auto it = rootViews.find(w->handle);
+    if (it != rootViews.end()) return it->second;
+    auto *root = new CControl{};
+    root->handle = newHandle(c);
+    root->target = makeTarget(c, w->target);
+    root->window = w;
+    root->kind = Kind::Pane;
+    root->view = w->content;
+    controls[root->handle] = root;
+    return rootViews[w->handle] = root;
+}
+void writeHIRect(Call &c, GuestAddr out, NSRect r) {
+    if (!out) return;
+    c.mem.write<float>(out, float(r.origin.x));
+    c.mem.write<float>(out + 4, float(r.origin.y));
+    c.mem.write<float>(out + 8, float(r.size.width));
+    c.mem.write<float>(out + 12, float(r.size.height));
+}
+}  // namespace
+// HIViewRef HIViewGetRoot(WindowRef)
+B32_THUNK(_HIViewGetRoot) {
+    CWindow *w = windowOf(c.args.ptr());
+    c.ret(w ? rootViewOf(c, w)->handle : 0);
+}
+// WindowRef HIViewGetWindow(HIViewRef)
+B32_THUNK(_HIViewGetWindow) {
+    CControl *control = controlOf(c.args.ptr());
+    c.ret(control && control->window ? control->window->handle : 0);
+}
+// OSStatus HIViewFindByID(HIViewRef start, HIViewID (signature, id: by value), HIViewRef *out): among the controls of
+// the start view's window.
+B32_THUNK(_HIViewFindByID) {
+    CControl *start = controlOf(c.args.ptr());
+    uint32_t signature = c.args.u32();
+    int32_t identifier = c.args.i32();
+    GuestAddr out = c.args.ptr();
+    if (start && start->window)
+        for (CControl *control : start->window->controls)
+            if (control->signature == signature && control->identifier == identifier) {
+                if (out) c.mem.write<uint32_t>(out, control->handle);
+                return c.ret(0);
+            }
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(kControlNotFound));
+}
+// OSStatus HIViewGetBounds(HIViewRef, HIRect *), HIViewGetFrame(HIViewRef, HIRect *)
+B32_THUNK(_HIViewGetBounds) {
+    CControl *control = controlOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!control || !control->view) return c.ret(uint32_t(kControlNotFound));
+    writeHIRect(c, out, NSMakeRect(0, 0, ((NSView *)control->view).bounds.size.width, ((NSView *)control->view).bounds.size.height));
+    c.ret(0);
+}
+B32_THUNK(_HIViewGetFrame) {
+    CControl *control = controlOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!control || !control->view) return c.ret(uint32_t(kControlNotFound));
+    writeHIRect(c, out, ((NSView *)control->view).frame);
+    c.ret(0);
+}
+// OSStatus HIViewSetFrame(HIViewRef, const HIRect *), HIViewSetVisible(HIViewRef, Boolean), HIViewSetNeedsDisplay(
+// HIViewRef, Boolean)
+B32_THUNK(_HIViewSetFrame) {
+    CControl *control = controlOf(c.args.ptr());
+    GuestAddr r = c.args.ptr();
+    if (!control || !control->view || !r) return c.ret(uint32_t(kControlNotFound));
+    NSRect frame = NSMakeRect(c.mem.read<float>(r), c.mem.read<float>(r + 4), c.mem.read<float>(r + 8), c.mem.read<float>(r + 12));
+    runOnMainThread(^{ ((NSView *)control->view).frame = frame; });
+    c.ret(0);
+}
+B32_THUNK(_HIViewSetVisible) {
+    CControl *control = controlOf(c.args.ptr());
+    bool visible = c.args.u32() & 0xFF;
+    if (control) runOnMainThread(^{ ((NSView *)control->view).hidden = !visible, control->label.hidden = !visible; });
+    c.ret(control ? 0 : uint32_t(kControlNotFound));
+}
+B32_THUNK(_HIViewSetNeedsDisplay) {
+    CControl *control = controlOf(c.args.ptr());
+    c.args.u32();
+    if (control) runOnMainThread(^{ ((NSView *)control->view).needsDisplay = YES; });
+    c.ret(control ? 0 : uint32_t(kControlNotFound));
+}
+// OSStatus SetThemeWindowBackground(WindowRef, ThemeBrush, Boolean): the window's own background stays.
+B32_THUNK(_SetThemeWindowBackground) {
+    c.args.ptr();
+    c.args.u32();
+    c.args.u32();
+    c.ret(0);
+}
 B32_THUNK(_GetControlID) {
     CControl *control = controlOf(c.args.ptr());
     GuestAddr out = c.args.ptr();

@@ -46,6 +46,7 @@ constexpr CFunction kOpenAL[] = {
     {"alDistanceModel", "v:i"}, {"alDopplerFactor", "v:f"}, {"alSpeedOfSound", "v:f"},
     {"alEnable", "v:i"}, {"alDisable", "v:i"}, {"alGetString", "s:i"}, {"alGetInteger", "i:i"}, {"alGetFloat", "f:i"},
     {"alIsExtensionPresent", "B:p"}, {"alcIsExtensionPresent", "B:hp"}, {"alGetEnumValue", "i:p"},
+    {"alGetBufferi", "v:uip"}, {"alGetBufferf", "v:uip"}, {"alcGetEnumValue", "i:hp"},
 };
 
 B32_C_FUNCTIONS(kOpenAL, openAL);

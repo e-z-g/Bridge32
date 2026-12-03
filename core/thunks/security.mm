@@ -223,6 +223,38 @@ B32_THUNK(_SecTrustCreateWithCertificates) {
 // --- keychains and identities (the Mac's older API) ---------------------------------------------
 // The guest sees no keychain of its own and no signing identities: a search finds nothing.
 
+// OSStatus SecKeychainOpen(const char *path, SecKeychainRef *out): the host's keychain at that path (seven Mac App
+// Store games open one as they start, the system's root certificates for checking a receipt; unanswered, they stopped
+// or showed nothing), at +1.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+B32_THUNK(_SecKeychainOpen) {
+    GuestAddr path = c.args.ptr(), out = c.args.ptr();
+    SecKeychainRef keychain = nullptr;
+    OSStatus status = path ? SecKeychainOpen(c.mem.cstr(path), &keychain) : errSecParam;
+    if (out) c.mem.write<uint32_t>(out, keychain ? c.rt.bridge().toGuest((id)keychain) : 0);
+    c.ret(uint32_t(status));
+}
+#pragma clang diagnostic pop
+// OSStatus SecKeychainSearchCreateFromAttributes(CFTypeRef keychains, SecItemClass, const SecKeychainAttributeList *,
+// SecKeychainSearchRef *out): a search that finds nothing, as this file's keychains do; SecKeychainSearchCopyNext(
+// SecKeychainSearchRef, SecKeychainItemRef *) says so (errSecItemNotFound). Mac App Store games look for Apple's root
+// certificate so to check their receipt, which the copies here can't pass anyway; unanswered, they asked again for ever.
+B32_THUNK(_SecKeychainSearchCreateFromAttributes) {
+    c.args.ptr();
+    c.args.u32();
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    static id search = [[NSObject alloc] init];
+    if (out) c.mem.write<uint32_t>(out, c.rt.bridge().toGuest([search retain]));
+    c.ret(0);
+}
+B32_THUNK(_SecKeychainSearchCopyNext) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(int32_t(-25300)));  // errSecItemNotFound (SecBase.h)
+}
+
 // OSStatus SecKeychainAddCallback(SecKeychainCallback, SecKeychainEventMask, void *context): no keychain
 // events come, so the callback is never called.
 // --- code signing ---------------------------------------------------------------------------------

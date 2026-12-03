@@ -904,6 +904,18 @@ B32_THUNK(_CFDictionaryApplyFunction) {
                         context});
 }
 
+// void CFSetApplyFunction(CFSetRef, CFSetApplierFunction, void *context): the guest's function on each value, as
+// CFArrayApplyFunction (Unity 4 and 5 players walk IOHIDManagerCopyDevices' set so).
+B32_THUNK(_CFSetApplyFunction) {
+    id set = bridge(c).toHost(c.args.ptr());
+    GuestAddr fn = c.args.ptr(), context = c.args.ptr();
+    if (!set) return;
+    CFIndex count = CFSetGetCount((CFSetRef)set);
+    std::vector<const void *> values(static_cast<size_t>(count));
+    CFSetGetValues((CFSetRef)set, values.data());
+    for (CFIndex i = 0; i < count; i++) c.cpu.call(fn, {guestValue(c, rawFlags(set) & kRawValues, values[size_t(i)]), context});
+}
+
 // --- allocators -----------------------------------------------------------------------------
 //
 // CF objects live on the host, which never allocates through guest code, so

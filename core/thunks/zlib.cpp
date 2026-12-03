@@ -198,6 +198,7 @@ namespace {
 void *zlibLibrary() { return RTLD_DEFAULT; }
 const b32::CFunction kGzip[] = {
     {"gzopen", "h:pp"},
+    {"gzdopen", "h:ip"},  // gzFile gzdopen(int fd, const char *mode): a guest's descriptor is the host's (Tengami)
     {"gzread", "i:hpu"},
     {"gzwrite", "i:hpu"},
     {"gzclose", "i:h"},
