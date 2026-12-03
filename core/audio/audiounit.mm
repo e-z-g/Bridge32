@@ -65,6 +65,8 @@ OSStatus callGuest(void *data, AudioUnitRenderActionFlags *flags, const AudioTim
                    UInt32 frames, AudioBufferList *ioData) {
     auto *unit = static_cast<Callback *>(data);
     GuestMemory &mem = guestMemory();
+    static std::once_flag first;
+    std::call_once(first, [&] { log("AudioUnit: the guest's first render callback, %u frames", frames); });
     uint32_t count = ioData ? ioData->mNumberBuffers : 0;
     uint32_t bytes = 0;
     for (uint32_t i = 0; i < count; i++) bytes += ioData->mBuffers[i].mDataByteSize;
@@ -100,6 +102,22 @@ OSStatus callGuest(void *data, AudioUnitRenderActionFlags *flags, const AudioTim
         GuestAddr guestData = mem.read<uint32_t>(list + 12 + i * 12);
         uint32_t size = std::min(mem.read<uint32_t>(list + 8 + i * 12), b.mDataByteSize);
         if (b.mData && guestData) std::memcpy(b.mData, mem.ptr<void>(guestData), size);
+    }
+    // B32_DUMP_AUDIO=file: every render's buffers appended to the file as they go to the host, raw (the stream's own
+    // format: the layout logged once), to measure what a program plays (Scruffy3D's volume settings) without hearing it.
+    static FILE *dump = [] {
+        const char *path = getenv("B32_DUMP_AUDIO");
+        return path ? std::fopen(path, "ab") : nullptr;
+    }();
+    if (dump && ioData) {
+        static std::once_flag told;
+        std::call_once(told, [&] {
+            log("B32_DUMP_AUDIO: %u buffers a render, the first %u channels, %u bytes for %u frames", count,
+                count ? ioData->mBuffers[0].mNumberChannels : 0, count ? ioData->mBuffers[0].mDataByteSize : 0, frames);
+        });
+        for (uint32_t i = 0; i < count; i++)
+            if (ioData->mBuffers[i].mData) std::fwrite(ioData->mBuffers[i].mData, 1, ioData->mBuffers[i].mDataByteSize, dump);
+        std::fflush(dump);
     }
     return status;
 }
