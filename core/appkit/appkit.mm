@@ -276,8 +276,14 @@ __attribute__((constructor)) void autoAnswerAlerts() {
 }
 }  // namespace
 
+namespace {
+void startWindowDumps();
+}
+// Also where window dumps start for a program that makes its application itself, not through NSApplicationMain (Adobe
+// AIR's runtime).
 B32_OVERRIDE_WHEN(isApplicationClass, "sharedApplication") {
     id application = [(Class)o.receiver sharedApplication];
+    dispatch_async(dispatch_get_main_queue(), ^{ startWindowDumps(); });
     updateNSApp(o.bridge);
     o.c.ret(o.bridge.toGuest(application));
 }
@@ -631,33 +637,70 @@ B32_OVERRIDE_WHEN(isEventWithOwnDelta, "deltaX", "deltaY") {
 }
 B32_OVERRIDE_WHEN(isWindow, "windowRef") { o.c.ret(b32::appkit::windowRefForCocoaWindow(o.c.rt, (NSWindow *)o.receiver)); }
 
-// B32_DUMP_WINDOW=1: every 5 seconds the app's frontmost visible window is drawn into
-// $TMPDIR/b32-window.png, so a Mac app can be checked without a screen (or a window the system won't
-// capture), as UIKit apps can.
+// B32_DUMP_WINDOW=1: every 5 seconds the app's frontmost visible window is drawn into b32-window.png in the
+// temporary folder, so a Mac app can be checked without a screen (or a window the system won't capture), as UIKit
+// apps can. B32_DUMP_WINDOW=/path/to/file.png writes there instead.
 namespace {
-void startWindowDumps() {
-    if (!getenv("B32_DUMP_WINDOW")) return;
-    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"b32-window.png"];
-    NSTimer *timer = [NSTimer timerWithTimeInterval:5 repeats:YES block:^(NSTimer *) {
-        NSWindow *window = nil;
+// Kept as a C++ string: an NSString made once here would be autoreleased and gone by the next dump.
+NSString *windowDumpPath() {
+    static const std::string path = [] {
+        const char *asked = getenv("B32_DUMP_WINDOW");
+        if (!asked) return std::string();
+        if (std::strchr(asked, '/')) return std::string(asked);
+        return std::string([NSTemporaryDirectory() stringByAppendingPathComponent:@"b32-window.png"].UTF8String);
+    }();
+    return path.empty() ? nil : @(path.c_str());
+}
+// Draws the window given, or the frontmost visible one, into the dump file, at most once every 5 seconds.
+void dumpWindow(NSWindow *window) {
+    static CFAbsoluteTime last = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - last < 4.9) return;
+    if (!window)
         for (NSWindow *w in NSApp.orderedWindows)
             if (w.isVisible) {
                 window = w;
                 break;
             }
-        NSView *frame = window.contentView.superview ?: window.contentView;
-        if (!frame) return;
-        NSBitmapImageRep *rep = [frame bitmapImageRepForCachingDisplayInRect:frame.bounds];
-        @try {
-            [frame cacheDisplayInRect:frame.bounds toBitmapImageRep:rep];
-        } @catch (NSException *e) {
-            log("window dump: drawing threw %s", e.reason.UTF8String);
-        }
-        [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
-    }];
+    NSView *frame = window.contentView.superview ?: window.contentView;
+    if (!frame) {
+        static bool told = false;
+        if (!told) log("window dump: no visible window yet (%lu ordered)", (unsigned long)NSApp.orderedWindows.count);
+        told = true;
+        return;
+    }
+    last = now;
+    NSBitmapImageRep *rep = [frame bitmapImageRepForCachingDisplayInRect:frame.bounds];
+    @try {
+        [frame cacheDisplayInRect:frame.bounds toBitmapImageRep:rep];
+    } @catch (NSException *e) {
+        log("window dump: drawing threw %s", e.reason.UTF8String);
+    }
+    [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:windowDumpPath() atomically:YES];
+    static unsigned count = 0;
+    if (++count <= 3)
+        log("window dump %u: \"%s\" %.0fx%.0f", count, window.title.UTF8String, frame.bounds.size.width, frame.bounds.size.height);
+}
+void startWindowDumps() {
+    static bool started = false;
+    if (!windowDumpPath() || started) return;
+    started = true;
+    log("window dumps every 5 s to %s", windowDumpPath().UTF8String);
+    NSTimer *timer = [NSTimer timerWithTimeInterval:5 repeats:YES block:^(NSTimer *) { dumpWindow(nil); }];
     [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
 }
+// A program that keeps the main thread to itself never lets the timer fire (Adobe AIR's runtime, which has its window
+// drawn each frame with -displayIfNeeded), so a window's own display calls dump it too.
+bool isDumpedWindow(id receiver) { return windowDumpPath() && isWindow(receiver); }
 }  // namespace
+B32_OVERRIDE_WHEN(isDumpedWindow, "displayIfNeeded", "display") {
+    NSWindow *window = (NSWindow *)o.receiver;
+    if (o.sel == @selector(display))
+        [window display];
+    else
+        [window displayIfNeeded];
+    if (window.isVisible) dumpWindow(window);
+}
 
 // int NSApplicationMain(int argc, const char *argv[]): the host's, on the
 // host's arguments; the Info.plist it reads is the guest's.

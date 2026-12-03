@@ -441,6 +441,8 @@ B32_THUNK(_sem_open) {
     mode_t mode = mode_t(c.args.u32());
     unsigned value = c.args.u32();
     sem_t *sem = (flags & O_CREAT) ? ::sem_open(name, flags, mode, value) : ::sem_open(name, flags);
+    // B32_TRACE_SEMAPHORES=1: named semaphores outlive the process, and one a crashed run held stays taken.
+    if (getenv("B32_TRACE_SEMAPHORES")) log("sem_open(\"%s\", 0x%x, 0%o, %u) -> %s", name, flags, unsigned(mode), value, sem == SEM_FAILED ? "failed" : "open");
     if (sem == SEM_FAILED) {
         c.ret(uint32_t(-1));  // SEM_FAILED
         return;

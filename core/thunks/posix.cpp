@@ -1683,8 +1683,11 @@ B32_THUNK(_shmdt) {
     c.ret(uint32_t(-1));
 }
 // int shmctl(int, int cmd, struct shmid_ds *): IPC_RMID (0) marks the segment to go at its last shmdt; IPC_STAT (2)
-// gives its size (shm_segsz, after the 24-byte ipc_perm of i386) and attach count (shm_nattch, at 32).
-B32_THUNK(_shmctl) {
+// gives its size and attach count. The struct is i386's older one for shmctl (48 bytes: shm_segsz at 16, shm_nattch at
+// 28) and the newer one for shmctl$UNIX2003 (56: 24 and 36), as the 10.6 SDK's sys/shm.h lays them out. Written as 64
+// bytes, it ran over Adobe AIR's own on its stack and took a register it had saved there.
+namespace {
+void shmControl(Call &c, bool unix2003) {
     int32_t id = c.args.i32(), cmd = c.args.i32();
     GuestAddr buf = c.args.ptr();
     std::lock_guard guard(shmLock);
@@ -1700,10 +1703,13 @@ B32_THUNK(_shmctl) {
             shmSegments.erase(it);
         }
     } else if (cmd == 2 && buf) {
-        for (uint32_t i = 0; i < 64; i += 4) c.mem.write<uint32_t>(buf + i, 0);
-        c.mem.write<uint32_t>(buf + 24, it->second.size);
-        c.mem.write<uint16_t>(buf + 32, uint16_t(it->second.attached));
+        const uint32_t size = unix2003 ? 56 : 48, segsz = unix2003 ? 24 : 16, nattch = unix2003 ? 36 : 28;
+        for (uint32_t i = 0; i < size; i += 4) c.mem.write<uint32_t>(buf + i, 0);
+        c.mem.write<uint32_t>(buf + segsz, it->second.size);
+        c.mem.write<uint16_t>(buf + nattch, uint16_t(it->second.attached));
     }
     c.ret(0);
 }
-B32_THUNK(_shmctl$UNIX2003) { thunk__shmctl(c); }
+}  // namespace
+B32_THUNK(_shmctl) { shmControl(c, false); }
+B32_THUNK(_shmctl$UNIX2003) { shmControl(c, true); }

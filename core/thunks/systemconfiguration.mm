@@ -66,6 +66,19 @@ B32_THUNK(_SCDynamicStoreCopyValue) {
     CFPropertyListRef value = key ? SCDynamicStoreCopyValue(store, (CFStringRef)key) : nullptr;
     c.ret(value ? c.rt.bridge().toGuest((id)value) : 0);
 }
+// Boolean SCDynamicStoreSetNotificationKeys(SCDynamicStoreRef, CFArrayRef keys, CFArrayRef patterns): accepted; the
+// store has no callback, so no change is delivered (Adobe AIR 3.1 watches the proxy settings).
+B32_THUNK(_SCDynamicStoreSetNotificationKeys) { c.ret(1); }
+// CFRunLoopSourceRef SCDynamicStoreCreateRunLoopSource(CFAllocatorRef, SCDynamicStoreRef, CFIndex order): the host
+// store's own source, which the guest adds to its run loop (CFRunLoopAddSource takes host objects); with no callback
+// on the store it never calls into the guest.
+B32_THUNK(_SCDynamicStoreCreateRunLoopSource) {
+    c.args.ptr();
+    auto store = (SCDynamicStoreRef)c.rt.bridge().toHost(c.args.ptr());
+    CFIndex order = CFIndex(c.args.i32());
+    CFRunLoopSourceRef source = store ? SCDynamicStoreCreateRunLoopSource(nullptr, store, order) : nullptr;
+    c.ret(source ? c.rt.bridge().toGuest((id)source) : 0);
+}
 // CFStringRef SCDynamicStoreKeyCreateProxies(CFAllocatorRef)
 B32_THUNK(_SCDynamicStoreKeyCreateProxies) { c.ret(c.rt.bridge().toGuest((id)SCDynamicStoreKeyCreateProxies(nullptr))); }
 
