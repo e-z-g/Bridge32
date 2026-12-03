@@ -58,6 +58,9 @@ constexpr uint32_t kTextInputTextParam = fourCC("tstx"), kTextInputKeyEventParam
 constexpr uint32_t kMouseDeltaParam = fourCC("mdta"), kWindowMouseLocationParam = fourCC("wmou"), kClickCountParam = fourCC("ccnt"),
                    kMouseChordParam = fourCC("chor"), kWheelAxisParam = fourCC("mwax"), kWheelDeltaParam = fourCC("mwdl");
 constexpr uint32_t kTypeHIPoint = fourCC("hipt"), kTypeQDPoint = fourCC("QDpt");
+// HIObject.h: the class of an object's own events, its construct and initialize, and the instance parameter.
+constexpr uint32_t kClassHIObject = fourCC("hiob"), kHIObjectConstruct = 1, kHIObjectInitialize = 2,
+                   kHIObjectInstanceParam = fourCC("hioi");
 
 enum class Kind { Button, CheckBox, StaticText, EditText, Popup, Box, Separator, Bar, Arrows, Pane, Image, RadioGroup, Slider, Tabs };
 
@@ -265,6 +268,14 @@ void deliverKey(NSView *view, NSEvent *event, uint32_t kind);
 @implementation B32GameWindow
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (BOOL)canBecomeMainWindow { return YES; }
+@end
+
+// An HIView a program made of its own class (HIObjectCreate): drawn by its handlers, in the flipped coordinates
+// HIViews have; mouse events go on to the content view, which hands them to the handlers.
+@interface B32HIObjectView : NSView
+@end
+@implementation B32HIObjectView
+- (BOOL)isFlipped { return YES; }
 @end
 
 @interface B32CarbonContent : NSView
@@ -2103,6 +2114,23 @@ void writeHIRect(Call &c, GuestAddr out, NSRect r) {
     c.mem.write<float>(out + 12, float(r.size.height));
 }
 }  // namespace
+// The HIViewIDs of a window's own views, which Carbon exports as data (const HIViewID kHIViewWindowContentID...): a
+// program passes them by value to HIViewFindByID. The headers don't give their values; these are Bridge32's own,
+// compared only by HIViewFindByID here. Undefined, a program read the bytes of a call stub as the ID.
+constexpr uint32_t kWindowViewSignature = 'wind';
+constexpr int32_t kWindowContentViewID = 1, kWindowGrowBoxViewID = 2, kWindowTitleViewID = 3;
+B32_DATA(_kHIViewWindowContentID, 8) {
+    rt.mem().write<uint32_t>(addr, kWindowViewSignature);
+    rt.mem().write<uint32_t>(addr + 4, uint32_t(kWindowContentViewID));
+}
+B32_DATA(_kHIViewWindowGrowBoxID, 8) {
+    rt.mem().write<uint32_t>(addr, kWindowViewSignature);
+    rt.mem().write<uint32_t>(addr + 4, uint32_t(kWindowGrowBoxViewID));
+}
+B32_DATA(_kHIViewWindowTitleID, 8) {
+    rt.mem().write<uint32_t>(addr, kWindowViewSignature);
+    rt.mem().write<uint32_t>(addr + 4, uint32_t(kWindowTitleViewID));
+}
 // HIViewRef HIViewGetRoot(WindowRef)
 B32_THUNK(_HIViewGetRoot) {
     CWindow *w = windowOf(c.args.ptr());
@@ -2120,6 +2148,12 @@ B32_THUNK(_HIViewFindByID) {
     uint32_t signature = c.args.u32();
     int32_t identifier = c.args.i32();
     GuestAddr out = c.args.ptr();
+    // kHIViewWindowContentID: the window's content view, which the root view here already is (Lazarus asks for it
+    // before it puts anything in a window).
+    if (start && start->window && signature == kWindowViewSignature && identifier == kWindowContentViewID) {
+        if (out) c.mem.write<uint32_t>(out, rootViewOf(c, start->window)->handle);
+        return c.ret(0);
+    }
     if (start && start->window)
         for (CControl *control : start->window->controls)
             if (control->signature == signature && control->identifier == identifier) {
@@ -2890,7 +2924,15 @@ B32_THUNK(_RetainEvent) {
     if (auto it = events.find(event); it != events.end()) it->second->references++;
     c.ret(event);
 }
-B32_THUNK(_CallNextEventHandler) { c.ret(uint32_t(kEventNotHandled)); }
+// OSStatus CallNextEventHandler(EventHandlerCallRef, EventRef): no handler is behind the guest's here, except the base
+// class of an HIObject (HIObject.h): its initialize, which a subclass passes on first and wants noErr from, has nothing
+// to do.
+B32_THUNK(_CallNextEventHandler) {
+    c.args.ptr();
+    auto it = events.find(c.args.ptr());
+    bool initialize = it != events.end() && it->second->cls == kClassHIObject && it->second->kind == kHIObjectInitialize;
+    c.ret(initialize ? uint32_t(kNoErr) : uint32_t(kEventNotHandled));
+}
 B32_THUNK(_GetCurrentEventLoop) { c.ret(1); }
 B32_THUNK(_GetMainEventLoop) { c.ret(1); }
 B32_THUNK(_RunCurrentEventLoop) {
@@ -4216,3 +4258,126 @@ void markOpenGLView(NSView *view, bool drawing) {
     });
 }
 }  // namespace b32::appkit
+
+// --- HIObject subclasses ---------------------------------------------------------------------------------------------
+// A program's own HIView classes (Lazarus's controls): HIObjectRegisterSubclass names the class and its handler, and
+// HIObjectCreate makes an instance as HIObject.h describes: the handler is called directly with the construct event,
+// and the instance data it leaves in kEventParamHIObjectInstance becomes the refcon its handlers are installed with on
+// the new object; then the initialize event goes to the object. An object is an HIView here, a control with a view of
+// its own, put in a window by HIViewAddSubview.
+namespace {
+struct HIClass {
+    std::string name, base;
+    GuestAddr handler, data, handle;
+    std::vector<std::pair<uint32_t, uint32_t>> types;
+};
+std::unordered_map<std::string, HIClass *> hiClasses;
+std::string cfText(Call &c, GuestAddr string) {
+    id text = c.rt.bridge().toHost(string);
+    return [text isKindOfClass:[NSString class]] ? std::string([(NSString *)text UTF8String]) : std::string();
+}
+}  // namespace
+// OSStatus HIObjectRegisterSubclass(CFStringRef classID, CFStringRef baseClassID, OptionBits, EventHandlerUPP construct,
+//     ItemCount numEvents, const EventTypeSpec *, void *constructData, HIObjectClassRef *)
+B32_THUNK(_HIObjectRegisterSubclass) {
+    std::string name = cfText(c, c.args.ptr()), base = cfText(c, c.args.ptr());
+    c.args.u32();
+    GuestAddr handler = c.args.ptr();
+    uint32_t count = c.args.u32();
+    GuestAddr list = c.args.ptr(), data = c.args.ptr(), out = c.args.ptr();
+    if (name.empty() || !handler) return c.ret(uint32_t(-50));  // paramErr
+    if (hiClasses.count(name)) return c.ret(uint32_t(-22080));  // hiObjectClassExistsErr
+    auto *cls = new HIClass{name, base, handler, data, newHandle(c), {}};
+    for (uint32_t i = 0; i < count; i++) cls->types.push_back({c.mem.read<uint32_t>(list + i * 8), c.mem.read<uint32_t>(list + i * 8 + 4)});
+    hiClasses[name] = cls;
+    if (out) c.mem.write<uint32_t>(out, cls->handle);
+    c.ret(0);
+}
+// OSStatus HIObjectUnregisterClass(HIObjectClassRef)
+B32_THUNK(_HIObjectUnregisterClass) {
+    GuestAddr handle = c.args.ptr();
+    std::erase_if(hiClasses, [handle](const auto &entry) { return entry.second->handle == handle; });
+    c.ret(0);
+}
+// OSStatus HIObjectCreate(CFStringRef classID, EventRef initEvent, HIObjectRef *)
+B32_THUNK(_HIObjectCreate) {
+    std::string name = cfText(c, c.args.ptr());
+    GuestAddr init = c.args.ptr(), out = c.args.ptr();
+    auto found = hiClasses.find(name);
+    if (found == hiClasses.end()) {
+        log("HIObjectCreate: no class %s here", name.c_str());
+        return c.ret(uint32_t(-50));  // paramErr: HIToolbox's errors have none for a class never registered
+    }
+    HIClass *cls = found->second;
+    auto *control = new CControl{};
+    control->handle = newHandle(c);
+    control->target = makeTarget(c, 0);
+    control->kind = Kind::Pane;
+    __block NSView *view = nil;
+    runOnMainThread(^{ view = [[B32HIObjectView alloc] initWithFrame:NSZeroRect]; });
+    control->view = view;
+    controlByView[view] = control;
+    controls[control->handle] = control;
+
+    GuestAddr construct = makeEvent(c.rt, kClassHIObject, kHIObjectConstruct);
+    setParam<uint32_t>(construct, kHIObjectInstanceParam, control->handle);
+    int32_t result = int32_t(c.cpu.call(cls->handler, {0, construct, cls->data}));
+    uint32_t instance = 0;
+    if (auto &param = events[construct]->params[kHIObjectInstanceParam]; param.size() >= 4) {
+        std::memcpy(&instance, param.data(), 4);
+        instance = GuestMemory::inGuestOrder(instance);
+    }
+    releaseEvent(c.rt, construct);
+    if (result != kNoErr) {
+        if (out) c.mem.write<uint32_t>(out, 0);
+        return c.ret(uint32_t(result));
+    }
+    targets[control->target]->handlers.push_back(new Handler{cls->handler, instance, newHandle(c), cls->types});
+
+    GuestAddr initialize = init;
+    if (initialize && events.count(initialize)) {
+        events[initialize]->cls = kClassHIObject;
+        events[initialize]->kind = kHIObjectInitialize;
+    } else {
+        initialize = makeEvent(c.rt, kClassHIObject, kHIObjectInitialize);
+    }
+    result = dispatchTo(initialize, control->target);
+    if (initialize != init) releaseEvent(c.rt, initialize);
+    if (result != kNoErr && result != kEventNotHandled) {
+        if (out) c.mem.write<uint32_t>(out, 0);
+        return c.ret(uint32_t(result));
+    }
+    if (out) c.mem.write<uint32_t>(out, control->handle);
+    c.ret(0);
+}
+// EventTargetRef HIObjectGetEventTarget(HIObjectRef)
+B32_THUNK(_HIObjectGetEventTarget) {
+    CControl *control = controlOf(c.args.ptr());
+    c.ret(control ? control->target : 0);
+}
+// OSStatus HIViewAddSubview(HIViewRef parent, HIViewRef child): the child's view in the parent's, its window the
+// parent's, and its events going on to the parent.
+B32_THUNK(_HIViewAddSubview) {
+    CControl *parent = controlOf(c.args.ptr()), *child = controlOf(c.args.ptr());
+    if (!parent || !child || !parent->view || !child->view) return c.ret(uint32_t(kControlNotFound));
+    if (auto it = targets.find(child->target); it != targets.end()) it->second->parent = parent->target;
+    if (child->window && child->window != parent->window) std::erase(child->window->controls, child);
+    if (parent->window && child->window != parent->window) parent->window->controls.push_back(child);
+    child->window = parent->window;
+    NSView *into = parent->view, *view = child->view;
+    runOnMainThread(^{
+        [view removeFromSuperview];
+        [into addSubview:view];
+    });
+    c.ret(0);
+}
+// OSStatus HIViewRemoveFromSuperview(HIViewRef)
+B32_THUNK(_HIViewRemoveFromSuperview) {
+    CControl *control = controlOf(c.args.ptr());
+    if (!control) return c.ret(uint32_t(kControlNotFound));
+    if (control->window) std::erase(control->window->controls, control);
+    control->window = nullptr;
+    NSView *view = control->view;
+    runOnMainThread(^{ [view removeFromSuperview]; });
+    c.ret(0);
+}

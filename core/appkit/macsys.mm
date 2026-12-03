@@ -351,12 +351,17 @@ B32_THUNK(_CGDataProviderCreateWithURL) {
 
 // The screen stays the user's.
 #define B32_SUCCEEDS(symbol) B32_THUNK(symbol) { c.ret(0); }
-B32_SUCCEEDS(_CGDisplayCaptureWithOptions)
-B32_THUNK(_CGDisplayIsCaptured) { c.ret(0); }
-B32_SUCCEEDS(_CGCaptureAllDisplays)
-B32_SUCCEEDS(_CGReleaseAllDisplays)
-B32_SUCCEEDS(_CGDisplayCapture)
-B32_SUCCEEDS(_CGDisplayRelease)
+// Captures are kept only as a count, for CGDisplayIsCaptured: SDL 1.2 asks it whether its picture is full screen, and
+// otherwise converts the mouse through the window view it never made in full screen (Super Crate Box).
+namespace {
+std::atomic<int> displayCaptures{0};
+}
+B32_THUNK(_CGDisplayCaptureWithOptions) { displayCaptures++; c.ret(0); }
+B32_THUNK(_CGDisplayIsCaptured) { c.ret(displayCaptures > 0 ? 1u : 0u); }
+B32_THUNK(_CGCaptureAllDisplays) { displayCaptures++; c.ret(0); }
+B32_THUNK(_CGReleaseAllDisplays) { displayCaptures = 0; c.ret(0); }
+B32_THUNK(_CGDisplayCapture) { displayCaptures++; c.ret(0); }
+B32_THUNK(_CGDisplayRelease) { if (displayCaptures > 0) displayCaptures--; c.ret(0); }
 B32_SUCCEEDS(_CGSetDisplayTransferByTable)
 B32_THUNK(_CGDisplayRestoreColorSyncSettings) {}  // the gamma was never changed
 B32_SUCCEEDS(_CGDisplayFade)
