@@ -246,10 +246,12 @@ B32_THUNK(_aglSetDrawable) {
     NSOpenGLContext *context = contextOf(handle);
     GuestAddr port = c.args.ptr();
     if (!port) {
+        b32::appkit::markOpenGLView(context.view, false);
         [context clearDrawable];
         drawables.erase(handle);
     } else if (NSView *view = b32::appkit::carbonViewForPort(port)) {
         context.view = view;
+        b32::appkit::markOpenGLView(view, true);
         drawables[handle] = port;
     }
     c.ret(1);

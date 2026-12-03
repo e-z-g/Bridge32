@@ -638,6 +638,13 @@ GuestAddr linkWindows(Call &c) {
 // coordinates), so what is drawn there is the screen framebuffer's (quickdraw.mm), shown in the window's content
 // view: after CopyBits to the screen and on QDFlushPortBuffer. One update queued a window at a time.
 namespace {
+// Views an OpenGL context draws in. A Cocoa window a program gives a Carbon port to (Unity 3.5's, through its windowRef)
+// has its content view as the port's view, and the context set on it takes its layer: the port's pixels, black, put
+// on that layer covered every frame. The Cat That Got The Milk drew its menu and showed a black window.
+NSHashTable<NSView *> *openGLViews() {
+    static NSHashTable<NSView *> *views = [[NSHashTable weakObjectsHashTable] retain];
+    return views;
+}
 std::mutex showLock;
 std::unordered_map<GuestAddr, std::atomic<bool> *> showQueued;
 void showWindowPixels(Runtime &rt, CWindow *w) {
@@ -655,6 +662,7 @@ void showWindowPixels(Runtime &rt, CWindow *w) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSRect g = globalBounds(w);
         queued->store(false);
+        if ([openGLViews() containsObject:view]) return;
         GuestAddr base = mem->read<uint32_t>(map);
         if (!base) return;
         uint32_t rowBytes = mem->read<uint16_t>(map + 4) & 0x3FFF;
@@ -4198,3 +4206,13 @@ B32_THUNK(_Alert) { runAlert(c, kNoIcon); }
 B32_THUNK(_StopAlert) { runAlert(c, kStopIcon); }
 B32_THUNK(_NoteAlert) { runAlert(c, kNoteIcon); }
 B32_THUNK(_CautionAlert) { runAlert(c, kCautionIcon); }
+
+namespace b32::appkit {
+void markOpenGLView(NSView *view, bool drawing) {
+    if (!view) return;
+    runOnMainThread(^{
+        if (drawing) [openGLViews() addObject:view];
+        else [openGLViews() removeObject:view];
+    });
+}
+}  // namespace b32::appkit

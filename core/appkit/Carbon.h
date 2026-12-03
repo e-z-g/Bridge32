@@ -38,6 +38,8 @@ GuestAddr mainDeviceHandle(Runtime &rt);
 void ensureCarbonApplication();
 // The content view behind a guest window or its port, or nil.
 NSView *carbonViewForPort(GuestAddr port);
+// A view an OpenGL context draws in (aglSetDrawable): its window's QuickDraw pixels are not put on its layer.
+void markOpenGLView(NSView *view, bool drawing);
 // The pointer of a scripted test run (B32_CLICKS, appkit.mm): where it is on the screen, from the top left of the
 // main display, and whether its button is down. False when no script is running, for the real mouse.
 bool scriptedPointer(double &x, double &y, bool &down);

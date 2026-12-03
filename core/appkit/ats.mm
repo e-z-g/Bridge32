@@ -15,6 +15,7 @@
 #import <Foundation/Foundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreText/CoreText.h>
+#include <ImageIO/ImageIO.h>
 
 #include <algorithm>
 #include <cmath>
@@ -177,6 +178,7 @@ struct TextStyle {
 };
 struct Run {
     uint32_t offset, length, style;
+    bool toEnd = false;  // set with kATSUToTextEnd: to the end of whatever text the layout has when it is drawn
 };
 struct Layout {
     GuestAddr text = 0;
@@ -237,7 +239,8 @@ CTLineRef copyLine(Call &c, const Layout &layout, uint32_t offset, uint32_t leng
     NSString *string = [[[NSString alloc] initWithCharacters:chars.data() length:chars.size()] autorelease];
     NSMutableAttributedString *text = [[[NSMutableAttributedString alloc] initWithString:string] autorelease];
     for (const Run &run : layout.runs) {
-        uint32_t from = std::max(run.offset, first), to = std::min(run.offset + run.length, first + count);
+        uint32_t runEnd = run.toEnd ? std::max(end, run.offset) : run.offset + run.length;
+        uint32_t from = std::max(run.offset, first), to = std::min(runEnd, first + count);
         auto style = styles.find(run.style);
         if (from >= to || style == styles.end()) continue;
         [text setAttributes:attributesFor(style->second) range:NSMakeRange(from - first, to - from)];
@@ -608,7 +611,10 @@ B32_THUNK(_ATSUSetAttributes) {
     for (uint32_t i = 0; i < count; i++) {
         uint32_t tag = c.mem.read<uint32_t>(tags + i * 4);
         GuestAddr value = c.mem.read<uint32_t>(values + i * 4);
-        (void)sizes;
+        static const bool trace = getenv("B32_TRACE_ATSU") != nullptr;
+        if (trace && value)
+            log("ATSUSetAttributes style %u: tag %u size %u, first word 0x%08x", handle, tag, c.mem.read<uint32_t>(sizes + i * 4),
+                c.mem.read<uint32_t>(value));
         if (!value) continue;
         switch (tag) {
         case 261: {
@@ -680,7 +686,9 @@ B32_THUNK(_ATSUSetTextPointerLocation) {
     layout.text = text;
     layout.offset = offset == kFromTextBeginning ? 0 : std::min(offset, total);
     layout.length = length == kToTextEnd ? total - layout.offset : std::min(length, total - layout.offset);
-    layout.runs.clear();
+    // The style runs stay (ATSUnicodeObjects.h: new text flushes the layout's caches): Unity 3.5 sets its run style
+    // once, from the beginning to the end, then gives each glyph as new text. Cleared, every glyph was drawn in plain
+    // 12-point black on its black bitmap: The Cat That Got The Milk's text was invisible.
     c.ret(kNoErr);
 }
 // OSStatus ATSUSetRunStyle(ATSUTextLayout, ATSUStyle, UniCharArrayOffset, UniCharCount): a later run over the
@@ -700,8 +708,11 @@ B32_THUNK(_ATSUSetRunStyle) {
     Layout &layout = it->second;
     uint32_t first = offset == kFromTextBeginning ? layout.offset : offset;
     uint32_t count = length == kToTextEnd ? layout.offset + layout.length - std::min(first, layout.offset + layout.length) : length;
-    std::erase_if(layout.runs, [&](const Run &r) { return r.offset >= first && r.offset + r.length <= first + count; });
-    layout.runs.push_back({first, count, style});
+    bool toEnd = length == kToTextEnd;
+    std::erase_if(layout.runs, [&](const Run &r) {
+        return toEnd ? r.offset >= first : (r.offset >= first && !r.toEnd && r.offset + r.length <= first + count);
+    });
+    layout.runs.push_back({first, count, style, toEnd});
     c.ret(kNoErr);
 }
 
@@ -984,6 +995,21 @@ B32_THUNK(_ATSUDrawText) {
             CGContextSetTextPosition(context, xArg == kUsePenLocation ? 0 : fixed(xArg), yArg == kUsePenLocation ? 0 : fixed(yArg));
             CTLineDraw(line, context);
             CGContextRestoreGState(context);
+            // B32_DUMP_GLYPHS=folder: each bitmap context drawn into this way saved as <n>_<x>_<y>.png afterwards.
+            static const char *dumpFolder = getenv("B32_DUMP_GLYPHS");
+            static int dumped = 0;
+            if (dumpFolder && dumped < 200)
+                if (CGImageRef image = CGBitmapContextCreateImage(context)) {
+                    NSString *path = [NSString stringWithFormat:@"%s/%03d_%.1f_%.1f.png", dumpFolder, dumped++,
+                                      xArg == kUsePenLocation ? 0.0 : fixed(xArg), yArg == kUsePenLocation ? 0.0 : fixed(yArg)];
+                    CGImageDestinationRef dest = CGImageDestinationCreateWithURL((CFURLRef)[NSURL fileURLWithPath:path], CFSTR("public.png"), 1, nullptr);
+                    if (dest) {
+                        CGImageDestinationAddImage(dest, image, nullptr);
+                        CGImageDestinationFinalize(dest);
+                        CFRelease(dest);
+                    }
+                    CGImageRelease(image);
+                }
         }
         if (line) CFRelease(line);
         c.ret(kNoErr);
