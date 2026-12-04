@@ -135,6 +135,15 @@ Cpu &Runtime::threadCpu() {
 }
 
 void Runtime::detachThreadCpu(Cpu *cpu, GuestAddr stackTop) {
+    // A host thread that ran guest code ends as a guest thread does: its key destructors run first, on it (Unity's
+    // Mono registers such a thread with its collector when a callback reaches managed code, and takes it off its list
+    // only through a destructor).
+    cpu->setSp(stackTop);
+    try {
+        runKeyDestructors(*this, *cpu);
+    } catch (const ExitRequest &request) {
+        std::exit(request.status);
+    }
     cpu->unbindThread();
     // The next thread to take the CPU starts with empty pthread slots.
     std::memset(mem_->ptr<uint8_t>(cpu->tsd()), 0, Cpu::kTsdSlots * 4);
@@ -178,6 +187,11 @@ uint32_t Runtime::runThread(uint32_t slot, GuestAddr fn, GuestAddr arg) {
         result = uint32_t(cpu->call(fn, {arg}));
     } catch (const ThreadExit &exit) {
         result = exit.value;
+    } catch (const ExitRequest &request) {
+        std::exit(request.status);
+    }
+    try {
+        runKeyDestructors(*this, *cpu);
     } catch (const ExitRequest &request) {
         std::exit(request.status);
     }

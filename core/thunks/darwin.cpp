@@ -380,7 +380,16 @@ B32_THUNK(_task_threads) {
 }
 
 B32_THUNK(_thread_suspend) {
-    Cpu *cpu = guestThread(c.args.u32());
+    uint32_t port = c.args.u32();
+    Cpu *cpu = guestThread(port);
+    // A guest thread that has just ended, which a collector's list still holds: there is nothing to stop. Boehm's,
+    // in Unity's Mono, aborted on the failure ("thread_suspend failed": Expendabros), where on the Mac the thread
+    // would still have been there, waiting for the collector's lock to take itself off the list.
+    uint32_t endedSp;
+    if (!cpu && Cpu::endedThread(port, endedSp)) {
+        c.ret(KERN_SUCCESS);
+        return;
+    }
     if (!cpu || cpu == &c.cpu) {
         c.ret(cpu ? KERN_SUCCESS : KERN_INVALID_ARGUMENT);
         return;
@@ -390,7 +399,13 @@ B32_THUNK(_thread_suspend) {
 }
 
 B32_THUNK(_thread_resume) {
-    Cpu *cpu = guestThread(c.args.u32());
+    uint32_t port = c.args.u32();
+    Cpu *cpu = guestThread(port);
+    uint32_t endedSp;
+    if (!cpu && Cpu::endedThread(port, endedSp)) {
+        c.ret(KERN_SUCCESS);
+        return;
+    }
     if (!cpu) {
         c.ret(KERN_INVALID_ARGUMENT);
         return;
@@ -402,9 +417,23 @@ B32_THUNK(_thread_resume) {
 // kern_return_t thread_get_state(thread_act_t, thread_state_flavor_t, thread_state_t, mach_msg_type_number_t *count):
 // the guest's native flavor only (ARM_THREAD_STATE or x86_THREAD_STATE32).
 B32_THUNK(_thread_get_state) {
-    Cpu *cpu = guestThread(c.args.u32());
+    uint32_t port = c.args.u32();
+    Cpu *cpu = guestThread(port);
     int flavor = c.args.i32();
     GuestAddr state = c.args.ptr(), countOut = c.args.ptr();
+#if !defined(B32_GUEST_PPC)
+    // An ended thread (thread_suspend above): its registers as it left, empty but for its stack pointer, so a
+    // collector scans only what was left on its stack (x86_THREAD_STATE32, 16 words: esp the eighth, ebp the seventh).
+    uint32_t endedSp;
+    if (!cpu && flavor == 1 && Cpu::endedThread(port, endedSp) && c.mem.read<uint32_t>(countOut) >= 16) {
+        for (uint32_t i = 0; i < 16; i++) c.mem.write<uint32_t>(state + i * 4, 0);
+        c.mem.write<uint32_t>(state + 6 * 4, endedSp);
+        c.mem.write<uint32_t>(state + 7 * 4, endedSp);
+        c.mem.write<uint32_t>(countOut, 16);
+        c.ret(KERN_SUCCESS);
+        return;
+    }
+#endif
     if (!cpu || !cpu->threadState(flavor, state, countOut)) {
         c.ret(KERN_INVALID_ARGUMENT);
         return;

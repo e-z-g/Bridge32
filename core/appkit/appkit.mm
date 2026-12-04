@@ -473,6 +473,7 @@ NSRect guestRect(OverrideCall &o) {
     rect.origin.y = o.args.structFloat();
     rect.size.width = o.args.structFloat();
     rect.size.height = o.args.structFloat();
+    if (getenv("B32_TRACE_WINDOWS")) log("-%s rect {%g %g %g %g}", o.name, rect.origin.x, rect.origin.y, rect.size.width, rect.size.height);
     auto bad = [](CGFloat v) { return !std::isfinite(v) || std::fabs(v) > 100000; };
     if (bad(rect.origin.x) || bad(rect.origin.y) || bad(rect.size.width) || bad(rect.size.height) || rect.size.width < 0 ||
         rect.size.height < 0) {
@@ -500,6 +501,14 @@ B32_OVERRIDE_WHEN_SUPER(isWindowInstance, "initWithContentRect:styleMask:backing
         result = superClass ? ((Init)class_getMethodImplementation(superClass, sel))(receiver, sel, rect, style, backing, defer)
                             : [(NSWindow *)receiver initWithContentRect:rect styleMask:style backing:backing defer:defer];
     });
+    // B32_TRACE_WINDOWS=1: each later change of the window's size, with the guest code it came from.
+    if (getenv("B32_TRACE_WINDOWS") && result)
+        [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidResizeNotification object:result queue:nil
+                                                    usingBlock:^(NSNotification *note) {
+            Cpu *cpu = Runtime::currentCpu();
+            log("window %p resized to %s (main thread %d, guest return address 0x%08x)", note.object,
+                NSStringFromRect(((NSWindow *)note.object).frame).UTF8String, NSThread.isMainThread, cpu ? cpu->returnAddress() : 0);
+        }];
     o.c.ret(o.bridge.toGuest(result));
 }
 B32_OVERRIDE_WHEN_SUPER(isViewInstance, "initWithFrame:") {

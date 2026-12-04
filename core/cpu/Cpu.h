@@ -130,6 +130,8 @@ public:
     void unbindThread();
     static Cpu *forThread(uint32_t port);
     static std::vector<uint32_t> threadPorts();
+    // A thread that was bound and has ended (its port not taken by another since), and its stack pointer then.
+    static bool endedThread(uint32_t port, uint32_t &sp);
 
     // Suspension from another thread (Mach thread_suspend, which garbage
     // collectors use to stop the world): suspend() returns once the thread

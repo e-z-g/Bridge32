@@ -478,17 +478,50 @@ std::mutex keysLock;
 uint32_t nextKey = 256;
 }  // namespace
 
-// Destructors aren't run; guest threads rarely depend on them.
+// int pthread_key_create(pthread_key_t *, void (*destructor)(void *)): the destructor runs when a guest thread ends
+// with a value under the key (runKeyDestructors).
+static GuestAddr keyDestructors[Cpu::kTsdSlots];
 B32_THUNK(_pthread_key_create) {
-    GuestAddr out = c.args.ptr();
+    GuestAddr out = c.args.ptr(), destructor = c.args.ptr();
     std::lock_guard guard(keysLock);
     if (nextKey >= Cpu::kTsdSlots) {
         c.ret(uint32_t(EAGAIN));
         return;
     }
+    keyDestructors[nextKey] = destructor;
     c.mem.write<uint32_t>(out, nextKey++);
     c.ret(0);
 }
+
+namespace b32 {
+// When a guest thread ends, each key holding a value and having a destructor is cleared and its destructor called
+// with the value, in up to four passes (PTHREAD_DESTRUCTOR_ITERATIONS), as POSIX has it. Boehm's collector in Unity's
+// Mono takes a thread off its list this way; without it, Expendabros's collector later tried to suspend a thread
+// that had ended ("thread_suspend failed") and aborted.
+void runKeyDestructors(Runtime &rt, Cpu &cpu) {
+    for (int pass = 0; pass < 4; pass++) {
+        bool ran = false;
+        uint32_t keys;
+        {
+            std::lock_guard guard(keysLock);
+            keys = nextKey;
+        }
+        for (uint32_t key = 0; key < keys; key++) {
+            GuestAddr destructor = keyDestructors[key];
+            GuestAddr slot = cpu.tsd() + key * 4;
+            GuestAddr value = rt.mem().read<uint32_t>(slot);
+            if (!destructor || !value) continue;
+            rt.mem().write<uint32_t>(slot, 0);
+            try {
+                cpu.call(destructor, {value});
+            } catch (const Runtime::ThreadExit &) {
+            }
+            ran = true;
+        }
+        if (!ran) return;
+    }
+}
+}  // namespace b32
 B32_THUNK(_pthread_key_delete) { c.ret(0); }
 B32_THUNK(_pthread_getspecific) {
     uint32_t key = c.args.u32();

@@ -12,7 +12,9 @@ namespace b32 {
 
 namespace {
 std::mutex threadsLock;
-std::unordered_map<uint32_t, Cpu *> threads;  // by Mach port
+std::unordered_map<uint32_t, Cpu *> threads;
+// Ports of threads that ended, with their stack pointers then (endedThread).
+std::unordered_map<uint32_t, uint32_t> endedThreads;  // by Mach port
 }  // namespace
 
 namespace {
@@ -44,12 +46,18 @@ void Cpu::longjmpTo(GuestAddr buf, uint32_t value) { fatal("longjmp to 0x%08x: n
 void Cpu::bindToCurrentThread() {
     // mach_thread_self adds a send right each call; this one is kept while bound.
     thread_ = mach_thread_self();
+    static const bool trace = getenv("B32_TRACE_THREADS") != nullptr;
+    if (trace) log("thread port %u bound to cpu %p", thread_, this);
     std::lock_guard guard(threadsLock);
     threads[thread_] = this;
+    endedThreads.erase(thread_);
 }
 
 void Cpu::unbindThread() {
+    static const bool trace = getenv("B32_TRACE_THREADS") != nullptr;
+    if (trace) log("thread port %u unbound from cpu %p", thread_, this);
     std::lock_guard guard(threadsLock);
+    endedThreads[thread_] = sp();
     if (auto it = threads.find(thread_); it != threads.end() && it->second == this) threads.erase(it);
     mach_port_deallocate(mach_task_self(), thread_);
     thread_ = 0;
@@ -59,6 +67,14 @@ Cpu *Cpu::forThread(uint32_t port) {
     std::lock_guard guard(threadsLock);
     auto it = threads.find(port);
     return it == threads.end() ? nullptr : it->second;
+}
+
+bool Cpu::endedThread(uint32_t port, uint32_t &sp) {
+    std::lock_guard guard(threadsLock);
+    auto it = endedThreads.find(port);
+    if (it == endedThreads.end()) return false;
+    sp = it->second;
+    return true;
 }
 
 std::vector<uint32_t> Cpu::threadPorts() {

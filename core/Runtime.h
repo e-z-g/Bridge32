@@ -205,6 +205,9 @@ private:
     std::unordered_map<std::string, GuestAddr> strings_;
 };
 
+// Runs a guest thread's pthread key destructors as it ends (core/thunks/pthread.cpp).
+void runKeyDestructors(Runtime &rt, Cpu &cpu);
+
 // Imported data symbols (variables rather than functions). `init` fills the
 // variable's guest memory once, when the import is first bound.
 struct DataSymbolRegistry {
