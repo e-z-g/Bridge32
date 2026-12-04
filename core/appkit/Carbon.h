@@ -43,6 +43,9 @@ void markOpenGLView(NSView *view, bool drawing);
 // The pointer of a scripted test run (B32_CLICKS, appkit.mm): where it is on the screen, from the top left of the
 // main display, and whether its button is down. False when no script is running, for the real mouse.
 bool scriptedPointer(double &x, double &y, bool &down);
+// Whether a press of the primary button has reached the application since the last time this was asked (and clears
+// it): a press the program reads the button's state for only after the button is let go still counts once.
+bool takeLatchedPress();
 // Whether a key (a Mac virtual key code) is down now, as GetKeys reports it (the HID keyboard in macsys.mm).
 bool keyIsDown(unsigned short code);
 // The path of a guest FSSpec, as the File Manager calls here resolve it (carbon_files.mm).

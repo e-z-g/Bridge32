@@ -3490,8 +3490,9 @@ namespace {
 uint32_t pressedButtons() {
     double x, y;
     bool down;
-    if (b32::appkit::scriptedPointer(x, y, down)) return down ? 1 : 0;
-    return uint32_t(NSEvent.pressedMouseButtons);
+    uint32_t buttons = b32::appkit::scriptedPointer(x, y, down) ? (down ? 1 : 0) : uint32_t(NSEvent.pressedMouseButtons);
+    if (b32::appkit::takeLatchedPress()) buttons |= 1;  // a quick click, let go before it was asked about
+    return buttons;
 }
 }  // namespace
 B32_THUNK(_Button) { c.ret(pressedButtons() & 1); }

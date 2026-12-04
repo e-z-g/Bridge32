@@ -65,16 +65,24 @@ B32_DATA(_NSApp, 4) {}
 // B32_CLICKS="seconds:x,y seconds:x,y-x2,y2 seconds:@x,y seconds:kCODE seconds:mN,I ...": input for a test run with no one at the
 // screen, posted into the application's own event queue (nothing outside it is moved or pressed). A point is
 // in the frontmost window's content, from its top left, in points: a click there, or a drag between two
-// points over a quarter second; @x,y is a click at a point of the screen, in whichever window is there; kCODE presses and lets go of the key with that virtual key code (36 Return,
+// points over a quarter second (x,y*SECONDS holds the button that long); @x,y is a click at a point of the screen, in whichever window is there; kCODE presses and lets go of the key with that virtual key code (36 Return,
 // kCODE*SECONDS holds it that long;
 // 49 Space, 53 Escape, 123-126 the arrows). Times count from the application's start.
 namespace {
 NSWindow *screenClickWindow = nil;  // set while a click given in screen coordinates (@x,y) is posted to its window
+// The application's visible windows, front to back: those of -orderedWindows, then visible ones it leaves out (Adobe
+// AIR's full-screen window, AIR_FullScreenContentWindow, is not in it, and a click went to AIR's hidden window).
+NSArray<NSWindow *> *visibleWindows() {
+    NSMutableArray<NSWindow *> *found = [NSMutableArray array];
+    for (NSWindow *w in NSApp.orderedWindows)
+        if (w.isVisible && w.contentView) [found addObject:w];
+    for (NSWindow *w in NSApp.windows)
+        if (w.isVisible && w.contentView && ![found containsObject:w]) [found addObject:w];
+    return found;
+}
 NSWindow *inputWindow() {
     if (screenClickWindow) return screenClickWindow;
-    for (NSWindow *w in NSApp.orderedWindows)
-        if (w.isVisible && w.contentView) return w;
-    return NSApp.windows.firstObject;
+    return visibleWindows().firstObject ?: NSApp.windows.firstObject;
 }
 bool scripted = false, scriptedDown = false;
 NSPoint scriptedAt;  // on the screen, from the main display's top left
@@ -198,12 +206,18 @@ void scheduleScriptedInput() {
                 CGFloat height = NSScreen.screens.firstObject.frame.size.height;
                 NSPoint cocoa = NSMakePoint(screenPoint.x, height - screenPoint.y);
                 NSWindow *target = nil;
-                for (NSWindow *w in NSApp.orderedWindows)
-                    if (w.visible && NSPointInRect(cocoa, w.frame)) {
+                for (NSWindow *w in visibleWindows())
+                    if (NSPointInRect(cocoa, w.frame)) {
                         target = w;
                         break;
                     }
-                if (!target) return;
+                if (!target) {
+                    log("scripted click at screen %.0f,%.0f: no visible window there; the application's windows:", screenPoint.x, screenPoint.y);
+                    for (NSWindow *w in NSApp.windows)
+                        log("    %s '%s' frame %s visible %d level %ld", object_getClassName(w), w.title.UTF8String,
+                            NSStringFromRect(w.frame).UTF8String, w.visible, (long)w.level);
+                    return;
+                }
                 NSRect content = [target contentRectForFrameRect:target.frame];
                 CGPoint local = CGPointMake(cocoa.x - content.origin.x, NSMaxY(content) - cocoa.y);
                 log("scripted click at screen %.0f,%.0f: '%s' at %.0f,%.0f", screenPoint.x, screenPoint.y, target.title.UTF8String, local.x, local.y);
@@ -214,6 +228,13 @@ void scheduleScriptedInput() {
                 after(0.6, ^{ screenClickWindow = target; postMouse(NSEventTypeLeftMouseUp, local); screenClickWindow = nil; });
             });
             continue;
+        }
+        // x,y*SECONDS: the button is held that long before it is let go (a slow program reads the button's state some
+        // frames after the press: Adobe AIR).
+        double held = 0.3;
+        if (NSRange star = [what rangeOfString:@"*"]; star.location != NSNotFound) {
+            held = std::max(0.05, [what substringFromIndex:star.location + 1].doubleValue);
+            what = [what substringToIndex:star.location];
         }
         NSArray<NSString *> *ends = [what componentsSeparatedByString:@"-"];
         NSArray<NSString *> *xy = [ends[0] componentsSeparatedByString:@","];
@@ -232,7 +253,7 @@ void scheduleScriptedInput() {
                 CGPoint p = CGPointMake(from.x + (to.x - from.x) * i / steps, from.y + (to.y - from.y) * i / steps);
                 after(0.3 + 0.025 * i, ^{ postMouse(ends.count > 1 ? NSEventTypeLeftMouseDragged : NSEventTypeMouseMoved, p); });
             }
-            after(0.6, ^{ postMouse(NSEventTypeLeftMouseUp, to); });
+            after(0.3 + held, ^{ postMouse(NSEventTypeLeftMouseUp, to); });
         });
     }
 }
@@ -243,6 +264,22 @@ bool b32::appkit::scriptedContentPoint(double &x, double &y) {
     y = scriptedContent.y;
     return true;
 }
+// A press of the primary button, latched as the application takes it from its queue (a local monitor) until the next
+// button-state query: Adobe AIR's player reads GetCurrentEventButtonState some frames after the press, and under
+// emulation a click of a tenth of a second was over by then (Offspring Fling's PLAY! took a 2 s press).
+namespace {
+std::atomic<bool> pressLatched{false};
+void latchPresses() {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *event) {
+            pressLatched = true;
+            return event;
+        }];
+    });
+}
+}  // namespace
+bool b32::appkit::takeLatchedPress() { return pressLatched.exchange(false); }
 bool b32::appkit::scriptedPointer(double &x, double &y, bool &down) {
     if (!scripted) return false;
     x = scriptedAt.x;
@@ -278,12 +315,16 @@ __attribute__((constructor)) void autoAnswerAlerts() {
 
 namespace {
 void startWindowDumps();
+void latchPresses();
 }
 // Also where window dumps start for a program that makes its application itself, not through NSApplicationMain (Adobe
 // AIR's runtime).
 B32_OVERRIDE_WHEN(isApplicationClass, "sharedApplication") {
     id application = [(Class)o.receiver sharedApplication];
-    dispatch_async(dispatch_get_main_queue(), ^{ startWindowDumps(); });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        startWindowDumps();
+        latchPresses();
+    });
     updateNSApp(o.bridge);
     o.c.ret(o.bridge.toGuest(application));
 }
@@ -715,6 +756,7 @@ B32_OVERRIDE_WHEN(isDumpedWindow, "displayIfNeeded", "display") {
 // host's arguments; the Info.plist it reads is the guest's.
 B32_THUNK(_NSApplicationMain) {
     startWindowDumps();
+    latchPresses();
     NSString *principal = [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSPrincipalClass"];
     Class cls = principal ? NSClassFromString(principal) : Nil;
     [cls ?: [NSApplication class] sharedApplication];
@@ -724,6 +766,7 @@ B32_THUNK(_NSApplicationMain) {
 
 B32_THUNK(_NSApplicationLoad) {
     BOOL loaded = NSApplicationLoad();
+    latchPresses();
     updateNSApp(bridge(c));
     c.ret(loaded);
 }
