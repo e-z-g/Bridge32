@@ -1222,3 +1222,60 @@ B32_THUNK(_ReadDateTime) {
     if (out) c.mem.write<uint32_t>(out, uint32_t(int64_t(time(nullptr)) + 2082844800));
     c.ret(0);
 }
+
+// --- Text Utilities (TextUtils.h, StringCompare.h, Script.h of the 10.6 SDK), for Mac Roman text ----------------------
+// Xojo's framework (Xtra) sorts and looks names up with CompareText, which answered 0 ("the same") for everything.
+namespace {
+NSString *romanText(Call &c, GuestAddr p, int32_t length) {
+    if (!p || length <= 0) return @"";
+    return [[[NSString alloc] initWithBytes:c.mem.ptr<char>(p) length:NSUInteger(length) encoding:NSMacOSRomanStringEncoding] autorelease] ?: @"";
+}
+}  // namespace
+// short CompareText(const void *a, const void *b, short aLen, short bLen, Handle itl2): -1, 0 or 1, in the script's sort
+// order: letters first without case or marks, then with them, to break ties.
+B32_THUNK(_CompareText) {
+    GuestAddr a = c.args.ptr(), b = c.args.ptr();
+    int16_t aLength = int16_t(c.args.u32()), bLength = int16_t(c.args.u32());
+    c.args.ptr();
+    NSString *x = romanText(c, a, aLength), *y = romanText(c, b, bLength);
+    NSComparisonResult r = [x compare:y options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch];
+    if (r == NSOrderedSame) r = [x compare:y];
+    c.ret(uint32_t(int32_t(r == NSOrderedAscending ? -1 : r == NSOrderedDescending ? 1 : 0)));
+}
+// void LowercaseText(Ptr text, short len, ScriptCode): in place.
+B32_THUNK(_LowercaseText) {
+    GuestAddr text = c.args.ptr();
+    int16_t length = int16_t(c.args.u32());
+    NSData *lower = [romanText(c, text, length).lowercaseString dataUsingEncoding:NSMacOSRomanStringEncoding];
+    if (lower.length == NSUInteger(std::max<int16_t>(length, 0))) c.mem.copyIn(text, lower.bytes, uint32_t(lower.length));
+}
+// short CharacterType(Ptr text, short offset, ScriptCode): the class (smCharPunct 0, smCharAscii 1, smCharEuro 7), for
+// punctuation its kind (smPunctNumber 0x100, smPunctSymbol 0x200, smPunctBlank 0x300), and smCharUpper (0x4000).
+B32_THUNK(_CharacterType) {
+    GuestAddr text = c.args.ptr();
+    int16_t offset = int16_t(c.args.u32());
+    uint8_t byte = c.mem.read<uint8_t>(text + uint32_t(int32_t(offset)));
+    NSString *s = romanText(c, text + uint32_t(int32_t(offset)), 1);
+    unichar ch = s.length ? [s characterAtIndex:0] : 0;
+    uint16_t type;
+    if ([NSCharacterSet.letterCharacterSet characterIsMember:ch]) {
+        type = byte < 0x80 ? 0x0001 : 0x0007;
+        if ([NSCharacterSet.uppercaseLetterCharacterSet characterIsMember:ch]) type |= 0x4000;
+    } else if (ch >= '0' && ch <= '9') {
+        type = 0x0100;
+    } else if (byte <= 0x20 || [NSCharacterSet.whitespaceAndNewlineCharacterSet characterIsMember:ch]) {
+        type = 0x0300;
+    } else if ([NSCharacterSet.symbolCharacterSet characterIsMember:ch]) {
+        type = 0x0200;
+    } else {
+        type = 0x0000;
+    }
+    c.ret(uint32_t(int32_t(int16_t(type))));
+}
+// Boolean FillParseTable(CharByteTable table, ScriptCode): every byte a character by itself (0), as in a one-byte
+// script.
+B32_THUNK(_FillParseTable) {
+    GuestAddr table = c.args.ptr();
+    for (uint32_t i = 0; i < 256; i++) c.mem.write<uint8_t>(table + i, 0);
+    c.ret(1);
+}

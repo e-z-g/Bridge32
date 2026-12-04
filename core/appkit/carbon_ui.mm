@@ -1056,6 +1056,10 @@ void ensureCarbonApplication() {
     static bool done = false;
     if (done) return;
     done = true;
+    if (getenv("B32_TRACE_WINDOWS")) {
+        Cpu *cpu = Runtime::currentCpu();
+        log("the application made and launched for Carbon (guest return address 0x%08x)", cpu ? cpu->returnAddress() : 0);
+    }
     [NSApplication sharedApplication];
     NSApp.activationPolicy = NSApplicationActivationPolicyRegular;
     [NSApp finishLaunching];

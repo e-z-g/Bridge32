@@ -171,9 +171,65 @@ B32_THUNK(_kill) {
 
 // --- malloc zones: all of them the guest heap, as NSZones are ------------------------------------
 
+// The zone record is the 10.6 SDK's malloc_zone_t (malloc/malloc.h), 64 bytes on i386, with its functions filled in:
+// a guest may call them through it rather than through malloc_zone_*. SQLite (in Xojo's RBSQLiteDatabase plugin)
+// asks the zone's size function for a block's size, and called through 0. The version is left 0, which the header
+// gives no meaning for: a caller that checks it before using memalign or free_definite_size won't.
+B32_THUNK(__b32_zone_size) {
+    c.args.ptr();
+    c.ret(c.heap.sizeOf(c.args.ptr()));
+}
+B32_THUNK(__b32_zone_malloc) {
+    c.args.ptr();
+    c.ret(c.heap.allocForMalloc(c.args.u32()));
+}
+B32_THUNK(__b32_zone_calloc) {
+    c.args.ptr();
+    uint32_t count = c.args.u32();
+    c.ret(c.heap.calloc(count, c.args.u32()));
+}
+B32_THUNK(__b32_zone_valloc) {
+    c.args.ptr();
+    uint32_t size = c.args.u32();
+    GuestAddr p = c.heap.alloc(size, 4096);
+    c.ret(p);
+}
+B32_THUNK(__b32_zone_free) {
+    c.args.ptr();
+    if (GuestAddr p = c.args.ptr()) c.heap.free(p);
+}
+B32_THUNK(__b32_zone_realloc) {
+    c.args.ptr();
+    GuestAddr p = c.args.ptr();
+    c.ret(c.heap.realloc(p, c.args.u32()));
+}
+B32_THUNK(__b32_zone_destroy) {}
+B32_THUNK(__b32_zone_memalign) {
+    c.args.ptr();
+    uint32_t alignment = c.args.u32();
+    c.ret(c.heap.alloc(c.args.u32(), std::max(alignment, 16u)));
+}
+B32_THUNK(__b32_zone_free_definite_size) {
+    c.args.ptr();
+    if (GuestAddr p = c.args.ptr()) c.heap.free(p);
+}
 namespace {
 GuestAddr defaultZone(Call &c) {
-    static GuestAddr zone = c.heap.calloc(1, 64);  // a malloc_zone_t the guest only passes back
+    static GuestAddr zone = [&c] {
+        GuestAddr z = c.heap.calloc(1, 64);
+        auto slot = [&](uint32_t offset, const char *thunk) { c.mem.write<uint32_t>(z + offset, c.rt.thunks().stubFor(thunk)); };
+        slot(8, "__b32_zone_size");
+        slot(12, "__b32_zone_malloc");
+        slot(16, "__b32_zone_calloc");
+        slot(20, "__b32_zone_valloc");
+        slot(24, "__b32_zone_free");
+        slot(28, "__b32_zone_realloc");
+        slot(32, "__b32_zone_destroy");
+        c.mem.write<uint32_t>(z + 36, c.rt.internString("DefaultMallocZone"));
+        slot(56, "__b32_zone_memalign");
+        slot(60, "__b32_zone_free_definite_size");
+        return z;
+    }();
     return zone;
 }
 }  // namespace

@@ -325,6 +325,14 @@ B32_OVERRIDE_WHEN(isApplicationClass, "sharedApplication") {
         startWindowDumps();
         latchPresses();
     });
+    static bool watching = false;
+    if (getenv("B32_TRACE_WINDOWS") && !watching) {
+        watching = true;
+        for (NSNotificationName name in @[ NSApplicationWillFinishLaunchingNotification, NSApplicationDidFinishLaunchingNotification ])
+            [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
+                log("%s (delegate %s)", note.name.UTF8String, object_getClassName(NSApp.delegate));
+            }];
+    }
     updateNSApp(o.bridge);
     o.c.ret(o.bridge.toGuest(application));
 }

@@ -1601,9 +1601,13 @@ void Bridge::toHostValue(const Type &t, const uint8_t *g, uint8_t *h) {
         store<int64_t>(h, !t.wide && v == INT32_MAX ? INT64_MAX : v);
         break;
     }
+    // And NSUIntegerMax, all ones: NSEventMaskAny is it, and 0xffffffff left out the event types above 31, so a
+    // program waiting for any event (Xojo's) never got the launch's Apple event and never finished launching.
     case 'L': case 'Q': {
         uint64_t v = t.wide ? gload<uint64_t>(g) : gload<uint32_t>(g);
-        store<uint64_t>(h, !t.wide && v == uint64_t(INT32_MAX) ? uint64_t(INT64_MAX) : v);
+        if (!t.wide && v == uint64_t(INT32_MAX)) v = uint64_t(INT64_MAX);
+        else if (!t.wide && v == uint64_t(UINT32_MAX)) v = UINT64_MAX;
+        store<uint64_t>(h, v);
         break;
     }
     case 'd': store<double>(h, t.cgfloat ? double(gload<float>(g)) : gload<double>(g)); break;

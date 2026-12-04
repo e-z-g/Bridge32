@@ -433,6 +433,22 @@ B32_THUNK(_CGColorCreate) {
     c.ret(c.rt.bridge().toGuest((id)CGColorCreate(space, components(c, p, count).data())));
 }
 
+// CGColorRef CGColorCreateGenericRGB(CGFloat r, CGFloat g, CGFloat b, CGFloat a) (Xojo's framework draws with them).
+B32_THUNK(_CGColorCreateGenericRGB) {
+    CGFloat r = cgf(c), g = cgf(c), b = cgf(c), a = cgf(c);
+    c.ret(c.rt.bridge().toGuest((id)CGColorCreateGenericRGB(r, g, b, a)));
+}
+// CGColorRef CGColorCreateGenericGray(CGFloat gray, CGFloat a)
+B32_THUNK(_CGColorCreateGenericGray) {
+    CGFloat gray = cgf(c), a = cgf(c);
+    c.ret(c.rt.bridge().toGuest((id)CGColorCreateGenericGray(gray, a)));
+}
+// CGColorSpaceRef CGBitmapContextGetColorSpace(CGContextRef): not retained, as the context holds it.
+B32_THUNK(_CGBitmapContextGetColorSpace) {
+    CGColorSpaceRef space = CGBitmapContextGetColorSpace(ref<CGContextRef>(c));
+    c.ret(space ? c.rt.bridge().toGuest((id)space) : 0);
+}
+
 // CGColorRef CGColorCreateCopyWithAlpha(CGColorRef, CGFloat alpha)
 B32_THUNK(_CGColorCreateCopyWithAlpha) {
     auto color = ref<CGColorRef>(c);
