@@ -403,11 +403,17 @@ B32_OVERRIDE_WHEN(isNibBeingMade, "initWithContentsOfURL:") {
 // main loop ran once and returned (Super Hexagon). It is running until it is told to stop.
 namespace {
 std::atomic<bool> guestAppStopped{false};
+// -[NSApplication setRunning], private, which AppKit of the day kept for programs with a loop of their own: SDL 1.3
+// sends it and then pumps events only while -isRunning says yes (Giana's Return never took one, and its window
+// never came up). Today's AppKit doesn't answer -isRunning with it, so it is kept here, for AppKit's own class too.
+std::atomic<bool> guestAppMarkedRunning{false};
 bool isGuestApplication(id receiver) {
     if (object_isClass(receiver) || ![receiver isKindOfClass:[NSApplication class]]) return false;
+    if (guestAppMarkedRunning) return true;
     const char *name = object_getClassName(receiver);  // AppKit's own classes are NS... or _...
     return std::strncmp(name, "NS", 2) != 0 && name[0] != '_';
 }
+bool isApplicationInstance(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSApplication class]]; }
 }  // namespace
 #if defined(B32_GUEST_PPC)
 // The main bundle's executable, as the guest asks for it, is the guest's own program (Contents/B32Guest/MacOS/<name>,
@@ -533,6 +539,12 @@ B32_OVERRIDE_WHEN_SUPER(isViewInstance, "initWithFrame:") {
     o.c.ret(o.bridge.toGuest(result));
 }
 B32_OVERRIDE_WHEN(isGuestApplication, "isRunning") { o.c.ret(guestAppStopped ? 0u : 1u); }
+// SDL 1.3 defines -setRunning itself, in a category on NSApplication that writes the old _running ivar: this takes its
+// place.
+B32_OVERRIDE_OVER_GUEST(isApplicationInstance, "setRunning") {
+    guestAppMarkedRunning = true;
+    guestAppStopped = false;
+}
 B32_OVERRIDE_WHEN(isGuestApplication, "stop:") {
     guestAppStopped = true;
     [(NSApplication *)o.receiver stop:o.bridge.toHost(o.args.ptr())];

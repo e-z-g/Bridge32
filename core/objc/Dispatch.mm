@@ -612,7 +612,15 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
             void (*fn)(void) = direct ? FFI_FN(direct) : superInfo ? FFI_FN(objc_msgSendSuper) : FFI_FN(objc_msgSend);
             void **argv = values.data();
             uint8_t *out = result;
-            onMainThreadRethrowing(^{ ffi_call(cif, fn, out, argv); });
+            // An object the call returns is the main thread's, autoreleased into its pool, which that thread's run
+            // loop can drain before this thread takes it: it is kept across, then autoreleased here. Who Is The
+            // Killer's game thread took -trackingAreas this way, and Bridge32 crashed reading the freed array.
+            bool objectResult = hc.sig.ret.code == '@';
+            onMainThreadRethrowing(^{
+                ffi_call(cif, fn, out, argv);
+                if (objectResult) [*reinterpret_cast<id *>(out) retain];
+            });
+            if (objectResult) [*reinterpret_cast<id *>(result) autorelease];
         } else
 #endif
         ffi_call(&hc.cif, direct ? FFI_FN(direct) : superInfo ? FFI_FN(objc_msgSendSuper) : FFI_FN(objc_msgSend),
