@@ -17,6 +17,9 @@ public:
     explicit GuestHeap(GuestMemory &mem);
 
     GuestAddr alloc(uint32_t size, uint32_t align = 16);
+    // The guest's malloc: as alloc, but a block used before keeps what was in its first `size` bytes, as the Mac's
+    // malloc leaves it; only the padding past them comes back zeroed.
+    GuestAddr allocForMalloc(uint32_t size);
     GuestAddr calloc(uint32_t count, uint32_t size);
     // The block at exactly `addr`, for a guest that maps memory at a fixed address; 0 if any of it
     // is taken or outside the heap.
@@ -27,7 +30,7 @@ public:
     uint32_t sizeOf(GuestAddr addr) const;
 
 private:
-    GuestAddr allocLocked(uint32_t size, uint32_t align);
+    GuestAddr allocLocked(uint32_t size, uint32_t align, uint32_t keep = 0);
     void freeLocked(GuestAddr addr);
     void insertFree(GuestAddr addr, uint32_t size);
 

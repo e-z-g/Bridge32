@@ -113,6 +113,21 @@ std::vector<char *> pointers(std::vector<std::string> &strings) {
     return out;
 }
 
+// A program in the wrapper's own Contents/MacOS that isn't there is the guest's, beside its main program in
+// Contents/B32Guest/MacOS (tools/make-app.sh): a launcher that starts a sibling program finds its folder from the
+// main bundle's executable, which is the wrapper's Bridge32 (Crayon Physics Deluxe's launcher and its Game).
+std::string guestSibling(const std::string &path) {
+    if (path.empty() || ::access(path.c_str(), F_OK) == 0) return path;
+    std::string shell = launcher();
+    size_t slash = shell.rfind('/'), mine = path.rfind('/');
+    if (slash == std::string::npos || mine == std::string::npos || path.compare(0, mine, shell, 0, slash) != 0) return path;
+    std::string contents = shell.substr(0, shell.rfind('/', slash - 1));
+    std::string sibling = contents + "/B32Guest/MacOS" + path.substr(mine);
+    if (::access(sibling.c_str(), F_OK) != 0) return path;
+    if (traceSpawn) log("%s is the guest's %s", path.c_str(), sibling.c_str());
+    return sibling;
+}
+
 // Starts `path` with `argv`, in `envp` (the guest's own environment, plus Bridge32's settings) or
 // the host's environment. The pid, or -errno.
 pid_t start(const std::string &path, const std::vector<std::string> &argv, const std::vector<std::string> *envp,
@@ -168,7 +183,9 @@ void endForkChild(Call &c, pid_t pid) {
     resume(c, uint32_t(pid));
 }
 
-void exec(Call &c, const std::string &path, const std::vector<std::string> &argv, const std::vector<std::string> *envp) {
+void exec(Call &c, const std::string &asked, const std::vector<std::string> &argv, const std::vector<std::string> *envp) {
+    std::string path = guestSibling(asked);
+    if (traceSpawn) log("exec %s (%zu arguments)", path.c_str(), argv.size());
     if (path.empty() || ::access(path.c_str(), X_OK) != 0) {
         setGuestErrno(c, path.empty() ? ENOENT : errno);
         c.ret(uint32_t(-1));
@@ -228,7 +245,7 @@ void spawn(Call &c, bool searchPath) {
     std::vector<std::string> argv = guestStrings(c, c.args.ptr());
     GuestAddr envList = c.args.ptr();
     std::vector<std::string> envp = guestStrings(c, envList);
-    std::string path = searchPath ? findProgram(file) : file;
+    std::string path = guestSibling(searchPath ? findProgram(file) : file);
     if (path.empty()) return c.ret(ENOENT);
     pid_t pid = start(path, argv, envList ? &envp : nullptr, actions);
     if (pid < 0) return c.ret(uint32_t(-pid));
@@ -301,6 +318,37 @@ B32_THUNK(_execvp) {
 B32_THUNK(_execve) {
     std::string path = c.mem.cstr(c.args.ptr());
     std::vector<std::string> argv = guestStrings(c, c.args.ptr());
+    std::vector<std::string> envp = guestStrings(c, c.args.ptr());
+    exec(c, path, argv, &envp);
+}
+
+// int execl(const char *path, const char *arg0, ..., NULL), execlp(const char *file, ...) and execle(const char *path,
+// const char *arg0, ..., NULL, char *const envp[]): the arguments listed after the path up to the NULL. Crayon Physics
+// Deluxe's launcher starts its Game program with execl.
+namespace {
+std::vector<std::string> listedStrings(Call &c) {
+    std::vector<std::string> strings;
+    for (GuestAddr s = c.args.ptr(); s; s = c.args.ptr()) strings.push_back(c.mem.cstr(s));
+    return strings;
+}
+}  // namespace
+B32_THUNK(_execl) {
+    GuestAddr pathAddr = c.args.ptr();
+    if (traceSpawn && pathAddr) {
+        char hex[3 * 32 + 1] = {};
+        for (int i = 0; i < 32; i++) std::snprintf(hex + i * 3, 4, "%02x ", c.mem.read<uint8_t>(pathAddr - 12 + uint32_t(i)));
+        log("execl path at 0x%08x: %s", pathAddr, hex);
+    }
+    std::string path = c.mem.cstr(pathAddr);
+    exec(c, path, listedStrings(c), nullptr);
+}
+B32_THUNK(_execlp) {
+    std::string file = c.mem.cstr(c.args.ptr());
+    exec(c, findProgram(file), listedStrings(c), nullptr);
+}
+B32_THUNK(_execle) {
+    std::string path = c.mem.cstr(c.args.ptr());
+    std::vector<std::string> argv = listedStrings(c);
     std::vector<std::string> envp = guestStrings(c, c.args.ptr());
     exec(c, path, argv, &envp);
 }

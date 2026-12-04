@@ -34,6 +34,19 @@ GuestAddr GuestHeap::alloc(uint32_t size, uint32_t align) {
     return addr;
 }
 
+GuestAddr GuestHeap::allocForMalloc(uint32_t size) {
+    std::lock_guard guard(lock_);
+    if (redzones) {
+        uint32_t usable = roundUp(std::max(size, 1u), kGrain);
+        GuestAddr addr = allocLocked(usable + kRedzone, kGrain, size);
+        std::memset(mem_.ptr<uint8_t>(addr + usable), 0xfd, kRedzone);
+        Cpu *cpu = Runtime::currentCpu();
+        redzones_[addr] = {usable, cpu ? cpu->returnAddress() : 0};
+        return addr;
+    }
+    return allocLocked(size, kGrain, size);
+}
+
 void GuestHeap::checkRedzone(GuestAddr addr) {
     auto it = redzones_.find(addr);
     if (it == redzones_.end()) return;
@@ -48,7 +61,7 @@ void GuestHeap::checkRedzone(GuestAddr addr) {
     redzones_.erase(it);
 }
 
-GuestAddr GuestHeap::allocLocked(uint32_t size, uint32_t align) {
+GuestAddr GuestHeap::allocLocked(uint32_t size, uint32_t align, uint32_t keep) {
     size = roundUp(std::max(size, 1u), kGrain);
     align = std::max(align, kGrain);
 
@@ -63,6 +76,10 @@ GuestAddr GuestHeap::allocLocked(uint32_t size, uint32_t align) {
         if (aligned > start) insertFree(start, aligned - start);
         uint32_t tail = start + freeSize - (aligned + size);
         if (tail) insertFree(aligned + size, tail);
+        // Cleared as it is handed out again, so a block comes back zeroed as fresh heap memory is (freeLocked); for
+        // the guest's malloc, but for the first `keep` bytes (allocForMalloc).
+        keep = std::min(keep, size);
+        std::memset(mem_.ptr<uint8_t>(aligned + keep), 0, size - keep);
         live_[aligned] = size;
         return aligned;
     }
@@ -111,6 +128,7 @@ GuestAddr GuestHeap::allocAt(GuestAddr addr, uint32_t size) {
         mem_.map(committed_, newCommitted - committed_);
         committed_ = newCommitted;
     }
+    std::memset(mem_.ptr<uint8_t>(addr), 0, size);  // what was freed there is cleared as it is handed out
     live_[addr] = size;
     return addr;
 }
@@ -171,10 +189,13 @@ void GuestHeap::freeLocked(GuestAddr addr) {
     }
     uint32_t size = it->second;
     live_.erase(it);
-    // Cleared, so a block comes back zeroed, padding to the grain included, as
-    // fresh heap memory is: games read past what they asked for, counting on
-    // that (cocos2d-x's base64Decode leaves its result unterminated, and
-    // SuShi takes its strlen).
+    // A block comes back zeroed past what was asked for, padding to the grain included, as fresh heap memory is:
+    // games read past what they asked for, counting on that (cocos2d-x's base64Decode leaves its result
+    // unterminated, and SuShi takes its strlen). It is cleared when it is handed out again (allocLocked), not here,
+    // and the guest's malloc leaves the part asked for as it was (allocForMalloc): as with the Mac's malloc, which
+    // changes a freed block only for its own few words at the start, a program can still read what it has just
+    // freed. Crayon Physics Deluxe's launcher returns the text of a std::string it has destroyed, and copies it into
+    // a new string, given the same block: cleared either way, the launcher started "" in place of its game.
     // B32_HEAP_QUARANTINE=1, for chasing use-after-free: freed blocks are never
     // reused and are filled with 0xdeadbeef, so stale pointers fault or show it.
     static const bool quarantine = std::getenv("B32_HEAP_QUARANTINE") != nullptr;
@@ -182,7 +203,6 @@ void GuestHeap::freeLocked(GuestAddr addr) {
         for (uint32_t i = 0; i + 4 <= size; i += 4) mem_.write<uint32_t>(addr + i, 0xdeadbeef);
         return;
     }
-    std::memset(mem_.ptr<uint8_t>(addr), 0, size);
     insertFree(addr, size);
 }
 
