@@ -1571,6 +1571,9 @@ B32_THUNK(_BringToFront) {
 }
 B32_THUNK(_ActivateWindow) { c.ret(0); }
 // Boolean IsWindowCollapsed(WindowRef): whether it is in the Dock (AirportMania asks every frame).
+// Boolean IsValidWindowPtr(WindowRef): whether it is a window made here. Penny Arcade Adventures (Torque) shows its
+// window only after asking, and the missing call's 0 left the window hidden while the game drew into it.
+B32_THUNK(_IsValidWindowPtr) { c.ret(windowOf(c.args.ptr()) ? 1u : 0u); }
 B32_THUNK(_IsWindowCollapsed) {
     CWindow *w = windowOf(c.args.ptr());
     c.ret(w && w->window.miniaturized ? 1 : 0);
