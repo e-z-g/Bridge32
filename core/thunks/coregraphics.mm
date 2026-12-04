@@ -348,6 +348,7 @@ void *process() { return RTLD_DEFAULT; }
 constexpr CFunction kCoreGraphics[] = {
     {"CGImageGetAlphaInfo", "u:o"}, {"CGImageGetBitmapInfo", "u:o"}, {"CGImageGetBitsPerComponent", "z:o"},
     {"CGImageGetBitsPerPixel", "z:o"}, {"CGImageGetBytesPerRow", "z:o"}, {"CGImageGetColorSpace", "o:o"},
+    {"CGBitmapContextGetBitsPerComponent", "z:o"}, {"CGBitmapContextGetBitsPerPixel", "z:o"}, {"CGContextGetTypeID", "z:"},
     {"CGImageCreateCopy", "o:o"}, {"CGImageRelease", "v:o"}, {"CGImageRetain", "o:o"},
     {"CGImageCreateWithPNGDataProvider", "o:opuu"}, {"CGImageCreateWithJPEGDataProvider", "o:opuu"},
     {"CGDataProviderCreateWithCFData", "o:o"}, {"CGDataProviderRelease", "v:o"},

@@ -272,6 +272,8 @@ B32_THUNK(__dyld_find_unwind_sections) {
 }
 B32_THUNK(_getsectdatafromheader_64) { c.ret(0); }  // the guest has no 64-bit images
 
+// const struct mach_header *_NSGetMachExecuteHeader(void): the program's own header, where it was loaded.
+B32_THUNK(__NSGetMachExecuteHeader) { c.ret(c.rt.imageCount() ? c.rt.imageAt(0).base : 0); }
 // int _NSGetExecutablePath(char *buf, uint32_t *bufsize)
 B32_THUNK(__NSGetExecutablePath) {
     GuestAddr buf = c.args.ptr(), size = c.args.ptr();

@@ -1279,3 +1279,146 @@ B32_THUNK(_FillParseTable) {
     for (uint32_t i = 0; i < 256; i++) c.mem.write<uint8_t>(table + i, 0);
     c.ret(1);
 }
+
+// --- the Text Encoding Converter (TextEncodingConverter.h of the 10.6 SDK) ----------------------------------------------
+// A converter is a pair of encodings. TextEncoding and CFStringEncoding number Mac encodings alike (UTF-8 is 0x08000100
+// in both), so the text goes through CoreFoundation. Xojo converts its strings this way; without a converter its
+// windows came up with every label and list empty (Xtra).
+namespace {
+struct Converter {
+    CFStringEncoding from, to;
+};
+std::mutex convertersLock;
+std::unordered_map<uint32_t, Converter> converters;
+uint32_t nextConverter = 0x5C000001;
+}  // namespace
+// OSStatus TECCreateConverter(TECObjectRef *, TextEncoding input, TextEncoding output)
+B32_THUNK(_TECCreateConverter) {
+    GuestAddr out = c.args.ptr();
+    CFStringEncoding from = c.args.u32(), to = c.args.u32();
+    if (!CFStringIsEncodingAvailable(from) || !CFStringIsEncodingAvailable(to)) {
+        c.ret(uint32_t(int32_t(kTECNoConversionPathErr)));
+        return;
+    }
+    std::lock_guard guard(convertersLock);
+    uint32_t handle = nextConverter++;
+    converters[handle] = {from, to};
+    if (out) c.mem.write<uint32_t>(out, handle);
+    c.ret(0);
+}
+B32_THUNK(_TECDisposeConverter) {
+    std::lock_guard guard(convertersLock);
+    converters.erase(c.args.u32());
+    c.ret(0);
+}
+B32_THUNK(_TECClearConverterContextInfo) { c.ret(0); }
+// OSStatus TECFlushText(TECObjectRef, TextPtr out, ByteCount outLength, ByteCount *actualOut): nothing is held back.
+B32_THUNK(_TECFlushText) {
+    c.args.u32();
+    c.args.ptr();
+    c.args.u32();
+    if (GuestAddr actual = c.args.ptr()) c.mem.write<uint32_t>(actual, 0);
+    c.ret(0);
+}
+// OSStatus TECConvertText(TECObjectRef, ConstTextPtr in, ByteCount inLength, ByteCount *actualIn, TextPtr out,
+// ByteCount outLength, ByteCount *actualOut): as much as fits, with kTECOutputBufferFullStatus and the input taken so
+// far when not all of it does.
+B32_THUNK(_TECConvertText) {
+    uint32_t handle = c.args.u32();
+    GuestAddr in = c.args.ptr();
+    uint32_t inLength = c.args.u32();
+    GuestAddr actualIn = c.args.ptr(), out = c.args.ptr();
+    uint32_t outLength = c.args.u32();
+    GuestAddr actualOut = c.args.ptr();
+    Converter conv;
+    {
+        std::lock_guard guard(convertersLock);
+        auto it = converters.find(handle);
+        if (it == converters.end()) {
+            c.ret(uint32_t(-50));  // paramErr
+            return;
+        }
+        conv = it->second;
+    }
+    CFStringRef text = CFStringCreateWithBytes(nullptr, inLength ? c.mem.ptr<UInt8>(in) : nullptr, CFIndex(inLength), conv.from, false);
+    if (!text) {
+        if (actualIn) c.mem.write<uint32_t>(actualIn, 0);
+        if (actualOut) c.mem.write<uint32_t>(actualOut, 0);
+        c.ret(uint32_t(int32_t(kTECUnmappableElementErr)));
+        return;
+    }
+    CFIndex length = CFStringGetLength(text), used = 0;
+    CFIndex converted = CFStringGetBytes(text, CFRangeMake(0, length), conv.to, '?', false, outLength ? c.mem.ptr<UInt8>(out) : nullptr,
+                                         CFIndex(outLength), &used);
+    uint32_t taken = inLength;
+    int32_t status = 0;
+    if (converted < length) {
+        // The input bytes of the characters that went out.
+        CFStringRef done = CFStringCreateWithSubstring(nullptr, text, CFRangeMake(0, converted));
+        CFIndex doneBytes = 0;
+        CFStringGetBytes(done, CFRangeMake(0, converted), conv.from, 0, false, nullptr, 0, &doneBytes);
+        CFRelease(done);
+        taken = uint32_t(doneBytes);
+        status = int32_t(kTECOutputBufferFullStatus);
+    }
+    CFRelease(text);
+    if (actualIn) c.mem.write<uint32_t>(actualIn, taken);
+    if (actualOut) c.mem.write<uint32_t>(actualOut, uint32_t(used));
+    c.ret(uint32_t(status));
+}
+
+// void str2dec(const char *s, short *ix, decimal *d, short *vp) (fp.h): the number in s from index *ix (blanks first
+// skipped) into SANE's decimal record (as dec2num reads it), *ix moved past it, *vp whether all of s from there was
+// a number or the start of one.
+B32_THUNK(_str2dec) {
+    GuestAddr s = c.args.ptr(), ixp = c.args.ptr(), d = c.args.ptr(), vp = c.args.ptr();
+    std::string text = c.mem.cstr(s);
+    size_t i = ixp ? size_t(std::max<int16_t>(c.mem.read<int16_t>(ixp), 0)) : 0;
+    while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) i++;
+    bool negative = false;
+    if (i < text.size() && (text[i] == '+' || text[i] == '-')) negative = text[i++] == '-';
+    std::string digits;
+    int exponent = 0;
+    bool any = false;
+    std::string sig;
+    if (i + 2 < text.size() + 0 && (text.compare(i, 3, "INF") == 0 || text.compare(i, 3, "inf") == 0)) {
+        sig = "I";
+        i += 3;
+        any = true;
+    } else if (i + 2 < text.size() + 0 && (text.compare(i, 3, "NAN") == 0 || text.compare(i, 3, "nan") == 0)) {
+        sig = "N";
+        i += 3;
+        any = true;
+    } else {
+        while (i < text.size() && std::isdigit(uint8_t(text[i]))) digits += text[i++], any = true;
+        if (i < text.size() && text[i] == '.') {
+            i++;
+            while (i < text.size() && std::isdigit(uint8_t(text[i]))) digits += text[i++], exponent--, any = true;
+        }
+        if (any && i < text.size() && (text[i] == 'e' || text[i] == 'E')) {
+            size_t j = i + 1;
+            bool expNegative = false;
+            if (j < text.size() && (text[j] == '+' || text[j] == '-')) expNegative = text[j++] == '-';
+            if (j < text.size() && std::isdigit(uint8_t(text[j]))) {
+                int e = 0;
+                while (j < text.size() && std::isdigit(uint8_t(text[j]))) e = std::min(e * 10 + (text[j++] - '0'), 9999);
+                exponent += expNegative ? -e : e;
+                i = j;
+            }
+        }
+        size_t first = digits.find_first_not_of('0');
+        sig = first == std::string::npos ? "0" : digits.substr(first);
+        while (sig.size() > 1 && sig.back() == '0') sig.pop_back(), exponent++;
+        if (sig.size() > 36) exponent += int(sig.size() - 36), sig.resize(36);
+        if (sig == "0") exponent = 0;
+    }
+    if (d) {
+        c.mem.write<uint8_t>(d, negative ? 1 : 0);
+        c.mem.write<uint8_t>(d + 1, 0);
+        c.mem.write<int16_t>(d + 2, int16_t(std::clamp(exponent, -32768, 32767)));
+        c.mem.write<uint8_t>(d + 4, uint8_t(sig.size()));
+        c.mem.copyIn(d + 5, sig.data(), uint32_t(sig.size()));
+    }
+    if (any && ixp) c.mem.write<int16_t>(ixp, int16_t(i));
+    if (vp) c.mem.write<int16_t>(vp, int16_t(i >= text.size() ? 1 : 0));
+}

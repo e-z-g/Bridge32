@@ -70,6 +70,7 @@ B32_THUNK(_CTFontCreateCopyWithAttributes) {
 B32_THUNK(_CTFontCopyFullName) { c.ret(guest(c, CTFontCopyFullName(ref<CTFontRef>(c)))); }
 B32_THUNK(_CTFontGetSize) { c.retF32(float(CTFontGetSize(ref<CTFontRef>(c)))); }
 B32_THUNK(_CTFontGetAscent) { c.retF32(float(CTFontGetAscent(ref<CTFontRef>(c)))); }
+B32_THUNK(_CTFontGetLeading) { c.retF32(float(CTFontGetLeading(ref<CTFontRef>(c)))); }
 B32_THUNK(_CTFontGetDescent) { c.retF32(float(CTFontGetDescent(ref<CTFontRef>(c)))); }
 
 // CGRect CTFontGetBoundingRectsForGlyphs(CTFontRef, CTFontOrientation, const CGGlyph *,
