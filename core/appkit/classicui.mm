@@ -47,6 +47,7 @@ using namespace b32;
 
 namespace b32::appkit {
 void qdEraseRect(Call &c, int top, int left, int bottom, int right);
+void qdDrawPicture(Call &c, GuestAddr picture, int top, int left, int bottom, int right);
 void qdInvertRect(Call &c, int top, int left, int bottom, int right);
 void qdDrawText(Call &c, const std::string &text);
 void qdFrameRect(Call &c, int top, int left, int bottom, int right);
@@ -155,6 +156,15 @@ constexpr int kInButton = 10, kInCheckBox = 11;
 struct Control {
     int procID = 0, variant = 0;
     bool own = false;  // drawn by the program's definition
+    // Or by an event-based definition (CreateCustomControl, carbon_ui.mm): the classic messages as Carbon events.
+    b32::appkit::ControlDefinition def;
+    int32_t value = 0, minimum = 0, maximum = 0;  // its 32-bit values (the record keeps 16 bits)
+    uint32_t command = 0;  // SetControlCommandID's
+    // A bevel button's (procID 32-47): its picture (a PicHandle), where the picture goes (ControlButtonGraphicAlignment,
+    // ControlDefinitions.h: centre 0, left 1, right 2, top 3, bottom 4, then the corners) and where its title goes
+    // (ControlButtonTextPlacement: normally 0, right of the picture 1, left 2, below 3, above 4).
+    GuestAddr picture = 0;
+    int graphicAlignment = 0, textPlacement = 0;
 };
 std::unordered_map<GuestAddr, Control> controls;
 
@@ -163,6 +173,10 @@ GuestAddr ctlRec(Call &c, GuestAddr h) { return h ? c.mem.read<uint32_t>(h) : 0;
 uint32_t callControlDef(Call &c, GuestAddr ctl, int message, uint32_t param) {
     auto it = controls.find(ctl);
     if (it == controls.end() || !it->second.own) return 0;
+    if (it->second.def) {
+        b32::appkit::ControlDefinition def = it->second.def;  // a copy: the handler may make or dispose controls
+        return def(c, ctl, message, param);
+    }
     GuestAddr routine = definitionRoutine(c.mem, c.mem.read<uint32_t>(ctlRec(c, ctl) + kDefProc));
     if (!routine) return 0;
     return uint32_t(c.cpu.call(routine, {uint32_t(it->second.variant), ctl, uint32_t(message), param}));
@@ -211,6 +225,33 @@ void drawStandard(Call &c, GuestAddr ctl, const Control &info) {
             if (vertical) b32::appkit::qdPaintRect(c, r.top + at - 8, r.left + 2, r.top + at + 8, r.right - 2);
             else b32::appkit::qdPaintRect(c, r.top + 2, r.left + at - 8, r.bottom - 2, r.left + at + 8);
         }
+    } else if (kind == 2) {  // a bevel button: its picture, its title and a frame over them; pressed, inverted
+        int inTop = r.top + 2, inLeft = r.left + 2, inBottom = r.bottom - 2, inRight = r.right - 2;
+        int textHeight = title.empty() ? 0 : ascent + descent + 2;
+        if (info.picture) {
+            GuestAddr block = c.mem.read<uint32_t>(info.picture);
+            const uint8_t *pic = block ? c.mem.ptr<uint8_t>(block) : nullptr;
+            int pw = 0, ph = 0;
+            if (pic) ph = int16_t(pic[6] << 8 | pic[7]) - int16_t(pic[2] << 8 | pic[3]), pw = int16_t(pic[8] << 8 | pic[9]) - int16_t(pic[4] << 8 | pic[5]);
+            int areaTop = inTop, areaBottom = inBottom;
+            if (info.textPlacement == 3) areaBottom -= textHeight;
+            else if (info.textPlacement == 4) areaTop += textHeight;
+            int a = info.graphicAlignment;
+            int x = (inLeft + inRight - pw) / 2, y = (areaTop + areaBottom - ph) / 2;
+            if (a == 1 || a == 5 || a == 6) x = inLeft;
+            if (a == 2 || a == 7 || a == 8) x = inRight - pw;
+            if (a == 3 || a == 5 || a == 7) y = areaTop;
+            if (a == 4 || a == 6 || a == 8) y = areaBottom - ph;
+            if (pw > 0 && ph > 0) b32::appkit::qdDrawPicture(c, info.picture, y, x, y + ph, x + pw);
+        }
+        if (!title.empty()) {
+            int h = (r.left + r.right - b32::appkit::qdTextWidth(c, title)) / 2;
+            if (info.picture && info.textPlacement == 3) text(h, inBottom - descent - 1);
+            else if (info.picture && info.textPlacement == 4) text(h, inTop + ascent + 1);
+            else text(h, baseline);
+        }
+        b32::appkit::qdFrameRect(c, r.top, r.left, r.bottom, r.right);
+        if (hilite && hilite != 255) b32::appkit::qdInvertRect(c, r.top + 1, r.left + 1, r.bottom - 1, r.right - 1);
     } else {  // a pop-up and anything else: a frame and the title
         b32::appkit::qdFrameRect(c, r.top, r.left, r.bottom, r.right);
         text(r.left + 6, baseline);
@@ -649,8 +690,99 @@ void classicParamText(const std::string texts[4]) {
 
 // --- the Control Manager calls ---
 
-namespace {
-}  // namespace
+GuestAddr classicNewDefinedControl(Call &c, GuestAddr window, int top, int left, int bottom, int right, bool visible, ControlDefinition def) {
+    GuestAddr h = newControl(c, window, R{top, left, bottom, right}, "", false, 0, 0, 0, 0, 0);
+    Control &info = controls[h];
+    info.own = true;
+    info.def = std::move(def);
+    {
+        InPort in(c, window);
+        callControlDef(c, h, kInitCntl, 0);
+    }
+    if (visible) {
+        c.mem.write<uint8_t>(ctlRec(c, h) + kVis, 255);
+        drawControl(c, h);
+    }
+    return h;
+}
+bool classicIsControl(GuestAddr control) { return controls.count(control) != 0; }
+void classicDrawControl(Call &c, GuestAddr control) { drawControl(c, control); }
+bool classicControlRect(Call &c, GuestAddr control, int &top, int &left, int &bottom, int &right) {
+    GuestAddr p = controls.count(control) ? ctlRec(c, control) : 0;
+    if (!p) return false;
+    R r = readR(c.mem, p + kRect);
+    top = r.top, left = r.left, bottom = r.bottom, right = r.right;
+    return true;
+}
+void classicSetControlRect(Call &c, GuestAddr control, int top, int left, int bottom, int right) {
+    if (GuestAddr p = controls.count(control) ? ctlRec(c, control) : 0) writeR(c.mem, p + kRect, R{top, left, bottom, right});
+}
+bool classicControlVisible(Call &c, GuestAddr control) {
+    GuestAddr p = controls.count(control) ? ctlRec(c, control) : 0;
+    return p && c.mem.read<uint8_t>(p + kVis);
+}
+void classicSetControlVisible(Call &c, GuestAddr control, bool visible) {
+    GuestAddr p = controls.count(control) ? ctlRec(c, control) : 0;
+    if (!p || bool(c.mem.read<uint8_t>(p + kVis)) == visible) return;
+    c.mem.write<uint8_t>(p + kVis, visible ? 255 : 0);
+    if (visible) drawControl(c, control);
+}
+int classicControlHilite(Call &c, GuestAddr control) {
+    GuestAddr p = controls.count(control) ? ctlRec(c, control) : 0;
+    return p ? c.mem.read<uint8_t>(p + kHilite) : 0;
+}
+void classicSetControlHilite(Call &c, GuestAddr control, int hilite) {
+    if (GuestAddr p = controls.count(control) ? ctlRec(c, control) : 0) c.mem.write<uint8_t>(p + kHilite, uint8_t(hilite));
+}
+GuestAddr classicControlOwner(Call &c, GuestAddr control) {
+    GuestAddr p = controls.count(control) ? ctlRec(c, control) : 0;
+    return p ? c.mem.read<uint32_t>(p + kOwner) : 0;
+}
+// Values: 0 the value, 1 the minimum, 2 the maximum. A defined control keeps 32 bits; the record gets 16.
+int32_t classicControlValue(Call &c, GuestAddr control, int which) {
+    auto it = controls.find(control);
+    GuestAddr p = it != controls.end() ? ctlRec(c, control) : 0;
+    if (!p) return 0;
+    if (it->second.def) return which == 0 ? it->second.value : which == 1 ? it->second.minimum : it->second.maximum;
+    return c.mem.read<int16_t>(p + (which == 0 ? kValue : which == 1 ? kMin : kMax));
+}
+void classicSetControlValue(Call &c, GuestAddr control, int which, int32_t value) {
+    auto it = controls.find(control);
+    GuestAddr p = it != controls.end() ? ctlRec(c, control) : 0;
+    if (!p) return;
+    (which == 0 ? it->second.value : which == 1 ? it->second.minimum : it->second.maximum) = value;
+    c.mem.write<int16_t>(p + (which == 0 ? kValue : which == 1 ? kMin : kMax), int16_t(std::clamp<int32_t>(value, -32768, 32767)));
+}
+uint32_t classicControlCommand(GuestAddr control) {
+    auto it = controls.find(control);
+    return it == controls.end() ? 0 : it->second.command;
+}
+void classicSetControlCommand(GuestAddr control, uint32_t command) {
+    if (auto it = controls.find(control); it != controls.end()) it->second.command = command;
+}
+uint32_t classicControlRefCon(Call &c, GuestAddr control) {
+    GuestAddr p = controls.count(control) ? ctlRec(c, control) : 0;
+    return p ? c.mem.read<uint32_t>(p + kRefCon) : 0;
+}
+// Out of its window's list, its definition told (dispCntl), and forgotten.
+void classicDisposeControl(Call &c, GuestAddr control) {
+    GuestAddr p = controls.count(control) ? ctlRec(c, control) : 0;
+    if (!p) return;
+    callControlDef(c, control, kDispCntl, 0);
+    if (GuestAddr window = c.mem.read<uint32_t>(p + kOwner)) {
+        GuestAddr link = window + kControlList;
+        for (int guard = 0; guard < 10000; guard++) {
+            GuestAddr h = c.mem.read<uint32_t>(link);
+            if (!h) break;
+            if (h == control) {
+                c.mem.write<uint32_t>(link, c.mem.read<uint32_t>(p + kNextControl));
+                break;
+            }
+            link = ctlRec(c, h) + kNextControl;
+        }
+    }
+    controls.erase(control);
+}
 
 // --- the Dialog Manager calls ---
 
@@ -743,6 +875,43 @@ B32_THUNK(_TrackControl) {
     GuestAddr action = c.args.ptr();
     c.ret(uint32_t(trackControl(c, ctl, v, h, action)));
 }
+// OSErr SetBevelButtonContentInfo(ControlRef, ControlButtonContentInfoPtr): ControlButtonContentInfo (Controls.h,
+// mac68k alignment) is contentType (SInt16) 0, then the handle or resource number at 2. A picture by handle
+// (kControlContentPictHandle 131) or by 'PICT' resource (kControlContentPictRes 3) is drawn; icons are not.
+B32_THUNK(_SetBevelButtonContentInfo) {
+    GuestAddr ctl = c.args.ptr(), info = c.args.ptr();
+    auto it = controls.find(ctl);
+    if (it == controls.end() || !info) return c.ret(uint32_t(-50));
+    int type = c.mem.read<int16_t>(info);
+    GuestAddr picture = 0;
+    if (type == 131) picture = c.mem.read<uint32_t>(info + 2);
+    else if (type == 3) picture = b32::appkit::guestResource(c, 'PICT', c.mem.read<int16_t>(info + 2));
+    it->second.picture = picture;
+    drawControl(c, ctl);
+    c.ret(0);
+}
+// OSErr SetBevelButtonGraphicAlignment(ControlRef, ControlButtonGraphicAlignment, SInt16 hOffset, SInt16 vOffset)
+B32_THUNK(_SetBevelButtonGraphicAlignment) {
+    GuestAddr ctl = c.args.ptr();
+    int alignment = int16_t(c.args.u32());
+    auto it = controls.find(ctl);
+    if (it == controls.end()) return c.ret(uint32_t(-50));
+    it->second.graphicAlignment = alignment;
+    c.ret(0);
+}
+// OSErr SetBevelButtonTextPlacement(ControlRef, ControlButtonTextPlacement)
+B32_THUNK(_SetBevelButtonTextPlacement) {
+    GuestAddr ctl = c.args.ptr();
+    int placement = int16_t(c.args.u32());
+    auto it = controls.find(ctl);
+    if (it == controls.end()) return c.ret(uint32_t(-50));
+    it->second.textPlacement = placement;
+    c.ret(0);
+}
+// OSErr SetBevelButtonTextAlignment(ControlRef, ControlButtonTextAlignment, SInt16 hOffset): titles are centred here.
+B32_THUNK(_SetBevelButtonTextAlignment) { c.ret(controls.count(c.args.ptr()) ? 0 : uint32_t(-50)); }
+// OSErr SetBevelButtonMenuValue(ControlRef, SInt16): a bevel button's menu isn't shown here.
+B32_THUNK(_SetBevelButtonMenuValue) { c.ret(controls.count(c.args.ptr()) ? 0 : uint32_t(-50)); }
 // void HiliteControl(ControlRef, ControlPartCode): 0 normal, 255 dimmed, a part hilited.
 B32_THUNK(_HiliteControl) {
     GuestAddr ctl = c.args.ptr(), p = ctlRec(c, ctl);

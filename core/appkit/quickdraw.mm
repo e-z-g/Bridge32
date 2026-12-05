@@ -665,6 +665,90 @@ B32_THUNK(_PortChanged) {}
 B32_THUNK(_OpenPort) { b32::appkit::currentPort = c.args.ptr(); }
 // GetPicture is carbon_files.mm's (a 'PICT' resource); a picture isn't drawn yet.
 B32_THUNK(_KillPicture) { c.args.ptr(); }
+// PicHandle OpenPicture(const Rect *frame), void ClosePicture(void): a picture recorded as its pixels. The drawing
+// between them goes into white 32-bit pixels of the frame's size (an offscreen port made current), and ClosePicture
+// stores them as a version 2 PICT of one DirectBitsRect (0x9A, unpacked xRGB rows), which DrawPicture reads.
+// REALbasic records its bevel buttons' pictures so, with a DrawPicture of its own picture (Turing Time). Lines and
+// text a program records come out as pixels too, not as their opcodes.
+namespace {
+struct PictureRecording {
+    GuestAddr handle = 0, world = 0, base = 0, savedPort = 0;
+    int16_t frame[4] = {0, 0, 0, 0};
+};
+std::mutex recordingLock;
+PictureRecording recording;
+void putBE16(std::vector<uint8_t> &b, uint32_t v) { b.push_back(uint8_t(v >> 8)), b.push_back(uint8_t(v)); }
+void putBE32(std::vector<uint8_t> &b, uint32_t v) { putBE16(b, v >> 16), putBE16(b, v & 0xFFFF); }
+void putRect(std::vector<uint8_t> &b, const int16_t r[4]) { for (int i = 0; i < 4; i++) putBE16(b, uint16_t(r[i])); }
+}  // namespace
+B32_THUNK(_OpenPicture) {
+    GuestAddr rect = c.args.ptr();
+    std::lock_guard guard(recordingLock);
+    if (!rect || recording.handle) return c.ret(0);
+    int16_t frame[4];
+    for (int i = 0; i < 4; i++) frame[i] = c.mem.read<int16_t>(rect + uint32_t(i) * 2);
+    int w = frame[3] - frame[1], h = frame[2] - frame[0];
+    if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return c.ret(0);
+    GuestAddr base = c.heap.alloc(uint32_t(w * h * 4));
+    std::memset(c.mem.ptr<uint8_t>(base), 0xFF, size_t(w) * size_t(h) * 4);
+    GuestAddr bounds = c.heap.alloc(8);
+    writeRect(c.rt, bounds, frame[0], frame[1], frame[2], frame[3]);
+    GuestAddr pixmap = newPixMapHandle(c.rt, base, uint32_t(w) * 4, bounds, 32);
+    GuestAddr world = newWorldPort(c.rt, pixmap, bounds);
+    GuestAddr handle = c.heap.alloc(4), block = c.heap.calloc(1, 10);
+    c.mem.write<uint32_t>(handle, block);
+    recording = {handle, world, base, currentPort, {frame[0], frame[1], frame[2], frame[3]}};
+    b32::appkit::setCurrentPort(c.rt, world);
+    c.ret(handle);
+}
+B32_THUNK(_ClosePicture) {
+    PictureRecording r;
+    {
+        std::lock_guard guard(recordingLock);
+        r = recording;
+        recording = {};
+    }
+    if (!r.handle) return;
+    int w = r.frame[3] - r.frame[1], h = r.frame[2] - r.frame[0];
+    std::vector<uint8_t> b;
+    putBE16(b, 0);  // picSize, below
+    putRect(b, r.frame);
+    putBE16(b, 0x0011), putBE16(b, 0x02FF);  // version 2
+    putBE16(b, 0x0C00), putBE32(b, 0xFFFE0000), putBE32(b, 72 << 16), putBE32(b, 72 << 16), putRect(b, r.frame), putBE32(b, 0);
+    putBE16(b, 0x0001), putBE16(b, 10), putRect(b, r.frame);  // clip
+    putBE16(b, 0x009A), putBE32(b, 0x000000FF);
+    putBE16(b, uint32_t(w * 4) | 0x8000), putRect(b, r.frame);
+    putBE16(b, 0), putBE16(b, 1), putBE32(b, 0), putBE32(b, 72 << 16), putBE32(b, 72 << 16);  // pmVersion, packType 1
+    putBE16(b, 16), putBE16(b, 32), putBE16(b, 3), putBE16(b, 8);  // RGBDirect, 32 bits, 3 components of 8
+    putBE32(b, 0), putBE32(b, 0), putBE32(b, 0);
+    putRect(b, r.frame), putRect(b, r.frame), putBE16(b, 0);  // source, destination, srcCopy
+    const uint8_t *pixels = c.mem.ptr<uint8_t>(r.base);
+    b.insert(b.end(), pixels, pixels + size_t(w) * size_t(h) * 4);  // x, R, G, B: a GWorld's bytes
+    putBE16(b, 0x00FF);
+    b[0] = uint8_t(b.size() >> 8), b[1] = uint8_t(b.size());
+    GuestAddr block = c.heap.alloc(uint32_t(b.size()));
+    c.mem.copyIn(block, b.data(), b.size());
+    c.heap.free(c.mem.read<uint32_t>(r.handle));
+    c.mem.write<uint32_t>(r.handle, block);
+    if (currentPort == r.world) b32::appkit::setCurrentPort(c.rt, r.savedPort);
+}
+// OSErr GetPictInfo(PicHandle, PictInfo *, short verb, short colorsRequested, short colorPickMethod, short version):
+// the frame (the picture's big-endian picFrame), 72 dpi and the deepest depth there may be, 32; nothing counted.
+// PictInfo (PictUtils.h, mac68k alignment): version 0, uniqueColors 2, thePalette 6, theColorTable 10, hRes 14, vRes 18,
+// depth 22, sourceRect 24, the counts and handles from 32; 104 bytes.
+B32_THUNK(_GetPictInfo) {
+    GuestAddr pic = c.args.ptr(), out = c.args.ptr();
+    GuestAddr block = pic ? c.mem.read<uint32_t>(pic) : 0;
+    if (!block || !out) return c.ret(uint32_t(-50));
+    for (uint32_t i = 0; i < 104; i += 2) c.mem.write<uint16_t>(out + i, 0);
+    c.mem.write<int32_t>(out + 14, 72 << 16);
+    c.mem.write<int32_t>(out + 18, 72 << 16);
+    c.mem.write<int16_t>(out + 22, 32);
+    const uint8_t *p = c.mem.ptr<uint8_t>(block);
+    for (int i = 0; i < 4; i++) c.mem.write<int16_t>(out + 24 + uint32_t(i) * 2, int16_t(p[2 + i * 2] << 8 | p[3 + i * 2]));
+    c.mem.write<int32_t>(out + 68, 1);  // pixMapCount
+    c.ret(0);
+}
 // void QDFlushPortBuffer(CGrafPtr, RgnHandle): a view's port is shown (see CopyBits, below).
 void showViewPortIfAny(Runtime &rt, GuestAddr port);
 B32_THUNK(_QDFlushPortBuffer) {
@@ -1296,6 +1380,7 @@ struct Importer {
     int16_t bounds[4] = {0, 0, 0, 0};  // top, left, bottom, right; the image's own size until set
     bool boundsSet = false;
     GuestAddr port = 0;
+    int32_t graphicsMode = 0;  // GraphicsImportSetGraphicsMode's; the alpha ones (256-260) blend over the port
 };
 std::mutex importersLock;
 std::unordered_map<GuestAddr, Importer> importers;
@@ -1377,6 +1462,29 @@ void writePixels(const std::vector<uint8_t> &argb, size_t width, size_t height, 
                 uint8_t *d = pixels + size_t(y) * rowBytes + size_t(x) * 2;
                 d[0] = uint8_t(v >> 8), d[1] = uint8_t(v);
             }
+        }
+}
+
+// The port's pixels in a rect, read into an ARGB buffer as writePixels writes them, opaque: what an image drawn in
+// an alpha graphics mode is blended over.
+void readPixels(std::vector<uint8_t> &argb, size_t width, size_t height, const uint8_t *pixels, uint32_t rowBytes,
+                int depth, uint32_t order, int top, int left, int bottom, int right) {
+    for (int y = std::max(top, 0); y < std::min(bottom, int(height)); y++)
+        for (int x = std::max(left, 0); x < std::min(right, int(width)); x++) {
+            uint8_t *d = &argb[(size_t(y) * width + size_t(x)) * 4];
+            uint8_t r, g, b;
+            if (depth == 32) {
+                const uint8_t *p = pixels + size_t(y) * rowBytes + size_t(x) * 4;
+                if (order == 'BGRA') b = p[0], g = p[1], r = p[2];
+                else if (order == 'RGBA') r = p[0], g = p[1], b = p[2];
+                else if (order == 'ABGR') b = p[1], g = p[2], r = p[3];
+                else r = p[1], g = p[2], b = p[3];
+            } else {
+                const uint8_t *p = pixels + size_t(y) * rowBytes + size_t(x) * 2;
+                uint16_t v = uint16_t(p[0] << 8 | p[1]);
+                r = uint8_t(((v >> 10) & 31) * 255 / 31), g = uint8_t(((v >> 5) & 31) * 255 / 31), b = uint8_t((v & 31) * 255 / 31);
+            }
+            d[0] = 255, d[1] = r, d[2] = g, d[3] = b;
         }
 }
 
@@ -1545,6 +1653,42 @@ B32_THUNK(_GraphicsImportGetNaturalBounds) {
     writeRect(c.rt, rect, 0, 0, int16_t(CGImageGetHeight(imp->image)), int16_t(CGImageGetWidth(imp->image)));
     c.ret(0);
 }
+// ComponentResult GraphicsImportGetImageCount(GraphicsImportComponent, unsigned long *): the images ImageIO finds
+B32_THUNK(_GraphicsImportGetImageCount) {
+    GuestAddr instance = c.args.ptr(), out = c.args.ptr();
+    std::lock_guard guard(importersLock);
+    Importer *imp = importerFor(instance);
+    if (!imp || !imp->data) return c.ret(uint32_t(kParamErr));
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)imp->data, nullptr);
+    size_t count = source ? CGImageSourceGetCount(source) : 0;
+    if (source) CFRelease(source);
+    if (out) c.mem.write<uint32_t>(out, uint32_t(count));
+    c.ret(0);
+}
+// ComponentResult GraphicsImportGetImageDescription(GraphicsImportComponent, ImageDescriptionHandle *): a new
+// description with the image's size and depth (32, or 40 for grey: ImageCompression.h's 33-40). ImageDescription:
+// idSize 0, cType 4, width 32, height 34, hRes 36, vRes 40, frameCount 48, depth 82, clutID 84; 86 bytes.
+B32_THUNK(_GraphicsImportGetImageDescription) {
+    GuestAddr instance = c.args.ptr(), out = c.args.ptr();
+    std::lock_guard guard(importersLock);
+    Importer *imp = importerFor(instance);
+    if (!imp || !decode(*imp) || !out) return c.ret(uint32_t(kParamErr));
+    CGColorSpaceRef space = CGImageGetColorSpace(imp->image);
+    bool grey = space && CGColorSpaceGetModel(space) == kCGColorSpaceModelMonochrome;
+    GuestAddr handle = c.heap.alloc(4), desc = c.heap.calloc(1, 86);
+    c.mem.write<uint32_t>(handle, desc);
+    c.mem.write<int32_t>(desc, 86);
+    c.mem.write<uint32_t>(desc + 4, 'raw ');
+    c.mem.write<int16_t>(desc + 32, int16_t(CGImageGetWidth(imp->image)));
+    c.mem.write<int16_t>(desc + 34, int16_t(CGImageGetHeight(imp->image)));
+    c.mem.write<int32_t>(desc + 36, 72 << 16);
+    c.mem.write<int32_t>(desc + 40, 72 << 16);
+    c.mem.write<int16_t>(desc + 48, 1);
+    c.mem.write<int16_t>(desc + 82, grey ? 40 : 32);
+    c.mem.write<int16_t>(desc + 84, -1);
+    c.mem.write<uint32_t>(out, handle);
+    c.ret(0);
+}
 // ComponentResult GraphicsImportGetBoundsRect(GraphicsImportComponent, Rect *)
 B32_THUNK(_GraphicsImportGetBoundsRect) {
     GuestAddr instance = c.args.ptr(), rect = c.args.ptr();
@@ -1607,14 +1751,18 @@ B32_THUNK(_GraphicsImportDraw) {
     }
     int top = imp->bounds[0] - px.top, left = imp->bounds[1] - px.left;
     int bottom = imp->bounds[2] - px.top, right = imp->bounds[3] - px.left;
-    CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
-    CGContextSetBlendMode(context, kCGBlendModeCopy);
-    CGContextDrawImage(context, CGRectMake(left, CGFloat(height) - bottom, right - left, bottom - top), imp->image);
-    CGContextRelease(context);
     // The PixMap's pixelFormat (38): QTNewGWorldFromPtr's 'BGRA', 'RGBA' or 'ABGR'; anything else is ARGB.
     GuestAddr port = imp->port ? imp->port : currentPort;
     GuestAddr pixmapHandle = c.mem.read<uint32_t>(port + b32::appkit::kPortPixMap);
     uint32_t order = pixmapHandle ? c.mem.read<uint32_t>(c.mem.read<uint32_t>(pixmapHandle) + 38) : 0;
+    // An alpha graphics mode (graphicsModeStraightAlpha 256 and the others to 260, ImageCompression.h) draws over
+    // what the port has: MBS's picture plugin draws Walking Stick's pictures so.
+    bool blend = imp->graphicsMode >= 256 && imp->graphicsMode <= 260;
+    if (blend) readPixels(argb, width, height, c.mem.ptr<uint8_t>(px.base), px.rowBytes, px.depth, order, top, left, bottom, right);
+    CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+    CGContextSetBlendMode(context, blend ? kCGBlendModeNormal : kCGBlendModeCopy);
+    CGContextDrawImage(context, CGRectMake(left, CGFloat(height) - bottom, right - left, bottom - top), imp->image);
+    CGContextRelease(context);
     writePixels(argb, width, height, c.mem.ptr<uint8_t>(px.base), px.rowBytes, px.depth, order, top, left, bottom, right);
     c.ret(0);
 }
@@ -1667,6 +1815,29 @@ B32_THUNK(_DecompressImage) {
     c.ret(0);
 }
 B32_THUNK(_GraphicsImportSetQuality) { c.ret(0); }
+// ComponentResult GraphicsImportSetGraphicsMode(GraphicsImportComponent, long mode, const RGBColor *opColor)
+// (the colour is not used: graphicsModeStraightAlphaBlend's weight is taken as full)
+B32_THUNK(_GraphicsImportSetGraphicsMode) {
+    GuestAddr instance = c.args.ptr();
+    int32_t mode = c.args.i32();
+    std::lock_guard guard(importersLock);
+    Importer *imp = importerFor(instance);
+    if (!imp) return c.ret(uint32_t(kParamErr));
+    imp->graphicsMode = mode;
+    c.ret(0);
+}
+// OSErr GetImageDescriptionCTable(ImageDescriptionHandle, CTabHandle *): a direct image has none.
+B32_THUNK(_GetImageDescriptionCTable) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(0);
+}
+// Boolean QDIsPortBuffered(CGrafPtr): every window is, on Mac OS X.
+B32_THUNK(_QDIsPortBuffered) {
+    c.args.ptr();
+    c.ret(1);
+}
 
 // --- NSQuickDrawView's port and CopyBits ----------------------------------------------------------------------
 // A view's port (-[NSQuickDrawView qdPort]) has 32-bit pixels of the guest's own, which the guest draws into or

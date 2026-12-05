@@ -143,6 +143,9 @@ B32_THUNK(_NSAddImage) {
 }
 // NSSymbol NSLookupSymbolInImage(const struct mach_header *, const char *name, uint32_t options): the symbol is
 // its address. In a system library's stand-in, the host's thunks and constants; in a guest image, its exports.
+// void __sinit(void): libc's stdio set-up (its streams), which a PowerPC program's C++ runtime calls first
+// (REALbasic's rbframework); the host's stdio is set up already.
+B32_THUNK(___sinit) {}
 B32_THUNK(_NSLookupSymbolInImage) {
     GuestAddr header = c.args.ptr();
     std::string name = c.mem.cstr(c.args.ptr());

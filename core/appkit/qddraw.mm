@@ -18,6 +18,7 @@
 
 #import <AppKit/AppKit.h>
 #include <CoreText/CoreText.h>
+#include <ImageIO/ImageIO.h>
 
 #include <algorithm>
 #include <cmath>
@@ -905,6 +906,79 @@ bool pictureBits(Reader &rd, int op, const Surface &s, const PictureMap &map, co
     return true;
 }
 
+// A picture's rect opcode (0x30-0x34: frame, paint, erase, invert, fill) on a surface, in the given colours, within
+// its clip; the pen is one pixel and a fill pattern is taken as the fore colour.
+void pictureRect(const Surface &s, Rect16 r, int verb, uint32_t foreRgb, uint32_t backRgb) {
+    int top = std::max(r.top, s.clipTop), bottom = std::min(r.bottom, s.clipBottom);
+    int left = std::max(r.left, s.clipLeft), right = std::min(r.right, s.clipRight);
+    uint32_t value = valueOf(s, verb == 2 ? backRgb : foreRgb);
+    for (int y = top; y < bottom; y++)
+        for (int x = left; x < right; x++) {
+            if (verb == 0 && y != r.top && y != r.bottom - 1 && x != r.left && x != r.right - 1) continue;
+            putRaw(s, x, y, verb == 3 ? inverted(s, getRaw(s, x, y)) : value);
+        }
+}
+// A picture's compressed QuickTime image (opcode 0x8200, after its length): version, matrix (MatrixRecord, 36 bytes),
+// matteSize, matteRect, mode, srcRect, accuracy, maskSize, the matte's description and data, the mask region, then
+// the ImageDescription (idSize at 0, dataSize at 44) and the image's data. Images ImageIO reads (PNG, JPEG, TIFF,
+// GIF...) are drawn, at the matrix's scale and offset; others are left out. REALbasic stores its pictures so.
+void pictureQuickTime(const uint8_t *p, size_t size, const Surface &s, const PictureMap &map, uint32_t backRgb) {
+    Reader rd{p, size};
+    rd.u16();  // version
+    int32_t m[9];
+    for (int32_t &v : m) v = int32_t(rd.u32());
+    uint32_t matteSize = rd.u32();
+    rd.rect();
+    int mode = rd.u16();
+    Rect16 src = rd.rect();
+    rd.u32();  // accuracy
+    uint32_t maskSize = rd.u32();
+    rd.skip(matteSize);  // the matte (its description and data) isn't drawn
+    Region mask;
+    bool hasMask = false;
+    if (maskSize) {
+        mask = regionFromBytes(p + rd.at, std::min<size_t>(maskSize, size - std::min(size, rd.at)), true);
+        hasMask = true;
+        rd.skip(maskSize);
+    }
+    size_t desc = rd.at;
+    uint32_t idSize = rd.u32();
+    if (!rd.ok() || idSize < 86 || desc + idSize > size) return;
+    Reader dr{p + desc, idSize};
+    dr.skip(44);
+    uint32_t dataSize = dr.u32();
+    size_t data = desc + idSize;
+    if (!dataSize || data + dataSize > size) dataSize = uint32_t(size - std::min(size, data));
+    NSData *bytes = [NSData dataWithBytes:p + data length:dataSize];
+    CGImageSourceRef source = CGImageSourceCreateWithData((CFDataRef)bytes, nullptr);
+    CGImageRef image = source ? CGImageSourceCreateImageAtIndex(source, 0, nullptr) : nullptr;
+    if (source) CFRelease(source);
+    if (!image) {
+        static bool told = false;
+        if (!told) log("DrawPicture: a '%.4s' QuickTime image not decoded", reinterpret_cast<const char *>(p + desc + 4)), told = true;
+        return;
+    }
+    int w = int(CGImageGetWidth(image)), h = int(CGImageGetHeight(image));
+    std::vector<uint32_t> pixels(size_t(w) * size_t(h), backRgb);
+    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+    CGContextRef context = CGBitmapContextCreate(pixels.data(), size_t(w), size_t(h), 8, size_t(w) * 4, rgb,
+                                                 uint32_t(kCGImageAlphaNoneSkipFirst) | uint32_t(kCGBitmapByteOrder32Host));
+    CGColorSpaceRelease(rgb);
+    if (context) {
+        CGContextDrawImage(context, CGRectMake(0, 0, w, h), image);
+        CGContextRelease(context);
+    }
+    CGImageRelease(image);
+    for (uint32_t &v : pixels) v &= 0xFFFFFF;
+    if (src.right <= src.left || src.bottom <= src.top) src = {0, 0, h, w};
+    // The matrix: Fixed scale at [0][0] and [1][1], offset at [2][0] and [2][1] (rotation is not drawn).
+    double sx = m[0] / 65536.0, sy = m[4] / 65536.0, tx = m[6] / 65536.0, ty = m[7] / 65536.0;
+    Rect16 at{int(std::lround(src.top * sy + ty)), int(std::lround(src.left * sx + tx)), int(std::lround(src.bottom * sy + ty)),
+              int(std::lround(src.right * sx + tx))};
+    int blitMode = (mode & 0x7F) == 64 ? 0 : (mode & 0x7F);
+    blitImage(s, pixels, w, h, Rect16{0, 0, h, w}, src, at, hasMask ? &mask : nullptr, map, blitMode, backRgb);
+}
+
 // Draws a picture (PicHandle) into the current port's dstRect. Version 2 pictures (and version 1 bits): their
 // pixel opcodes, with the colour, pen and comment opcodes read past; a shape opcode or one not known ends the
 // picture, logged once.
@@ -932,17 +1006,39 @@ void drawPictureOn(Call &c, GuestAddr handle, Rect16 dst, Surface &s, const Port
     bool v1 = bytes[10] == 0x11 && bytes[11] == 0x01;
     if (!v1 && !v2) return;
     rd.at = v2 ? 14 : 12;
+    uint32_t foreRgb = rgbOf(st.fore), backRgb = rgbOf(st.back);
+    Rect16 lastRect{0, 0, 0, 0};
+    auto mapped = [&](Rect16 r) { return Rect16{map.y(r.top), map.x(r.left), map.y(r.bottom), map.x(r.right)}; };
     for (int guard = 0; guard < 100000 && rd.at < rd.size; guard++) {
         if (v2 && (rd.at & 1)) rd.at++;
         int op = v2 ? rd.u16() : rd.u8();
         switch (op) {
+        case 0x1A: case 0x1B: {  // RGBFgCol, RGBBkCol
+            uint32_t r = uint32_t(rd.u16()) >> 8, g = uint32_t(rd.u16()) >> 8, b = uint32_t(rd.u16()) >> 8;
+            (op == 0x1A ? foreRgb : backRgb) = r << 16 | g << 8 | b;
+            break;
+        }
+        case 0x30: case 0x31: case 0x32: case 0x33: case 0x34:  // a rect: frame, paint, erase, invert, fill
+            lastRect = rd.rect();
+            pictureRect(s, mapped(lastRect), op - 0x30, foreRgb, backRgb);
+            break;
+        case 0x38: case 0x39: case 0x3A: case 0x3B: case 0x3C:  // the same rect again
+            pictureRect(s, mapped(lastRect), op - 0x38, foreRgb, backRgb);
+            break;
+        case 0x8200: case 0x8201: {  // a QuickTime image, compressed or not
+            uint32_t length = rd.u32();
+            size_t start = rd.at;
+            if (op == 0x8200 && start + length <= rd.size) pictureQuickTime(rd.p + start, length, s, map, backRgb);
+            rd.at = start + length;
+            break;
+        }
         case 0x00: case 0x1E: case 0x1C: break;               // NOP, DefHilite, HiliteMode
         case 0xFF: goto done;                                   // the end
         case 0x0C00: rd.skip(24); break;                        // the version 2 header
         case 0x01: rd.skip(size_t(rd.u16()) - 2); break;        // clip region
         case 0x03: case 0x04: case 0x05: case 0x08: case 0x0D: case 0x11: case 0x15: case 0x16: case 0x23: case 0xA0: rd.skip(2); break;
         case 0x06: case 0x07: case 0x0B: case 0x0C: case 0x0E: case 0x0F: case 0x21: rd.skip(4); break;
-        case 0x1A: case 0x1B: case 0x1D: case 0x1F: case 0x22: rd.skip(6); break;
+        case 0x1D: case 0x1F: case 0x22: rd.skip(6); break;
         case 0x02: case 0x09: case 0x0A: case 0x10: case 0x20: rd.skip(8); break;
         case 0x12: case 0x13: case 0x14: goto done;            // pixel patterns: not read
         case 0xA1: rd.skip(2), rd.skip(size_t(rd.u16())); break;
@@ -1002,6 +1098,7 @@ bool renderPicture(Call &c, const std::vector<uint8_t> &pict, int width, int hei
 // For the List Manager (listmgr.mm): a rect of the current port erased or inverted, and text drawn at the pen.
 namespace b32::appkit {
 void qdEraseRect(Call &c, int top, int left, int bottom, int right) { drawShape(c, Verb::Erase, Shape::Rect, {top, left, bottom, right}); }
+void qdDrawPicture(Call &c, GuestAddr picture, int top, int left, int bottom, int right) { drawPicture(c, picture, {top, left, bottom, right}); }
 void qdInvertRect(Call &c, int top, int left, int bottom, int right) { drawShape(c, Verb::Invert, Shape::Rect, {top, left, bottom, right}); }
 void qdDrawText(Call &c, const std::string &text) { drawTextAtPen(c, macRoman(text.data(), text.size())); }
 void qdFrameRect(Call &c, int top, int left, int bottom, int right) { drawShape(c, Verb::Frame, Shape::Rect, {top, left, bottom, right}); }
@@ -1341,10 +1438,23 @@ B32_THUNK(_SetClip) {
     if (r.rect && r.top <= -32000 && r.left <= -32000 && r.bottom >= 32000 && r.right >= 32000) bytes.clear();
     b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &p) { p.clip = bytes; });
 }
+namespace {
+void copyClip(Call &c, GuestAddr port, GuestAddr handle);
+}
 B32_THUNK(_GetClip) {
     GuestAddr handle = c.args.ptr();
-    if (!handle) return;
-    std::vector<uint8_t> bytes = b32::appkit::portState(b32::appkit::currentQuickDrawPort()).clip;
+    if (handle) copyClip(c, b32::appkit::currentQuickDrawPort(), handle);
+}
+// RgnHandle GetPortClipRegion(CGrafPtr, RgnHandle): GetClip's for any port (REALbasic tests its controls' rects
+// against it before drawing them).
+B32_THUNK(_GetPortClipRegion) {
+    GuestAddr port = c.args.ptr(), handle = c.args.ptr();
+    if (handle && port) copyClip(c, port, handle);
+    c.ret(handle);
+}
+namespace {
+void copyClip(Call &c, GuestAddr port, GuestAddr handle) {
+    std::vector<uint8_t> bytes = b32::appkit::portState(port).clip;
     if (bytes.empty()) {  // the whole plane
         bytes.resize(10);
         const int fields[5] = {10, -32767, -32767, 32767, 32767};
@@ -1361,6 +1471,7 @@ B32_THUNK(_GetClip) {
     }
     c.mem.copyIn(block, bytes.data(), bytes.size());
 }
+}  // namespace
 
 // void SetOrigin(short h, short v): the port's top left becomes (h, v). A GWorld's rect and its PixMap's bounds
 // move by the change, as QuickDraw moved them; a window's origin is kept with its port.
@@ -1740,8 +1851,7 @@ void copyBits(Call &c, Surface &src, Surface &dst, Rect16 s, Rect16 d, int mode,
 }
 // A destination map that is a port's own (the current port's PixMap, or the screen's for a window) is clipped as
 // the port is.
-void clipToPort(Call &c, Surface &dst) {
-    GuestAddr port = b32::appkit::currentQuickDrawPort();
+void clipToPort(Call &c, Surface &dst, GuestAddr port) {
     Surface ps;
     if (!port || !surfaceForPort(c.rt, port, ps) || ps.base != dst.base) return;
     dst.clipTop = std::max(dst.clipTop, ps.clipTop), dst.clipLeft = std::max(dst.clipLeft, ps.clipLeft);
@@ -1749,6 +1859,7 @@ void clipToPort(Call &c, Surface &dst) {
     // The windows in front, from the port's pixmap coordinates to this map's (the same pixels, maybe other bounds).
     for (auto r : ps.covered) dst.covered.push_back({r[0] - ps.top + dst.top, r[1] - ps.left + dst.left, r[2] - ps.top + dst.top, r[3] - ps.left + dst.left});
 }
+void clipToPort(Call &c, Surface &dst) { clipToPort(c, dst, b32::appkit::currentQuickDrawPort()); }
 }  // namespace
 
 // void CopyBits(const BitMap *src, const BitMap *dst, const Rect *srcRect, const Rect *dstRect, short mode,
@@ -1796,6 +1907,177 @@ B32_THUNK(_CopyMask) {
              maskRect ? readRect(c.mem, maskRect) : readRect(c.mem, srcRect));
     b32::appkit::showAfterCopyInto(c.rt, dst.base);
 }
+// --- QuickTime's decompression sequences over uncompressed pixels -----------------------------------------------
+// MakeImageDescriptionForPixMap describes a PixMap's pixels ('raw '); a sequence begun on such a description copies
+// the pixels of each frame (a base address with the PixMap's layout) into a port through a matrix's scale and offset:
+// CopyBits by another name. MBS's QuickTime plugin copies one GWorld into another so (Walking Stick's pictures).
+// Other codecs and rotating matrices are refused (codecErr). ImageDescription (ImageCompression.h): idSize 0,
+// cType 4, width 32, height 34, hRes 36, vRes 40, dataSize 44, frameCount 48, name 50 (Str31), depth 82, clutID 84;
+// 86 bytes. MatrixRecord: Fixed matrix[3][3], scale at [0][0] and [1][1], offset at [2][0] and [2][1].
+namespace {
+struct DecompressSequence {
+    GuestAddr layout = 0;  // a copy of the described PixMap, its baseAddr set to each frame's data
+    GuestAddr port = 0;
+    Rect16 source{};       // in the image's coordinates (0, 0 at its top left)
+    double scaleX = 1, scaleY = 1, offsetX = 0, offsetY = 0;
+    int mode = 0;
+    Region mask;
+    bool masked = false;
+};
+std::mutex sequencesLock;
+std::unordered_map<GuestAddr, GuestAddr> describedPixMaps;  // ImageDescriptionHandle -> the PixMap copy
+std::unordered_map<uint32_t, DecompressSequence> sequences;
+uint32_t nextSequence = 1;
+constexpr int32_t kParamErr = -50;
+double fixedValue(GuestMemory &mem, GuestAddr at) { return mem.read<int32_t>(at) / 65536.0; }
+}  // namespace
+
+// OSErr MakeImageDescriptionForPixMap(PixMapHandle, ImageDescriptionHandle *)
+B32_THUNK(_MakeImageDescriptionForPixMap) {
+    GuestAddr pmHandle = c.args.ptr(), out = c.args.ptr();
+    GuestAddr pm = pmHandle ? c.mem.read<uint32_t>(pmHandle) : 0;
+    if (!pm || !out) return c.ret(uint32_t(kParamErr));
+    GuestAddr layout = c.heap.calloc(1, 50);
+    std::memcpy(c.mem.ptr<uint8_t>(layout), c.mem.ptr<uint8_t>(pm), 50);
+    int16_t top = c.mem.read<int16_t>(pm + 6), left = c.mem.read<int16_t>(pm + 8);
+    int16_t bottom = c.mem.read<int16_t>(pm + 10), right = c.mem.read<int16_t>(pm + 12);
+    uint16_t rowBytes = c.mem.read<uint16_t>(pm + 4);
+    int16_t depth = (rowBytes & 0x8000) ? c.mem.read<int16_t>(pm + 32) : 1;
+    GuestAddr handle = c.heap.alloc(4), desc = c.heap.calloc(1, 86);
+    c.mem.write<uint32_t>(handle, desc);
+    c.mem.write<int32_t>(desc, 86);
+    c.mem.write<uint32_t>(desc + 4, 'raw ');
+    c.mem.write<int16_t>(desc + 32, int16_t(right - left));
+    c.mem.write<int16_t>(desc + 34, int16_t(bottom - top));
+    c.mem.write<int32_t>(desc + 36, 72 << 16);
+    c.mem.write<int32_t>(desc + 40, 72 << 16);
+    c.mem.write<int32_t>(desc + 44, int32_t(uint32_t(rowBytes & 0x3FFF) * uint32_t(bottom - top)));
+    c.mem.write<int16_t>(desc + 48, 1);
+    c.mem.write<int16_t>(desc + 82, depth);
+    c.mem.write<int16_t>(desc + 84, -1);
+    {
+        std::lock_guard guard(sequencesLock);
+        describedPixMaps[handle] = layout;
+    }
+    c.mem.write<uint32_t>(out, handle);
+    c.ret(0);
+}
+// void RectMatrix(MatrixRecord *, const Rect *srcRect, const Rect *dstRect): the scale and offset that take one rect
+// onto the other.
+B32_THUNK(_RectMatrix) {
+    GuestAddr matrix = c.args.ptr(), from = c.args.ptr(), to = c.args.ptr();
+    if (!matrix || !from || !to) return;
+    Rect16 s = readRect(c.mem, from), d = readRect(c.mem, to);
+    double sx = s.right > s.left ? double(d.right - d.left) / (s.right - s.left) : 1;
+    double sy = s.bottom > s.top ? double(d.bottom - d.top) / (s.bottom - s.top) : 1;
+    int32_t values[9] = {int32_t(lround(sx * 65536)), 0, 0, 0, int32_t(lround(sy * 65536)), 0,
+                         int32_t(lround((d.left - s.left * sx) * 65536)), int32_t(lround((d.top - s.top * sy) * 65536)),
+                         0x40000000};  // the last column is Fract (2.30): 0, 0, 1
+    for (int i = 0; i < 9; i++) c.mem.write<int32_t>(matrix + uint32_t(i) * 4, values[i]);
+}
+// OSErr DecompressSequenceBeginS(ImageSequence *, ImageDescriptionHandle, Ptr data, long dataSize, CGrafPtr port,
+// GDHandle, const Rect *srcRect, MatrixRecordPtr, short mode, RgnHandle mask, CodecFlags, CodecQ accuracy,
+// DecompressorComponent): the port 0 is the current one; no matrix is the identity.
+B32_THUNK(_DecompressSequenceBeginS) {
+    GuestAddr out = c.args.ptr(), descHandle = c.args.ptr();
+    c.args.ptr();
+    c.args.u32();
+    GuestAddr port = c.args.ptr();
+    c.args.ptr();
+    GuestAddr srcRect = c.args.ptr(), matrix = c.args.ptr();
+    int mode = int16_t(c.args.u32());
+    GuestAddr maskHandle = c.args.ptr();
+    DecompressSequence sequence;
+    {
+        std::lock_guard guard(sequencesLock);
+        auto it = describedPixMaps.find(descHandle);
+        if (it != describedPixMaps.end()) sequence.layout = it->second;
+    }
+    if (!sequence.layout) {
+        GuestAddr desc = descHandle ? c.mem.read<uint32_t>(descHandle) : 0;
+        log("DecompressSequenceBeginS: '%.4s' isn't decompressed here (only a PixMap's own description)",
+            desc ? c.mem.ptr<char>(desc + 4) : "?");
+        if (out) c.mem.write<uint32_t>(out, 0);
+        return c.ret(uint32_t(-8960));  // codecErr
+    }
+    if (matrix && (c.mem.read<int32_t>(matrix + 4) || c.mem.read<int32_t>(matrix + 12))) {
+        log("DecompressSequenceBeginS: a rotating or skewing matrix isn't drawn here");
+        if (out) c.mem.write<uint32_t>(out, 0);
+        return c.ret(uint32_t(-8960));
+    }
+    GuestAddr layout = sequence.layout;
+    int16_t top = c.mem.read<int16_t>(layout + 6), left = c.mem.read<int16_t>(layout + 8);
+    int16_t bottom = c.mem.read<int16_t>(layout + 10), right = c.mem.read<int16_t>(layout + 12);
+    sequence.source = srcRect ? readRect(c.mem, srcRect) : Rect16{0, 0, bottom - top, right - left};
+    if (matrix) {
+        sequence.scaleX = fixedValue(c.mem, matrix), sequence.scaleY = fixedValue(c.mem, matrix + 16);
+        sequence.offsetX = fixedValue(c.mem, matrix + 24), sequence.offsetY = fixedValue(c.mem, matrix + 28);
+    }
+    sequence.port = port ? port : b32::appkit::currentQuickDrawPort();
+    sequence.mode = mode;
+    if (maskHandle) sequence.mask = readRegion(c.mem, maskHandle), sequence.masked = true;
+    uint32_t id;
+    {
+        std::lock_guard guard(sequencesLock);
+        id = nextSequence++;
+        sequences[id] = std::move(sequence);
+    }
+    if (out) c.mem.write<uint32_t>(out, id);
+    c.ret(0);
+}
+// OSErr DecompressSequenceFrameS(ImageSequence, Ptr data, long dataSize, CodecFlags inFlags, CodecFlags *outFlags,
+// ICMCompletionProcRecordPtr): the frame drawn at once (a completion procedure is not called).
+B32_THUNK(_DecompressSequenceFrameS) {
+    uint32_t id = c.args.u32();
+    GuestAddr data = c.args.ptr();
+    c.args.u32();
+    c.args.u32();
+    GuestAddr outFlags = c.args.ptr();
+    DecompressSequence sequence;
+    {
+        std::lock_guard guard(sequencesLock);
+        auto it = sequences.find(id);
+        if (it == sequences.end()) return c.ret(uint32_t(kParamErr));
+        sequence = it->second;
+    }
+    if (!data || !sequence.port) return c.ret(uint32_t(kParamErr));
+    c.mem.write<uint32_t>(sequence.layout, data);
+    Surface src = surfaceForBits(c.mem, sequence.layout);
+    Surface dst = surfaceForBits(c.mem, sequence.port + 2);  // the CGrafPort's portPixMap and portVersion
+    clipToPort(c, dst, sequence.port);
+    Rect16 s = sequence.source;
+    Rect16 d{int(lround(s.top * sequence.scaleY + sequence.offsetY)), int(lround(s.left * sequence.scaleX + sequence.offsetX)),
+             int(lround(s.bottom * sequence.scaleY + sequence.offsetY)), int(lround(s.right * sequence.scaleX + sequence.offsetX))};
+    s = {s.top + src.top, s.left + src.left, s.bottom + src.top, s.right + src.left};  // image to PixMap coordinates
+    int mode = sequence.mode == 64 ? kSrcCopy : sequence.mode;  // ditherCopy: a plain copy
+    copyBits(c, src, dst, s, d, mode, sequence.masked ? &sequence.mask : nullptr, nullptr, {});
+    b32::appkit::showAfterCopyInto(c.rt, dst.base);
+    if (outFlags) c.mem.write<uint16_t>(outFlags, 0);
+    c.ret(0);
+}
+// OSErr CDSequenceEnd(ImageSequence)
+B32_THUNK(_CDSequenceEnd) {
+    uint32_t id = c.args.u32();
+    std::lock_guard guard(sequencesLock);
+    sequences.erase(id);
+    c.ret(0);
+}
+// short GetPixDepth(PixMapHandle): pixelSize
+B32_THUNK(_GetPixDepth) {
+    GuestAddr handle = c.args.ptr();
+    GuestAddr pm = handle ? c.mem.read<uint32_t>(handle) : 0;
+    c.ret(pm ? uint32_t(int32_t(c.mem.read<int16_t>(pm + 32))) : 0);
+}
+// OSStatus QDBeginCGContext(CGrafPtr, CGContextRef *): no Quartz context over a port here. The caller is told so
+// (paramErr, a null context): REALbasic's DrawPicture then draws with QuickDraw.
+B32_THUNK(_QDBeginCGContext) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(kParamErr));
+}
+// OSStatus QDEndCGContext(CGrafPtr, CGContextRef *)
+B32_THUNK(_QDEndCGContext) { c.ret(0); }
 B32_THUNK(_CopyDeepMask) {
     GuestAddr srcMap = c.args.ptr(), maskMap = c.args.ptr(), dstMap = c.args.ptr();
     GuestAddr srcRect = c.args.ptr(), maskRect = c.args.ptr(), dstRect = c.args.ptr();

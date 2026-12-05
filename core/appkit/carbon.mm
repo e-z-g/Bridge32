@@ -244,6 +244,7 @@ B32_THUNK(_CFBundleGetFunctionPointerForName) {
     }
     std::string symbol = std::string("_") + name.UTF8String;
     GuestAddr code = c.rt.lookUp(symbol, true);
+    if (!code) log("CFBundleGetFunctionPointerForName(%s): none here", name.UTF8String);
 #if defined(B32_GUEST_PPC)
     // A CFM caller calls what it gets through a transition vector, { code, TOC }, without wrapping it itself
     // (Zoombinis Mountain Rescue's OSXVideoRequest, for ApplicationServices' display calls): it gets one. A variable
@@ -1146,6 +1147,35 @@ GuestAddr keyboardLayoutToken(Call &c) {
     return token;
 }
 }  // namespace
+// OSStatus GetThemeFont(ThemeFontID, ScriptCode, Str255 name, SInt16 *size, Style *style): Lucida Grande, the Aqua
+// system font (Tiger's release notes: "systemFont with size systemFontSize (Lucida Grande, 13)"), in the sizes the
+// host's NSFont gives each (Appearance.h's ids: system 0, small 1, small emphasized 2, views 3, emphasized 4,
+// application 5, label 6, mini 109); the emphasized ones bold. The views font is the 12 points NSTableColumn's cells
+// had.
+B32_THUNK(_GetThemeFont) {
+    int16_t id = int16_t(c.args.u32());
+    c.args.u32();
+    GuestAddr name = c.args.ptr(), sizeOut = c.args.ptr(), styleOut = c.args.ptr();
+    double size = NSFont.systemFontSize;
+    if (id == 1 || id == 2) size = NSFont.smallSystemFontSize;
+    else if (id == 3) size = 12;
+    else if (id == 6) size = NSFont.labelFontSize;
+    else if (id == 109) size = [NSFont systemFontSizeForControlSize:NSControlSizeMini];
+    if (name) {
+        static const char kName[] = "Lucida Grande";
+        c.mem.write<uint8_t>(name, uint8_t(sizeof kName - 1));
+        c.mem.copyIn(name + 1, kName, sizeof kName - 1);
+    }
+    if (sizeOut) c.mem.write<int16_t>(sizeOut, int16_t(std::lround(size)));
+    if (styleOut) c.mem.write<uint8_t>(styleOut, id == 2 || id == 4 ? 1 : 0);
+    c.ret(0);
+}
+// TextEncoding GetApplicationTextEncoding(void): Mac Roman (kTextEncodingMacRoman 0), an English system's.
+B32_THUNK(_GetApplicationTextEncoding) { c.ret(0); }
+// short FontScript(void): the current font's script, Roman (smRoman 0).
+B32_THUNK(_FontScript) { c.ret(0); }
+// Boolean CheckEventQueueForUserCancel(void): no Command-period waiting.
+B32_THUNK(_CheckEventQueueForUserCancel) { c.ret(0); }
 B32_THUNK(_GetScriptManagerVariable) {
     constexpr int16_t kKCHRCache = 38;
     c.ret(int16_t(c.args.u32()) == kKCHRCache ? keyboardLayoutToken(c) : 0);

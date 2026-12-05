@@ -5,6 +5,7 @@
 #include "Carbon.h"
 #include "core/Log.h"
 #include "core/Runtime.h"
+#include "core/objc/Bridge.h"
 #include "core/thunks/Thunks.h"
 
 #import <AppKit/AppKit.h>
@@ -726,6 +727,67 @@ B32_THUNK(_HGetFInfo) {
     uint8_t finder[32] = {};
     finderInfoOf(path, finder);
     if (out) c.mem.copyIn(out, finder, 16);
+    c.ret(0);
+}
+// OSStatus LSCopyItemInfoForRef(const FSRef *, LSRequestedInfo, LSItemInfoRecord *): LSItemInfoRecord (LSInfo.h) is
+// flags 0, filetype 4, creator 8, extension 12 (a CFString the caller releases), iconFileName 16, kindID 20. The
+// flags asked for (kLSRequestBasicFlagsOnly 4, AppTypeFlags 8, AllFlags 0x10): plain file 1, package 2, application
+// 4, container 8, symlink 0x20 (with alias file 0x10), invisible 0x40 (a name with a dot first), native application
+// 0x80; the type and creator (TypeCreator 2) from the Finder info; the extension (Extension 1).
+B32_THUNK(_LSCopyItemInfoForRef) {
+    GuestAddr ref = c.args.ptr();
+    uint32_t wanted = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    char path[1024];
+    if (!ref || FSRefMakePath(fsRef(c, ref), reinterpret_cast<uint8_t *>(path), sizeof path) != noErr) return c.ret(uint32_t(kFnfErr));
+    struct stat st{}, lst{};
+    if (::stat(path, &st) != 0) return c.ret(uint32_t(kFnfErr));
+    ::lstat(path, &lst);
+    if (!out) return c.ret(0);
+    for (uint32_t i = 0; i < 24; i += 4) c.mem.write<uint32_t>(out + i, 0);
+    NSString *full = @(path);
+    NSString *extension = full.pathExtension;
+    bool directory = S_ISDIR(st.st_mode);
+    bool package = directory && [NSWorkspace.sharedWorkspace isFilePackageAtPath:full];
+    bool application = package ? [extension caseInsensitiveCompare:@"app"] == NSOrderedSame : false;
+    uint8_t finder[32] = {};
+    finderInfoOf(path, finder);
+    auto be32 = [&](int at) { return uint32_t(finder[at]) << 24 | uint32_t(finder[at + 1]) << 16 | uint32_t(finder[at + 2]) << 8 | finder[at + 3]; };
+    if (!directory && be32(0) == 'APPL') application = true;
+    if (wanted & 0x1C) {
+        uint32_t flags = 0;
+        if (!directory) flags |= 1;
+        if (package) flags |= 2;
+        if (application) flags |= 4 | 0x80;
+        if (directory) flags |= 8;
+        if (S_ISLNK(lst.st_mode)) flags |= 0x10 | 0x20;
+        if (full.lastPathComponent.length && [full.lastPathComponent characterAtIndex:0] == '.') flags |= 0x40;
+        c.mem.write<uint32_t>(out, flags);
+    }
+    if (wanted & 2) {
+        c.mem.write<uint32_t>(out + 4, directory ? 0 : be32(0));
+        c.mem.write<uint32_t>(out + 8, directory ? 0 : be32(4));
+    }
+    if ((wanted & 1) && extension.length) c.mem.write<uint32_t>(out + 12, c.rt.bridge().toGuest([extension copy]));
+    c.ret(0);
+}
+// OSErr FSpGetFInfo(const FSSpec *, FInfo *): fdType 0, fdCreator 4, fdFlags 8, fdLocation 10, fdFldr 14, each in the
+// program's byte order (the Finder info's are big-endian).
+B32_THUNK(_FSpGetFInfo) {
+    std::string path = specPath(c, c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    struct stat st{};
+    if (path.empty() || ::stat(path.c_str(), &st) != 0) return c.ret(uint32_t(kFnfErr));
+    if (S_ISDIR(st.st_mode)) return c.ret(uint32_t(-50));  // paramErr: a folder has no FInfo
+    uint8_t finder[32] = {};
+    finderInfoOf(path, finder);
+    auto be16 = [&](int at) { return uint16_t(finder[at] << 8 | finder[at + 1]); };
+    auto be32 = [&](int at) { return uint32_t(be16(at)) << 16 | be16(at + 2); };
+    if (out) {
+        c.mem.write<uint32_t>(out, be32(0));
+        c.mem.write<uint32_t>(out + 4, be32(4));
+        for (int at = 8; at < 16; at += 2) c.mem.write<uint16_t>(out + uint32_t(at), be16(at));
+    }
     c.ret(0);
 }
 B32_THUNK(_HSetFInfo) {

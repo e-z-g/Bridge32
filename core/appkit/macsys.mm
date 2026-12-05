@@ -164,9 +164,11 @@ void displayList(Call &c, bool active) {
 }  // namespace
 B32_THUNK(_CGGetActiveDisplayList) { displayList(c, true); }
 B32_THUNK(_CGGetOnlineDisplayList) { displayList(c, false); }
+#endif
 // CGError CGGetDisplaysWithRect(CGRect, uint32_t max, CGDirectDisplayID *displays, uint32_t *count): the rect comes as
 // four 32-bit floats in argument words (a struct by value), asked of the host (RezLib, Bubble Trouble's resolution
-// library, finds its screen so).
+// library, finds its screen so; for i386 programs too: MBS's DisplayMBS asks for it first, and without it Walking
+// Stick said its display wasn't set to millions of colours).
 B32_THUNK(_CGGetDisplaysWithRect) {
     float f[4];
     for (float &v : f) {
@@ -187,6 +189,7 @@ B32_THUNK(_CGDisplayBitsPerPixel) {
     c.args.u32();
     c.ret(32);
 }
+#if defined(B32_GUEST_BIG_ENDIAN)
 // CGError CGGetDisplayTransferByTable(display, capacity, red[], green[], blue[], uint32_t *sampleCount)
 B32_THUNK(_CGGetDisplayTransferByTable) {
     uint32_t display = c.args.u32(), capacity = c.args.u32();

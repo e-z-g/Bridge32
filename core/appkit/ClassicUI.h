@@ -4,6 +4,7 @@
 
 #include "core/thunks/Thunks.h"
 
+#include <functional>
 #include <string>
 
 namespace b32::appkit {
@@ -12,6 +13,27 @@ namespace b32::appkit {
 void classicParamText(const std::string texts[4]);
 // One of them (0-3), as ParamText last set it: Mac Roman bytes.
 const std::string &classicParamTextOf(int i);
+
+// classicui.mm's, for carbon_ui.mm: controls with their records in the program's memory, the window's controlList.
+// A control whose definition is a function: the classic messages (drawCntl 0 with the part, testCntl 1 with a packed
+// point, initCntl 3, dispCntl 4) given to it; what testCntl returns is the part hit.
+using ControlDefinition = std::function<uint32_t(Call &, GuestAddr control, int message, uint32_t param)>;
+GuestAddr classicNewDefinedControl(Call &c, GuestAddr window, int top, int left, int bottom, int right, bool visible, ControlDefinition def);
+bool classicIsControl(GuestAddr control);
+void classicDrawControl(Call &c, GuestAddr control);
+bool classicControlRect(Call &c, GuestAddr control, int &top, int &left, int &bottom, int &right);
+void classicSetControlRect(Call &c, GuestAddr control, int top, int left, int bottom, int right);
+bool classicControlVisible(Call &c, GuestAddr control);
+void classicSetControlVisible(Call &c, GuestAddr control, bool visible);
+int classicControlHilite(Call &c, GuestAddr control);
+void classicSetControlHilite(Call &c, GuestAddr control, int hilite);
+GuestAddr classicControlOwner(Call &c, GuestAddr control);
+int32_t classicControlValue(Call &c, GuestAddr control, int which);  // 0 value, 1 minimum, 2 maximum
+void classicSetControlValue(Call &c, GuestAddr control, int which, int32_t value);
+uint32_t classicControlRefCon(Call &c, GuestAddr control);
+uint32_t classicControlCommand(GuestAddr control);  // SetControlCommandID's
+void classicSetControlCommand(GuestAddr control, uint32_t command);
+void classicDisposeControl(Call &c, GuestAddr control);
 
 // carbon_ui.mm's, for classicui.mm.
 // HiliteControl for a control that is a view (a dialog's item, a nib's control): false for any other.

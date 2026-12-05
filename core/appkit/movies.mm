@@ -92,6 +92,11 @@ B32_THUNK(_NewMovieFromFile) {
     if (out) c.mem.write<uint32_t>(out, movie);
     c.ret(0);
 }
+// Movie NewMovie(long flags): an empty movie, with no player (REALbasic's MoviePlayer starts with one).
+B32_THUNK(_NewMovie) {
+    c.args.u32();
+    c.ret(c.heap.calloc(1, 16));
+}
 // void DisposeMovie(Movie)
 B32_THUNK(_DisposeMovie) {
     GuestAddr movie = c.args.ptr();
@@ -187,6 +192,94 @@ B32_THUNK(_GetMoviesError) { c.ret(0); }
 // TimeValue, long flags): the player has the sound already.
 B32_THUNK(_GetTrackMedia) { c.ret(c.args.ptr()); }
 B32_THUNK(_LoadMediaIntoRam) { c.ret(0); }
+
+// --- movie controllers --------------------------------------------------------------------------------------------
+// A controller stands for its movie's player, with no bar drawn: MCDoAction's play, time, volume and looping act on
+// the player (REALbasic's MoviePlayer and its sounds: Walking Stick). The action filter is kept but not called.
+// Actions (Movies.h): mcActionPlay 8 (Fixed rate), mcActionGoToTime 12 (TimeRecord *), mcActionSetVolume 14 (short),
+// mcActionGetVolume 15 (short *), mcActionSetLooping 21 (Boolean), mcActionGetFlags 39 (long *),
+// mcActionGetPlayRate 42 (Fixed *), mcActionPrerollAndPlay 55 and mcActionAutoPlay 83 (Fixed rate); the others are
+// accepted and do nothing.
+namespace {
+std::unordered_map<GuestAddr, GuestAddr> controllers;  // controller -> movie
+GuestAddr movieOfController(GuestAddr controller) {
+    std::lock_guard guard(moviesLock);
+    auto it = controllers.find(controller);
+    return it == controllers.end() ? 0 : it->second;
+}
+}  // namespace
+// MovieController NewMovieController(Movie, const Rect *movieRect, long flags)
+B32_THUNK(_NewMovieController) {
+    GuestAddr movie = c.args.ptr();
+    if (!movie) return c.ret(0);
+    GuestAddr controller = c.heap.calloc(1, 16);
+    std::lock_guard guard(moviesLock);
+    controllers[controller] = movie;
+    c.ret(controller);
+}
+// void DisposeMovieController(MovieController)
+B32_THUNK(_DisposeMovieController) {
+    GuestAddr controller = c.args.ptr();
+    std::lock_guard guard(moviesLock);
+    if (controllers.erase(controller)) c.heap.free(controller);
+}
+// void SetMovieGWorld(Movie, CGrafPtr, GDHandle): a sound has nothing to draw.
+B32_THUNK(_SetMovieGWorld) {}
+// ComponentResult MCSetActionFilterWithRefCon(MovieController, MCActionFilterWithRefConUPP, long refCon)
+B32_THUNK(_MCSetActionFilterWithRefCon) { c.ret(0); }
+// ComponentResult MCSetControllerBoundsRect(MovieController, const Rect *); MCGetControllerBoundsRect(..., Rect *):
+// no bar, an empty rect.
+B32_THUNK(_MCSetControllerBoundsRect) { c.ret(0); }
+B32_THUNK(_MCGetControllerBoundsRect) {
+    c.args.ptr();
+    GuestAddr rect = c.args.ptr();
+    if (rect) for (uint32_t i = 0; i < 8; i += 2) c.mem.write<int16_t>(rect + i, 0);
+    c.ret(0);
+}
+// ComponentResult MCIdle(MovieController), MCMovieChanged(MovieController, Movie), MCDraw(MovieController,
+// WindowRef), MCClick(MovieController, WindowRef, Point, long when, long modifiers): the player plays by itself.
+B32_THUNK(_MCIdle) { c.ret(0); }
+B32_THUNK(_MCMovieChanged) { c.ret(0); }
+B32_THUNK(_MCDraw) { c.ret(0); }
+B32_THUNK(_MCClick) { c.ret(0); }
+// Movie MCGetIndMovie(MovieController, short index): its one movie, at index 0.
+B32_THUNK(_MCGetIndMovie) {
+    GuestAddr movie = movieOfController(c.args.ptr());
+    c.ret(int16_t(c.args.u32()) == 0 ? movie : 0);
+}
+// ComponentResult MCDoAction(MovieController, short action, void *params)
+B32_THUNK(_MCDoAction) {
+    GuestAddr movie = movieOfController(c.args.ptr());
+    int action = int16_t(c.args.u32());
+    uint32_t param = c.args.u32();
+    AVAudioPlayer *player = playerOf(movie);
+    if (!player) return c.ret(0);
+    switch (action) {
+    case 8: case 55: case 83:  // play at a rate (0 pauses)
+        if (int32_t(param) != 0) {
+            [player play];
+            std::lock_guard guard(moviesLock);
+            started[movie] = true;
+        } else {
+            [player pause];
+        }
+        break;
+    case 12:  // go to a time: TimeRecord { value (64 bits), scale, base }
+        if (param) {
+            int64_t value = c.mem.read<int64_t>(param);
+            int32_t scale = c.mem.read<int32_t>(param + 8);
+            player.currentTime = scale > 0 ? double(value) / scale : 0;
+        }
+        break;
+    case 14: player.volume = std::max(0.0f, std::min(1.0f, int16_t(param) / 256.0f)); break;
+    case 15: if (param) c.mem.write<int16_t>(param, int16_t(lround(player.volume * 256))); break;
+    case 21: player.numberOfLoops = (param & 0xFF) ? -1 : 0; break;
+    case 39: if (param) c.mem.write<uint32_t>(param, 0); break;
+    case 42: if (param) c.mem.write<int32_t>(param, player.playing ? 0x10000 : 0); break;
+    default: break;
+    }
+    c.ret(0);
+}
 
 // QTKit's QTMovie, for movies that are sound only (Mr Dork 2's music): what the guest gets for the class name
 // QTMovie, which the host no longer has (see Bridge::stubForName). The rest of QTKit (pictures, visual

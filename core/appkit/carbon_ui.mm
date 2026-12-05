@@ -49,7 +49,7 @@ constexpr uint32_t kClassCommand = fourCC("cmds"), kClassWindow = fourCC("wind")
                    kClassMouse = fourCC("mous"), kClassControl = fourCC("cntl"), kClassApplication = fourCC("appl");
 constexpr uint32_t kDirectObject = fourCC("----"), kKeyCodeParam = fourCC("kcod"), kModifiersParam = fourCC("kmod"),
                    kMacCharParam = fourCC("kchr"), kMouseLocationParam = fourCC("mloc"), kMouseButtonParam = fourCC("mbtn");
-constexpr uint32_t kCommandProcess = 1, kWindowClose = 72;
+constexpr uint32_t kCommandProcess = 1, kWindowClose = 72, kWindowUpdate = 1, kWindowDrawContent = 2;
 constexpr uint32_t kKeyDown = 1, kKeyRepeat = 2, kKeyUp = 3, kModifiersChanged = 4;
 constexpr uint32_t kMouseDown = 1, kMouseUp = 2, kMouseMoved = 5, kMouseDragged = 6;
 constexpr uint32_t kMouseWheelMoved = 10;
@@ -101,6 +101,7 @@ struct CWindow {
     // the window's own background under the controls (Nanosaur 2's anaglyph calibration window: a picture in a pane
     // among sliders and text, which the black screen behind it hid).
     bool panesOnly = false;
+    uint32_t windowClass = 6;  // CreateNewWindow's WindowClass (MacWindows.h; 6 kDocumentWindowClass), for GetWindowClass
 };
 struct CEvent {
     uint32_t cls, kind;
@@ -1473,13 +1474,22 @@ B32_THUNK(_NewCWindow) {
     c.ret(newClassicWindow(c, rect, title, visible, procID, refcon));
 }
 // OSStatus CreateNewWindow(class, attributes, const Rect *bounds, WindowRef *out)
+// The class and attributes (MacWindows.h) give the frame: a plain window (class 13) none; the others a title bar, with
+// the close box (attribute bit 0), collapse box (3) and resizing (4) the attributes ask for.
 B32_THUNK(_CreateNewWindow) {
     ensureCarbonApplication();
-    c.args.u32();
-    c.args.u32();
+    uint32_t windowClass = c.args.u32(), attributes = c.args.u32();
     NSRect rect = readRect(c, c.args.ptr());
     GuestAddr out = c.args.ptr();
-    CWindow *window = registerWindow(c, makeNSWindow(rect, NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable));
+    NSWindowStyleMask style = NSWindowStyleMaskBorderless;
+    if (windowClass != 13) {
+        style = NSWindowStyleMaskTitled;
+        if (attributes & (1 << 0)) style |= NSWindowStyleMaskClosable;
+        if (attributes & (1 << 3)) style |= NSWindowStyleMaskMiniaturizable;
+        if (attributes & (1 << 4)) style |= NSWindowStyleMaskResizable;
+    }
+    CWindow *window = registerWindow(c, makeNSWindow(rect, style));
+    window->windowClass = windowClass;
     c.mem.write<uint32_t>(out, window->handle);
     c.ret(0);
 }
@@ -1499,14 +1509,30 @@ B32_THUNK(_CreateCustomWindow) {
     c.ret(0);
 }
 // OSStatus RegisterToolboxObjectClass(CFStringRef, ToolboxObjectClassRef base, ItemCount, const EventTypeSpec *,
-// EventHandlerUPP, void *, ToolboxObjectClassRef *out): only for custom window definitions, which
-// CreateCustomWindow doesn't call; a token for the class.
+// EventHandlerUPP, void *, ToolboxObjectClassRef *out): a class's handler and the events it takes, for
+// CreateCustomControl (REALbasic's runtime draws every control of its own so).
+namespace {
+struct ToolboxClass {
+    GuestAddr handler, user;
+    std::vector<std::pair<uint32_t, uint32_t>> types;
+};
+std::unordered_map<GuestAddr, ToolboxClass> toolboxClasses;
+std::unordered_map<GuestAddr, GuestAddr> definedControlTargets;  // a custom control's event target
+}  // namespace
 B32_THUNK(_RegisterToolboxObjectClass) {
-    for (int i = 0; i < 6; i++) c.args.u32();
-    GuestAddr out = c.args.ptr();
-    static GuestAddr token = 0;
-    if (!token) token = c.heap.calloc(1, 16);
+    c.args.ptr();  // the class's name
+    c.args.ptr();  // its base class
+    uint32_t count = c.args.u32();
+    GuestAddr list = c.args.ptr(), handler = c.args.ptr(), user = c.args.ptr(), out = c.args.ptr();
+    ToolboxClass cls{handler, user, {}};
+    for (uint32_t i = 0; i < count; i++) cls.types.push_back({c.mem.read<uint32_t>(list + i * 8), c.mem.read<uint32_t>(list + i * 8 + 4)});
+    GuestAddr token = c.heap.calloc(1, 16);
+    toolboxClasses[token] = std::move(cls);
     if (out) c.mem.write<uint32_t>(out, token);
+    c.ret(0);
+}
+B32_THUNK(_UnregisterToolboxObjectClass) {
+    toolboxClasses.erase(c.args.ptr());
     c.ret(0);
 }
 B32_THUNK(_RegisterAppearanceClient) { c.ret(0); }
@@ -1580,10 +1606,24 @@ void drawUserPanes(CWindow *w) {
         if (control->drawProc && ![(NSView *)control->view isHidden]) Runtime::threadCpu().call(control->drawProc, {control->handle, 0});
 }
 }  // namespace
+// A window coming into view has its content erased to white and all of it to be updated, as the Window Manager did
+// (REALbasic draws its windows only on the update events that follow).
+namespace {
+void eraseWindowPixels(CWindow *w);
+}
 B32_THUNK(_ShowWindow) {
     CWindow *w = windowOf(c.args.ptr());
-    if (w) runOnMainThread(^{ [w->window makeKeyAndOrderFront:nil]; });
+    __block bool wasVisible = true;
+    if (w) runOnMainThread(^{
+            wasVisible = w->window.visible;
+            [w->window makeKeyAndOrderFront:nil];
+        });
     linkWindows(c);
+    if (w && !wasVisible && !w->dialog && !w->panesOnly) {
+        eraseWindowPixels(w);
+        NSRect g = globalBounds(w);
+        invalidate(c, w, int(g.origin.y), int(g.origin.x), int(NSMaxY(g)), int(NSMaxX(g)));
+    }
     if (w) drawUserPanes(w);
 }
 B32_THUNK(_HideWindow) {
@@ -1928,8 +1968,76 @@ B32_THUNK(_GetWindowEventTarget) {
     c.ret(w ? w->target : 0);
 }
 B32_THUNK(_GetControlEventTarget) {
-    CControl *control = controlOf(c.args.ptr());
+    GuestAddr handle = c.args.ptr();
+    CControl *control = controlOf(handle);
+    if (!control)
+        if (auto it = definedControlTargets.find(handle); it != definedControlTargets.end()) return c.ret(it->second);
     c.ret(control ? control->target : 0);
+}
+// OSStatus CreateCustomControl(WindowRef, const Rect *, const ControlDefSpec *, Collection initData, ControlRef *): a
+// control of a class RegisterToolboxObjectClass made (ControlDefSpec: defType, 1 kControlDefObjectClass, then the class),
+// a ControlRecord in the window's list (classicui.mm) whose definition's messages go to the class's handler as control
+// events (CarbonEvents.h): drawCntl as kEventControlDraw (4) with the part and the port, testCntl as
+// kEventControlHitTest (3) with the point, the part it leaves in kEventParamControlPart the answer; initCntl as
+// kEventControlInitialize (1000) with the init collection; dispCntl as kEventControlDispose (1001). Each with the
+// control as its direct object. The control has an event target of its own, the window's its parent.
+namespace {
+constexpr uint32_t kControlPartParam = fourCC("cprt"), kGrafPortParam = fourCC("graf"), kInitCollectionParam = fourCC("icol");
+uint32_t definedControlMessage(Call &c, GuestAddr target, GuestAddr control, int message, uint32_t param, GuestAddr init) {
+    uint32_t kind = message == 0 ? 4 : message == 1 ? 3 : message == 3 ? 1000 : message == 4 ? 1001 : 0;
+    if (!kind) return 0;
+    GuestAddr event = makeEvent(c.rt, kClassControl, kind);
+    setParam<uint32_t>(event, kDirectObject, control);
+    if (message == 0) {
+        setParam<int16_t>(event, kControlPartParam, int16_t(param));
+        setParam<uint32_t>(event, kGrafPortParam, b32::appkit::currentQuickDrawPort());
+    } else if (message == 1) {
+        int16_t v, h;
+        b32::appkit::splitPoint(param, v, h);
+        const int16_t point[2] = {GuestMemory::inGuestOrder(v), GuestMemory::inGuestOrder(h)};
+        setParamBytes(event, kMouseLocationParam, point, 4);
+        setParam<int16_t>(event, kControlPartParam, 0);
+    } else if (message == 3) {
+        setParam<uint32_t>(event, kInitCollectionParam, init);
+    }
+    dispatchTo(event, target);
+    uint32_t answer = 0;
+    if (message == 1) {
+        auto &part = events[event]->params[kControlPartParam];
+        if (part.size() >= 2) {
+            int16_t value;
+            std::memcpy(&value, part.data(), 2);
+            answer = uint32_t(int32_t(GuestMemory::inGuestOrder(value)));
+        }
+    }
+    releaseEvent(c.rt, event);
+    return answer;
+}
+}  // namespace
+B32_THUNK(_CreateCustomControl) {
+    GuestAddr window = c.args.ptr(), rect = c.args.ptr(), spec = c.args.ptr(), init = c.args.ptr(), out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    uint32_t type = spec ? c.mem.read<uint32_t>(spec) : 0;
+    auto found = spec && type == 1 ? toolboxClasses.find(c.mem.read<uint32_t>(spec + 4)) : toolboxClasses.end();
+    CWindow *w = windowOf(window);
+    if (found == toolboxClasses.end() || !rect) {
+        log("CreateCustomControl: definition type %u, not a registered class", type);
+        return c.ret(uint32_t(-50));  // paramErr
+    }
+    GuestAddr target = makeTarget(c, w ? w->target : appTarget(c));
+    targets[target]->handlers.push_back(new Handler{found->second.handler, found->second.user, newHandle(c), found->second.types});
+    int16_t top = c.mem.read<int16_t>(rect), left = c.mem.read<int16_t>(rect + 2), bottom = c.mem.read<int16_t>(rect + 4),
+            right = c.mem.read<int16_t>(rect + 6);
+    GuestAddr control = b32::appkit::classicNewDefinedControl(
+        c, window, top, left, bottom, right, false, [target, init](Call &call, GuestAddr ctl, int message, uint32_t param) {
+            // Known by its target from its first message (initCntl, before CreateCustomControl returns).
+            definedControlTargets[ctl] = target;
+            return definedControlMessage(call, target, ctl, message, param, message == 3 ? init : 0);
+        });
+    definedControlTargets[control] = target;
+    b32::appkit::classicSetControlVisible(c, control, true);
+    if (out) c.mem.write<uint32_t>(out, control);
+    c.ret(0);
 }
 B32_THUNK(_GetMenuEventTarget) { c.ret(appTarget(c)); }
 B32_THUNK(_GetApplicationEventTarget) { c.ret(appTarget(c)); }
@@ -2146,21 +2254,28 @@ void applyValue(CControl *control) {
     }
 }
 void setValue(Call &c) {
-    CControl *control = controlOf(c.args.ptr());
+    GuestAddr handle = c.args.ptr();
+    CControl *control = controlOf(handle);
     int32_t value = c.args.i32();
     if (control) {
         control->value = value;
         applyValue(control);
+    } else if (b32::appkit::classicIsControl(handle)) {
+        b32::appkit::classicSetControlValue(c, handle, 0, value);
+        b32::appkit::classicDrawControl(c, handle);
     }
 }
 void getValue(Call &c) {
-    CControl *control = controlOf(c.args.ptr());
+    GuestAddr handle = c.args.ptr();
+    CControl *control = controlOf(handle);
     if (control) refreshValue(control);
-    c.ret(control ? uint32_t(control->value) : 0);
+    c.ret(control ? uint32_t(control->value) : uint32_t(b32::appkit::classicControlValue(c, handle, 0)));
 }
 void setMinimum(Call &c) {
-    CControl *control = controlOf(c.args.ptr());
+    GuestAddr handle = c.args.ptr();
+    CControl *control = controlOf(handle);
     int32_t value = c.args.i32();
+    if (!control) b32::appkit::classicSetControlValue(c, handle, 1, value);
     if (control) {
         control->minimum = value;
         if (control->kind == Kind::Arrows) ((NSStepper *)control->view).minValue = value;
@@ -2169,8 +2284,10 @@ void setMinimum(Call &c) {
     }
 }
 void setMaximum(Call &c) {
-    CControl *control = controlOf(c.args.ptr());
+    GuestAddr handle = c.args.ptr();
+    CControl *control = controlOf(handle);
     int32_t value = c.args.i32();
+    if (!control) b32::appkit::classicSetControlValue(c, handle, 2, value);
     if (control) {
         control->maximum = value;
         if (control->kind == Kind::Arrows) ((NSStepper *)control->view).maxValue = value;
@@ -2303,8 +2420,13 @@ B32_THUNK(_HIViewSetVisible) {
     c.ret(control ? 0 : uint32_t(kControlNotFound));
 }
 B32_THUNK(_HIViewSetNeedsDisplay) {
-    CControl *control = controlOf(c.args.ptr());
-    c.args.u32();
+    GuestAddr handle = c.args.ptr();
+    CControl *control = controlOf(handle);
+    bool needs = c.args.u32() & 0xff;
+    if (!control && b32::appkit::classicIsControl(handle)) {  // drawn now, into its window's port
+        if (needs) b32::appkit::classicDrawControl(c, handle);
+        return c.ret(0);
+    }
     if (control) runOnMainThread(^{ ((NSView *)control->view).needsDisplay = YES; });
     c.ret(control ? 0 : uint32_t(kControlNotFound));
 }
@@ -2325,14 +2447,39 @@ B32_THUNK(_GetControlID) {
     c.ret(0);
 }
 B32_THUNK(_GetControlCommandID) {
-    CControl *control = controlOf(c.args.ptr());
+    GuestAddr handle = c.args.ptr();
+    CControl *control = controlOf(handle);
     GuestAddr out = c.args.ptr();
-    if (control) c.mem.write<uint32_t>(out, control->command);
+    if (out) c.mem.write<uint32_t>(out, control ? control->command : b32::appkit::classicControlCommand(handle));
+    c.ret(0);
+}
+// OSStatus SetControlCommandID(ControlRef, UInt32)
+B32_THUNK(_SetControlCommandID) {
+    GuestAddr handle = c.args.ptr();
+    uint32_t command = c.args.u32();
+    if (CControl *control = controlOf(handle)) control->command = command;
+    else b32::appkit::classicSetControlCommand(handle, command);
+    c.ret(0);
+}
+// OSStatus GetControlRegion(ControlRef, ControlPartCode, RgnHandle): the control's rect, whatever the part.
+B32_THUNK(_GetControlRegion) {
+    GuestAddr handle = c.args.ptr();
+    c.args.u32();
+    GuestAddr region = c.args.ptr();
+    int top = 0, left = 0, bottom = 0, right = 0;
+    if (CControl *control = controlOf(handle)) {
+        NSRect f = ((NSView *)control->view).frame;
+        top = int(f.origin.y), left = int(f.origin.x), bottom = int(NSMaxY(f)), right = int(NSMaxX(f));
+    } else if (!b32::appkit::classicControlRect(c, handle, top, left, bottom, right)) {
+        return c.ret(uint32_t(-30599));  // controlHandleInvalidErr
+    }
+    if (region) writeRectRegion(c.mem, region, top, left, bottom, right);
     c.ret(0);
 }
 B32_THUNK(_GetControlOwner) {
-    CControl *control = controlOf(c.args.ptr());
-    c.ret(control ? control->window->handle : 0);
+    GuestAddr handle = c.args.ptr();
+    CControl *control = controlOf(handle);
+    c.ret(control ? control->window->handle : b32::appkit::classicControlOwner(c, handle));
 }
 B32_THUNK(_GetControlValue) {
     getValue(c); 
@@ -2343,12 +2490,14 @@ B32_THUNK(_SetControlValue) {
 }
 B32_THUNK(_SetControl32BitValue) { setValue(c); }
 B32_THUNK(_GetControlMinimum) {
-    CControl *control = controlOf(c.args.ptr());
-    c.ret(control ? uint32_t(control->minimum) : 0);
+    GuestAddr handle = c.args.ptr();
+    CControl *control = controlOf(handle);
+    c.ret(control ? uint32_t(control->minimum) : uint32_t(b32::appkit::classicControlValue(c, handle, 1)));
 }
 B32_THUNK(_GetControlMaximum) {
-    CControl *control = controlOf(c.args.ptr());
-    c.ret(control ? uint32_t(control->maximum) : 0);
+    GuestAddr handle = c.args.ptr();
+    CControl *control = controlOf(handle);
+    c.ret(control ? uint32_t(control->maximum) : uint32_t(b32::appkit::classicControlValue(c, handle, 2)));
 }
 B32_THUNK(_SetControlMinimum) {
     setMinimum(c); 
@@ -2356,44 +2505,101 @@ B32_THUNK(_SetControlMinimum) {
 B32_THUNK(_SetControlMaximum) {
     setMaximum(c); 
 }
+// The 32-bit minimum and maximum, as the 16-bit calls.
+B32_THUNK(_GetControl32BitMinimum) { thunk__GetControlMinimum(c); }
+B32_THUNK(_GetControl32BitMaximum) { thunk__GetControlMaximum(c); }
+B32_THUNK(_SetControl32BitMinimum) { setMinimum(c); }
+B32_THUNK(_SetControl32BitMaximum) { setMaximum(c); }
 B32_THUNK(_ActivateControl) {
-    if (CControl *control = controlOf(c.args.ptr()))
+    GuestAddr handle = c.args.ptr();
+    if (!controlOf(handle) && b32::appkit::classicIsControl(handle)) {
+        if (b32::appkit::classicControlHilite(c, handle) == 255) {
+            b32::appkit::classicSetControlHilite(c, handle, 0);
+            b32::appkit::classicDrawControl(c, handle);
+        }
+        return c.ret(0);
+    }
+    if (CControl *control = controlOf(handle))
         if ([control->view respondsToSelector:@selector(setEnabled:)]) [(NSControl *)control->view setEnabled:YES];
     c.ret(0);
 }
 B32_THUNK(_DeactivateControl) {
-    if (CControl *control = controlOf(c.args.ptr()))
+    GuestAddr handle = c.args.ptr();
+    if (!controlOf(handle) && b32::appkit::classicIsControl(handle)) {
+        if (b32::appkit::classicControlHilite(c, handle) != 255) {
+            b32::appkit::classicSetControlHilite(c, handle, 255);
+            b32::appkit::classicDrawControl(c, handle);
+        }
+        return c.ret(0);
+    }
+    if (CControl *control = controlOf(handle))
         if ([control->view respondsToSelector:@selector(setEnabled:)]) [(NSControl *)control->view setEnabled:NO];
     c.ret(0);
 }
 B32_THUNK(_IsControlActive) {
-    CControl *control = controlOf(c.args.ptr());
+    GuestAddr handle = c.args.ptr();
+    CControl *control = controlOf(handle);
+    if (!control && b32::appkit::classicIsControl(handle)) return c.ret(b32::appkit::classicControlHilite(c, handle) != 255 ? 1 : 0);
     c.ret(!control || ![control->view respondsToSelector:@selector(isEnabled)] || [(NSControl *)control->view isEnabled]);
 }
+// OSStatus EnableControl(ControlRef), DisableControl(ControlRef); Boolean IsControlEnabled(ControlRef): as
+// Activate, Deactivate and IsControlActive here.
+B32_THUNK(_EnableControl) { thunk__ActivateControl(c); }
+B32_THUNK(_DisableControl) { thunk__DeactivateControl(c); }
+B32_THUNK(_IsControlEnabled) { thunk__IsControlActive(c); }
 B32_THUNK(_ShowControl) {
-    if (CControl *control = controlOf(c.args.ptr())) ((NSView *)control->view).hidden = NO, control->label.hidden = NO;
+    GuestAddr handle = c.args.ptr();
+    if (CControl *control = controlOf(handle)) ((NSView *)control->view).hidden = NO, control->label.hidden = NO;
+    else b32::appkit::classicSetControlVisible(c, handle, true);
 }
 B32_THUNK(_HideControl) {
-    if (CControl *control = controlOf(c.args.ptr())) ((NSView *)control->view).hidden = YES, control->label.hidden = YES;
+    GuestAddr handle = c.args.ptr();
+    if (CControl *control = controlOf(handle)) ((NSView *)control->view).hidden = YES, control->label.hidden = YES;
+    else b32::appkit::classicSetControlVisible(c, handle, false);
 }
-B32_THUNK(_DisposeControl) {}
-B32_THUNK(_Draw1Control) {}
+// Boolean IsControlVisible(ControlRef)
+B32_THUNK(_IsControlVisible) {
+    GuestAddr handle = c.args.ptr();
+    if (CControl *control = controlOf(handle)) return c.ret(((NSView *)control->view).hidden ? 0 : 1);
+    c.ret(b32::appkit::classicControlVisible(c, handle) ? 1 : 0);
+}
+B32_THUNK(_DisposeControl) {
+    GuestAddr handle = c.args.ptr();
+    if (controlOf(handle) || !b32::appkit::classicIsControl(handle)) return;
+    b32::appkit::classicDisposeControl(c, handle);
+    definedControlTargets.erase(handle);
+}
+B32_THUNK(_Draw1Control) {
+    GuestAddr handle = c.args.ptr();
+    if (!controlOf(handle)) b32::appkit::classicDrawControl(c, handle);
+}
 B32_THUNK(_SetControlAction) {
     CControl *control = controlOf(c.args.ptr());
     GuestAddr action = c.args.ptr();
     if (control) control->action = action;
 }
+// The calls below take a control that is a ControlRecord too (CreateCustomControl's, classicui.mm's NewControl).
 B32_THUNK(_GetControlBounds) {
-    CControl *control = controlOf(c.args.ptr());
+    GuestAddr handle = c.args.ptr();
+    CControl *control = controlOf(handle);
     GuestAddr out = c.args.ptr();
+    int top, left, bottom, right;
     if (control) writeRect(c, out, ((NSView *)control->view).frame);
+    else if (out && b32::appkit::classicControlRect(c, handle, top, left, bottom, right)) {
+        const int16_t fields[4] = {int16_t(top), int16_t(left), int16_t(bottom), int16_t(right)};
+        c.mem.writeArray<int16_t>(out, fields, 4);
+    }
     c.ret(out);
 }
 // void SetControlBounds(ControlRef, const Rect *): the control's frame, as GetControlBounds reads it (Iconographer).
 B32_THUNK(_SetControlBounds) {
-    CControl *control = controlOf(c.args.ptr());
+    GuestAddr handle = c.args.ptr();
+    CControl *control = controlOf(handle);
     GuestAddr rect = c.args.ptr();
     if (control && rect) ((NSView *)control->view).frame = readRect(c, rect);
+    else if (rect && b32::appkit::classicIsControl(handle))
+        b32::appkit::classicSetControlRect(c, handle, c.mem.read<int16_t>(rect), c.mem.read<int16_t>(rect + 2), c.mem.read<int16_t>(rect + 4),
+                                           c.mem.read<int16_t>(rect + 6));
 }
 // OSErr SetControlFontStyle(ControlRef, const ControlFontStyleRec *): the host's controls keep the system font.
 B32_THUNK(_SetControlFontStyle) {
@@ -2450,6 +2656,24 @@ B32_THUNK(_SetControlData) {
     c.ret(0);
 }
 // OSErr GetControlData(control, part, tag, size, void *out, Size *actual)
+// OSStatus CopyControlTitleAsCFString(ControlRef, CFStringRef *): a view's title, or a control record's (Mac Roman,
+// the Pascal string at 40).
+B32_THUNK(_CopyControlTitleAsCFString) {
+    GuestAddr handle = c.args.ptr(), out = c.args.ptr();
+    NSString *title = nil;
+    if (CControl *control = controlOf(handle)) {
+        if ([control->view respondsToSelector:@selector(title)]) title = [control->view title];
+    } else if (b32::appkit::classicIsControl(handle)) {
+        GuestAddr record = c.mem.read<uint32_t>(handle);
+        uint8_t length = c.mem.read<uint8_t>(record + 40);
+        title = [[[NSString alloc] initWithBytes:c.mem.ptr<char>(record + 41) length:length encoding:NSMacOSRomanStringEncoding] autorelease];
+    } else {
+        if (out) c.mem.write<uint32_t>(out, 0);
+        return c.ret(uint32_t(-30599));  // controlHandleInvalidErr
+    }
+    if (out) c.mem.write<uint32_t>(out, bridge(c).toGuest([(title ?: @"") copy]));
+    c.ret(0);
+}
 B32_THUNK(_GetControlData) {
     CControl *control = controlOf(c.args.ptr());
     c.args.u32();
@@ -2507,10 +2731,48 @@ B32_THUNK(_AdvanceKeyboardFocus) {
     if (CWindow *w = windowOf(c.args.ptr())) [w->window selectNextKeyView:nil];
     c.ret(0);
 }
+// OSErr EmbedControl(ControlRef, ControlRef container), AutoEmbedControl(ControlRef, WindowRef): the controls of a
+// window here are one flat list, drawn in order, so embedding changes nothing.
+B32_THUNK(_EmbedControl) { c.ret(0); }
+B32_THUNK(_AutoEmbedControl) { c.ret(0); }
+// OSErr GetKeyboardFocus(WindowRef, ControlRef *): the control SetKeyboardFocus last gave the window, else none (0).
+namespace {
+std::unordered_map<GuestAddr, GuestAddr> keyboardFocus;  // by window
+}  // namespace
+B32_THUNK(_GetKeyboardFocus) {
+    GuestAddr window = c.args.ptr(), out = c.args.ptr();
+    auto it = keyboardFocus.find(window);
+    if (out) c.mem.write<uint32_t>(out, it == keyboardFocus.end() ? 0 : it->second);
+    c.ret(0);
+}
+// OSErr SetKeyboardFocus(WindowRef, ControlRef, ControlFocusPart): a view made first responder; a custom control
+// (CreateCustomControl's) told by kEventControlSetFocusPart (7), the control that had the focus first with no part (0).
+namespace {
+void setFocusPart(Call &c, GuestAddr control, int16_t part) {
+    auto it = definedControlTargets.find(control);
+    if (it == definedControlTargets.end()) return;
+    GuestAddr event = makeEvent(c.rt, kClassControl, 7);
+    setParam<uint32_t>(event, kDirectObject, control);
+    setParam<int16_t>(event, fourCC("cprt"), part);
+    dispatchTo(event, it->second);
+    releaseEvent(c.rt, event);
+}
+}  // namespace
 B32_THUNK(_SetKeyboardFocus) {
-    CWindow *w = windowOf(c.args.ptr());
-    CControl *control = controlOf(c.args.ptr());
+    GuestAddr window = c.args.ptr(), handle = c.args.ptr();
+    int16_t part = int16_t(c.args.u32());
+    CWindow *w = windowOf(window);
+    CControl *control = controlOf(handle);
     if (w && control) [w->window makeFirstResponder:control->view];
+    GuestAddr previous = keyboardFocus.count(window) ? keyboardFocus[window] : 0;
+    if (previous && previous != handle) setFocusPart(c, previous, 0);
+    if (handle && part) {
+        keyboardFocus[window] = handle;
+        setFocusPart(c, handle, part);
+    } else {
+        keyboardFocus.erase(window);
+        if (handle) setFocusPart(c, handle, 0);
+    }
     c.ret(0);
 }
 
@@ -2527,7 +2789,9 @@ std::map<int16_t, GuestAddr> menusById;  // GetMenu's, GetNewMBar's and InsertMe
 GuestAddr registerMenu(Call &c, CMenu *menu, int16_t id, const uint8_t *infoBytes, size_t infoLength) {
     GuestAddr record = c.heap.calloc(1, 512);
     if (infoBytes) c.mem.copyIn(record, infoBytes, std::min<size_t>(infoLength, 512));
-    else c.mem.write<int16_t>(record, id);
+    // The id in the program's byte order: NewMenu's bytes are big-endian, and an i386 program read menu 2 as 512
+    // (Walking Stick's REALbasic runtime: "sMenuIDTable[ id ]").
+    c.mem.write<int16_t>(record, id);
     menu->handle = c.heap.calloc(1, 4);
     c.mem.write<uint32_t>(menu->handle, record);
     menus[menu->handle] = menu;
@@ -3036,6 +3300,11 @@ B32_THUNK(_MenuSelect) {
     c.ret(choice);
 }
 B32_THUNK(_MenuChoice) { c.ret(lastMenuSelected); }
+// MenuID GetMenuID(MenuRef): from its MenuInfo record, as NewMenu and GetMenu wrote it.
+B32_THUNK(_GetMenuID) {
+    GuestAddr h = c.args.ptr();
+    c.ret(uint32_t(int32_t(menuIdOf(h))));
+}
 // The Menu Manager's item calls REALbasic's runtime sets its menus up with (Walking Stick, Turing Time); its "newHome"
 // assertion failed when GetIndMenuItemWithCommandID found no item for a command it had set.
 // OSStatus SetMenuItemCommandID(MenuRef, MenuItemIndex, MenuCommand): the item's tag, as GetMenuItemCommandID reads.
@@ -3190,6 +3459,22 @@ B32_THUNK(_SetMenuItemIconHandle) { c.ret(0); }
 // void DisableScreenUpdates(void), EnableScreenUpdates(void): the window server's own updates aren't held.
 B32_THUNK(_DisableScreenUpdates) { c.ret(0); }
 B32_THUNK(_EnableScreenUpdates) { c.ret(0); }
+// OSStatus GetWindowClass(WindowRef, WindowClass *): CreateNewWindow's, else a document window (6).
+B32_THUNK(_GetWindowClass) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, w ? w->windowClass : 6);
+    c.ret(w ? 0 : uint32_t(-5600));
+}
+// Boolean IsWindowLatentVisible(WindowRef, WindowLatentVisibility *): whether it is on screen; no latent state (0).
+B32_THUNK(_IsWindowLatentVisible) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    __block bool visible = false;
+    if (w) runOnMainThread(^{ visible = w->window.visible; });
+    c.ret(visible ? 1 : 0);
+}
 // OSStatus GetWindowAttributes(WindowRef, WindowAttributes *), ChangeWindowAttributes(WindowRef, set, clear): the close
 // box (bit 0), zoom (1, 2), collapse box (3) and resizing (4), MacWindows.h, read from and made the window's style.
 B32_THUNK(_GetWindowAttributes) {
@@ -3359,9 +3644,30 @@ B32_THUNK(_CreateEvent) {
     c.mem.write<uint32_t>(out, makeEvent(c.rt, cls, kind));
     c.ret(0);
 }
+// A window's update the program's handlers leave alone gets the standard window handler's: kEventWindowDrawContent
+// sent to the window. Its update region is emptied after either, as EndUpdate empties it.
 B32_THUNK(_SendEventToEventTarget) {
     GuestAddr event = c.args.ptr(), target = c.args.ptr();
-    c.ret(uint32_t(events.count(event) ? dispatchTo(event, target) : kEventNotHandled));
+    auto it = events.find(event);
+    if (it == events.end()) return c.ret(uint32_t(kEventNotHandled));
+    int32_t result = dispatchTo(event, target);
+    CEvent *e = it->second;
+    if (e->cls == kClassWindow && e->kind == kWindowUpdate) {
+        GuestAddr window = 0;
+        if (auto p = e->params.find(kDirectObject); p != e->params.end() && p->second.size() == 4)
+            window = GuestMemory::inGuestOrder(*reinterpret_cast<const uint32_t *>(p->second.data()));
+        if (CWindow *w = windowOf(window)) {
+            if (result == kEventNotHandled) {
+                GuestAddr draw = makeEvent(c.rt, kClassWindow, kWindowDrawContent);
+                setParam<uint32_t>(draw, kDirectObject, window);
+                dispatchTo(draw, w->target);
+                releaseEvent(c.rt, draw);
+                result = kNoErr;
+            }
+            writeRectRegion(c.mem, c.mem.read<uint32_t>(w->handle + kUpdateRgn), 0, 0, 0, 0);
+        }
+    }
+    c.ret(uint32_t(result));
 }
 B32_THUNK(_ReleaseEvent) {
     GuestAddr event = c.args.ptr();
@@ -3396,7 +3702,18 @@ B32_THUNK(_ReceiveNextEvent) {
     double timeout = c.args.f64();
     c.args.u32();
     GuestAddr out = c.args.ptr();
-    PumpedEvent event = pumpOne(std::max(timeout, 0.0));
+    // What the user did, else a window to be updated (kEventWindowUpdate, its window the direct object: REALbasic
+    // draws its windows on it), else wait.
+    PumpedEvent event = pumpOne(0);
+    uint32_t updating = 0;
+    if (!event.valid && !event.mouse && takeUpdateEvent(c, updating)) {
+        GuestAddr handle = makeEvent(c.rt, kClassWindow, kWindowUpdate);
+        setParam<uint32_t>(handle, kDirectObject, updating);
+        if (out) c.mem.write<uint32_t>(out, handle);
+        else releaseEvent(c.rt, handle);
+        return c.ret(0);
+    }
+    if (!event.valid && !event.mouse) event = pumpOne(std::max(timeout, 0.0));
     if (event.mouse) {
         if (out) c.mem.write<uint32_t>(out, event.mouse);
         else releaseEvent(c.rt, event.mouse);
@@ -4455,7 +4772,10 @@ void disposeDialog(CDialog *d) {
 // A dialog's place in the screen's pixels erased to white as it comes up, as a window's content was on a Mac: the
 // program's drawing in its port (user items) is shown over them, and before this the pixels were whatever the window
 // behind had drawn there (CrossCards' About box showed its title picture through it).
-void eraseDialogPixels(CDialog *d) {
+void eraseWindowPixels(CWindow *w);
+void eraseDialogPixels(CDialog *d) { eraseWindowPixels(d->window); }
+// A window's place in the screen's pixels erased to white.
+void eraseWindowPixels(CWindow *window) {
     Runtime &rt = runtime();
     GuestMemory &mem = rt.mem();
     GuestAddr map = mem.read<uint32_t>(b32::appkit::screenPixMap(rt));
@@ -4464,7 +4784,7 @@ void eraseDialogPixels(CDialog *d) {
     uint32_t rowBytes = mem.read<uint16_t>(map + 4) & 0x3FFF;
     int top = mem.read<int16_t>(map + 6), left = mem.read<int16_t>(map + 8);
     int bottom = mem.read<int16_t>(map + 10), right = mem.read<int16_t>(map + 12);
-    NSRect g = globalBounds(d->window);
+    NSRect g = globalBounds(window);
     int t = std::max(int(g.origin.y), top), l = std::max(int(g.origin.x), left);
     int b = std::min(int(NSMaxY(g)), bottom), r = std::min(int(NSMaxX(g)), right);
     for (int y = t; y < b; y++)

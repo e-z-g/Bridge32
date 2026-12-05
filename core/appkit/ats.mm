@@ -767,6 +767,123 @@ B32_THUNK(_ATSUSetLayoutControls) {
     c.ret(kNoErr);
 }
 B32_THUNK(_ATSUSetTransientFontMatching) { c.ret(kNoErr); }
+// OSStatus ATSUCreateAndCopyStyle(ATSUStyle, ATSUStyle *)
+B32_THUNK(_ATSUCreateAndCopyStyle) {
+    uint32_t from = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = styles.find(from);
+    if (it == styles.end()) return c.ret(uint32_t(kInvalidStyleStatus));
+    uint32_t style = nextStyle++;
+    styles[style] = it->second;
+    if (out) c.mem.write<uint32_t>(out, style);
+    c.ret(kNoErr);
+}
+// OSStatus ATSUSetFontFeatures(ATSUStyle, ItemCount, const ATSUFontFeatureType[], const ATSUFontFeatureSelector[]),
+// ATSUClearFontFeatures(the same): font features (ligatures and the like) are CoreText's own here.
+B32_THUNK(_ATSUSetFontFeatures) {
+    uint32_t style = c.args.u32();
+    std::lock_guard guard(atsuiLock);
+    c.ret(styles.count(style) ? kNoErr : uint32_t(kInvalidStyleStatus));
+}
+B32_THUNK(_ATSUClearFontFeatures) {
+    uint32_t style = c.args.u32();
+    std::lock_guard guard(atsuiLock);
+    c.ret(styles.count(style) ? kNoErr : uint32_t(kInvalidStyleStatus));
+}
+// OSStatus ATSUCreateTextLayoutWithTextPtr(ConstUniCharArrayPtr, UniCharArrayOffset, UniCharCount length,
+// UniCharCount total, ItemCount runs, const UniCharCount runLengths[], ATSUStyle styles[], ATSUTextLayout *): a
+// layout with its text and runs in one call.
+B32_THUNK(_ATSUCreateTextLayoutWithTextPtr) {
+    GuestAddr text = c.args.ptr();
+    uint32_t offset = c.args.u32(), length = c.args.u32(), total = c.args.u32(), runCount = c.args.u32();
+    GuestAddr runLengths = c.args.ptr(), runStyles = c.args.ptr(), out = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    Layout layout;
+    layout.text = text;
+    layout.offset = offset == kFromTextBeginning ? 0 : std::min(offset, total);
+    layout.length = length == kToTextEnd ? total - layout.offset : std::min(length, total - layout.offset);
+    uint32_t at = layout.offset;
+    for (uint32_t i = 0; i < runCount && runLengths && runStyles; i++) {
+        uint32_t n = c.mem.read<uint32_t>(runLengths + i * 4), style = c.mem.read<uint32_t>(runStyles + i * 4);
+        if (!styles.count(style)) return c.ret(uint32_t(kInvalidStyleStatus));
+        bool toEnd = n == kToTextEnd;
+        layout.runs.push_back({at, toEnd ? layout.offset + layout.length - at : n, style, toEnd});
+        if (toEnd) break;
+        at += n;
+    }
+    uint32_t handle = nextLayout++;
+    layouts[handle] = std::move(layout);
+    if (out) c.mem.write<uint32_t>(out, handle);
+    c.ret(kNoErr);
+}
+// OSStatus ATSUGetLayoutControl(ATSUTextLayout, ATSUAttributeTag, ByteCount, ATSUAttributeValuePtr, ByteCount *):
+// the CGContext (32767) when one was set; any other control has its default, zero, and kATSUNotSetErr says so.
+B32_THUNK(_ATSUGetLayoutControl) {
+    uint32_t handle = c.args.u32(), tag = c.args.u32(), size = c.args.u32();
+    GuestAddr value = c.args.ptr(), actual = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    if (value) for (uint32_t i = 0; i < size; i++) c.mem.write<uint8_t>(value + i, 0);
+    if (tag == 32767 && it->second.context) {
+        if (value && size >= 4) c.mem.write<uint32_t>(value, it->second.context);
+        if (actual) c.mem.write<uint32_t>(actual, 4);
+        return c.ret(kNoErr);
+    }
+    if (actual) c.mem.write<uint32_t>(actual, size);
+    c.ret(uint32_t(-8794));  // kATSUNotSetErr
+}
+// OSStatus ATSUGetRunStyle(ATSUTextLayout, UniCharArrayOffset, ATSUStyle *, UniCharArrayOffset *runStart,
+// UniCharCount *runLength): the last run set over the character. A layout with none is given a plain one over all
+// its text, as ATSUI's layouts start with a default style.
+B32_THUNK(_ATSUGetRunStyle) {
+    uint32_t handle = c.args.u32(), offset = c.args.u32();
+    GuestAddr styleOut = c.args.ptr(), startOut = c.args.ptr(), lengthOut = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    Layout &layout = it->second;
+    uint32_t end = layout.offset + layout.length;
+    if (layout.runs.empty()) {
+        uint32_t style = nextStyle++;
+        styles[style] = TextStyle();
+        layout.runs.push_back({layout.offset, layout.length, style, true});
+    }
+    const Run *found = &layout.runs.front();
+    for (const Run &run : layout.runs) {
+        uint32_t runEnd = run.toEnd ? std::max(end, run.offset + 1) : run.offset + run.length;
+        if (offset >= run.offset && offset < runEnd) found = &run;
+    }
+    uint32_t runEnd = found->toEnd ? std::max(end, found->offset) : found->offset + found->length;
+    if (styleOut) c.mem.write<uint32_t>(styleOut, found->style);
+    if (startOut) c.mem.write<uint32_t>(startOut, found->offset);
+    if (lengthOut) c.mem.write<uint32_t>(lengthOut, runEnd - found->offset);
+    c.ret(kNoErr);
+}
+// OSStatus ATSUOffsetToPosition(ATSUTextLayout, UniCharArrayOffset, Boolean leading, ATSUCaret *main,
+// ATSUCaret *second, Boolean *split): the caret before the character, from the line's start, as CoreText places it.
+// ATSUCaret is fX, fY, fDeltaX, fDeltaY (Fixed): the caret's two ends, here from the baseline (0) up the line's
+// ascent (negative y, QuickDraw's way down). One caret, never split.
+B32_THUNK(_ATSUOffsetToPosition) {
+    uint32_t handle = c.args.u32(), offset = c.args.u32();
+    c.args.u32();
+    GuestAddr mainOut = c.args.ptr(), secondOut = c.args.ptr(), splitOut = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    uint32_t start = 0;
+    CTLineRef line = copyLine(c, it->second, kFromTextBeginning, kToTextEnd, &start);
+    CGFloat ascent = 0;
+    CTLineGetTypographicBounds(line, &ascent, nullptr, nullptr);
+    double x = CTLineGetOffsetForStringIndex(line, CFIndex(offset >= start ? offset - start : 0), nullptr);
+    CFRelease(line);
+    int32_t caret[4] = {int32_t(std::lround(x * 65536)), 0, int32_t(std::lround(x * 65536)), int32_t(std::lround(-ascent * 65536))};
+    for (GuestAddr out : {mainOut, secondOut})
+        if (out) for (uint32_t i = 0; i < 4; i++) c.mem.write<int32_t>(out + i * 4, caret[i]);
+    if (splitOut) c.mem.write<uint8_t>(splitOut, 0);
+    c.ret(kNoErr);
+}
 // OSStatus ATSUGetLineControl(ATSUTextLayout, UniCharArrayOffset, ATSUAttributeTag, ByteCount, void *value,
 // ByteCount *actual): the line's ascent (8) and descent (9), as Fixed, from its first run's font.
 B32_THUNK(_ATSUGetLineControl) {
