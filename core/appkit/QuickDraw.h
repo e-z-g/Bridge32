@@ -77,6 +77,7 @@ struct PortState {
     std::vector<uint8_t> clip;
     int16_t originH = 0, originV = 0;
     GuestAddr backPixPat = 0;  // BackPixPat's: erasing paints with it
+    GuestAddr penPixPat = 0;   // PenPixPat's: painting in patCopy paints with it; PenPat and PenNormal end it
 };
 PortState portState(GuestAddr port);
 // A 'PICT' resource's bytes (as its file holds them) drawn at width x height on white, as RGB rows: a Carbon

@@ -513,6 +513,8 @@ void drawShape(Call &c, Verb verb, Shape shape, Rect16 r, int ow = 0, int oh = 0
     case Verb::Invert: ink = inkFor(s, st, black, kPatXor); break;
     case Verb::Fill: ink = inkFor(s, st, fillPattern ? fillPattern : black, kPatCopy); break;
     }
+    // A pixel pattern as the pen paints its pixels in patCopy (other modes take its one-bit form).
+    bool penTiles = (verb == Verb::Paint || verb == Verb::Frame) && st.penPixPat && st.penMode == kPatCopy;
     int pw = std::max(1, int(st.penWidth)), ph = std::max(1, int(st.penHeight));
     Rect16 inner{r.top + ph, r.left + pw, r.bottom - ph, r.right - pw};
     for (int y = r.top; y < r.bottom; y++) {
@@ -523,6 +525,7 @@ void drawShape(Call &c, Verb verb, Shape shape, Rect16 r, int ow = 0, int oh = 0
             if (a >= b) return;
             forClippedSpans(s, y + s.dy, a + s.dx, y + 1 + s.dy, b + s.dx, [&](int py, int px0, int px1) {
                 if (verb == Verb::Erase && st.backPixPat && tilePixPat(s, st.backPixPat, py, px0, px1)) return;
+                if (penTiles && tilePixPat(s, st.penPixPat, py, px0, px1)) return;
                 inkSpan(s, ink, py, px0, px1);
             });
         };
@@ -573,7 +576,11 @@ void drawRegion(Call &c, Verb verb, const Region &rgn, const uint8_t *fillPatter
         for (size_t i = 0; i + 1 < row.size(); i += 2) {
             int x0 = row[i], x1 = row[i + 1];
             if (verb != Verb::Frame) {
-                forClippedSpans(s, y + s.dy, x0 + s.dx, y + 1 + s.dy, x1 + s.dx, [&](int py, int a, int b) { inkSpan(s, ink, py, a, b); });
+                forClippedSpans(s, y + s.dy, x0 + s.dx, y + 1 + s.dy, x1 + s.dx, [&](int py, int a, int b) {
+                    if (verb == Verb::Erase && st.backPixPat && tilePixPat(s, st.backPixPat, py, a, b)) return;
+                    if (verb == Verb::Paint && st.penPixPat && st.penMode == kPatCopy && tilePixPat(s, st.penPixPat, py, a, b)) return;
+                    inkSpan(s, ink, py, a, b);
+                });
                 continue;
             }
             // A frame: the pixels inside whose neighbour above, below, left or right is outside.
@@ -1288,7 +1295,10 @@ B32_THUNK(_PenPat) {
     GuestAddr pat = c.args.ptr();
     uint8_t bytes[8];
     for (int i = 0; i < 8; i++) bytes[i] = pat ? c.mem.read<uint8_t>(pat + uint32_t(i)) : 0xFF;
-    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &p) { std::memcpy(p.penPattern, bytes, 8); });
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &p) {
+        std::memcpy(p.penPattern, bytes, 8);
+        p.penPixPat = 0;
+    });
 }
 B32_THUNK(_BackPat) {
     GuestAddr pat = c.args.ptr();
@@ -1310,14 +1320,17 @@ B32_THUNK(_BackPixPat) {
         p.backPixPat = pp;
     });
 }
-// void PenPixPat(PixPatHandle): drawing with the pen uses its one-bit form (the pixel pattern's pixels aren't
-// used for the pen).
+// void PenPixPat(PixPatHandle): painting in patCopy tiles its pixels (Revolution paints every background so, from a
+// pattern it fills through a GWorld); other modes, and a pattern of fewer than 8 bits, take its one-bit form.
 B32_THUNK(_PenPixPat) {
     GuestAddr pp = c.args.ptr();
     GuestAddr pat = pp ? c.mem.read<uint32_t>(pp) : 0;
     uint8_t bytes[8];
     for (int i = 0; i < 8; i++) bytes[i] = pat ? c.mem.read<uint8_t>(pat + 20 + uint32_t(i)) : 0xFF;
-    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &p) { std::memcpy(p.penPattern, bytes, 8); });
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &p) {
+        std::memcpy(p.penPattern, bytes, 8);
+        p.penPixPat = pp;
+    });
 }
 // Boolean IsPortOffscreen(CGrafPtr): a GWorld's port.
 B32_THUNK(_IsPortOffscreen) { c.ret(b32::appkit::isWorldPort(c.args.ptr()) ? 1 : 0); }
@@ -1326,6 +1339,7 @@ B32_THUNK(_PenNormal) {
         p.penWidth = p.penHeight = 1;
         p.penMode = kPatCopy;
         std::memset(p.penPattern, 0xFF, 8);
+        p.penPixPat = 0;
     });
 }
 B32_THUNK(_HidePen) { b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [](PortState &p) { p.penHidden++; }); }
