@@ -13,10 +13,12 @@
 #include <pthread.h>
 #include <semaphore.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdlib>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
@@ -427,12 +429,58 @@ sem_t *semaphoreAt(uint32_t handle) {
 }
 }  // namespace
 
-// int sem_init(sem_t *, int, unsigned): unnamed semaphores were never implemented on the Mac; -1 and ENOSYS, as there.
-B32_THUNK(_sem_init) {
-    errno = ENOSYS;
-    retErrno(c, -1);
+// Unnamed semaphores: sem_init. The Mac never had them (sem_init fails with ENOSYS, and sem_wait on such a sem_t
+// fails at once), but programs ported from elsewhere use them anyway: Shank 2's three worker threads wait on theirs,
+// and on a Mac spin round lock, unlock and a failing sem_wait. A spin costs little on the hardware, but under
+// emulation each turn is three trips out of the emulator, and the spinners took the time the game's own thread
+// needed (6 frames a second in play). Here they work as on other systems, kept by the guest sem_t's address, so the
+// workers sleep until posted. B32_MAC_SEM_INIT=1 gives the Mac's failure back.
+namespace {
+struct Unnamed {
+    std::mutex lock;
+    std::condition_variable posted;
+    uint32_t value = 0;
+};
+std::mutex unnamedLock;
+std::unordered_map<uint32_t, std::shared_ptr<Unnamed>> unnamed;
+std::shared_ptr<Unnamed> unnamedAt(uint32_t address) {
+    std::lock_guard guard(unnamedLock);
+    auto it = unnamed.find(address);
+    return it == unnamed.end() ? nullptr : it->second;
 }
-// int sem_unlink(const char *name)
+}  // namespace
+
+// int sem_init(sem_t *, int pshared, unsigned value)
+B32_THUNK(_sem_init) {
+    uint32_t address = c.args.ptr();
+    int shared = c.args.i32();
+    uint32_t value = c.args.u32();
+    if (getenv("B32_TRACE_SEMAPHORES")) log("sem_init(0x%08x, %d, %u) from 0x%08x", address, shared, value, c.cpu.returnAddress());
+    static const bool mac = getenv("B32_MAC_SEM_INIT") != nullptr;
+    if (mac || shared) {
+        errno = ENOSYS;
+        retErrno(c, -1);
+        return;
+    }
+    auto sem = std::make_shared<Unnamed>();
+    sem->value = value;
+    {
+        std::lock_guard guard(unnamedLock);
+        unnamed[address] = sem;
+    }
+    c.ret(0);
+}
+// int sem_destroy(sem_t *)
+B32_THUNK(_sem_destroy) {
+    uint32_t address = c.args.ptr();
+    std::lock_guard guard(unnamedLock);
+    if (!unnamed.erase(address)) {
+        errno = EINVAL;
+        retErrno(c, -1);
+        return;
+    }
+    c.ret(0);
+}
 B32_THUNK(_sem_unlink) { c.ret(uint32_t(::sem_unlink(c.mem.cstr(c.args.ptr())))); }
 // sem_t *sem_open(const char *name, int oflag, ...): mode and value follow with O_CREAT.
 B32_THUNK(_sem_open) {
@@ -461,12 +509,55 @@ B32_THUNK(_sem_close) {
     c.ret(uint32_t(sem ? ::sem_close(sem) : -1));
 }
 B32_THUNK(_sem_post) {
-    sem_t *sem = semaphoreAt(c.args.u32());
+    uint32_t handle = c.args.u32();
+    if (auto u = unnamedAt(handle)) {
+        {
+            std::lock_guard guard(u->lock);
+            u->value++;
+        }
+        u->posted.notify_one();
+        c.ret(0);
+        return;
+    }
+    sem_t *sem = semaphoreAt(handle);
     c.ret(uint32_t(sem ? ::sem_post(sem) : -1));
 }
 B32_THUNK(_sem_wait) {
-    sem_t *sem = semaphoreAt(c.args.u32());
+    uint32_t handle = c.args.u32();
+    if (auto u = unnamedAt(handle)) {
+        std::unique_lock guard(u->lock);
+        u->posted.wait(guard, [&] { return u->value > 0; });
+        u->value--;
+        c.ret(0);
+        return;
+    }
+    sem_t *sem = semaphoreAt(handle);
+    if (getenv("B32_TRACE_SEMAPHORES") && !sem) {
+        static std::atomic<int> shown{0};
+        if (shown++ < 5) log("sem_wait(0x%08x): no such semaphore (from 0x%08x)", handle, c.cpu.returnAddress());
+    }
     c.ret(uint32_t(sem ? ::sem_wait(sem) : -1));
+}
+B32_THUNK(_sem_trywait) {
+    uint32_t handle = c.args.u32();
+    if (auto u = unnamedAt(handle)) {
+        std::lock_guard guard(u->lock);
+        if (!u->value) {
+            errno = EAGAIN;
+            retErrno(c, -1);
+            return;
+        }
+        u->value--;
+        c.ret(0);
+        return;
+    }
+    sem_t *sem = semaphoreAt(handle);
+    if (!sem) {
+        errno = EINVAL;
+        retErrno(c, -1);
+        return;
+    }
+    retErrno(c, ::sem_trywait(sem));
 }
 
 // --- thread-specific data ------------------------------------------------------------------

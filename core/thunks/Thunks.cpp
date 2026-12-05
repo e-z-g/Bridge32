@@ -1,5 +1,9 @@
 #include "Thunks.h"
 
+#include <algorithm>
+#include <cstring>
+#include <set>
+
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/arch/Arch.h"
@@ -72,14 +76,38 @@ ThunkTable::ThunkTable(GuestMemory &mem) : mem_(mem) {
     arch::writeSentinel(mem_, layout::kSentinel);
 }
 
+// Calls served from inside the emulator, without leaving it (arch::writeThunkStub's inHook): leaving and entering
+// again cost more than the call itself, and a game makes millions a second (Shank 2's strcmp, memcmp, gettimeofday,
+// memmove, malloc and free were most of its main thread's time). Only short calls that never block (a thread waiting
+// there counts as running guest code, and a suspend would wait for it), never run guest code, never move the PC and
+// never throw. B32_HOOK_CALLS=0 serves every call by leaving the emulator, as before.
+static bool servedInHook(const std::string &symbol) {
+    static const bool on = [] {
+        const char *v = getenv("B32_HOOK_CALLS");
+        return !v || strcmp(v, "0") != 0;
+    }();
+    static const std::set<std::string> names = {
+        "_strcmp", "_strncmp", "_memcmp", "_memmove", "_memcpy", "_memset", "_bzero", "_strlen", "_strchr",
+        "_memchr", "_strcpy", "_strncpy", "_malloc", "_free", "_calloc", "_realloc", "_gettimeofday",
+        "_mach_absolute_time", "_pthread_getspecific", "_pthread_self",
+    };
+    return on && names.count(symbol);
+}
+
 GuestAddr ThunkTable::stubFor(const std::string &symbol) {
     std::lock_guard guard(lock_);
-    auto [it, inserted] = byName_.try_emplace(symbol, uint32_t(entries_.size()));
+    uint32_t count = count_.load(std::memory_order_relaxed);
+    auto [it, inserted] = byName_.try_emplace(symbol, count);
     uint32_t index = it->second;
     if (inserted) {
-        if ((index + 1) * arch::kThunkStubSize > layout::kStubRegionSize) fatal("out of thunk stubs");
-        entries_.push_back({symbol, ThunkRegistry::find(symbol)});
-        arch::writeThunkStub(mem_, layout::kStubBase + index * arch::kThunkStubSize, index);
+        if ((index + 1) * arch::kThunkStubSize > layout::kStubRegionSize || index / kChunk >= kMaxChunks) fatal("out of thunk stubs");
+        if (!chunks_[index / kChunk].load(std::memory_order_relaxed))
+            chunks_[index / kChunk].store(new Entry[kChunk], std::memory_order_release);
+        Entry *e = entry(index);
+        e->name = symbol;
+        e->fn = ThunkRegistry::find(symbol);
+        count_.store(index + 1, std::memory_order_release);
+        arch::writeThunkStub(mem_, layout::kStubBase + index * arch::kThunkStubSize, index, e->fn && servedInHook(symbol));
     }
     return layout::kStubBase + index * arch::kThunkStubSize;
 }
@@ -88,23 +116,37 @@ void ThunkTable::dispatch(Runtime &rt, Cpu &cpu, uint32_t index) {
     ThunkFn fn;
     const char *name;
     GuestAddr forward = 0;
-    {
-        std::lock_guard guard(lock_);
-        if (index >= entries_.size()) fatal("trap #0x%x at 0x%08x is not a thunk", index, cpu.pc());
-        // Deque elements never move, so the name stays valid after unlocking.
-        fn = entries_[index].fn;
-        name = entries_[index].name.c_str();
-        forward = entries_[index].forward;
+    if (index >= count_.load(std::memory_order_acquire)) fatal("trap #0x%x at 0x%08x is not a thunk", index, cpu.pc());
+    Entry *e = entry(index);
+    // B32_COUNT_THUNKS=n: calls are counted by import, and every n calls (default 2,000,000) the most called are
+    // logged with their share: what a program that spends its time in host calls calls.
+    static const uint64_t countEvery = [] {
+        const char *v = getenv("B32_COUNT_THUNKS");
+        return v ? std::max<uint64_t>(10000, std::strtoull(v, nullptr, 0) ? std::strtoull(v, nullptr, 0) : 2000000) : 0;
+    }();
+    if (countEvery) {
+        e->calls.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<uint64_t> total{0};
+        if ((total.fetch_add(1, std::memory_order_relaxed) + 1) % countEvery == 0) {
+            std::vector<std::pair<uint64_t, uint32_t>> top;
+            for (uint32_t i = 0, n = count_.load(std::memory_order_acquire); i < n; i++)
+                if (uint64_t c = entry(i)->calls.exchange(0, std::memory_order_relaxed)) top.push_back({c, i});
+            std::sort(top.rbegin(), top.rend());
+            std::string text;
+            for (size_t i = 0; i < top.size() && i < 15; i++)
+                text += " " + entry(top[i].second)->name + ":" + std::to_string(top[i].first * 100 / countEvery) + "%";
+            log("thunk calls, last %llu:%s", (unsigned long long)countEvery, text.c_str());
+        }
     }
+    fn = e->fn;
+    name = e->name.c_str();
+    forward = e->forward.load(std::memory_order_relaxed);
     // An import nothing served when it was bound may be a guest library's own function: libraries built
     // for a flat namespace name no dependencies, and call into whichever of them loads later. The call
     // goes on to that function, with the stack and registers as the caller left them.
     if (!fn && !forward) {
         forward = rt.lateExport(name);
-        if (forward) {
-            std::lock_guard guard(lock_);
-            entries_[index].forward = forward;
-        }
+        if (forward) e->forward.store(forward, std::memory_order_relaxed);
     }
     if (!fn && forward) {
         cpu.jump(forward);
@@ -146,15 +188,13 @@ void ThunkTable::dispatch(Runtime &rt, Cpu &cpu, uint32_t index) {
 }
 
 std::string ThunkTable::nameOf(uint32_t index) const {
-    std::lock_guard guard(lock_);
-    return index < entries_.size() ? entries_[index].name : "";
+    return index < count_.load(std::memory_order_acquire) ? entry(index)->name : "";
 }
 
 std::vector<std::string> ThunkTable::missing() const {
-    std::lock_guard guard(lock_);
     std::vector<std::string> names;
-    for (const auto &e : entries_)
-        if (!e.fn) names.push_back(e.name);
+    for (uint32_t i = 0, n = count_.load(std::memory_order_acquire); i < n; i++)
+        if (!entry(i)->fn) names.push_back(entry(i)->name);
     return names;
 }
 

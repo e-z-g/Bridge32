@@ -9,6 +9,7 @@
 
 #include <deque>
 #include <functional>
+#include <atomic>
 #include <mutex>
 #include <set>
 #include <string>
@@ -199,12 +200,19 @@ public:
 private:
     struct Entry {
         std::string name;
-        ThunkFn fn;
-        GuestAddr forward = 0;  // a guest function found for it after it was bound (see dispatch)
+        ThunkFn fn = nullptr;
+        std::atomic<GuestAddr> forward{0};  // a guest function found for it after it was bound (see dispatch)
+        std::atomic<uint64_t> calls{0};     // with B32_COUNT_THUNKS
     };
+    // Every call from the guest reads its entry, from many threads at once, so reading takes no lock: entries are
+    // filled in under lock_ and published by count_, in chunks that never move. A mutex taken for each read made
+    // busy threads wait on each other in the kernel (Shank 2's four threads spent more time there than running).
+    static constexpr uint32_t kChunk = 4096, kMaxChunks = 1024;
+    Entry *entry(uint32_t index) const { return &chunks_[index / kChunk].load(std::memory_order_acquire)[index % kChunk]; }
     GuestMemory &mem_;
-    mutable std::mutex lock_;  // guest threads bind (dlsym) and dispatch concurrently
-    std::deque<Entry> entries_;
+    mutable std::mutex lock_;  // binding (dlsym), from guest threads concurrently
+    std::atomic<Entry *> chunks_[kMaxChunks] = {};
+    std::atomic<uint32_t> count_{0};
     std::unordered_map<std::string, uint32_t> byName_;
 };
 
