@@ -967,6 +967,189 @@ B32_OVERRIDE_WHEN(isImage, "unlockFocus") {
     [image unlockFocus];
 }
 
+// -[NSView lockFocus] outside drawing: on Mac OS X before 10.14 a program could draw into a view whenever it liked,
+// between -lockFocus and -unlockFocus, and the drawing stayed in the window's backing store. Today's views have no
+// such store, and that drawing never reaches the screen (Chess 1.1 puts each piece on its board so, after the
+// board's -drawRect:). A guest view that locks focus with no drawing under way gets a store of its own, a bitmap of
+// its size: made with what its own -drawRect: draws, drawn into between -lockFocus and -unlockFocus, and shown in
+// place of the view. Its -drawRect: runs into the store again only for a redraw the program or AppKit asks for
+// (-setNeedsDisplay:, -display, a resize), not for showing what was drawn between locks.
+namespace {
+struct ViewStore {
+    CGContextRef bitmap = nullptr;
+    NSSize size{};
+    CGFloat scale = 1;
+    bool showOnly = false;  // the next draw shows the store as it is
+};
+std::unordered_map<NSView *, ViewStore> viewStores;     // main thread
+std::unordered_map<NSView *, std::vector<char>> locks;  // each -lockFocus not yet unlocked: Store, Nested or Host
+std::unordered_map<Class, IMP> wrappedDrawRect;         // a guest view class's own -drawRect:, wrapped
+std::vector<NSView *> drawingViews;                      // views whose -drawRect: is running, innermost last
+bool isGuestView(id receiver) {
+    return [receiver isKindOfClass:[NSView class]] && b32::objc::Bridge::shared()->isShadowClass(object_getClass(receiver));
+}
+bool isStoreView(id receiver) { return isGuestView(receiver) && viewStores.count((NSView *)receiver); }
+IMP originalDrawRect(id view) {
+    for (Class cls = object_getClass(view); cls; cls = class_getSuperclass(cls))
+        if (auto it = wrappedDrawRect.find(cls); it != wrappedDrawRect.end()) return it->second;
+    return nullptr;
+}
+void callDrawRect(NSView *view, IMP drawRect, NSRect rect) {
+    drawingViews.push_back(view);
+    reinterpret_cast<void (*)(id, SEL, NSRect)>(drawRect)(view, @selector(drawRect:), rect);
+    drawingViews.pop_back();
+}
+// The view's coordinates in the store's bitmap (a -drawRect: can run into it while the program has it locked).
+void storeTransform(NSView *view, ViewStore &store) {
+    CGContextRef g = store.bitmap;
+    // From the bitmap's own coordinates, whatever a -lockFocus still open has set.
+    CGContextConcatCTM(g, CGAffineTransformInvert(CGContextGetCTM(g)));
+    CGContextScaleCTM(g, store.scale, store.scale);
+    if (view.isFlipped) {
+        CGContextTranslateCTM(g, 0, store.size.height);
+        CGContextScaleCTM(g, 1, -1);
+    }
+    CGContextTranslateCTM(g, -view.bounds.origin.x, -view.bounds.origin.y);
+}
+// Runs the view's -drawRect: for `rect` into its store.
+void drawIntoStore(NSView *view, ViewStore &store, NSRect rect) {
+    IMP drawRect = originalDrawRect(view);
+    if (!drawRect) return;
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:store.bitmap flipped:view.isFlipped];
+    CGContextSaveGState(store.bitmap);
+    storeTransform(view, store);
+    CGContextClipToRect(store.bitmap, rect);
+    callDrawRect(view, drawRect, rect);
+    CGContextRestoreGState(store.bitmap);
+    [NSGraphicsContext restoreGraphicsState];
+}
+// A store of the view's present size, made and filled by -drawRect: when there's none or the size changed; true then.
+bool ensureStore(NSView *view, ViewStore &store) {
+    NSSize size = view.bounds.size;
+    CGFloat scale = view.window ? view.window.backingScaleFactor : 1;
+    if (store.bitmap && NSEqualSizes(size, store.size) && scale == store.scale) return false;
+    if (store.bitmap) CGContextRelease(store.bitmap);
+    store.size = size, store.scale = scale;
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    store.bitmap = CGBitmapContextCreate(nullptr, size_t(std::max(1.0, size.width * scale)), size_t(std::max(1.0, size.height * scale)),
+                                         8, 0, space, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(space);
+    drawIntoStore(view, store, view.bounds);
+    return true;
+}
+// The wrapper: a view with a store draws into it (unless only showing it) and shows it; any other runs as it was.
+void wrappedViewDrawRect(id self, SEL _cmd, NSRect rect) {
+    NSView *view = self;
+    IMP original = originalDrawRect(view);
+    auto it = viewStores.find(view);
+    if (it == viewStores.end()) {
+        if (original) callDrawRect(view, original, rect);
+        return;
+    }
+    ViewStore &store = it->second;
+    if (!ensureStore(view, store) && !store.showOnly) drawIntoStore(view, store, rect);
+    store.showOnly = false;
+    CGImageRef image = CGBitmapContextCreateImage(store.bitmap);
+    if (!image) return;
+    NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc] initWithCGImage:image] autorelease];
+    CGImageRelease(image);
+    [rep drawInRect:view.bounds fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1 respectFlipped:YES hints:nil];
+}
+void wrapDrawRect(Class cls) {
+    if (wrappedDrawRect.count(cls)) return;
+    Method m = class_getInstanceMethod(cls, @selector(drawRect:));
+    if (!m) return;
+    wrappedDrawRect[cls] = method_getImplementation(m);
+    if (!class_addMethod(cls, @selector(drawRect:), reinterpret_cast<IMP>(wrappedViewDrawRect), method_getTypeEncoding(m)))
+        method_setImplementation(m, reinterpret_cast<IMP>(wrappedViewDrawRect));
+}
+// The host's own -lockFocus and -unlockFocus (past the guest's classes).
+void superSend(NSView *view, SEL sel) {
+    Class super = object_getClass(view);
+    while (b32::objc::Bridge::shared()->isShadowClass(super)) super = class_getSuperclass(super);
+    struct objc_super sup{view, super};
+    reinterpret_cast<void (*)(struct objc_super *, SEL)>(objc_msgSendSuper)(&sup, sel);
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isGuestView, "lockFocus") {
+    NSView *view = o.receiver;
+    std::vector<char> &held = locks[view];
+    // In the view's own drawing: on in the context it draws in.
+    if (std::find(drawingViews.begin(), drawingViews.end(), view) != drawingViews.end()) {
+        [NSGraphicsContext saveGraphicsState];
+        held.push_back('N');
+        return;
+    }
+    if (!view.window) {
+        superSend(view, @selector(lockFocus));
+        held.push_back('H');
+        return;
+    }
+    wrapDrawRect(object_getClass(view));
+    auto it = viewStores.find(view);
+    if (it == viewStores.end()) {
+        static bool said = false;
+        if (!said) log("-[%s lockFocus] with no drawing under way: the view keeps a store of what's drawn", object_getClassName(view));
+        said = true;
+        it = viewStores.emplace(view, ViewStore{}).first;
+    }
+    ViewStore &store = it->second;
+    ensureStore(view, store);
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:store.bitmap flipped:view.isFlipped];
+    CGContextSaveGState(store.bitmap);
+    storeTransform(view, store);
+    held.push_back('S');
+}
+B32_OVERRIDE_WHEN(isGuestView, "unlockFocus") {
+    NSView *view = o.receiver;
+    auto it = locks.find(view);
+    if (it == locks.end() || it->second.empty()) return superSend(view, @selector(unlockFocus));
+    char kind = it->second.back();
+    it->second.pop_back();
+    if (kind == 'H') return superSend(view, @selector(unlockFocus));
+    if (kind == 'S') {
+        ViewStore &store = viewStores[view];
+        CGContextRestoreGState(store.bitmap);
+        store.showOnly = true;
+        view.needsDisplay = YES;
+    }
+    [NSGraphicsContext restoreGraphicsState];
+}
+// A redraw the program asks for runs -drawRect: into the store again.
+B32_OVERRIDE_WHEN(isStoreView, "setNeedsDisplay:") {
+    NSView *view = o.receiver;
+    bool flag = o.args.u32() & 0xFF;
+    if (flag) viewStores[view].showOnly = false;
+    view.needsDisplay = flag;
+}
+B32_OVERRIDE_WHEN(isStoreView, "setNeedsDisplayInRect:") {
+    NSView *view = o.receiver;
+    float x = o.args.structFloat(), y = o.args.structFloat(), w = o.args.structFloat(), h = o.args.structFloat();
+    NSRect r = NSMakeRect(x, y, w, h);
+    viewStores[view].showOnly = false;
+    [view setNeedsDisplayInRect:r];
+}
+B32_OVERRIDE_WHEN(isStoreView, "display") {
+    NSView *view = o.receiver;
+    viewStores[view].showOnly = false;
+    [view display];
+}
+
+// void PSWait(void): waited until what was drawn had reached the screen. A program drawing between -lockFocus and
+// -unlockFocus in a loop of its own (Chess dragging a piece) calls it to show each step, and AppKit shows nothing
+// until that loop ends; each view with a store shows it now, as it stands.
+B32_THUNK(_PSWait) {
+    for (auto &[view, store] : viewStores) {
+        auto held = locks.find(view);
+        bool open = held != locks.end() && std::count(held->second.begin(), held->second.end(), 'S');
+        if (open) store.showOnly = true, view.needsDisplay = YES;
+        if (view.needsDisplay) [view displayIfNeeded];
+    }
+    if (CGContextRef g = NSGraphicsContext.currentContext.CGContext) CGContextFlush(g);
+}
+
 // -[NSGraphicsContext graphicsPort] is declared void *; it's the context's CGContext, which the guest's
 // Quartz calls take as the object it is.
 namespace {
@@ -1174,6 +1357,105 @@ B32_THUNK(_NSWindowList) {
 }
 
 // --- drawing --------------------------------------------------------------------------------
+
+// --- Display PostScript's client calls (PSmoveto, PSstroke, ...) ---------------------------------------------------
+// Mac OS X 10.0-10.3 programs still drew with them (Stickies its note's corner, Chess its board), into the focused
+// view. They go to the current context's Core Graphics state: its path, colours, line width and transform. Floats
+// are passed as floats.
+namespace {
+CGContextRef psContext() {
+    NSGraphicsContext *g = NSGraphicsContext.currentContext;
+    return g ? g.CGContext : nullptr;
+}
+}  // namespace
+B32_THUNK(_PSmoveto) {
+    float x = c.args.f32(), y = c.args.f32();
+    if (CGContextRef g = psContext()) CGContextMoveToPoint(g, x, y);
+}
+B32_THUNK(_PSlineto) {
+    float x = c.args.f32(), y = c.args.f32();
+    if (CGContextRef g = psContext()) CGContextAddLineToPoint(g, x, y);
+}
+B32_THUNK(_PSrlineto) {
+    float dx = c.args.f32(), dy = c.args.f32();
+    if (CGContextRef g = psContext(); g && !CGContextIsPathEmpty(g)) {
+        CGPoint p = CGContextGetPathCurrentPoint(g);
+        CGContextAddLineToPoint(g, p.x + dx, p.y + dy);
+    }
+}
+B32_THUNK(_PSnewpath) {
+    if (CGContextRef g = psContext()) CGContextBeginPath(g);
+}
+B32_THUNK(_PSclosepath) {
+    if (CGContextRef g = psContext()) CGContextClosePath(g);
+}
+B32_THUNK(_PSstroke) {
+    if (CGContextRef g = psContext()) CGContextStrokePath(g);
+}
+B32_THUNK(_PSfill) {
+    if (CGContextRef g = psContext()) CGContextFillPath(g);
+}
+B32_THUNK(_PSclip) {
+    if (CGContextRef g = psContext()) CGContextClip(g);
+}
+// The clipping path as the current path: its bounding box (Core Graphics keeps no clip path to read back).
+B32_THUNK(_PSclippath) {
+    if (CGContextRef g = psContext()) {
+        CGContextBeginPath(g);
+        CGContextAddRect(g, CGContextGetClipBoundingBox(g));
+    }
+}
+B32_THUNK(_PSgsave) {
+    if (CGContextRef g = psContext()) CGContextSaveGState(g);
+}
+B32_THUNK(_PSgrestore) {
+    if (CGContextRef g = psContext()) CGContextRestoreGState(g);
+}
+B32_THUNK(_PSsetgray) {
+    float gray = c.args.f32();
+    if (CGContextRef g = psContext()) {
+        CGContextSetGrayFillColor(g, gray, 1);
+        CGContextSetGrayStrokeColor(g, gray, 1);
+    }
+}
+B32_THUNK(_PSsetlinewidth) {
+    float width = c.args.f32();
+    if (CGContextRef g = psContext()) CGContextSetLineWidth(g, width);
+}
+B32_THUNK(_PStranslate) {
+    float x = c.args.f32(), y = c.args.f32();
+    if (CGContextRef g = psContext()) CGContextTranslateCTM(g, x, y);
+}
+B32_THUNK(_PSrotate) {  // degrees, counterclockwise
+    float angle = c.args.f32();
+    if (CGContextRef g = psContext()) CGContextRotateCTM(g, angle * M_PI / 180);
+}
+B32_THUNK(_PSrectfill) {
+    float x = c.args.f32(), y = c.args.f32(), w = c.args.f32(), h = c.args.f32();
+    if (CGContextRef g = psContext()) CGContextFillRect(g, CGRectMake(x, y, w, h));
+}
+B32_THUNK(_PSrectstroke) {
+    float x = c.args.f32(), y = c.args.f32(), w = c.args.f32(), h = c.args.f32();
+    if (CGContextRef g = psContext()) CGContextStrokeRect(g, CGRectMake(x, y, w, h));
+}
+// void PScompositerect(float x, float y, float w, float h, int op): the current colour with an NSCompositingOperation.
+B32_THUNK(_PScompositerect) {
+    float x = c.args.f32(), y = c.args.f32(), w = c.args.f32(), h = c.args.f32();
+    int op = c.args.i32();
+    // A fill with plus-darker had a black colour leave what's under it as it was: Chess 1.1 tints its pieces so, with
+    // black as the shipped colour for both sides, and its pieces show in their own shades. Today's plus-darker
+    // (source + destination - 1) turns them black; plus-lighter (source + destination) is what leaves them. Inferred
+    // from Chess's defaults, not seen on Mac OS X 10.1.
+    if (op == NSCompositingOperationPlusDarker) op = NSCompositingOperationPlusLighter;
+    if (psContext()) NSRectFillUsingOperation(NSMakeRect(x, y, w, h), NSCompositingOperation(op));
+}
+// void PScomposite(float x, float y, float w, float h, int gstate, float dx, float dy, int op): copies from another
+// graphics state's device (a window's), which has no counterpart here: logged once, nothing drawn.
+B32_THUNK(_PScomposite) {
+    static bool said = false;
+    if (!said) log("PScomposite: copying from another graphics state isn't done (nothing drawn)");
+    said = true;
+}
 
 B32_THUNK(_NSRectFill) { NSRectFill(rectArg(c)); }
 B32_THUNK(_NSRectFillUsingOperation) {

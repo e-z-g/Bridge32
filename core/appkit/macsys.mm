@@ -1503,3 +1503,35 @@ B32_THUNK(_IOBluetoothLocalDeviceAvailable) { c.ret(0); }
 @end
 B32_DATA(_QTMediaTypeVideo, 4) { rt.mem().write<uint32_t>(addr, rt.bridge().toGuest(@"vide")); }
 B32_DATA(_QTMediaTypeMuxed, 4) { rt.mem().write<uint32_t>(addr, rt.bridge().toGuest(@"muxx")); }
+
+// --- Speech Recognition Manager -------------------------------------------------------------------------------------
+// There is no recognition system here: SROpenRecognitionSystem fails with kSRNotAvailable (-5100,
+// SpeechRecognition.h), and every other call does too, with 0 for any object it would make, for a program that goes
+// on building its language model regardless (Chess does).
+namespace {
+constexpr uint32_t kNoRecognition = uint32_t(-5100);  // kSRNotAvailable
+// The calls that make an object write it through their second argument.
+void srMade(Call &c) {
+    c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(kNoRecognition);
+}
+}  // namespace
+B32_THUNK(_SROpenRecognitionSystem) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(kNoRecognition);
+}
+B32_THUNK(_SRNewRecognizer) { srMade(c); }
+B32_THUNK(_SRNewLanguageModel) { srMade(c); }
+B32_THUNK(_SRNewPath) { srMade(c); }
+B32_THUNK(_SRNewPhrase) { srMade(c); }
+B32_THUNK(_SRNewWord) { srMade(c); }
+B32_THUNK(_SRCloseRecognitionSystem) { c.ret(kNoRecognition); }
+B32_THUNK(_SRAddLanguageObject) { c.ret(kNoRecognition); }
+B32_THUNK(_SRSetProperty) { c.ret(kNoRecognition); }
+B32_THUNK(_SRGetProperty) { c.ret(kNoRecognition); }
+B32_THUNK(_SRReleaseObject) { c.ret(kNoRecognition); }
+B32_THUNK(_SRStartListening) { c.ret(kNoRecognition); }
+B32_THUNK(_SRStopListening) { c.ret(kNoRecognition); }
+B32_THUNK(_SRSetLanguageModel) { c.ret(kNoRecognition); }
+B32_THUNK(_SREmptyLanguageObject) { c.ret(kNoRecognition); }

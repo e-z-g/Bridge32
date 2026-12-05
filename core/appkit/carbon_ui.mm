@@ -2703,6 +2703,37 @@ B32_THUNK(_DisposeMenu) {
         it = it->second == handle ? menusById.erase(it) : std::next(it);
     menus.erase(handle);
 }
+// WindowRef GetNextWindow(WindowRef): the one behind it, as GetWindowList's chain has it.
+B32_THUNK(_GetNextWindow) {
+    GuestAddr window = c.args.ptr();
+    linkWindows(c);
+    c.ret(window && windows.count(window) ? c.mem.read<uint32_t>(window + kNextWindow) : 0);
+}
+// Boolean IsWindowHilited(WindowRef): the key window.
+B32_THUNK(_IsWindowHilited) {
+    GuestAddr window = c.args.ptr();
+    linkWindows(c);
+    c.ret(window && windows.count(window) && c.mem.read<uint8_t>(window + kWindowHilited) ? 1 : 0);
+}
+// void DrawGrowIcon(WindowRef): the window's frame has its own resize corner.
+B32_THUNK(_DrawGrowIcon) { c.args.ptr(); }
+// void SetItemCmd(MenuRef, short item, CharParameter): SetMenuItemCommandKey's character key.
+B32_THUNK(_SetItemCmd) {
+    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    uint8_t key = uint8_t(c.args.u32());
+    if (item) item.keyEquivalent = key > 0x20 && key < 0x7F ? [NSString stringWithFormat:@"%c", tolower(key)] : @"";
+}
+// void AppendResMenu(MenuRef, ResType): for 'FONT' or 'FOND', the font families' names (the Font menu); other
+// resource types add nothing.
+B32_THUNK(_AppendResMenu) {
+    CMenu *menu = menuOf(c.args.ptr());
+    uint32_t type = c.args.u32();
+    if (!menu || (type != 'FONT' && type != 'FOND')) return;
+    NSArray<NSString *> *families = [NSFontManager.sharedFontManager.availableFontFamilies
+        sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+    for (NSString *family in families)
+        if (![family hasPrefix:@"."]) [menu->menu addItem:[[[NSMenuItem alloc] initWithTitle:family action:nil keyEquivalent:@""] autorelease]];
+}
 // OSErr SetMenuItemCommandKey(MenuRef, MenuItemIndex, Boolean virtualKey, UInt16 key): a character key becomes the
 // item's key equivalent; a virtual key code is left.
 B32_THUNK(_SetMenuItemCommandKey) {
@@ -4179,6 +4210,12 @@ B32_THUNK(_SetDialogItem) {
     }
     if (item->view && std::abs(shift.x) < 8192) item->view.frameOrigin = NSMakePoint(item->view.frame.origin.x + shift.x, item->view.frame.origin.y + shift.y);
     setItemHidden(item, false);
+}
+bool b32::appkit::carbonSetControlHidden(GuestAddr handle, bool hidden) {
+    CControl *control = controlOf(handle);
+    if (!control) return false;
+    ((NSView *)control->view).hidden = hidden, control->label.hidden = hidden;
+    return true;
 }
 bool b32::appkit::carbonHiliteControl(GuestAddr handle, int part) {
     CControl *control = controlOf(handle);

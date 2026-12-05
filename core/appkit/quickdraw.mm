@@ -1325,6 +1325,17 @@ B32_THUNK(_OpenDefaultComponent) {
     }
     c.ret(newImporter(c));
 }
+// OSErr OpenADefaultComponent(OSType, OSType, ComponentInstance *): OpenDefaultComponent's, with an error when there's
+// none (badComponentType, -2005, MacErrors.h: the documentation names none).
+B32_THUNK(_OpenADefaultComponent) {
+    uint32_t type = c.args.u32(), subtype = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    GuestAddr instance = b32::openMusicComponent(c.rt, type);
+    if (!instance && type == kGraphicsImporterType) instance = newImporter(c);
+    if (!instance) log("OpenADefaultComponent: no '%.4s' '%.4s' component", (char *)&type, (char *)&subtype);
+    if (out) c.mem.write<uint32_t>(out, instance);
+    c.ret(instance ? 0 : uint32_t(-2005));
+}
 #if defined(B32_GUEST_PPC)
 // OSErr CloseComponent(ComponentInstance): audiounit.mm has it for i386 (it closes AudioUnits as well).
 B32_THUNK(_CloseComponent) {

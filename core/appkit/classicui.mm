@@ -675,6 +675,25 @@ B32_THUNK(_NewControl) {
     uint32_t refCon = c.args.u32();
     c.ret(newControl(c, window, readR(c.mem, rect), pstring(c.mem, title), visible, value, min, max, procID, refCon));
 }
+// OSStatus CreateScrollBarControl(WindowRef, const Rect *, SInt32 value, SInt32 min, SInt32 max, SInt32 viewSize,
+// Boolean liveTracking, ControlActionUPP, ControlRef *out): a scroll bar (procID 16) with its action routine.
+B32_THUNK(_CreateScrollBarControl) {
+    GuestAddr window = c.args.ptr(), rect = c.args.ptr();
+    int32_t value = c.args.i32(), min = c.args.i32(), max = c.args.i32();
+    c.args.i32();  // view size
+    c.args.u32();  // live tracking
+    GuestAddr action = c.args.ptr(), out = c.args.ptr();
+    GuestAddr h = newControl(c, window, readR(c.mem, rect), "", true, value, min, max, 16, 0);
+    c.mem.write<uint32_t>(ctlRec(c, h) + kAction, action);
+    if (out) c.mem.write<uint32_t>(out, h);
+    c.ret(0);
+}
+// OSErr CreateRootControl(WindowRef, ControlRef *out): controls here aren't embedded, so there's no root (0).
+B32_THUNK(_CreateRootControl) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(0);
+}
 // ControlRef GetNewControl(short id, WindowRef): from 'CNTL' (rect 0, value 8, visible 10, max 12, min 14, procID 16,
 // refCon 18, title 22).
 B32_THUNK(_GetNewControl) {
@@ -731,6 +750,19 @@ B32_THUNK(_HiliteControl) {
     if (!p || c.mem.read<uint8_t>(p + kHilite) == uint8_t(part)) return;
     c.mem.write<uint8_t>(p + kHilite, uint8_t(part));
     drawControl(c, ctl, part == 255 ? 0 : part);
+}
+// OSErr SetControlVisibility(ControlRef, Boolean visible, Boolean draw): a view shown or hidden, or a ControlRecord's
+// visibility set, and drawn or erased when asked.
+B32_THUNK(_SetControlVisibility) {
+    GuestAddr ctl = c.args.ptr(), p = ctlRec(c, ctl);
+    bool visible = c.args.u32() & 0xFF, draw = c.args.u32() & 0xFF;
+    c.ret(0);
+    if (b32::appkit::carbonSetControlHidden(ctl, !visible) || !p) return;
+    bool was = c.mem.read<uint8_t>(p + kVis);
+    c.mem.write<uint8_t>(p + kVis, visible ? 255 : 0);
+    if (!draw || was == visible) return;
+    if (visible) drawControl(c, ctl);
+    else eraseControl(c, ctl);
 }
 B32_THUNK(_IdleControls) { c.args.ptr(); }
 // void MoveControl(ControlRef, short h, short v), SizeControl(ControlRef, short w, short h): redrawn where it is.
@@ -958,3 +990,68 @@ B32_THUNK(_TEDelete) {
     if (teRec(c, te)) teReplaceSelection(c, te, "");
 }
 B32_THUNK(_TECalText) { c.args.ptr(); }
+// long TEGetHeight(long endLine, long startLine, TEHandle): lines counted from 1, as many as there are.
+B32_THUNK(_TEGetHeight) {
+    int32_t endLine = c.args.i32(), startLine = c.args.i32();
+    GuestAddr te = c.args.ptr(), p = teRec(c, te);
+    if (!p) return c.ret(0);
+    int lines = std::max<int>(1, int(teLines(c, te, teText(c, te)).size()));
+    int first = std::max(1, std::min(startLine, endLine)), last = std::min(lines, std::max(startLine, endLine));
+    c.ret(uint32_t(std::max(0, last - first + 1) * std::max<int>(1, c.mem.read<int16_t>(p + kLineHeight))));
+}
+// void TEAutoView(Boolean, TEHandle): the view doesn't scroll by itself here.
+B32_THUNK(_TEAutoView) {
+    c.args.u32();
+    c.args.ptr();
+}
+// short TEFeatureFlag(short feature, short action, TEHandle): kept per record and returned, with no effect
+// (teBitClear 0, teBitSet 1, teBitTest -1).
+B32_THUNK(_TEFeatureFlag) {
+    static std::unordered_map<GuestAddr, uint32_t> flags;
+    int feature = int16_t(c.args.u32()), action = int16_t(c.args.u32());
+    GuestAddr te = c.args.ptr();
+    uint32_t &bits = flags[te];
+    uint32_t bit = feature >= 0 && feature < 32 ? 1u << feature : 0;
+    int before = (bits & bit) ? 1 : 0;
+    if (action == 0) bits &= ~bit;
+    else if (action == 1) bits |= bit;
+    c.ret(uint32_t(before));
+}
+// Boolean TEContinuousStyle(short *mode, TextStyle *, TEHandle): the record's one style (font 0, face 2, size 4,
+// colour 6), the same everywhere.
+B32_THUNK(_TEContinuousStyle) {
+    c.args.ptr();
+    GuestAddr style = c.args.ptr(), p = teRec(c, c.args.ptr());
+    if (!p) return c.ret(0);
+    if (style) {
+        c.mem.write<int16_t>(style, c.mem.read<int16_t>(p + kTxFont));
+        c.mem.write<uint8_t>(style + 2, c.mem.read<uint8_t>(p + kTxFace));
+        c.mem.write<uint8_t>(style + 3, 0);
+        c.mem.write<int16_t>(style + 4, c.mem.read<int16_t>(p + kTxSize));
+        for (uint32_t i = 0; i < 6; i += 2) c.mem.write<uint16_t>(style + 6 + i, 0);
+    }
+    c.ret(1);
+}
+// void TESetStyle(short mode, const TextStyle *, Boolean redraw, TEHandle): font, face and size (doFont 1, doFace 2,
+// doSize 4) for the whole text; colour isn't kept.
+B32_THUNK(_TESetStyle) {
+    int mode = int16_t(c.args.u32());
+    GuestAddr style = c.args.ptr();
+    bool redraw = c.args.u32() & 0xFF;
+    GuestAddr te = c.args.ptr(), p = teRec(c, te);
+    if (!p || !style) return;
+    if (mode & 1) c.mem.write<int16_t>(p + kTxFont, c.mem.read<int16_t>(style));
+    if (mode & 2) c.mem.write<uint8_t>(p + kTxFace, c.mem.read<uint8_t>(style + 2));
+    if (mode & 4) c.mem.write<int16_t>(p + kTxSize, c.mem.read<int16_t>(style + 4));
+    if (redraw) teUpdate(c, te);
+}
+// StScrpHandle TEGetStyleScrapHandle(TEHandle): no style scrap (one style).
+B32_THUNK(_TEGetStyleScrapHandle) {
+    c.args.ptr();
+    c.ret(0);
+}
+// TEClickLoopUPP NewTEClickLoopUPP(TEClickLoopProcPtr): the routine itself.
+B32_THUNK(_NewTEClickLoopUPP) { c.ret(c.args.ptr()); }
+// short GetSysFont(void), GetDefFontSize(void): the system font (0) at 12 points.
+B32_THUNK(_GetSysFont) { c.ret(0); }
+B32_THUNK(_GetDefFontSize) { c.ret(12); }

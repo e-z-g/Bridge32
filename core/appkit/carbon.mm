@@ -688,6 +688,17 @@ B32_THUNK(_PasteboardPutItemFlavor) { c.ret(uint32_t(-25130)); }
 // CGEventRef CGEventCreate(CGEventSourceRef) and CGPoint CGEventGetLocation(CGEventRef): where the pointer is.
 // CGPoint CGEventGetLocation(CGEventRef): the event's place on the screen, from the top left; during a scripted
 // test run (B32_CLICKS) the scripted pointer's, which is where Unity 4 players read the pointer.
+// OSStatus GetThemeMetric(ThemeMetric, SInt32 *): the host's (HIToolbox still has it). SimpleText takes its scroll
+// bar's width from it; with nothing written its window's rectangles were the stack's leftovers, and it drew nothing.
+B32_THUNK(_GetThemeMetric) {
+    uint32_t metric = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    SInt32 value = 0;
+    OSStatus err = ::GetThemeMetric(ThemeMetric(metric), &value);
+    if (out) c.mem.write<int32_t>(out, value);
+    c.ret(uint32_t(err));
+}
+
 B32_THUNK(_CGEventGetLocation) {
     StructResult out(c, 8);
     auto event = (CGEventRef)c.rt.bridge().toHost(c.args.ptr());

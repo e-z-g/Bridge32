@@ -16,5 +16,7 @@ const std::string &classicParamTextOf(int i);
 // carbon_ui.mm's, for classicui.mm.
 // HiliteControl for a control that is a view (a dialog's item, a nib's control): false for any other.
 bool carbonHiliteControl(GuestAddr control, int part);
+// Shows or hides a control that is a view: false for any other.
+bool carbonSetControlHidden(GuestAddr control, bool hidden);
 
 }  // namespace b32::appkit
