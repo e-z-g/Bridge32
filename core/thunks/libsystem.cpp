@@ -734,6 +734,9 @@ B32_THUNK(_getegid) { c.ret(getegid()); }
 B32_THUNK(_srand48) { ::srand48(c.args.i32()); }
 B32_THUNK(_drand48) { c.retF64(::drand48()); }
 B32_THUNK(___isnand) { c.ret(std::isnan(c.args.f64()) ? 1 : 0); }
+// int finite(double): the BSD name (Sam & Max 301 checks its timings with it).
+B32_THUNK(_finite) { c.ret(std::isfinite(c.args.f64()) ? 1 : 0); }
+B32_THUNK(___isfinited) { c.ret(std::isfinite(c.args.f64()) ? 1 : 0); }
 B32_THUNK(___isnanf) { c.ret(std::isnan(c.args.f32()) ? 1 : 0); }
 B32_THUNK(_logbf) { c.retF32(std::logb(c.args.f32())); }
 // kern_return_t mach_wait_until(uint64_t deadline): in mach_absolute_time units.

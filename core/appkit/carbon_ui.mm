@@ -3502,6 +3502,12 @@ bool keyIsDown(unsigned short code) {
     return code < 128 && ((keyState[code >> 3] >> (code & 7)) & 1);
 }
 }  // namespace b32::appkit
+// bool CGEventSourceKeyState(CGEventSourceStateID, CGKeyCode): from the same record of keys as GetKeys, so scripted
+// keys count (Sam & Max 301 asks it each frame in play).
+B32_THUNK(_CGEventSourceKeyState) {
+    c.args.i32();  // state ID
+    c.ret(b32::appkit::keyIsDown((unsigned short)c.args.u32()) ? 1 : 0);
+}
 // void GetMouse(Point *) (local to the current port), GetGlobalMouse.
 B32_THUNK(_GetGlobalMouse) {
     GuestAddr out = c.args.ptr();
