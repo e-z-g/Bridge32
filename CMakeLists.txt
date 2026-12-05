@@ -44,14 +44,20 @@ else()
         # and on an arm64 host, SSE's scalar add, subtract, multiply and divide
         # run on the host's FPU when softfloat would give the same answer (see
         # the patch). unicorn-ram-offset keeps RAM blocks from sharing ram addresses, which made
-        # heap writes throw away translated code. The last is the PowerPC target's: a running time base, the AltiVec
-        # registers, XER's carry, and a per-target helper name.
+        # heap writes throw away translated code. unicorn-env gives Bridge32 the CPU
+        # state's address, to read and write the general registers in place
+        # (uc_reg_read and uc_reg_write cost more than a short host call);
+        # unicorn-sysenter lets its sysenter hook serve short calls inside a block. The last
+        # is the PowerPC target's: a running time base, the AltiVec registers, XER's
+        # carry, and a per-target helper name.
         set(B32_UNICORN_PATCHES unicorn-parallel:B32_CF_PARALLEL:qemu/include/exec/exec-all.h
                                 unicorn-step-atomic:B32_STEP_ATOMIC:qemu/accel/tcg/cpu-exec.c
                                 unicorn-fast-writes:B32_FAST_WRITES:qemu/accel/tcg/cputlb.c
                                 unicorn-inline-exit-check:B32_INLINE_EXIT_CHECK:qemu/include/exec/gen-icount.h
                                 unicorn-inline-fop:B32_FOP:qemu/include/tcg/tcg-opc.h
-                                unicorn-ram-offset:B32_RAM_OFFSET:qemu/exec.c)
+                                unicorn-ram-offset:B32_RAM_OFFSET:qemu/exec.c
+                                unicorn-env:B32_ENV_PTR:uc.c
+                                unicorn-sysenter:B32_SYSENTER:qemu/target/i386/seg_helper.c)
         if(B32_GUEST_ARCH STREQUAL "ppc")
             list(APPEND B32_UNICORN_PATCHES unicorn-ppc:B32_PPC:qemu/target/ppc/timebase_helper.c)
         endif()

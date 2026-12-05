@@ -1,0 +1,58 @@
+Bridge32 serves short host calls from a sysenter hook, without leaving the
+emulator (its stubs load eax with 0xB32 in the top twelve bits and the stub's
+index below). For those, the hook no longer finds eip in the block's
+instruction table nor restores the JIT's write protection after the call
+(Bridge32's calls never write translated code), and the translated block goes
+on after a sysenter instead of ending (each ending sent the call back to the
+main loop, which switches the protection twice). Unicorn's sysenter only runs
+the hooks and steps eip past itself, and Bridge32's hook never moves eip or
+stops. Applied by
+CMakeLists.txt at configure time (after unicorn-inline-fop, which also changes
+translate.c).
+
+--- a/qemu/target/i386/seg_helper.c
++++ b/qemu/target/i386/seg_helper.c
+@@ -2368,11 +2368,23 @@ void helper_sysenter(CPUX86State *env, int next_eip_addend)
+             continue;
+         if (hook->insn == UC_X86_INS_SYSENTER) {
+             uintptr_t pc = GETPC();
+-            if (!synced && !uc->skip_sync_pc_on_exit && pc) {
++            /*
++             * B32_SYSENTER: a Bridge32 stub's call (eax tagged 0xB32 in its top
++             * twelve bits, the stub's index below) needs no eip: finding it in
++             * the block's instruction table cost as much as the call.
++             */
++            if (!synced && !uc->skip_sync_pc_on_exit && pc &&
++                ((uint32_t)env->regs[R_EAX] >> 20) != 0xB32) {
+                 cpu_restore_state(uc->cpu, pc, false);
+                 synced = true;
+             }
+-            JIT_CALLBACK_GUARD(((uc_cb_insn_syscall_t)hook->callback)(env->uc, hook->user_data));
++            /* B32_SYSENTER: Bridge32's calls never write translated code, so the
++             * JIT's protection needs no restoring after them. */
++            if (((uint32_t)env->regs[R_EAX] >> 20) == 0xB32) {
++                ((uc_cb_insn_syscall_t)hook->callback)(env->uc, hook->user_data);
++            } else {
++                JIT_CALLBACK_GUARD(((uc_cb_insn_syscall_t)hook->callback)(env->uc, hook->user_data));
++            }
+         }
+ 
+         // the last callback may already asked to stop emulation
+--- a/qemu/target/i386/translate.c
++++ b/qemu/target/i386/translate.c
+@@ -8020,7 +8020,14 @@
+         } else {
+             TCGv_i32 addend = tcg_const_i32(tcg_ctx, s->pc - pc_start);
+             gen_helper_sysenter(tcg_ctx, tcg_ctx->cpu_env, addend);
+-            gen_eob(s);
++            /*
++             * B32_SYSENTER: the block goes on. Unicorn's sysenter only runs the
++             * hooks and steps eip past itself, and Bridge32's hook serves a
++             * call (registers in, registers out) without moving eip or stopping;
++             * ending the block sent every call back to the main loop, which
++             * switches the JIT's write protection twice. The registers the hook
++             * wrote are read again after the helper, as after any helper.
++             */
+             tcg_temp_free_i32(tcg_ctx, addend);
+         }
+         break;

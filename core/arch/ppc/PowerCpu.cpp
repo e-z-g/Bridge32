@@ -244,7 +244,7 @@ constexpr uint32_t kSc = 0x44000002, kBlr = 0x4E800020;
 // `sc; blr`: the sc traps to the host with the stub's index (from its address);
 // the blr runs when the guest resumes. A thunk that tail-calls guest code moves
 // the PC instead, skipping the blr.
-void writeThunkStub(GuestMemory &mem, GuestAddr stub, uint32_t index) {
+void writeThunkStub(GuestMemory &mem, GuestAddr stub, uint32_t index, bool) {
     mem.write<uint32_t>(stub, kSc);
     mem.write<uint32_t>(stub + 4, kBlr);
 }

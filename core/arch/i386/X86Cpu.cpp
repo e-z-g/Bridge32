@@ -273,7 +273,19 @@ double longDouble(const uint32_t *words) {
 // `hlt; ret`, padded: the hlt traps to the host with the stub's index (from
 // its address); the ret runs when the guest resumes. A thunk that tail-calls
 // guest code moves eip instead, skipping the ret.
-void writeThunkStub(GuestMemory &mem, GuestAddr stub, uint32_t index) {
+// In a hook, `mov $(0xB3200000 | index), %eax; sysenter; ret`: Unicorn calls the
+// sysenter hook (UnicornCpu::onSysenter) from inside the running code, which
+// serves the call with the index from eax (scratch in every calling convention),
+// and goes on. The tag tells these from a guest's own sysenter (a system call,
+// eax its number), which stays the no-op Unicorn makes it (unicorn-sysenter.patch).
+void writeThunkStub(GuestMemory &mem, GuestAddr stub, uint32_t index, bool inHook) {
+    if (inHook && index < kHookIndexLimit) {
+        uint8_t code[kThunkStubSize] = {0xB8, 0, 0, 0, 0, 0x0F, 0x34, 0xC3};
+        uint32_t tagged = kHookTag | index;
+        std::memcpy(code + 1, &tagged, 4);
+        mem.copyIn(stub, code, sizeof code);
+        return;
+    }
     const uint8_t code[kThunkStubSize] = {0xF4, 0xC3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
     mem.copyIn(stub, code, sizeof code);
 }

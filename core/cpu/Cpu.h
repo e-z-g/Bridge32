@@ -157,6 +157,10 @@ public:
     virtual bool deliverSignal(int sig) { (void)sig; return false; }
 
 protected:
+    // Serves the call with this stub index, as run() does after a trap (a CPU that serves some from inside its
+    // emulator calls it from there).
+    void serve(uint32_t index) { handler_(*this, index); }
+
     // Executes until a thunk trap; returns its index. The PC is left where
     // the trap's stub continues (its return instruction).
     virtual uint32_t runUntilSvc() = 0;

@@ -46,10 +46,13 @@ private:
     void mapPages(uint32_t first, uint32_t end);
     bool isPageMapped(uint32_t page) const { return mapped_[page / 8] & (1u << (page % 8)); }
     void writeGdt();
+    void findRegisters();
+    static void onSysenter(uc_struct *uc, void *self);
     uint16_t fpsw() const;
     uint16_t fptag() const;
 
     uc_struct *uc_ = nullptr;
+    uint64_t *regs_ = nullptr;  // the engine's general registers and EIP, in place (see findRegisters)
     std::vector<uint8_t> mapped_;  // one bit per host page mapped into this engine
     GuestAddr gdt_ = 0;
     std::optional<Fault> fault_;

@@ -26,9 +26,14 @@ namespace b32::arch {
 const char *name();
 
 // Every imported symbol gets a stub of this many bytes in the stub region
-// (Layout.h); running one traps to the host with the stub's index.
+// (Layout.h); running one traps to the host with the stub's index. With inHook,
+// an architecture that can serves the call from inside the emulator instead (a
+// short call that never blocks, runs guest code or moves the PC; see
+// ThunkTable::stubFor); the others ignore it.
 constexpr uint32_t kThunkStubSize = 8;
-void writeThunkStub(GuestMemory &mem, GuestAddr stub, uint32_t index);
+// i386: a stub served in the hook loads eax with the tag and its index below it.
+constexpr uint32_t kHookTag = 0xB3200000, kHookIndexLimit = 0x00100000;
+void writeThunkStub(GuestMemory &mem, GuestAddr stub, uint32_t index, bool inHook = false);
 // The trap at layout::kSentinel that ends a Cpu::call().
 void writeSentinel(GuestMemory &mem, GuestAddr addr);
 

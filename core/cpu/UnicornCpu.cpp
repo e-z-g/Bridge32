@@ -19,6 +19,9 @@
 
 #include <signal.h>
 
+// unicorn-env.patch
+extern "C" void *uc_b32_env(uc_engine *uc);
+
 namespace b32 {
 
 namespace {
@@ -101,6 +104,11 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
     check(uc_reg_read(uc_, UC_X86_REG_CR4, &cr4), "cr4");
     cr4 |= 0x200 | 0x400;  // OSFXSR, OSXMMEXCPT
     check(uc_reg_write(uc_, UC_X86_REG_CR4, &cr4), "cr4");
+    findRegisters();
+    uc_hook sysenter;
+    check(uc_hook_add(uc_, &sysenter, UC_HOOK_INSN, reinterpret_cast<void *>(onSysenter), this, 1, 0,
+                      UC_X86_INS_SYSENTER),
+          "sysenter hook");
     uc_hook hook;
     check(uc_hook_add(uc_, &hook, UC_HOOK_MEM_UNMAPPED, reinterpret_cast<void *>(onUnmapped), this, 1, 0),
           "unmapped hook");
@@ -341,13 +349,51 @@ void UnicornCpu::writeGdt() {
 
 void UnicornCpu::tsdChanged() { writeGdt(); }
 
+// The general registers and EIP, read and written in place (unicorn-env.patch): every host call reads EIP, ESP and
+// its arguments and writes EAX, and uc_reg_read and uc_reg_write save and restore the thread's JIT protection each
+// time, which cost Shank 2 a quarter of its main thread. QEMU's x86 state starts with the sixteen general registers
+// (64-bit slots, in Bridge32's order) and then EIP; that is checked here against uc_reg_read, and anything else keeps
+// the uc_reg_* path. A write of EIP still goes through uc_reg_write, which also stops a running translation.
+void UnicornCpu::findRegisters() {
+    auto *env = static_cast<uint64_t *>(uc_b32_env(uc_));
+    if (!env || getenv("B32_UC_REGS")) return;
+    uint64_t saved[17];
+    std::memcpy(saved, env, sizeof saved);
+    bool same = true;
+    for (int i = 0; i <= EIP && same; i++) {
+        int slot = i == EIP ? 16 : i;
+        env[slot] = 0x5A000000u + uint32_t(i) * 0x10101u;
+        uint32_t value = 0;
+        uc_reg_read(uc_, kRegIds[i], &value);
+        same = value == uint32_t(env[slot]);
+    }
+    std::memcpy(env, saved, sizeof saved);
+    if (same) regs_ = env;
+    else log("unicorn's CPU state is not laid out as expected: registers through uc_reg_read");
+}
+
+// A call served without leaving the emulator: the stub put its index in eax (arch::writeThunkStub's inHook).
+// Unicorn goes on past the sysenter, to the stub's ret, with the registers the call wrote.
+void UnicornCpu::onSysenter(uc_struct *, void *self) {
+    auto *cpu = static_cast<UnicornCpu *>(self);
+    uint32_t eax = cpu->reg(EAX);
+    if ((eax & ~(arch::kHookIndexLimit - 1)) == arch::kHookTag) cpu->serve(eax & (arch::kHookIndexLimit - 1));
+}
+
 uint32_t UnicornCpu::reg(int n) const {
+    if (regs_ && n <= EIP) return uint32_t(regs_[n == EIP ? 16 : n]);
     uint32_t value = 0;
     check(uc_reg_read(uc_, kRegIds[n], &value), "reg read");
     return value;
 }
 
-void UnicornCpu::setReg(int n, uint32_t value) { check(uc_reg_write(uc_, kRegIds[n], &value), "reg write"); }
+void UnicornCpu::setReg(int n, uint32_t value) {
+    if (regs_ && n < EIP) {
+        regs_[n] = value;  // zero-extended, as uc_reg_write does in 32-bit mode
+        return;
+    }
+    check(uc_reg_write(uc_, kRegIds[n], &value), "reg write");
+}
 
 uint16_t UnicornCpu::fpsw() const {
     uint16_t sw = 0;

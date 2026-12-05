@@ -1,0 +1,31 @@
+uc_b32_env hands out the CPU state's address, for Bridge32 to read and write the
+general registers in place: uc_reg_read and uc_reg_write save and restore the
+thread's JIT protection on every call, and a guest making millions of host calls
+a second spent more time there than running (Shank 2). Bridge32 checks the
+layout against uc_reg_read before using it. Applied by CMakeLists.txt at
+configure time.
+
+diff --git a/uc.c b/uc.c
+index 75b89a01..0dbeb75d 100644
+--- a/uc.c
++++ b/uc.c
+@@ -693,6 +693,19 @@ uc_err uc_reg_read(uc_engine *uc, int regid, void *value)
+     return err;
+ }
+ 
++/*
++ * B32_ENV_PTR: the CPU state, for Bridge32 to read and write the general registers
++ * in place. uc_reg_read and uc_reg_write save and restore the thread's JIT
++ * protection on every call, and a guest making millions of host calls a second
++ * spent more time there than running (Shank 2). Bridge32 checks the layout
++ * against uc_reg_read before using it. NULL before the engine is set up.
++ */
++UNICORN_EXPORT
++void *uc_b32_env(uc_engine *uc)
++{
++    return uc->init_done && uc->cpu ? uc->cpu->env_ptr : NULL;
++}
++
+ UNICORN_EXPORT
+ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
+ {
