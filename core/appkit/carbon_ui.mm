@@ -1241,6 +1241,23 @@ bool screenToGamePoint(CGPoint point, CGPoint &out) {
     return true;
 }
 
+bool gameMouseLocation(CGPoint &out) {
+    double sx, sy;
+    bool down;
+    CGPoint quartz;
+    if (scriptedPointer(sx, sy, down)) {
+        quartz = CGPointMake(sx, sy);
+    } else {
+        NSPoint p = NSEvent.mouseLocation;
+        quartz = CGPointMake(p.x, NSScreen.screens.firstObject.frame.size.height - p.y);
+    }
+    CGPoint game;
+    if (!screenToGamePoint(quartz, game)) return false;
+    double height = emulatedDisplayWindow() ? emulatedHeight : gameSize.height;
+    out = CGPointMake(game.x, height - game.y);
+    return true;
+}
+
 }  // namespace b32::appkit
 
 using b32::appkit::ensureCarbonApplication;

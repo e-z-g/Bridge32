@@ -711,8 +711,18 @@ NSPoint scriptedScreenPoint() {  // bottom-left origin, as AppKit's
 }
 bool scriptedWindow(id r) { return isWindow(r) && scriptedOn(r) && r != b32::appkit::emulatedDisplayWindow(); }
 }  // namespace
-bool scriptedEventClass(id r) { return isEventClass(r) && scriptedOn(r); }
-B32_OVERRIDE_WHEN(scriptedEventClass, "mouseLocation") { retPoint(o, scriptedScreenPoint()); }
+// A game with a full-screen picture in a window, or scaled to the real screen, is told where the pointer is on the
+// display it believes in (The Walking Dead reads +mouseLocation and measures it on its own 1024 x 768 screen: its
+// cursor sat off from the pointer by the window's place).
+bool gameDisplayEventClass(id r) {
+    CGPoint p;
+    return isEventClass(r) && b32::appkit::gameMouseLocation(p);
+}
+bool scriptedEventClass(id r) { return isEventClass(r) && (scriptedOn(r) || gameDisplayEventClass(r)); }
+B32_OVERRIDE_WHEN(scriptedEventClass, "mouseLocation") {
+    CGPoint p;
+    retPoint(o, b32::appkit::gameMouseLocation(p) ? NSPointFromCGPoint(p) : scriptedScreenPoint());
+}
 B32_OVERRIDE_WHEN(scriptedWindow, "mouseLocationOutsideOfEventStream") {
     NSPoint p = scriptedScreenPoint();
     NSRect frame = ((NSWindow *)o.receiver).frame;
