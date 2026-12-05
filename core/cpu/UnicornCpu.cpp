@@ -11,7 +11,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <algorithm>
 #include <set>
+#include <unordered_map>
+#include <vector>
 #include <string>
 
 #include <signal.h>
@@ -116,6 +119,43 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
               }),
               this, start, last),
               "watch hook");
+    }
+    // B32_TRACE_TBGEN=n: counts the blocks translated, by 4 KB page, and every n translations (default 20000) logs the
+    // pages with most: code translated again and again sits on a page the guest also writes to (each write throws the
+    // page's translations away), which costs most of a core.
+    if (const char *every = getenv("B32_TRACE_TBGEN")) {
+        static uint64_t period = std::max<uint64_t>(1000, std::strtoull(every, nullptr, 0) ? std::strtoull(every, nullptr, 0) : 20000);
+        uc_hook genHook;
+        check(uc_hook_add(uc_, &genHook, UC_HOOK_EDGE_GENERATED, reinterpret_cast<void *>(+[](uc_engine *uc, uc_tb *cur, uc_tb *, void *) {
+                  static std::mutex lock;
+                  static std::unordered_map<uint32_t, uint64_t> pages;
+                  static std::unordered_map<uc_engine *, uint64_t> engines;  // which CPUs translate
+                  static uint64_t count = 0;
+                  std::lock_guard guard(lock);
+                  pages[uint32_t(cur->pc) >> 12]++;
+                  engines[uc]++;
+                  if (++count % period) return;
+                  std::vector<std::pair<uint64_t, uint32_t>> top;
+                  for (auto &[page, n] : pages) top.push_back({n, page});
+                  std::sort(top.rbegin(), top.rend());
+                  std::string text;
+                  for (size_t i = 0; i < top.size() && i < 10; i++) {
+                      char item[40];
+                      std::snprintf(item, sizeof item, " %05x000:%llu", top[i].second, (unsigned long long)top[i].first);
+                      text += item;
+                  }
+                  text += "; by CPU";
+                  for (auto &[engine, n] : engines) {
+                      char item[40];
+                      std::snprintf(item, sizeof item, " %p:%llu", static_cast<void *>(engine), (unsigned long long)n);
+                      text += item;
+                  }
+                  log("tbgen: %llu blocks;%s", (unsigned long long)count, text.c_str());
+                  pages.clear();
+                  engines.clear();
+              }),
+              this, 1, 0),
+              "tbgen hook");
     }
     // B32_PEEK=addr,addr,...: each time the guest reaches one of these addresses, log eip, esp, ebp, eax, ecx,
     // edx and the sixteen words below ebp (a function's locals), to see when a value goes wrong.
