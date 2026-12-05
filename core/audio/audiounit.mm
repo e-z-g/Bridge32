@@ -188,6 +188,30 @@ B32_THUNK(_FindNextComponent) {
     c.ret(found ? hostHandle(found) : 0);
 }
 B32_THUNK(_OpenAComponent) { thunk__AudioComponentInstanceNew(c); }
+// long CallComponentVersion(ComponentInstance): the component's version (OpenAL's Mac framework checks the
+// default output's); 0 for an instance not known here.
+B32_THUNK(_CallComponentVersion) {
+    Unit *unit = unitFor(c, c.args.u32());
+    UInt32 version = 0;
+    if (unit) AudioComponentGetVersion(AudioComponentInstanceGetComponent(unit->host), &version);
+    c.ret(uint32_t(version));
+}
+// ComponentInstance OpenComponent(Component): OpenAComponent's older form, the instance returned (0 on failure)
+// (OpenAL's Mac framework opens its default output this way).
+B32_THUNK(_OpenComponent) {
+    auto component = static_cast<AudioComponent>(hostPointer(c.args.u32()));
+    AudioComponentInstance instance = nullptr;
+    if (!component || AudioComponentInstanceNew(component, &instance) != noErr) {
+        c.ret(0);
+        return;
+    }
+    auto *unit = new Unit{instance, hostHandle(instance)};
+    {
+        std::lock_guard guard(lock);
+        units[unit->handle] = unit;
+    }
+    c.ret(unit->handle);
+}
 namespace b32 {
 // Other kinds of component instance (QuickTime's graphics importers, in quickdraw.mm) are closed by whoever made
 // them: true when the hook knew the instance.
@@ -475,6 +499,36 @@ B32_THUNK(_AUGraphAddNode) {
     AUNode node = 0;
     OSStatus status = AUGraphAddNode(graph, desc, &node);
     if (out) c.mem.write<int32_t>(out, node);
+    c.ret(uint32_t(status));
+}
+
+// OSStatus AUGraphNewNode(AUGraph, const ComponentDescription *, UInt32 classDataSize, const void *classData,
+// AUNode *out): the 10.0-10.4 call, AUGraphAddNode's predecessor (deprecated in 10.5, gone from today's headers);
+// a ComponentDescription is laid out as an AudioComponentDescription, and the class data was reserved (zero).
+B32_THUNK(_AUGraphNewNode) {
+    AUGraph graph = graphFor(c.args.u32());
+    auto *desc = c.mem.ptr<AudioComponentDescription>(c.args.ptr());
+    c.args.u32();  // inClassDataSize
+    c.args.ptr();  // inClassData
+    GuestAddr out = c.args.ptr();
+    AUNode node = 0;
+    OSStatus status = AUGraphAddNode(graph, desc, &node);
+    if (out) c.mem.write<int32_t>(out, node);
+    c.ret(uint32_t(status));
+}
+
+// OSStatus AUGraphGetNodeInfo(AUGraph, AUNode, ComponentDescription *outDesc, UInt32 *outClassDataSize,
+// void **outClassData, AudioUnit *outUnit): AUGraphNodeInfo's predecessor; no class data.
+B32_THUNK(_AUGraphGetNodeInfo) {
+    AUGraph graph = graphFor(c.args.u32());
+    AUNode node = AUNode(c.args.u32());
+    GuestAddr desc = c.args.ptr(), outSize = c.args.ptr(), outData = c.args.ptr(), outUnit = c.args.ptr();
+    AudioUnit unit = nullptr;
+    OSStatus status = AUGraphNodeInfo(graph, node, desc ? c.mem.ptr<AudioComponentDescription>(desc) : nullptr,
+                                      outUnit ? &unit : nullptr);
+    if (outSize) c.mem.write<uint32_t>(outSize, 0);
+    if (outData) c.mem.write<uint32_t>(outData, 0);
+    if (outUnit) c.mem.write<uint32_t>(outUnit, status == noErr && unit ? unitHandle(unit) : 0);
     c.ret(uint32_t(status));
 }
 

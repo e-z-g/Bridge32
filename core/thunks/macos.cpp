@@ -1049,6 +1049,19 @@ B32_THUNK(_AddAtomic) {
     c.ret(uint32_t(c.mem.atomicUpdate<int32_t>(c.args.ptr(), [amount](int32_t v) { return v + amount; })));
 }
 
+// UInt32 BitAndAtomic(UInt32 mask, UInt32 *value), BitOrAtomic, BitXorAtomic: each answers the value from before
+// (the 8- and 16-bit forms are not here: guest atomics are 4 or 8 bytes).
+namespace {
+template <typename T, typename Op>
+void bitAtomic(Call &c, Op op) {
+    T mask = T(c.args.u32());
+    c.ret(uint32_t(c.mem.atomicUpdate<T>(c.args.ptr(), [&](T v) { return T(op(v, mask)); })));
+}
+}  // namespace
+B32_THUNK(_BitAndAtomic) { bitAtomic<uint32_t>(c, [](auto v, auto m) { return v & m; }); }
+B32_THUNK(_BitOrAtomic) { bitAtomic<uint32_t>(c, [](auto v, auto m) { return v | m; }); }
+B32_THUNK(_BitXorAtomic) { bitAtomic<uint32_t>(c, [](auto v, auto m) { return v ^ m; }); }
+
 // Boolean CompareAndSwap(UInt32 old, UInt32 new, UInt32 *value): the swap, if the value was still the old one.
 B32_THUNK(_CompareAndSwap) {
     uint32_t expected = c.args.u32(), desired = c.args.u32();

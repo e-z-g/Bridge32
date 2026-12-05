@@ -859,6 +859,8 @@ B32_THUNK(_pclose) {
     retErrno(c, ::pclose(host));
 }
 
+// FILE *tmpfile(void): the host's (an unlinked file in its temporary folder), wrapped as any other FILE.
+B32_THUNK(_tmpfile) { c.ret(wrapFile(c, ::tmpfile())); }
 B32_THUNK(_fdopen) {
     int fd = c.args.i32();
     c.ret(wrapFile(c, ::fdopen(fd, c.mem.cstr(c.args.ptr()))));

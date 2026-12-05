@@ -1248,6 +1248,17 @@ B32_THUNK(_NSReleaseAlertPanel) { NSReleaseAlertPanel(bridge(c).toHost(c.args.pt
 // title, default, alternate, other, window, delegate, didEnd:, didDismiss:, contextInfo, message format,
 // arguments... The delegate is the guest's, so the selectors reach its methods; contextInfo goes over as
 // a pointer into guest memory, which the bridge turns back into the guest's address.
+// NSString *NSFileTypeForHFSTypeCode(OSType), OSType NSHFSTypeCodeFromFileType(NSString *): the host's (a type code
+// as a quoted string, "'TEXT'").
+B32_THUNK(_NSFileTypeForHFSTypeCode) {
+    OSType type = c.args.u32();
+    c.ret(c.rt.bridge().toGuest(NSFileTypeForHFSTypeCode(type)));
+}
+B32_THUNK(_NSHFSTypeCodeFromFileType) {
+    NSString *s = (NSString *)c.rt.bridge().toHost(c.args.ptr());
+    c.ret(uint32_t(s ? NSHFSTypeCodeFromFileType(s) : 0));
+}
+
 B32_THUNK(_NSBeginAlertSheet) {
     Bridge &b = bridge(c);
     NSString *title = b.toHost(c.args.ptr());

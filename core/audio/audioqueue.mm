@@ -360,6 +360,25 @@ B32_THUNK(_AudioFileOpenURL) {
     c.ret(uint32_t(status));
 }
 
+// OSStatus AudioFileOpen(const FSRef *, AudioFilePermissions, AudioFileTypeID, AudioFileID *): the 10.2-10.5 call
+// (deprecated in 10.6), the FSRef (the host's, held in guest memory) made a URL for AudioFileOpenURL.
+B32_THUNK(_AudioFileOpen) {
+    GuestAddr ref = c.args.ptr();
+    AudioFilePermissions permissions = AudioFilePermissions(c.args.u32());
+    AudioFileTypeID hint = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    CFURLRef url = ref ? CFURLCreateFromFSRef(nullptr, static_cast<const FSRef *>(c.mem.ptr<void>(ref))) : nullptr;
+    if (!url) {
+        c.ret(uint32_t(fnfErr));
+        return;
+    }
+    AudioFileID file = nullptr;
+    OSStatus status = AudioFileOpenURL(url, permissions, hint, &file);
+    CFRelease(url);
+    c.mem.write<uint32_t>(out, status == noErr ? hostHandle(file) : 0);
+    c.ret(uint32_t(status));
+}
+
 // OSStatus AudioFileOpenWithCallbacks(void *clientData, read, write, getSize, setSize,
 //                                     AudioFileTypeID, AudioFileID *)
 B32_THUNK(_AudioFileOpenWithCallbacks) {
@@ -646,6 +665,19 @@ B32_THUNK(_AudioConverterDispose) {
     if (conv->scratch) c.heap.free(conv->scratch);
     delete conv;
     c.ret(uint32_t(status));
+}
+
+// OSStatus AudioConverterReset(AudioConverterRef)
+B32_THUNK(_AudioConverterReset) { c.ret(uint32_t(AudioConverterReset(converterFor(c.args.u32())->host))); }
+
+// OSStatus AudioConverterConvertBuffer(AudioConverterRef, UInt32 inSize, const void *in, UInt32 *ioOutSize,
+// void *out): plain bytes both ways (for conversions with no change of rate).
+B32_THUNK(_AudioConverterConvertBuffer) {
+    Converter *conv = converterFor(c.args.u32());
+    UInt32 inSize = c.args.u32();
+    GuestAddr in = c.args.ptr(), ioOutSize = c.args.ptr(), out = c.args.ptr();
+    c.ret(uint32_t(AudioConverterConvertBuffer(conv->host, inSize, in ? c.mem.ptr<void>(in) : nullptr,
+                                               c.mem.ptr<UInt32>(ioOutSize), out ? c.mem.ptr<void>(out) : nullptr)));
 }
 
 // OSStatus AudioConverterSetProperty(AudioConverterRef, AudioConverterPropertyID, UInt32 size, const void *)
