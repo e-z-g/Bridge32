@@ -53,6 +53,9 @@ namespace sdk130x {
 namespace sdk131 {
 #include "steam_vtables_131.inc"
 }
+namespace sdk125 {
+#include "steam_vtables_125.inc"
+}
 namespace sdk116 {
 #include "steam_vtables_116.inc"
 }
@@ -61,6 +64,9 @@ const SteamInterface *findInterface(const std::string &version) {
     for (const auto &i : sdk131::k_steamInterfaces_131)
         if (version == i.version) return &i;
     for (const auto &i : sdk130x::k_steamInterfaces_130x)
+        if (version == i.version) return &i;
+    // SDK 1.25 (2012): SteamClient012, SteamUser017 and their fellows, which Superfrog HD's libsteam_api asks for.
+    for (const auto &i : sdk125::k_steamInterfaces_125)
         if (version == i.version) return &i;
     // SDK 1.16 (2011): SteamClient011 and its fellows, which The Walking Dead's libsteam_api asks for.
     for (const auto &i : sdk116::k_steamInterfaces_116)
