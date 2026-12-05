@@ -2155,6 +2155,112 @@ B32_THUNK(_PMCreatePrintSettings) {
 B32_THUNK(_PMSessionDefaultPageFormat) { c.ret(0); }
 B32_THUNK(_PMSessionDefaultPrintSettings) { c.ret(0); }
 B32_THUNK(_PMRelease) { c.ret(0); }
+B32_THUNK(_PMRetain) {
+    c.args.ptr();
+    c.ret(0);
+}
+// The page format and settings' values are fixed: US Letter (612 by 792 points) upright at 100%, a margin of a
+// quarter inch, one copy collated on one side, every page.
+namespace {
+void writeDouble(Call &c, GuestAddr at, double value) {
+    uint64_t bits;
+    std::memcpy(&bits, &value, 8);
+    c.mem.write<uint64_t>(at, bits);
+}
+void printValue32(Call &c, uint32_t value) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (!out) return c.ret(uint32_t(int32_t(-50)));
+    c.mem.write<uint32_t>(out, value);
+    c.ret(0);
+}
+void printDouble(Call &c, double value) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (!out) return c.ret(uint32_t(int32_t(-50)));
+    writeDouble(c, out, value);
+    c.ret(0);
+}
+void printRect(Call &c, double top, double left, double bottom, double right) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (!out) return c.ret(uint32_t(int32_t(-50)));
+    writeDouble(c, out, top);
+    writeDouble(c, out + 8, left);
+    writeDouble(c, out + 16, bottom);
+    writeDouble(c, out + 24, right);
+    c.ret(0);
+}
+}  // namespace
+// PMOrientation is a UInt16: kPMPortrait 1.
+B32_THUNK(_PMGetOrientation) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (!out) return c.ret(uint32_t(int32_t(-50)));
+    c.mem.write<uint16_t>(out, 1);
+    c.ret(0);
+}
+B32_THUNK(_PMGetScale) { printDouble(c, 100.0); }
+B32_THUNK(_PMPaperGetWidth) { printDouble(c, 612.0); }
+B32_THUNK(_PMPaperGetHeight) { printDouble(c, 792.0); }
+B32_THUNK(_PMGetCopies) { printValue32(c, 1); }
+B32_THUNK(_PMGetDuplex) { printValue32(c, 1); }  // kPMDuplexNone
+B32_THUNK(_PMGetFirstPage) { printValue32(c, 1); }
+B32_THUNK(_PMGetLastPage) { printValue32(c, 0xFFFFFFFF); }  // kPMPrintAllPages
+B32_THUNK(_PMGetCollate) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (!out) return c.ret(uint32_t(int32_t(-50)));
+    c.mem.write<uint8_t>(out, 1);
+    c.ret(0);
+}
+// OSStatus PMGetPageRange(PMPrintSettings, UInt32 *minPage, UInt32 *maxPage).
+B32_THUNK(_PMGetPageRange) {
+    c.args.ptr();
+    GuestAddr low = c.args.ptr(), high = c.args.ptr();
+    if (low) c.mem.write<uint32_t>(low, 1);
+    if (high) c.mem.write<uint32_t>(high, 0xFFFFFFFF);
+    c.ret(0);
+}
+// PMRect is four doubles, top, left, bottom, right. The paper rect is given relative to the page rect's origin.
+B32_THUNK(_PMGetAdjustedPaperRect) { printRect(c, -18, -18, 774, 594); }
+B32_THUNK(_PMGetAdjustedPageRect) { printRect(c, 0, 0, 756, 576); }
+// OSStatus PMPrinterGetDescriptionURL(PMPrinter, CFStringRef, CFURLRef *): there is no printer, so no PPD
+// (kPMNoSuchEntry, -30874).
+B32_THUNK(_PMPrinterGetDescriptionURL) {
+    c.args.ptr();
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(int32_t(-30874)));
+}
+// OSErr InstallTrackingHandler / InstallReceiveHandler(UPP, WindowRef, void *): accepted; drags aren't delivered.
+B32_THUNK(_InstallTrackingHandler) {
+    c.args.ptr();
+    c.args.ptr();
+    c.args.ptr();
+    c.ret(0);
+}
+B32_THUNK(_InstallReceiveHandler) {
+    c.args.ptr();
+    c.args.ptr();
+    c.args.ptr();
+    c.ret(0);
+}
+// CMError CMGetDefaultProfileBySpace(OSType, CMProfileRef *), CMOpenProfile(CMProfileRef *, const CMProfileLocation *):
+// no ColorSync profiles here (cmProfileNotFound, -176).
+B32_THUNK(_CMGetDefaultProfileBySpace) {
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(int32_t(-176)));
+}
+B32_THUNK(_CMOpenProfile) {
+    GuestAddr out = c.args.ptr();
+    c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(int32_t(-176)));
+}
 // OSStatus PMSessionValidatePageFormat / PMSessionValidatePrintSettings(PMPrintSession, object, Boolean *changed):
 // nothing to change
 B32_THUNK(_PMSessionValidatePageFormat) {
@@ -3215,6 +3321,26 @@ B32_THUNK(_NewMenu) {
     menu->menu.autoenablesItems = NO;
     c.ret(registerMenu(c, menu, id, info, 15 + length));
 }
+// OSStatus CreateNewMenu(MenuID, MenuAttributes, MenuRef *): as NewMenu with no title.
+B32_THUNK(_CreateNewMenu) {
+    int16_t id = int16_t(c.args.u32());
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (!out) return c.ret(uint32_t(int32_t(-50)));
+    uint8_t info[15] = {};
+    info[0] = uint8_t(uint16_t(id) >> 8), info[1] = uint8_t(id);
+    info[10] = info[11] = info[12] = info[13] = 0xFF;  // every item enabled
+    auto *menu = new CMenu;
+    menu->menu = [[NSMenu alloc] initWithTitle:@""];
+    menu->menu.autoenablesItems = NO;
+    c.mem.write<uint32_t>(out, registerMenu(c, menu, id, info, 15));
+    c.ret(0);
+}
+// OSStatus SetApplicationDockTileMenu(MenuRef): the Dock's menu for the program isn't added to.
+B32_THUNK(_SetApplicationDockTileMenu) {
+    c.args.ptr();
+    c.ret(0);
+}
 // void DeleteMenu(MenuID): out of the menu bar.
 B32_THUNK(_DeleteMenu) {
     int16_t id = int16_t(c.args.u32());
@@ -4121,6 +4247,17 @@ B32_THUNK(_GetNewMBar) {
     c.ret(handle);
 }
 // void SetMenuBar(MenuBarHandle): the bar GetNewMBar made (a count, then the menus' handles) becomes the menu bar.
+// MenuBarHandle GetMenuBar(void): a new handle to the menu bar's list in the layout SetMenuBar reads (a count, then
+// the menus).
+B32_THUNK(_GetMenuBar) {
+    uint32_t count = uint32_t(menuBar.size());
+    GuestAddr list = c.heap.calloc(1, 4 + count * 4);
+    c.mem.write<uint32_t>(list, count);
+    for (uint32_t i = 0; i < count; i++) c.mem.write<uint32_t>(list + 4 + i * 4, menuBar[i]);
+    GuestAddr handle = newHandle(c);
+    c.mem.write<uint32_t>(handle, list);
+    c.ret(handle);
+}
 B32_THUNK(_SetMenuBar) {
     GuestAddr handle = c.args.ptr();
     GuestAddr list = handle ? c.mem.read<uint32_t>(handle) : 0;

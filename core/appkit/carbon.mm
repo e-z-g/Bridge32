@@ -21,6 +21,7 @@
 #include <mach/mach_time.h>
 
 #include <algorithm>
+#include <map>
 #include <cstring>
 #include <ctime>
 #include <string>
@@ -960,6 +961,145 @@ B32_THUNK(_DisposeUnicodeToTextInfo) {
     GuestAddr in = c.args.ptr();
     if (in) c.mem.write<uint32_t>(in, 0);
     c.ret(0);
+}
+// OSStatus CreateTextToUnicodeInfo(ConstUnicodeMappingPtr, TextToUnicodeInfo *): the same copy of the mapping.
+B32_THUNK(_CreateTextToUnicodeInfo) {
+    GuestAddr mapping = c.args.ptr(), out = c.args.ptr();
+    if (!mapping || !out) return c.ret(uint32_t(int32_t(-50)));
+    GuestAddr info = c.heap.calloc(1, 12);
+    for (uint32_t i = 0; i < 12; i += 4) c.mem.write<uint32_t>(info + i, c.mem.read<uint32_t>(mapping + i));
+    c.mem.write<uint32_t>(out, info);
+    c.ret(0);
+}
+B32_THUNK(_DisposeTextToUnicodeInfo) {
+    GuestAddr in = c.args.ptr();
+    if (in) c.mem.write<uint32_t>(in, 0);
+    c.ret(0);
+}
+namespace {
+// The host's own Unicode Converter does the converting: one host converter per guest one and direction, made
+// from the mapping the guest converter holds.
+UnicodeMapping guestMapping(Call &c, GuestAddr info) {
+    UnicodeMapping mapping {};
+    mapping.unicodeEncoding = c.mem.read<uint32_t>(info);
+    mapping.otherEncoding = c.mem.read<uint32_t>(info + 4);
+    mapping.mappingVersion = int32_t(c.mem.read<uint32_t>(info + 8));
+    return mapping;
+}
+std::map<GuestAddr, TextToUnicodeInfo> hostToUnicode;
+std::map<GuestAddr, UnicodeToTextInfo> hostFromUnicode;
+// The arguments after the source both calls share: flags, offsets in and out, output size, read and written counts.
+struct ConvertArgs {
+    uint32_t flags, offsetCount;
+    GuestAddr offsets, outOffsetCount, outOffsets;
+    uint32_t outputSize;
+    GuestAddr read, written, output;
+    std::vector<ByteOffset> inOffsets, outOffsetsHost;
+};
+ConvertArgs convertArgs(Call &c) {
+    ConvertArgs a {};
+    a.flags = c.args.u32();
+    a.offsetCount = c.args.u32();
+    a.offsets = c.args.ptr();
+    a.outOffsetCount = c.args.ptr();
+    a.outOffsets = c.args.ptr();
+    a.outputSize = c.args.u32();
+    a.read = c.args.ptr();
+    a.written = c.args.ptr();
+    a.output = c.args.ptr();
+    if (a.offsets)
+        for (uint32_t i = 0; i < a.offsetCount; i++) a.inOffsets.push_back(c.mem.read<uint32_t>(a.offsets + i * 4));
+    a.outOffsetsHost.resize(a.offsetCount + 1);
+    return a;
+}
+void finishConvert(Call &c, ConvertArgs &a, ByteCount read, ByteCount written, ItemCount outCount) {
+    if (a.read) c.mem.write<uint32_t>(a.read, uint32_t(read));
+    if (a.written) c.mem.write<uint32_t>(a.written, uint32_t(written));
+    if (a.outOffsetCount) c.mem.write<uint32_t>(a.outOffsetCount, uint32_t(outCount));
+    if (a.outOffsets)
+        for (ItemCount i = 0; i < outCount && i < a.outOffsetsHost.size(); i++)
+            c.mem.write<uint32_t>(a.outOffsets + uint32_t(i) * 4, uint32_t(a.outOffsetsHost[i]));
+}
+} // namespace
+// OSStatus ConvertFromTextToUnicode(TextToUnicodeInfo, ByteCount, ConstLogicalAddress, OptionBits, ItemCount,
+// const ByteOffset[], ItemCount *, ByteOffset[], ByteCount, ByteCount *, ByteCount *, UniChar[]).
+B32_THUNK(_ConvertFromTextToUnicode) {
+    GuestAddr info = c.args.ptr();
+    uint32_t length = c.args.u32();
+    GuestAddr source = c.args.ptr();
+    ConvertArgs a = convertArgs(c);
+    if (!info) return c.ret(uint32_t(int32_t(-50)));
+    TextToUnicodeInfo &host = hostToUnicode[info];
+    if (!host) {
+        UnicodeMapping mapping = guestMapping(c, info);
+        if (OSStatus err = CreateTextToUnicodeInfo(&mapping, &host)) return c.ret(uint32_t(err));
+    }
+    std::vector<uint8_t> in(length);
+    for (uint32_t i = 0; i < length; i++) in[i] = c.mem.read<uint8_t>(source + i);
+    std::vector<UniChar> out(a.outputSize / 2 + 1);
+    ByteCount read = 0, written = 0;
+    ItemCount outCount = 0;
+    OSStatus err = ConvertFromTextToUnicode(host, length, in.data(), a.flags, a.offsetCount,
+                                            a.inOffsets.empty() ? nullptr : a.inOffsets.data(), &outCount,
+                                            a.outOffsetsHost.data(), a.outputSize, &read, &written, out.data());
+    for (ByteCount i = 0; i < written / 2; i++) c.mem.write<uint16_t>(a.output + uint32_t(i) * 2, out[i]);
+    finishConvert(c, a, read, written, outCount);
+    c.ret(uint32_t(err));
+}
+// OSStatus ConvertFromUnicodeToText(UnicodeToTextInfo, ByteCount, const UniChar[], OptionBits, ItemCount,
+// const ByteOffset[], ItemCount *, ByteOffset[], ByteCount, ByteCount *, ByteCount *, LogicalAddress).
+B32_THUNK(_ConvertFromUnicodeToText) {
+    GuestAddr info = c.args.ptr();
+    uint32_t length = c.args.u32();
+    GuestAddr source = c.args.ptr();
+    ConvertArgs a = convertArgs(c);
+    if (!info) return c.ret(uint32_t(int32_t(-50)));
+    UnicodeToTextInfo &host = hostFromUnicode[info];
+    if (!host) {
+        UnicodeMapping mapping = guestMapping(c, info);
+        if (OSStatus err = CreateUnicodeToTextInfo(&mapping, &host)) return c.ret(uint32_t(err));
+    }
+    std::vector<UniChar> in(length / 2 + 1);
+    for (uint32_t i = 0; i < length / 2; i++) in[i] = c.mem.read<uint16_t>(source + i * 2);
+    std::vector<uint8_t> out(a.outputSize + 1);
+    ByteCount read = 0, written = 0;
+    ItemCount outCount = 0;
+    OSStatus err = ConvertFromUnicodeToText(host, length, in.data(), a.flags, a.offsetCount,
+                                            a.inOffsets.empty() ? nullptr : a.inOffsets.data(), &outCount,
+                                            a.outOffsetsHost.data(), a.outputSize, &read, &written, out.data());
+    for (ByteCount i = 0; i < written; i++) c.mem.write<uint8_t>(a.output + uint32_t(i), out[i]);
+    finishConvert(c, a, read, written, outCount);
+    c.ret(uint32_t(err));
+}
+// void SetOutlinePreferred(Boolean): outline fonts are all there is.
+B32_THUNK(_SetOutlinePreferred) { c.args.u32(); }
+// OSErr AEInstallSpecialHandler(AEKeyword, AEEventHandlerUPP, Boolean): accepted; no special handler is ever called.
+B32_THUNK(_AEInstallSpecialHandler) {
+    c.args.u32();
+    c.args.ptr();
+    c.args.u32();
+    c.ret(0);
+}
+// void LMGetHiliteRGB(RGBColor *): the text highlight colour, a light blue.
+B32_THUNK(_LMGetHiliteRGB) {
+    GuestAddr out = c.args.ptr();
+    if (!out) return;
+    c.mem.write<uint16_t>(out, 0xB5B5);
+    c.mem.write<uint16_t>(out + 2, 0xD5D5);
+    c.mem.write<uint16_t>(out + 4, 0xFFFF);
+}
+// OSStatus GetThemeScrollBarThumbStyle(ThemeScrollBarThumbStyle *): proportional (1), as Aqua's are.
+B32_THUNK(_GetThemeScrollBarThumbStyle) {
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint16_t>(out, 1);
+    c.ret(0);
+}
+// OSStatus GetThemeAccentColors(CTabHandle *): only the platinum theme has them (Appearance.h), so
+// themeHasNoAccentsErr (-30564), the handle 0.
+B32_THUNK(_GetThemeAccentColors) {
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(int32_t(-30564)));
 }
 B32_THUNK(_NewNMUPP) { c.ret(c.args.ptr()); }
 // UniversalProcPtr NewRoutineDescriptor(ProcPtr, ProcInfoType, ISAType): on PowerPC a routine descriptor is only

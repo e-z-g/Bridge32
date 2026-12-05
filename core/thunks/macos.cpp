@@ -189,6 +189,24 @@ B32_THUNK(_kill) {
             return;
         }
     }
+    // Only this process and its own children are signalled on the host. kill(-1, sig) reaches every process
+    // of the user and a negative pid a whole process group: HTML Stripper (Runtime Revolution) sent SIGKILL
+    // to -1 on 5 December 2026 and ended Terminal, Claude and about sixty other programs. Anything else is
+    // refused with EPERM and logged. kill(0, sig), the guest's own process group, goes to this process alone,
+    // and signal 0 (does the process exist) to any single pid.
+    if (pid == 0) pid = getpid();
+    if (pid != getpid() && !(sig == 0 && pid > 0)) {
+        struct proc_bsdinfo info {};
+        bool child = pid > 0 &&
+                     proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof info) == int(sizeof info) &&
+                     pid_t(info.pbi_ppid) == getpid();
+        if (!child) {
+            log("guest kill(%d, %d) from 0x%08x refused: not this process or a child of it", pid, sig,
+                c.cpu.returnAddress());
+            setGuestErrno(c, EPERM);
+            return c.ret(uint32_t(-1));
+        }
+    }
     retErrno(c, ::kill(pid, sig));
 }
 // exec, posix_spawn and wait are in spawn.cpp.

@@ -380,8 +380,8 @@ B32_THUNK(_toupper) { c.ret(uint32_t(::toupper(c.args.i32()))); }
 // _RuneLocale for inline ctype macros, which index __runetype directly. Laid
 // out for 32 bits: magic[8], encoding[32], two function pointers,
 // invalid_rune, then the 256-entry runetype, maplower and mapupper tables.
-B32_DATA(__DefaultRuneLocale, 4096) {
-    GuestMemory &mem = rt.mem();
+namespace {
+void writeRuneLocale(GuestMemory &mem, GuestAddr addr) {
     std::memcpy(mem.ptr<char>(addr), _DefaultRuneLocale.__magic, 8);
     std::memcpy(mem.ptr<char>(addr + 8), _DefaultRuneLocale.__encoding, 32);
     mem.write<int32_t>(addr + 48, _DefaultRuneLocale.__invalid_rune);
@@ -390,6 +390,15 @@ B32_DATA(__DefaultRuneLocale, 4096) {
         mem.write<int32_t>(addr + 52 + 1024 + i * 4, _DefaultRuneLocale.__maplower[i]);
         mem.write<int32_t>(addr + 52 + 2048 + i * 4, _DefaultRuneLocale.__mapupper[i]);
     }
+}
+} // namespace
+B32_DATA(__DefaultRuneLocale, 4096) { writeRuneLocale(rt.mem(), addr); }
+// _CurrentRuneLocale is a pointer to the locale in use: here a copy of the default one, kept after the pointer.
+// Runtime Revolution reads through it at start (and writes into the table); bound to a function stub it read
+// code bytes as a pointer and faulted (HTML Stripper, 5 December 2026).
+B32_DATA(__CurrentRuneLocale, 16 + 4096) {
+    rt.mem().write<uint32_t>(addr, addr + 16);
+    writeRuneLocale(rt.mem(), addr + 16);
 }
 
 // --- strings ----------------------------------------------------------------------------------
