@@ -969,6 +969,9 @@ void setPoint(GuestAddr event, uint32_t name, double x, double y) {
 }
 void deliverMouse(NSView *view, NSEvent *event, uint32_t kind) {
     GuestAddr target = targetOf(view);
+    if (getenv("B32_TRACE_EVENTS"))
+        log("mouse event %u in %s to target 0x%x%s (window key %d, application active %d)", kind, object_getClassName(view), target,
+            handingEventToGuest ? " (handed to the guest's own loop)" : "", view.window.isKeyWindow, NSApp.isActive);
     if (handingEventToGuest || !target) return;
     GuestAddr carbon = mouseEvent(view, event, kind);
     dispatchTo(carbon, target);
@@ -2828,6 +2831,18 @@ B32_THUNK(_InstallEventHandler) {
     GuestAddr list = c.args.ptr(), user = c.args.u32(), out = c.args.ptr();
     auto *handler = new Handler{function, user, newHandle(c), {}};
     for (uint32_t i = 0; i < count; i++) handler->types.push_back({c.mem.read<uint32_t>(list + i * 8), c.mem.read<uint32_t>(list + i * 8 + 4)});
+    // B32_TRACE_EVENTS=1: each handler, its target and the events it takes.
+    if (getenv("B32_TRACE_EVENTS")) {
+        std::string kinds;
+        for (auto [cls, kind] : handler->types) {
+            char text[16];
+            std::snprintf(text, sizeof text, " %c%c%c%c/%u", char(cls >> 24), char(cls >> 16), char(cls >> 8), char(cls), kind);
+            kinds += text;
+        }
+        const char *what = target == applicationTarget ? "application" : windows.count(target) ? "window" : "other";
+        for (auto &[h, w] : windows) if (w->target == target) what = "window";
+        log("InstallEventHandler on 0x%x (%s):%s", target, what, kinds.c_str());
+    }
     auto it = targets.find(target);
     if (it != targets.end()) it->second->handlers.push_back(handler);
     if (out) c.mem.write<uint32_t>(out, handler->ref);
