@@ -16,6 +16,7 @@
 #include "core/Log.h"
 #include "core/Runtime.h"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <mach-o/dyld.h>
 
 #include <fcntl.h>
@@ -128,17 +129,103 @@ std::string guestSibling(const std::string &path) {
     return sibling;
 }
 
+// The main program of an application bundle, if it is one this guest's CPU runs; empty otherwise.
+std::string guestAppProgram(const std::string &bundle) {
+    std::string path = bundle;
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    if (path.size() < 5 || path.compare(path.size() - 4, 4, ".app") != 0) return {};
+    std::string program;
+    if (CFURLRef url = CFURLCreateFromFileSystemRepresentation(nullptr, reinterpret_cast<const UInt8 *>(path.c_str()),
+                                                               CFIndex(path.size()), true)) {
+        if (CFBundleRef b = CFBundleCreate(nullptr, url)) {
+            if (CFURLRef exe = CFBundleCopyExecutableURL(b)) {
+                char buf[PATH_MAX];
+                if (CFURLGetFileSystemRepresentation(exe, true, reinterpret_cast<UInt8 *>(buf), sizeof buf)) program = buf;
+                CFRelease(exe);
+            }
+            CFRelease(b);
+        }
+        CFRelease(url);
+    }
+    if (program.empty()) {  // no Info.plist naming it: the bundle's own name
+        size_t slash = path.rfind('/');
+        std::string name = path.substr(slash == std::string::npos ? 0 : slash + 1);
+        program = path + "/Contents/MacOS/" + name.substr(0, name.size() - 4);
+    }
+    return runsAsGuest(program) ? program : std::string();
+}
+
+// The program of an application tools/make-app.sh wrapped (its Info.plist names B32GuestExecutable), which starts it
+// through Bridge32 by itself; empty otherwise.
+std::string wrappedAppProgram(const std::string &bundle) {
+    std::string program;
+    if (CFURLRef url = CFURLCreateFromFileSystemRepresentation(nullptr, reinterpret_cast<const UInt8 *>(bundle.c_str()),
+                                                               CFIndex(bundle.size()), true)) {
+        if (CFBundleRef b = CFBundleCreate(nullptr, url)) {
+            if (CFBundleGetValueForInfoDictionaryKey(b, CFSTR("B32GuestExecutable")))
+                if (CFURLRef exe = CFBundleCopyExecutableURL(b)) {
+                    char buf[PATH_MAX];
+                    if (CFURLGetFileSystemRepresentation(exe, true, reinterpret_cast<UInt8 *>(buf), sizeof buf)) program = buf;
+                    CFRelease(exe);
+                }
+            CFRelease(b);
+        }
+        CFRelease(url);
+    }
+    return program;
+}
+
+// `open X.app [--args ...]`, as a guest runs it to start another application (Mono's Process.Start with
+// UseShellExecute: Anna's launcher and its two editions): when X.app is one this guest's CPU runs, macOS can't
+// open it, so it runs in a new copy of this launcher instead, given the arguments after --args. False if
+// `argv` is not that.
+bool openedGuestApp(const std::string &path, const std::vector<std::string> &argv, std::string &program,
+                    std::vector<std::string> &args, bool &wrapped) {
+    if (path != "/usr/bin/open") return false;
+    for (size_t i = 1; i < argv.size(); i++) {
+        if (argv[i] == "--args") break;
+        if (argv[i].empty() || argv[i][0] == '-') continue;
+        std::string exe = wrappedAppProgram(argv[i]);
+        wrapped = !exe.empty();
+        if (!wrapped) exe = guestAppProgram(argv[i]);
+        if (exe.empty()) continue;
+        program = exe;
+        args = {exe};
+        for (size_t j = i + 1; j < argv.size(); j++)
+            if (argv[j] == "--args") {
+                args.insert(args.end(), argv.begin() + long(j) + 1, argv.end());
+                break;
+            }
+        return true;
+    }
+    return false;
+}
+
 // Starts `path` with `argv`, in `envp` (the guest's own environment, plus Bridge32's settings) or
 // the host's environment. The pid, or -errno.
 pid_t start(const std::string &path, const std::vector<std::string> &argv, const std::vector<std::string> *envp,
             const posix_spawn_file_actions_t *actions, short flags = 0) {
     std::vector<std::string> args;
     std::string program = path;
-    if (runsAsGuest(path)) {
+    std::string opened;
+    std::vector<std::string> openedArgs;
+    bool wrapped = false;
+    if (openedGuestApp(path, argv, opened, openedArgs, wrapped)) {
+        if (traceSpawn) log("open %s: run as the guest's%s", opened.c_str(), wrapped ? " (a wrapped app)" : "");
+        if (wrapped) {
+            // A wrapped app is a whole Bridge32 application, its window, menus and bundle its own.
+            program = opened;
+            args = openedArgs;
+        } else {
+            program = launcher();
+            args = {program, "--b32-exec", opened};
+            args.insert(args.end(), openedArgs.begin(), openedArgs.end());
+        }
+    } else if (runsAsGuest(path)) {
         program = launcher();
         args = {program, "--b32-exec", path};
     }
-    args.insert(args.end(), argv.begin(), argv.end());
+    if (opened.empty()) args.insert(args.end(), argv.begin(), argv.end());
     if (args.empty()) args.push_back(path);
     std::vector<char *> argp = pointers(args);
 
@@ -147,6 +234,20 @@ pid_t start(const std::string &path, const std::vector<std::string> &argv, const
         env = *envp;
         for (char **e = environ; *e; e++)
             if (!std::strncmp(*e, "B32_", 4)) env.emplace_back(*e);
+    }
+    // An app the guest opened gets this run's environment, and as its scripted input B32_CHILD_CLICKS, not this
+    // run's B32_CLICKS (a launcher's clicks), as -[NSWorkspace launchApplication:] gives it (core/appkit/appkit.mm).
+    if (wrapped) {
+        if (!envp)
+            for (char **e = environ; *e; e++) env.emplace_back(*e);
+        std::vector<std::string> kept;
+        for (auto &e : env) {
+            if (!e.compare(0, 11, "B32_CLICKS=")) continue;
+            if (!e.compare(0, 17, "B32_CHILD_CLICKS=")) kept.push_back("B32_CLICKS=" + e.substr(17));
+            else kept.push_back(e);
+        }
+        env = std::move(kept);
+        envp = &env;
     }
     std::vector<char *> envPointers = pointers(env);
 
@@ -165,6 +266,7 @@ pid_t start(const std::string &path, const std::vector<std::string> &argv, const
     pid_t pid = 0;
     int rc = ::posix_spawn(&pid, program.c_str(), actions, &attr, argp.data(), envp ? envPointers.data() : environ);
     posix_spawnattr_destroy(&attr);
+    if (traceSpawn) log("spawned %s: %s", program.c_str(), rc ? std::strerror(rc) : std::to_string(pid).c_str());
     return rc ? -rc : pid;
 }
 

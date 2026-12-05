@@ -10,10 +10,12 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include <fcntl.h>
 #include <spawn.h>
 
 namespace b32 {
@@ -218,6 +220,13 @@ struct ForkChild {
     posix_spawn_file_actions_t actions;
     std::function<void(Call &, uint32_t pid)> resumeParent;
     std::function<void(Call &, int status)> exited;  // it exits without starting a program
+    // The descriptors its closes and dup2s have closed and opened so far. macOS's posix_spawn fails as a whole
+    // (EBADF) on a close of a descriptor that isn't open, and a child that closes every descriptor up to a limit
+    // before exec (Mono's Process.Start) closes many that aren't; such a close fails here as it would on a Mac.
+    std::set<int> closed, opened;
+    bool hasDescriptor(int fd) const {
+        return opened.count(fd) || (!closed.count(fd) && fd >= 0 && ::fcntl(fd, F_GETFD) != -1);
+    }
 };
 // The calling thread's fork child, if it is one now (libsystem.cpp).
 extern thread_local ForkChild *forkChild;

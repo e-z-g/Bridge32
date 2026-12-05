@@ -343,7 +343,15 @@ B32_THUNK(_read) {
 }
 B32_THUNK(_close) {
     int fd = c.args.i32();
-    if (ForkChild *child = forkChild) return c.ret(uint32_t(posix_spawn_file_actions_addclose(&child->actions, fd) ? -1 : 0));
+    if (ForkChild *child = forkChild) {
+        if (!child->hasDescriptor(fd)) {
+            setGuestErrno(c, EBADF);
+            return c.ret(uint32_t(-1));
+        }
+        child->closed.insert(fd);
+        child->opened.erase(fd);
+        return c.ret(uint32_t(posix_spawn_file_actions_addclose(&child->actions, fd) ? -1 : 0));
+    }
     retErrno(c, ::close(fd));
 }
 // int pipe(int fds[2]): host descriptors, like every other.

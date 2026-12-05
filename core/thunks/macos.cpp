@@ -132,7 +132,16 @@ B32_THUNK(_fegetround) { c.ret(0); }
 B32_THUNK(_dup) { retErrno(c, ::dup(c.args.i32())); }
 B32_THUNK(_dup2) {
     int a = c.args.i32(), b = c.args.i32();
-    if (ForkChild *child = forkChild) return c.ret(posix_spawn_file_actions_adddup2(&child->actions, a, b) ? uint32_t(-1) : uint32_t(b));
+    if (ForkChild *child = forkChild) {
+        if (!child->hasDescriptor(a)) {
+            setGuestErrno(c, EBADF);
+            return c.ret(uint32_t(-1));
+        }
+        if (a == b) return c.ret(uint32_t(b));
+        child->opened.insert(b);
+        child->closed.erase(b);
+        return c.ret(posix_spawn_file_actions_adddup2(&child->actions, a, b) ? uint32_t(-1) : uint32_t(b));
+    }
     retErrno(c, ::dup2(a, b));
 }
 // struct rlimit is two 64-bit rlim_t in the 32-bit ABI too.
