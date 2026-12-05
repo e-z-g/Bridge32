@@ -18,5 +18,10 @@ const std::string &classicParamTextOf(int i);
 bool carbonHiliteControl(GuestAddr control, int part);
 // Shows or hides a control that is a view: false for any other.
 bool carbonSetControlHidden(GuestAddr control, bool hidden);
+// A menu filled with the installed font families' names, by name; an item's text; the one item checked whose text is
+// `title` (MLTE's font menu).
+void carbonAppendFontFamilies(GuestAddr menu);
+std::string carbonMenuItemText(GuestAddr menu, int item);
+void carbonCheckMenuItemTitled(GuestAddr menu, const std::string &title);
 
 }  // namespace b32::appkit

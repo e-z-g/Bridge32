@@ -46,9 +46,10 @@ class Runtime;
 #if defined(B32_GUEST_PPC)
 // An FSSpec for a file at spec, for a CFM fragment's init block (the AppKit shell's File Manager).
 void pefFileSpec(Runtime &rt, Cpu &cpu, GuestAddr spec, const std::string &path);
-// Opens a CFM program's resource fork as the application's resource file (the AppKit shell's Resource Manager).
-void pefOpenProgramResources(Runtime &rt, const std::string &path);
 #endif
+// Opens a program's resource fork and its bundle's resource files as the application's resource files (the AppKit
+// shell's Resource Manager).
+void openProgramResources(Runtime &rt, const std::string &path);
 
 class Runtime {
 public:

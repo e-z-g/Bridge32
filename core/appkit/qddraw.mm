@@ -489,6 +489,7 @@ bool tilePixPat(const Surface &s, GuestAddr pp, int y, int x0, int x1) {
 // Draws a shape in the current port: paint (pen pattern and mode), erase (background pattern, patCopy), invert,
 // fill (the given pattern, patCopy) or frame (the outline, the pen's size thick, inside the shape).
 void drawShape(Call &c, Verb verb, Shape shape, Rect16 r, int ow = 0, int oh = 0, const uint8_t *fillPattern = nullptr) {
+    if (verb == Verb::Frame && b32::appkit::qdRegionOpen()) return b32::appkit::qdRegionAddRect(r.top, r.left, r.bottom, r.right);
     Surface s;
     GuestAddr port = b32::appkit::currentQuickDrawPort();
     if (!surfaceForPort(c.rt, port, s) || r.bottom <= r.top || r.right <= r.left) return;

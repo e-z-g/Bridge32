@@ -5,6 +5,8 @@
 
 #include "core/Log.h"
 #include "core/appkit/Carbon.h"
+#include "core/appkit/Fonts.h"
+#include "core/appkit/QuickDraw.h"
 #include "core/Runtime.h"
 #if defined(B32_GUEST_PPC)
 #include "core/arch/ppc/PowerCpu.h"
@@ -689,6 +691,51 @@ B32_THUNK(_PasteboardPutItemFlavor) { c.ret(uint32_t(-25130)); }
 // CGPoint CGEventGetLocation(CGEventRef): the event's place on the screen, from the top left; during a scripted
 // test run (B32_CLICKS) the scripted pointer's, which is where Unity 4 players read the pointer.
 // OSStatus GetThemeMetric(ThemeMetric, SInt32 *): the host's (HIToolbox still has it). SimpleText takes its scroll
+// OSStatus GetThemeDrawingState(ThemeDrawingState *), SetThemeDrawingState(ThemeDrawingState, Boolean dispose): the
+// current port's pen, colours and text mode kept and put back. NormalizeThemeDrawingState(void): a black pen of one
+// pixel on white, patCopy. SetThemeBackground(ThemeBrush, SInt16 depth, Boolean color): windows here are white, so the
+// background is white for every brush.
+namespace {
+std::unordered_map<uint32_t, b32::appkit::PortState> themeStates;
+uint32_t nextThemeState = 0x74680001;
+}  // namespace
+B32_THUNK(_GetThemeDrawingState) {
+    GuestAddr out = c.args.ptr();
+    uint32_t token = nextThemeState++;
+    themeStates[token] = b32::appkit::portState(b32::appkit::currentQuickDrawPort());
+    if (out) c.mem.write<uint32_t>(out, token);
+    c.ret(0);
+}
+B32_THUNK(_SetThemeDrawingState) {
+    uint32_t token = c.args.u32();
+    bool dispose = c.args.u32() & 0xFF;
+    auto it = themeStates.find(token);
+    if (it == themeStates.end()) return c.ret(uint32_t(int32_t(-50)));
+    b32::appkit::PortState kept = it->second;
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](b32::appkit::PortState &s) {
+        s.fore = kept.fore, s.back = kept.back, s.penWidth = kept.penWidth, s.penHeight = kept.penHeight,
+        s.penMode = kept.penMode, s.textMode = kept.textMode;
+        std::copy(kept.penPattern, kept.penPattern + 8, s.penPattern);
+        std::copy(kept.backPattern, kept.backPattern + 8, s.backPattern);
+    });
+    if (dispose) themeStates.erase(it);
+    c.ret(0);
+}
+B32_THUNK(_NormalizeThemeDrawingState) {
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [](b32::appkit::PortState &s) {
+        s.fore = {0, 0, 0}, s.back = {0xffff, 0xffff, 0xffff}, s.penWidth = s.penHeight = 1, s.penMode = 8;
+        std::fill(s.penPattern, s.penPattern + 8, 0xFF);
+        std::fill(s.backPattern, s.backPattern + 8, 0);
+    });
+    c.ret(0);
+}
+B32_THUNK(_SetThemeBackground) {
+    c.args.u32();
+    c.args.u32();
+    c.args.u32();
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [](b32::appkit::PortState &s) { s.back = {0xffff, 0xffff, 0xffff}; });
+    c.ret(0);
+}
 // bar's width from it; with nothing written its window's rectangles were the stack's leftovers, and it drew nothing.
 B32_THUNK(_GetThemeMetric) {
     uint32_t metric = c.args.u32();
@@ -851,15 +898,67 @@ B32_THUNK(_LMGetCurStackBase) { c.ret((c.cpu.sp() + 0xFFFFF) & ~0xFFFFFu); }
 B32_THUNK(_LMGetDefltStack) { c.ret(8u << 20); }
 // short LMGetMBarHeight(void): Mac OS X's menu bar, 22 pixels.
 B32_THUNK(_LMGetMBarHeight) { c.ret(22); }
-// void GetFNum(ConstStr255Param name, short *number): the font's number; a name not known is the application font (1).
-B32_THUNK(_GetFNum) {
-    c.args.ptr();
-    if (GuestAddr out = c.args.ptr()) c.mem.write<int16_t>(out, 1);
+// void GetFNum(ConstStr255Param name, short *number): the installed family's number; a name not installed is the
+// application font (1).
+namespace {
+int16_t familyNumberOf(Call &c, GuestAddr name) {
+    if (!name) return 1;
+    NSString *text = [[[NSString alloc] initWithBytes:c.mem.ptr<char>(name + 1) length:c.mem.read<uint8_t>(name)
+                                             encoding:NSMacOSRomanStringEncoding] autorelease];
+    int16_t number = b32::appkit::quickDrawFamilyNumber(text.UTF8String ?: "");
+    return number ? number : 1;
 }
-// FMFontFamily FMGetFontFamilyFromName(ConstStr255Param): as GetFNum, the application font (1) for every name.
-B32_THUNK(_FMGetFontFamilyFromName) {
+}  // namespace
+B32_THUNK(_GetFNum) {
+    GuestAddr name = c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<int16_t>(out, familyNumberOf(c, name));
+}
+// FMFontFamily FMGetFontFamilyFromName(ConstStr255Param): as GetFNum.
+B32_THUNK(_FMGetFontFamilyFromName) { c.ret(uint32_t(int32_t(familyNumberOf(c, c.args.ptr())))); }
+// short FontToScript(short family): Roman (0) for every font here.
+B32_THUNK(_FontToScript) {
+    c.args.u32();
+    c.ret(0);
+}
+// UInt32 TSMGetDeadKeyState(void), OSStatus TSMSetDeadKeyState(UInt32): not in the headers; Key Caps keeps the state a
+// dead key leaves (option-e and the like) across its own KeyTranslate calls with them. None here: KeyTranslate keeps
+// its own (see below).
+B32_THUNK(_TSMGetDeadKeyState) { c.ret(0); }
+B32_THUNK(_TSMSetDeadKeyState) {
+    c.args.u32();
+    c.ret(0);
+}
+// OSErr GetDefaultInputMethod(Component *, ScriptLanguageRecord *): no input methods here (tsmInputMethodNotFoundErr).
+B32_THUNK(_GetDefaultInputMethod) {
+    GuestAddr component = c.args.ptr();
+    if (component) c.mem.write<uint32_t>(component, 0);
+    c.ret(uint32_t(int32_t(-2501)));
+}
+// OSStatus UpgradeScriptInfoToTextEncoding(ScriptCode, LangCode, RegionCode, ConstStr255Param fontName, TextEncoding *):
+// a script's text encoding is its own number (Mac Roman 0); "don't care" (-128) is Mac Roman.
+B32_THUNK(_UpgradeScriptInfoToTextEncoding) {
+    int16_t script = int16_t(c.args.u32());
+    c.args.u32();
+    c.args.u32();
     c.args.ptr();
-    c.ret(1);
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, script >= 0 ? uint32_t(script) : 0);
+    c.ret(0);
+}
+// OSStatus CreateUnicodeToTextInfo(ConstUnicodeMappingPtr, UnicodeToTextInfo *), DisposeUnicodeToTextInfo(*): a
+// converter is a copy of its mapping ({ unicodeEncoding, otherEncoding, mappingVersion }).
+B32_THUNK(_CreateUnicodeToTextInfo) {
+    GuestAddr mapping = c.args.ptr(), out = c.args.ptr();
+    if (!mapping || !out) return c.ret(uint32_t(int32_t(-50)));
+    GuestAddr info = c.heap.calloc(1, 12);
+    for (uint32_t i = 0; i < 12; i += 4) c.mem.write<uint32_t>(info + i, c.mem.read<uint32_t>(mapping + i));
+    c.mem.write<uint32_t>(out, info);
+    c.ret(0);
+}
+B32_THUNK(_DisposeUnicodeToTextInfo) {
+    GuestAddr in = c.args.ptr();
+    if (in) c.mem.write<uint32_t>(in, 0);
+    c.ret(0);
 }
 B32_THUNK(_NewNMUPP) { c.ret(c.args.ptr()); }
 // UniversalProcPtr NewRoutineDescriptor(ProcPtr, ProcInfoType, ISAType): on PowerPC a routine descriptor is only

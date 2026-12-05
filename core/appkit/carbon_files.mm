@@ -1583,10 +1583,9 @@ ResFileRefNum openResFile(const FSRef *ref, SInt8 permission) {
     return number;
 }
 }  // namespace
-#if defined(B32_GUEST_PPC)
-// A CFM program's own resource fork is the application's resource file, opened at launch and made current, as the
+// A program's own resource fork is the application's resource file, opened at launch and made current, as the
 // Process Manager did (Zoombinis Island Odyssey's alerts and dialogs are there).
-void b32::pefOpenProgramResources(Runtime &, const std::string &path) {
+void b32::openProgramResources(Runtime &, const std::string &path) {
     FSRef ref;
     if (FSPathMakeRef(reinterpret_cast<const UInt8 *>(path.c_str()), &ref, nullptr) != noErr) return;
     ResFileRefNum number = openResFile(&ref, fsRdPerm);
@@ -1619,7 +1618,6 @@ void b32::pefOpenProgramResources(Runtime &, const std::string &path) {
         }
     }
 }
-#endif
 // OSErr ResolveAlias(const FSSpec *fromFile, AliasHandle, FSSpec *target, Boolean *wasChanged): by the record's
 // relative part, since the folders it names were the maker's. An AliasRecord (version 2, big-endian; read from
 // Nanosaur 2's skeletons): target name a Str63 at 50, nlvlFrom at 130 (levels up from fromFile to the folder
@@ -1752,10 +1750,24 @@ B32_THUNK(_CloseResFile) {
         else ++it;
     CloseResFile(number);
 }
-B32_THUNK(_ResError) { c.ret(uint32_t(int32_t(ResError()))); }
+// A 'uchr' (keyboard layout) is the host's current layout, in the host's byte order: a program only hands it to
+// UCKeyTranslate, which reads it on the host (Key Caps asks the System file for the keyboard script's). A copy of a
+// host file's own 'uchr' in guest memory is no longer in the order UCKeyTranslate reads. ResError then says it was
+// found (Key Caps keeps the handle only so).
+GuestAddr b32_hostUchrHandle(Call &c);
+namespace {
+thread_local bool uchrFromHost = false;
+GuestAddr hostUchr(Call &c) {
+    uchrFromHost = true;
+    return b32_hostUchrHandle(c);
+}
+}  // namespace
+B32_THUNK(_ResError) { c.ret(uchrFromHost ? 0 : uint32_t(int32_t(ResError()))); }
 B32_THUNK(_GetResource) {
     uint32_t type = c.args.u32();
     ResID id = ResID(int16_t(c.args.u32()));
+    uchrFromHost = false;
+    if (type == 'uchr') return c.ret(hostUchr(c));
     Handle h = GetResource(type, id);
     if (!h) log("GetResource('%c%c%c%c', %d): none (ResError %d, file %d)", char(type >> 24), char(type >> 16), char(type >> 8),
                 char(type), id, ResError(), CurResFile());
@@ -1794,7 +1806,11 @@ B32_THUNK(_GetCTable) {
 }
 B32_THUNK(_Get1Resource) {
     uint32_t type = c.args.u32();
-    c.ret(toGuestHandle(c, Get1Resource(type, ResID(int16_t(c.args.u32())))));
+    uchrFromHost = false;
+    ResID id = ResID(int16_t(c.args.u32()));
+    if (type == 'uchr') return c.ret(hostUchr(c));
+    Handle h = Get1Resource(type, id);
+    c.ret(toGuestHandle(c, h));
 }
 // Handle GetNamedResource(ResType, ConstStr255Param), Get1NamedResource(...)
 B32_THUNK(_GetNamedResource) {

@@ -508,6 +508,8 @@ void Runtime::load(const std::string &path) {
         mem_->write<uint32_t>(image_.dyldSection + 4, thunks_->stubFor("__dyld_func_lookup"));
     }
     bridge_->setupImage(image_);
+    // A Mach-O program in a bundle had Resources/<program>.rsrc opened for it at launch too (Key Caps' pictures).
+    openProgramResources(*this, path);
 #if defined(B32_GUEST_PPC)
     // GCC's Objective-C for PowerPC (10.4 and later) sends messages with `bla 0xfffeff00`: objc_msgSend at a
     // fixed address in the runtime's own page, near the top of the address space. A jump there reaches ours.
@@ -530,10 +532,12 @@ void Runtime::load(const std::string &path) {
 #endif
 }
 
+// The program's resource files, opened by the AppKit shell's Resource Manager (carbon_files.mm); without it, none.
+__attribute__((weak)) void openProgramResources(Runtime &, const std::string &) {}
+
 #if defined(B32_GUEST_PPC)
 // An FSSpec for a file, as the AppKit shell's File Manager makes them (carbon_files.mm); without the shell, zeros.
 __attribute__((weak)) void pefFileSpec(Runtime &, Cpu &, GuestAddr, const std::string &) {}
-__attribute__((weak)) void pefOpenProgramResources(Runtime &, const std::string &) {}
 
 // A thunk as a CFM import: a transition vector { the thunk's stub, no TOC }.
 GuestAddr Runtime::thunkVector(const std::string &symbol) {
@@ -708,7 +712,7 @@ void Runtime::loadPef(const std::string &path) {
     image_.entry = program.main;
     image_.hasMain = true;
     image_.exports = program.exports;
-    pefOpenProgramResources(*this, path);
+    openProgramResources(*this, path);
 }
 #endif
 

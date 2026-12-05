@@ -772,6 +772,33 @@ B32_THUNK(_GetFontName) {
     c.mem.write<uint8_t>(out, length);
     c.mem.copyIn(out + 1, bytes.bytes, length);
 }
+// void Pt2Rect(Point, Point, Rect *): the smallest rectangle with both points at its corners.
+B32_THUNK(_Pt2Rect) {
+    int16_t v1, h1, v2, h2;
+    b32::appkit::splitPoint(c.args.u32(), v1, h1);
+    b32::appkit::splitPoint(c.args.u32(), v2, h2);
+    if (GuestAddr out = c.args.ptr()) {
+        const int16_t r[4] = {std::min(v1, v2), std::min(h1, h2), std::max(v1, v2), std::max(h1, h2)};
+        c.mem.writeArray<int16_t>(out, r, 4);
+    }
+}
+// void DeviceLoop(RgnHandle, DeviceLoopDrawingUPP, long userData, DeviceLoopFlags): the drawing procedure once, for the
+// one screen there is here, 32 bits deep and colour (gdDevType, bit 0 of gdFlags):
+// void (*)(short depth, short deviceFlags, GDHandle, long userData).
+B32_THUNK(_DeviceLoop) {
+    c.args.ptr();
+    GuestAddr proc = c.args.ptr();
+    uint32_t userData = c.args.u32();
+    if (proc) c.cpu.call(proc, {32u, 1u, screenDeviceHandle(c.rt), userData});
+}
+// short GetPortTextMode(CGrafPtr)
+B32_THUNK(_GetPortTextMode) { c.ret(uint32_t(int32_t(b32::appkit::portState(c.args.ptr()).textMode))); }
+// Boolean RealFont(short family, short size): whether the family is installed; any size of an outline font is real.
+B32_THUNK(_RealFont) {
+    int16_t family = int16_t(c.args.u32());
+    c.args.u32();
+    c.ret(b32::appkit::quickDrawFamilyName(family).empty() ? 0 : 1);
+}
 // GDHandle GetGWorldDevice(GWorldPtr): the screen's, which every GWorld here is made for.
 B32_THUNK(_GetGWorldDevice) {
     c.args.ptr();
@@ -914,9 +941,50 @@ B32_THUNK(_RectRgn) {
     setRectRegion(c, handle, c.mem.read<int16_t>(rect), c.mem.read<int16_t>(rect + 2), c.mem.read<int16_t>(rect + 4),
                   c.mem.read<int16_t>(rect + 6));
 }
-// void OpenRgn(void), CloseRgn(RgnHandle): drawing isn't recorded as a region here; the region comes out empty.
-B32_THUNK(_OpenRgn) {}
-B32_THUNK(_CloseRgn) { setRectRegion(c, c.args.ptr(), 0, 0, 0, 0); }
+// void OpenRgn(void), CloseRgn(RgnHandle): the rectangles, round rectangles and ovals framed in between make the region
+// (each by its bounding rectangle, exclusive-or with the rest), and draw nothing; lines drawn add nothing (Key Caps
+// makes each key's shape of framed rectangles).
+namespace {
+std::mutex openRegionLock;
+bool regionIsOpen = false;
+std::vector<uint8_t> openRegionRecord;
+std::vector<uint8_t> rectRecord(int top, int left, int bottom, int right) {
+    if (top >= bottom || left >= right) top = left = bottom = right = 0;
+    const int16_t words[5] = {10, int16_t(top), int16_t(left), int16_t(bottom), int16_t(right)};
+    std::vector<uint8_t> record(10);
+    for (int i = 0; i < 5; i++) record[size_t(i) * 2] = uint8_t(uint16_t(words[i]) >> 8), record[size_t(i) * 2 + 1] = uint8_t(words[i]);
+    return record;
+}
+}  // namespace
+bool b32::appkit::qdRegionOpen() {
+    std::lock_guard guard(openRegionLock);
+    return regionIsOpen;
+}
+void b32::appkit::qdRegionAddRect(int top, int left, int bottom, int right) {
+    std::lock_guard guard(openRegionLock);
+    if (!regionIsOpen) return;
+    std::vector<uint8_t> add = rectRecord(top, left, bottom, right);
+    uint8_t *out = nullptr;
+    long length = b32_region_combine(kB32RegionXor, openRegionRecord.data(), long(openRegionRecord.size()), add.data(), long(add.size()), &out);
+    if (length >= 10 && out) openRegionRecord.assign(out, out + length);
+    std::free(out);
+}
+B32_THUNK(_OpenRgn) {
+    std::lock_guard guard(openRegionLock);
+    regionIsOpen = true;
+    openRegionRecord = rectRecord(0, 0, 0, 0);
+}
+B32_THUNK(_CloseRgn) {
+    GuestAddr handle = c.args.ptr();
+    std::vector<uint8_t> record;
+    {
+        std::lock_guard guard(openRegionLock);
+        regionIsOpen = false;
+        record.swap(openRegionRecord);
+    }
+    if (record.size() >= 10) setRegion(c, handle, record.data(), uint32_t(record.size()));
+    else setRectRegion(c, handle, 0, 0, 0, 0);
+}
 // RgnHandle GetGrayRgn(void): the desktop, the screen below the menu bar (22 pixels: GetMBarHeight).
 // RgnHandle LMGetGrayRgn(void): the same region; a program that hides the menu bar adds its strip to it.
 static void thunk__GetGrayRgn(::b32::Call &c);
@@ -987,6 +1055,11 @@ B32_THUNK(_PtInRgn) {
     int16_t v, h;
     b32::appkit::splitPoint(pt, v, h);
     c.ret(region && b32_region_contains_point(record.data(), long(record.size()), h, v) == 1);
+}
+bool b32::appkit::qdPointInRegion(Call &c, GuestAddr handle, int v, int h) {
+    GuestAddr region = regionOf(c, handle);
+    std::vector<uint8_t> record = regionRecord(c, region);
+    return region && b32_region_contains_point(record.data(), long(record.size()), int16_t(h), int16_t(v)) == 1;
 }
 // Boolean RectInRgn(const Rect *, RgnHandle): whether any of the rectangle is in the region.
 B32_THUNK(_RectInRgn) {

@@ -280,6 +280,29 @@ std::string quickDrawFamilyName(int16_t family) {
     return isFamily(uint32_t(family)) ? families[uint32_t(family) - kFirstFamily] : "";
 }
 
+bool atsuStyleAsQuickDraw(uint32_t style, QuickDrawStyle &out) {
+    TextStyle st;
+    {
+        std::lock_guard guard(atsuiLock);
+        auto it = styles.find(style);
+        if (it == styles.end()) return false;
+        st = it->second;
+    }
+    std::lock_guard guard(fontsLock);
+    const Font *f = fontOf(st.font);
+    out.family = f ? int16_t(f->familyID) : 0;
+    out.size = int16_t(std::lround(st.size));
+    out.face = int16_t((st.bold || (f && f->bold) ? 1 : 0) | (st.italic || (f && f->italic) ? 2 : 0) | (st.underline ? 4 : 0));
+    out.colored = st.colored;
+    out.red = st.color.red, out.green = st.color.green, out.blue = st.color.blue;
+    return true;
+}
+int16_t quickDrawFamilyNumber(const std::string &name) {
+    if (name.empty()) return 0;
+    std::lock_guard guard(fontsLock);
+    return int16_t(findFamily([NSString stringWithUTF8String:name.c_str()] ?: @""));
+}
+
 }  // namespace b32::appkit
 
 // --- ATS: finding fonts and reading them -------------------------------------------------------------------
@@ -786,6 +809,66 @@ B32_THUNK(_ATSUFindFontFromName) {
     }
     if (out) c.mem.write<uint32_t>(out, font);
     c.ret(font ? kNoErr : uint32_t(kInvalidFontStatus));
+}
+
+// OSStatus ATSUFontIDtoFOND(ATSUFontID, short *family, Style *style): the face's QuickDraw family and the style bits
+// (bold 1, italic 2) it has itself.
+B32_THUNK(_ATSUFontIDtoFOND) {
+    uint32_t id = c.args.u32();
+    GuestAddr family = c.args.ptr(), style = c.args.ptr();
+    std::lock_guard guard(fontsLock);
+    const Font *f = fontOf(id);
+    if (!f) return c.ret(uint32_t(kInvalidFontStatus));
+    if (family) c.mem.write<int16_t>(family, int16_t(f->familyID));
+    if (style) c.mem.write<uint8_t>(style, uint8_t((f->bold ? 1 : 0) | (f->italic ? 2 : 0)));
+    c.ret(kNoErr);
+}
+// OSStatus ATSUFONDtoFontID(short family, Style, ATSUFontID *): the family's face closest to the style; the system
+// and application fonts (0, 1) by their families' names.
+uint32_t b32::appkit::atsuFontOfFamily(int16_t family, int16_t style) {
+    std::lock_guard guard(fontsLock);
+    if (isFamily(uint32_t(family))) return familyFace(uint32_t(family), style, nullptr);
+    if (family == 0 || family == 1) {
+        uint32_t f = findFamily(@(b32::appkit::quickDrawFamilyName(family).c_str()));
+        if (f) return familyFace(f, style, nullptr);
+    }
+    return 0;
+}
+B32_THUNK(_ATSUFONDtoFontID) {
+    int16_t family = int16_t(c.args.u32());
+    int16_t style = int16_t(c.args.u32() & 0xff);
+    GuestAddr out = c.args.ptr();
+    uint32_t id = b32::appkit::atsuFontOfFamily(family, style);
+    if (out) c.mem.write<uint32_t>(out, id);
+    c.ret(id ? kNoErr : uint32_t(kInvalidFontStatus));
+}
+// OSStatus ATSUFindFontName(ATSUFontID, FontNameCode, FontPlatformCode, FontScriptCode, FontLanguageCode,
+//                           ByteCount maximum, Ptr name, ByteCount *length, ItemCount *index): the face's family (1),
+// style (2), full (4) or PostScript (6) name; UTF-16 big-endian for the Unicode platform (0), else Mac Roman.
+B32_THUNK(_ATSUFindFontName) {
+    uint32_t id = c.args.u32(), code = c.args.u32(), platform = c.args.u32();
+    c.args.u32();
+    c.args.u32();
+    uint32_t maximum = c.args.u32();
+    GuestAddr out = c.args.ptr(), length = c.args.ptr(), index = c.args.ptr();
+    NSString *name = nil;
+    {
+        std::lock_guard guard(fontsLock);
+        const Font *f = fontOf(id);
+        if (!f) return c.ret(uint32_t(kInvalidFontStatus));
+        if (code == 1) name = @(f->family.c_str());
+        else if (code == 4) name = @(f->full.c_str());
+        else if (code == 6) name = @(f->postScript.c_str());
+        else if (code == 2) name = [(NSString *)CTFontDescriptorCopyAttribute(f->descriptor, kCTFontStyleNameAttribute) autorelease];
+    }
+    constexpr int32_t kATSUNoFontNameErr = -8905;
+    if (!name) return c.ret(uint32_t(kATSUNoFontNameErr));
+    NSData *bytes = platform == 0 ? [name dataUsingEncoding:NSUTF16BigEndianStringEncoding]
+                                  : [name dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
+    if (out && maximum) c.mem.copyIn(out, bytes.bytes, std::min<size_t>(bytes.length, maximum));
+    if (length) c.mem.write<uint32_t>(length, uint32_t(bytes.length));
+    if (index) c.mem.write<uint32_t>(index, 0);
+    c.ret(kNoErr);
 }
 
 // OSStatus ATSUMeasureTextImage(ATSUTextLayout, UniCharArrayOffset, UniCharCount, ATSUTextMeasurement x,

@@ -29,10 +29,11 @@
 #include "core/Runtime.h"
 #include "core/appkit/Carbon.h"
 #include "core/appkit/ClassicUI.h"
+#include "core/appkit/Fonts.h"
 #include "core/appkit/QuickDraw.h"
 #include "core/thunks/Thunks.h"
 
-#import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 
 #include <algorithm>
 #include <cmath>
@@ -915,12 +916,10 @@ B32_THUNK(_TEKey) {
     GuestAddr te = c.args.ptr();
     if (teRec(c, te)) teKey(c, te, key);
 }
-B32_THUNK(_TEClick) {
-    int16_t v, h;
-    b32::appkit::splitPoint(c.args.u32(), v, h);
-    c.args.u32();
-    GuestAddr te = c.args.ptr(), p = teRec(c, te);
-    if (!p) return;
+namespace {
+// The insertion point put at a point of the text (local coordinates), and the text drawn again.
+void teClickAt(Call &c, GuestAddr te, int v, int h) {
+    GuestAddr p = teRec(c, te);
     InPort in(c, c.mem.read<uint32_t>(p + kInPort));
     std::string text = teText(c, te);
     R dest = readR(c.mem, p + kDest);
@@ -937,6 +936,24 @@ B32_THUNK(_TEClick) {
     c.mem.write<int16_t>(p + kSelStart, int16_t(offset));
     c.mem.write<int16_t>(p + kSelEnd, int16_t(offset));
     teUpdate(c, te);
+}
+// The insertion point blinks, twice a second.
+void teIdle(Call &c, GuestAddr te) {
+    GuestAddr p = teRec(c, te);
+    if (!p || !c.mem.read<int16_t>(p + kActive) || c.mem.read<int16_t>(p + kSelStart) != c.mem.read<int16_t>(p + kSelEnd)) return;
+    uint32_t now = uint32_t(NSProcessInfo.processInfo.systemUptime * 60);
+    if (now - c.mem.read<uint32_t>(p + 52) < 30) return;
+    c.mem.write<uint32_t>(p + 52, now);
+    InPort in(c, c.mem.read<uint32_t>(p + kInPort));
+    teDrawCaret(c, te);
+}
+}  // namespace
+B32_THUNK(_TEClick) {
+    int16_t v, h;
+    b32::appkit::splitPoint(c.args.u32(), v, h);
+    c.args.u32();
+    GuestAddr te = c.args.ptr();
+    if (teRec(c, te)) teClickAt(c, te, v, h);
 }
 B32_THUNK(_TEUpdate) {
     c.args.ptr();
@@ -957,13 +974,8 @@ B32_THUNK(_TEDeactivate) {
 }
 // void TEIdle(TEHandle): the insertion point blinks, twice a second.
 B32_THUNK(_TEIdle) {
-    GuestAddr te = c.args.ptr(), p = teRec(c, te);
-    if (!p || !c.mem.read<int16_t>(p + kActive) || c.mem.read<int16_t>(p + kSelStart) != c.mem.read<int16_t>(p + kSelEnd)) return;
-    uint32_t now = uint32_t(NSProcessInfo.processInfo.systemUptime * 60);
-    if (now - c.mem.read<uint32_t>(p + 52) < 30) return;
-    c.mem.write<uint32_t>(p + 52, now);
-    InPort in(c, c.mem.read<uint32_t>(p + kInPort));
-    teDrawCaret(c, te);
+    GuestAddr te = c.args.ptr();
+    if (teRec(c, te)) teIdle(c, te);
 }
 // void TEInsert(const void *, long, TEHandle), TEStyleInsert(..., StScrpHandle, TEHandle), TEDelete(TEHandle)
 B32_THUNK(_TEInsert) {
@@ -1048,6 +1060,332 @@ B32_THUNK(_TESetStyle) {
 // StScrpHandle TEGetStyleScrapHandle(TEHandle): no style scrap (one style).
 B32_THUNK(_TEGetStyleScrapHandle) {
     c.args.ptr();
+    c.ret(0);
+}
+// --- MLTE (the Multilingual Text Editor), on the TextEdit above ---
+// A TXNObject is a TERec handle, drawn in its window with the object's one font, size and style (MLTE kept styled
+// runs; here the whole text has one). Kept text is Mac Roman, as TextEdit's.
+namespace {
+struct Txn {
+    GuestAddr window = 0;
+    int16_t font = 1, size = 12, face = 0;
+};
+std::unordered_map<GuestAddr, Txn> txns;
+Txn *txnOf(Call &c, GuestAddr object) {
+    auto it = txns.find(object);
+    return it != txns.end() && teRec(c, object) ? &it->second : nullptr;
+}
+// Runs `work` with the object's window as the port and its font set there, then puts both back.
+void inTxn(Call &c, GuestAddr object, const std::function<void()> &work) {
+    Txn *t = txnOf(c, object);
+    if (!t) return;
+    InPort in(c, t->window);
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    PortState saved = b32::appkit::portState(port);
+    b32::appkit::editPortState(port, [&](PortState &s) { s.textFont = t->font, s.textSize = t->size, s.textFace = t->face; });
+    int ascent, descent, leading;
+    b32::appkit::qdFontMetrics(c, ascent, descent, leading);
+    GuestAddr p = teRec(c, object);
+    c.mem.write<int16_t>(p + kLineHeight, int16_t(ascent + descent + leading));
+    c.mem.write<int16_t>(p + kFontAscent, int16_t(ascent));
+    c.mem.write<uint32_t>(p + kInPort, t->window);
+    work();
+    b32::appkit::editPortState(port, [&](PortState &s) { s.textFont = saved.textFont, s.textSize = saved.textSize, s.textFace = saved.textFace; });
+}
+void txnDraw(Call &c, GuestAddr object) { inTxn(c, object, [&] { teUpdate(c, object); }); }
+std::string selectedText(Call &c, GuestAddr object) {
+    GuestAddr p = teRec(c, object);
+    std::string text = teText(c, object);
+    int start = std::clamp<int>(c.mem.read<int16_t>(p + kSelStart), 0, int(text.size()));
+    int end = std::clamp<int>(c.mem.read<int16_t>(p + kSelEnd), start, int(text.size()));
+    return text.substr(size_t(start), size_t(end - start));
+}
+std::unordered_map<GuestAddr, GuestAddr> fontMenus;  // TXNFontMenuObject -> its MenuRef
+GuestAddr nextFontMenu = 0x7A6E0001;
+}  // namespace
+// OSStatus TXNInitTextension(const TXNMacOSPreferredFontDescription[], ItemCount, TXNInitOptions), void
+// TXNTerminateTextension(void)
+B32_THUNK(_TXNInitTextension) { c.ret(0); }
+B32_THUNK(_TXNTerminateTextension) {}
+// OSStatus TXNNewObject(const FSSpec *, WindowRef, const Rect *frame, TXNFrameOptions, TXNFrameType, TXNFileType,
+//                       TXNPermanentTextEncodingType, TXNObject *, TXNFrameID *, TXNObjectRefcon): an empty text in the
+// frame (the window's port rect with none); no file is read.
+B32_THUNK(_TXNNewObject) {
+    c.args.ptr();
+    GuestAddr window = c.args.ptr(), frame = c.args.ptr();
+    for (int i = 0; i < 4; i++) c.args.u32();
+    GuestAddr out = c.args.ptr(), frameID = c.args.ptr();
+    R r = frame ? readR(c.mem, frame) : R{0, 0, 400, 600};
+    GuestAddr object;
+    {
+        InPort in(c, window);
+        object = teNew(c, r, r);
+    }
+    txns[object] = Txn{window};
+    if (out) c.mem.write<uint32_t>(out, object);
+    if (frameID) c.mem.write<uint32_t>(frameID, 1);
+    c.ret(0);
+}
+// void TXNDeleteObject(TXNObject)
+B32_THUNK(_TXNDeleteObject) {
+    GuestAddr object = c.args.ptr();
+    txns.erase(object);
+    textEdits.erase(object);
+}
+// void TXNDraw(TXNObject, GWorldPtr): in the object's window (a GWorld given isn't drawn into).
+B32_THUNK(_TXNDraw) { txnDraw(c, c.args.ptr()); }
+// void TXNKeyDown(TXNObject, const EventRecord *): typed as TEKey. The character is the one the message's key code
+// and the event's modifiers type on the current layout, as MLTE took it (Key Caps posts its keys with 'a' as the
+// character), or the message's low byte where they type none (arrows, Return, Delete).
+bool b32_hostKeyCharacter(uint16_t keyCode, uint16_t modifiers, uint8_t &out);
+B32_THUNK(_TXNKeyDown) {
+    GuestAddr object = c.args.ptr(), event = c.args.ptr();
+    if (!event) return;
+    uint32_t message = c.mem.read<uint32_t>(event + 2);
+    uint8_t key = uint8_t(message & 0xFF);
+    b32_hostKeyCharacter(uint16_t((message >> 8) & 0xFF), c.mem.read<uint16_t>(event + 14), key);
+    inTxn(c, object, [&] { teKey(c, object, key); });
+}
+// void TXNClick(TXNObject, const EventRecord *): the insertion point where the pointer is (the event's point is global).
+B32_THUNK(_TXNClick) {
+    GuestAddr object = c.args.ptr();
+    c.args.ptr();
+    inTxn(c, object, [&] {
+        static GuestAddr point = c.heap.calloc(1, 4);
+        b32_getMouseLocal(c, point);
+        teClickAt(c, object, c.mem.read<int16_t>(point), c.mem.read<int16_t>(point + 2));
+    });
+}
+// void TXNIdle(TXNObject), TXNFocus(TXNObject, Boolean); UInt32 TXNGetSleepTicks(TXNObject): the caret's blink.
+B32_THUNK(_TXNIdle) {
+    GuestAddr object = c.args.ptr();
+    inTxn(c, object, [&] { teIdle(c, object); });
+}
+B32_THUNK(_TXNFocus) {
+    GuestAddr object = c.args.ptr();
+    bool focused = c.args.u32() & 0xFF;
+    if (!txnOf(c, object)) return;
+    c.mem.write<int16_t>(teRec(c, object) + kActive, focused ? 1 : 0);
+    txnDraw(c, object);
+}
+B32_THUNK(_TXNGetSleepTicks) {
+    c.args.ptr();
+    c.ret(30);
+}
+// void TXNAdjustCursor(TXNObject, RgnHandle), TXNShowSelection(TXNObject, Boolean), TXNZoomWindow(TXNObject, SInt16):
+// the text is always in view and the cursor the window's.
+B32_THUNK(_TXNAdjustCursor) {}
+B32_THUNK(_TXNShowSelection) {}
+B32_THUNK(_TXNZoomWindow) {}
+// void TXNSelectAll(TXNObject); Boolean TXNIsSelectionEmpty(TXNObject)
+B32_THUNK(_TXNSelectAll) {
+    GuestAddr object = c.args.ptr();
+    if (!txnOf(c, object)) return;
+    GuestAddr p = teRec(c, object);
+    c.mem.write<int16_t>(p + kSelStart, 0);
+    c.mem.write<int16_t>(p + kSelEnd, c.mem.read<int16_t>(p + kTELength));
+    txnDraw(c, object);
+}
+B32_THUNK(_TXNIsSelectionEmpty) {
+    GuestAddr object = c.args.ptr();
+    GuestAddr p = txnOf(c, object) ? teRec(c, object) : 0;
+    c.ret(!p || c.mem.read<int16_t>(p + kSelStart) == c.mem.read<int16_t>(p + kSelEnd) ? 1 : 0);
+}
+// OSStatus TXNClear, TXNCut, TXNCopy, TXNPaste(TXNObject): through the host's pasteboard, as text.
+// Boolean TXNIsScrapPastable(void); OSStatus TXNConvertToPublicScrap(void), TXNConvertFromPublicScrap(void): the
+// pasteboard is the scrap already.
+namespace {
+void copySelection(Call &c, GuestAddr object) {
+    std::string text = selectedText(c, object);
+    NSString *string = [[[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSMacOSRomanStringEncoding] autorelease];
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:string ?: @"" forType:NSPasteboardTypeString];
+}
+void replaceSelection(Call &c, GuestAddr object, const std::string &with) {
+    inTxn(c, object, [&] {
+        teReplaceSelection(c, object, with);
+        teUpdate(c, object);
+    });
+}
+}  // namespace
+B32_THUNK(_TXNClear) {
+    GuestAddr object = c.args.ptr();
+    if (txnOf(c, object)) replaceSelection(c, object, "");
+    c.ret(0);
+}
+B32_THUNK(_TXNCut) {
+    GuestAddr object = c.args.ptr();
+    if (txnOf(c, object)) copySelection(c, object), replaceSelection(c, object, "");
+    c.ret(0);
+}
+B32_THUNK(_TXNCopy) {
+    GuestAddr object = c.args.ptr();
+    if (txnOf(c, object)) copySelection(c, object);
+    c.ret(0);
+}
+B32_THUNK(_TXNPaste) {
+    GuestAddr object = c.args.ptr();
+    NSString *string = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+    NSData *bytes = [[string stringByReplacingOccurrencesOfString:@"\n" withString:@"\r"] dataUsingEncoding:NSMacOSRomanStringEncoding
+                                                                                       allowLossyConversion:YES];
+    if (txnOf(c, object) && bytes) replaceSelection(c, object, std::string((const char *)bytes.bytes, bytes.length));
+    c.ret(0);
+}
+B32_THUNK(_TXNIsScrapPastable) { c.ret([NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString] ? 1 : 0); }
+B32_THUNK(_TXNConvertToPublicScrap) { c.ret(0); }
+B32_THUNK(_TXNConvertFromPublicScrap) { c.ret(0); }
+// void TXNSetFrameBounds(TXNObject, SInt32 top, left, bottom, right, TXNFrameID), TXNResizeFrame(TXNObject, UInt32 width,
+// UInt32 height, TXNFrameID), TXNGetViewRect(TXNObject, Rect *)
+B32_THUNK(_TXNSetFrameBounds) {
+    GuestAddr object = c.args.ptr();
+    R r;
+    r.top = c.args.i32(), r.left = c.args.i32(), r.bottom = c.args.i32(), r.right = c.args.i32();
+    if (!txnOf(c, object)) return;
+    writeR(c.mem, teRec(c, object) + kDest, r);
+    writeR(c.mem, teRec(c, object) + kView, r);
+}
+B32_THUNK(_TXNResizeFrame) {
+    GuestAddr object = c.args.ptr();
+    uint32_t width = c.args.u32(), height = c.args.u32();
+    if (!txnOf(c, object)) return;
+    R r = readR(c.mem, teRec(c, object) + kView);
+    r.right = r.left + int(width), r.bottom = r.top + int(height);
+    writeR(c.mem, teRec(c, object) + kDest, r);
+    writeR(c.mem, teRec(c, object) + kView, r);
+}
+B32_THUNK(_TXNGetViewRect) {
+    GuestAddr object = c.args.ptr(), out = c.args.ptr();
+    if (txnOf(c, object) && out) writeR(c.mem, out, readR(c.mem, teRec(c, object) + kView));
+}
+// OSStatus TXNSetTXNObjectControls(TXNObject, Boolean clearAll, ItemCount, const TXNControlTag[], const TXNControlData[]):
+// none of the controls (word wrap, tabs, read-only and the rest) is kept.
+B32_THUNK(_TXNSetTXNObjectControls) { c.ret(0); }
+// OSStatus TXNSetTypeAttributes(TXNObject, ItemCount, const TXNTypeAttributes[], TXNOffset start, TXNOffset end): the
+// font by name ('fntn', a Str255) or number ('font'), the size ('size', Fixed) and the style ('face'), for the whole
+// text; { tag, size, data } of 12 bytes each.
+B32_THUNK(_TXNSetTypeAttributes) {
+    GuestAddr object = c.args.ptr();
+    uint32_t count = c.args.u32();
+    GuestAddr attributes = c.args.ptr();
+    Txn *t = txnOf(c, object);
+    if (!t) return c.ret(uint32_t(int32_t(-50)));
+    for (uint32_t i = 0; i < count && attributes; i++) {
+        uint32_t tag = c.mem.read<uint32_t>(attributes + i * 12), data = c.mem.read<uint32_t>(attributes + i * 12 + 8);
+        if (tag == 'fntn' && data) {
+            std::string name = pstring(c.mem, data);
+            NSString *text = [[[NSString alloc] initWithBytes:name.data() length:name.size() encoding:NSMacOSRomanStringEncoding] autorelease];
+            if (int16_t number = b32::appkit::quickDrawFamilyNumber(text.UTF8String ?: "")) t->font = number;
+        } else if (tag == 'font') {
+            t->font = int16_t(data);
+        } else if (tag == 'size' && data != 0xFFFFFFFF) {
+            t->size = int16_t(std::max<uint32_t>(1, data >> 16));
+        } else if (tag == 'face' && (data & 0xFF) != 0xFF) {
+            t->face = int16_t(data & 0xFF);
+        }
+    }
+    txnDraw(c, object);
+    c.ret(0);
+}
+// OSStatus TXNGetContinuousTypeAttributes(TXNObject, TXNContinuousFlags *, ItemCount, TXNTypeAttributes[]): the one font,
+// size and style the whole text has, so each is continuous: the QuickDraw family ('font') or its name ('fntn'), the
+// ATSUI font (kATSUFontTag), size and style, and no font variations ('atva').
+B32_THUNK(_TXNGetContinuousTypeAttributes) {
+    GuestAddr object = c.args.ptr(), flags = c.args.ptr();
+    uint32_t count = c.args.u32();
+    GuestAddr attributes = c.args.ptr();
+    Txn *t = txnOf(c, object);
+    if (!t) return c.ret(uint32_t(int32_t(-50)));
+    if (flags) c.mem.write<uint32_t>(flags, 0xF);  // font, size, style and colour continuous
+    for (uint32_t i = 0; i < count && attributes; i++) {
+        GuestAddr a = attributes + i * 12;
+        uint32_t tag = c.mem.read<uint32_t>(a);
+        if (tag == 'font') c.mem.write<uint32_t>(a + 8, uint32_t(int32_t(t->font)));
+        else if (tag == 'size') c.mem.write<uint32_t>(a + 8, uint32_t(t->size) << 16);
+        else if (tag == 'face') c.mem.write<uint32_t>(a + 8, uint32_t(t->face));
+        else if (tag == 261) c.mem.write<uint32_t>(a + 8, b32::appkit::atsuFontOfFamily(t->font, t->face));  // kATSUFontTag
+        else if (tag == 'atva') c.mem.write<uint32_t>(a + 8, 0x7FFF);  // kTXNNoFontVariations
+        else if (tag == 'fntn' && c.mem.read<uint32_t>(a + 8)) {
+            NSString *name = @(b32::appkit::quickDrawFamilyName(t->font).c_str());
+            NSData *bytes = [name dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
+            writePascal(c.mem, c.mem.read<uint32_t>(a + 8), std::string((const char *)bytes.bytes, bytes.length));
+        }
+    }
+    c.ret(0);
+}
+// OSStatus TXNNewFontMenuObject(MenuRef, SInt16 menuID, SInt16 startHierMenuID, TXNFontMenuObject *): the menu filled
+// with the installed families; TXNPrepareFontMenu(TXNObject, TXNFontMenuObject) checks the object's;
+// TXNDoFontMenuSelection(TXNObject, TXNFontMenuObject, SInt16 menuID, SInt16 item) sets the one chosen.
+B32_THUNK(_TXNNewFontMenuObject) {
+    GuestAddr menu = c.args.ptr();
+    c.args.u32();
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    b32::appkit::carbonAppendFontFamilies(menu);
+    GuestAddr object = nextFontMenu++;
+    fontMenus[object] = menu;
+    if (out) c.mem.write<uint32_t>(out, object);
+    c.ret(0);
+}
+B32_THUNK(_TXNPrepareFontMenu) {
+    GuestAddr object = c.args.ptr(), fontMenu = c.args.ptr();
+    Txn *t = txnOf(c, object);
+    auto it = fontMenus.find(fontMenu);
+    if (t && it != fontMenus.end()) b32::appkit::carbonCheckMenuItemTitled(it->second, b32::appkit::quickDrawFamilyName(t->font));
+    c.ret(0);
+}
+B32_THUNK(_TXNDoFontMenuSelection) {
+    GuestAddr object = c.args.ptr(), fontMenu = c.args.ptr();
+    c.args.u32();
+    int item = int16_t(c.args.u32());
+    Txn *t = txnOf(c, object);
+    auto it = fontMenus.find(fontMenu);
+    if (!t || it == fontMenus.end()) return c.ret(uint32_t(int32_t(-50)));
+    if (int16_t number = b32::appkit::quickDrawFamilyNumber(b32::appkit::carbonMenuItemText(it->second, item))) t->font = number;
+    txnDraw(c, object);
+    c.ret(0);
+}
+B32_THUNK(_TXNDisposeFontMenuObject) {
+    fontMenus.erase(c.args.ptr());
+    c.ret(0);
+}
+// OSStatus TXNDrawUnicodeTextBox(const UniChar[], UniCharCount, Rect *box, ATSUStyle, const TXNTextBoxOptionsData *):
+// the text in the box with the style's font, size and colour (the port's with no style), its glyphs alone as ATSUI
+// drew them (whatever the port's text mode), flush left, or as the options' flushness says (kTXNSetFlushnessMask, a
+// Fract: 0 left, 0.5 centred, 1 right).
+B32_THUNK(_TXNDrawUnicodeTextBox) {
+    GuestAddr text = c.args.ptr();
+    uint32_t length = c.args.u32();
+    GuestAddr box = c.args.ptr();
+    uint32_t style = c.args.u32();
+    GuestAddr options = c.args.ptr();
+    if (!box) return c.ret(uint32_t(int32_t(-50)));
+    std::vector<uint16_t> units(length);
+    for (uint32_t i = 0; i < length; i++) units[i] = c.mem.read<uint16_t>(text + i * 2);
+    NSString *string = [NSString stringWithCharacters:units.data() length:length];
+    NSData *bytes = [string dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
+    int just = 0;
+    if (options && (c.mem.read<uint32_t>(options) & 1)) {
+        int32_t flush = int32_t(c.mem.read<uint32_t>(options + 4));
+        just = flush >= 0x30000000 ? -1 : flush >= 0x10000000 ? 1 : 0;
+    }
+    R r = readR(c.mem, box);
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    PortState saved = b32::appkit::portState(port);
+    b32::appkit::QuickDrawStyle look;
+    bool styled = style && b32::appkit::atsuStyleAsQuickDraw(style, look);
+    b32::appkit::editPortState(port, [&](PortState &s) {
+        s.textMode = 1;  // srcOr
+        if (styled) {
+            if (look.family) s.textFont = look.family;
+            s.textSize = look.size, s.textFace = look.face;
+            if (look.colored) s.fore = {look.red, look.green, look.blue};
+        }
+    });
+    b32::appkit::qdTextBox(c, std::string((const char *)bytes.bytes, bytes.length), r.top, r.left, r.bottom, r.right, just);
+    b32::appkit::editPortState(port, [&](PortState &s) {
+        s.textMode = saved.textMode, s.textFont = saved.textFont, s.textSize = saved.textSize, s.textFace = saved.textFace;
+        s.fore = saved.fore;
+    });
     c.ret(0);
 }
 // TEClickLoopUPP NewTEClickLoopUPP(TEClickLoopProcPtr): the routine itself.

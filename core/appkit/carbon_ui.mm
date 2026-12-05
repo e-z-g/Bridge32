@@ -850,6 +850,19 @@ NSRect globalBounds(CWindow *w) {
 
 // --- pumping -----------------------------------------------------------------------------
 
+unichar carbonCharacter(unichar c);
+// A key's character in an EventRecord: Carbon's (the old control characters for AppKit's function keys and delete),
+// in Mac Roman; 0 for one outside it.
+uint8_t classicCharacter(unichar c) {
+    c = carbonCharacter(c);
+    if (c < 0x80) return uint8_t(c);
+    UInt8 byte = 0;
+    CFIndex used = 0;
+    CFStringRef text = CFStringCreateWithCharacters(nullptr, &c, 1);
+    bool ok = CFStringGetBytes(text, CFRangeMake(0, 1), kCFStringEncodingMacRoman, 0, false, &byte, 1, &used) == 1 && used == 1;
+    CFRelease(text);
+    return ok ? byte : 0;
+}
 struct PumpedEvent {
     bool valid = false;
     int16_t what = 0;
@@ -905,7 +918,7 @@ PumpedEvent pumpOne(double seconds, bool handedToGuest = true) {
             bool down = event.type == NSEventTypeKeyDown;
             noteKey(event.keyCode, down);
             NSString *chars = event.charactersIgnoringModifiers;
-            uint8_t character = chars.length ? uint8_t([chars characterAtIndex:0]) : 0;
+            uint8_t character = chars.length ? classicCharacter([chars characterAtIndex:0]) : 0;
             out.valid = true;
             out.what = down ? (event.isARepeat ? 5 : 3) : 4;
             out.message = uint32_t(character) | uint32_t(event.keyCode) << 8;
@@ -1649,6 +1662,9 @@ B32_THUNK(_FrontWindow) {
     }
     c.ret(front ? front->handle : 0);
 }
+// WindowRef FrontNonFloatingWindow(void): the front window; there are no floating ones here.
+GuestAddr b32_frontWindow(Call &c);
+B32_THUNK(_FrontNonFloatingWindow) { c.ret(b32_frontWindow(c)); }
 B32_THUNK(_SetWRefCon) {
     CWindow *w = windowOf(c.args.ptr());
     uint32_t value = c.args.u32();
@@ -1721,6 +1737,54 @@ B32_THUNK(_GetWindowBounds) {
     if (w) writeRect(c, out, globalBounds(w));
     c.ret(0);
 }
+// Rect *GetWindowUserState(WindowRef, Rect *), GetWindowStandardState(...), and their Set calls: the frames a zoom
+// goes between, global; the user state is where the window is until the program sets one, the standard state the
+// screen's room for windows.
+namespace {
+std::unordered_map<GuestAddr, std::pair<NSRect, NSRect>> zoomStates;  // user, standard (zero if not set)
+NSRect availableBounds() {
+    CGFloat height = NSScreen.screens.firstObject.frame.size.height;
+    NSRect visible = NSScreen.mainScreen.visibleFrame;
+    return NSMakeRect(visible.origin.x, height - NSMaxY(visible), visible.size.width, visible.size.height);
+}
+NSRect readGlobalRect(Call &c, GuestAddr at) {
+    int16_t top = c.mem.read<int16_t>(at), left = c.mem.read<int16_t>(at + 2), bottom = c.mem.read<int16_t>(at + 4),
+            right = c.mem.read<int16_t>(at + 6);
+    return NSMakeRect(left, top, right - left, bottom - top);
+}
+}  // namespace
+B32_THUNK(_GetWindowUserState) {
+    GuestAddr window = c.args.ptr(), out = c.args.ptr();
+    CWindow *w = windowOf(window);
+    NSRect r = zoomStates[window].first;
+    if (NSIsEmptyRect(r) && w) r = globalBounds(w);
+    if (out) writeRect(c, out, r);
+    c.ret(out);
+}
+B32_THUNK(_GetWindowStandardState) {
+    GuestAddr window = c.args.ptr(), out = c.args.ptr();
+    NSRect r = zoomStates[window].second;
+    if (NSIsEmptyRect(r)) r = availableBounds();
+    if (out) writeRect(c, out, r);
+    c.ret(out);
+}
+B32_THUNK(_SetWindowUserState) {
+    GuestAddr window = c.args.ptr(), in = c.args.ptr();
+    if (in) zoomStates[window].first = readGlobalRect(c, in);
+}
+B32_THUNK(_SetWindowStandardState) {
+    GuestAddr window = c.args.ptr(), in = c.args.ptr();
+    if (in) zoomStates[window].second = readGlobalRect(c, in);
+}
+// Boolean TrackGoAway(WindowRef, Point), TrackBox(WindowRef, Point, WindowPartCode): the button let go inside the box.
+// AppKit tracks its own title bar's buttons, so a program asks only when it was told of a click there: yes.
+B32_THUNK(_TrackGoAway) { c.ret(1); }
+B32_THUNK(_TrackBox) { c.ret(1); }
+// Boolean CheckWindowPosition(...), OSStatus AutoPositionWindow(...): not in the headers (Key Caps calls them once at
+// start-up, after placing its window); the window stays where the program put it.
+B32_THUNK(_CheckWindowPosition) { c.ret(0); }
+B32_THUNK(_AutoPositionWindow) { c.ret(0); }
+
 // OSStatus GetAvailableWindowPositioningBounds(GDHandle, Rect *out): the main screen less the menu bar and Dock.
 B32_THUNK(_GetAvailableWindowPositioningBounds) {
     c.args.ptr();
@@ -2349,6 +2413,7 @@ B32_IDENTITY_UPP(_NewOTNotifyUPP)
 B32_IDENTITY_UPP(_NewThreadSwitchUPP)
 B32_IDENTITY_UPP(_NewControlUserPaneDrawUPP)
 B32_IDENTITY_UPP(_NewEventHandlerUPP)
+B32_IDENTITY_UPP(_NewWindowDefUPP)
 B32_IDENTITY_UPP(_NewAEEventHandlerUPP)
 B32_IDENTITY_UPP(_NewDataBrowserItemDataUPP)
 B32_IDENTITY_UPP(_NewDataBrowserItemNotificationUPP)
@@ -2363,6 +2428,7 @@ B32_IDENTITY_UPP(_NewEventLoopTimerUPP)
 B32_THUNK(_DisposeControlActionUPP) {}
 B32_THUNK(_DisposeControlUserPaneDrawUPP) {}
 B32_THUNK(_DisposeEventHandlerUPP) {}
+B32_THUNK(_DisposeDeviceLoopDrawingUPP) {}
 B32_THUNK(_DisposeEventLoopTimerUPP) {}
 
 // OSErr SetControlData(control, part, tag, size, const void *data)
@@ -2726,13 +2792,27 @@ B32_THUNK(_SetItemCmd) {
 // void AppendResMenu(MenuRef, ResType): for 'FONT' or 'FOND', the font families' names (the Font menu); other
 // resource types add nothing.
 B32_THUNK(_AppendResMenu) {
-    CMenu *menu = menuOf(c.args.ptr());
+    GuestAddr menu = c.args.ptr();
     uint32_t type = c.args.u32();
-    if (!menu || (type != 'FONT' && type != 'FOND')) return;
+    if (type == 'FONT' || type == 'FOND') b32::appkit::carbonAppendFontFamilies(menu);
+}
+void b32::appkit::carbonAppendFontFamilies(GuestAddr handle) {
+    CMenu *menu = menuOf(handle);
+    if (!menu) return;
     NSArray<NSString *> *families = [NSFontManager.sharedFontManager.availableFontFamilies
         sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
     for (NSString *family in families)
         if (![family hasPrefix:@"."]) [menu->menu addItem:[[[NSMenuItem alloc] initWithTitle:family action:nil keyEquivalent:@""] autorelease]];
+}
+std::string b32::appkit::carbonMenuItemText(GuestAddr handle, int index) {
+    NSMenuItem *item = itemOf(menuOf(handle), index);
+    return item ? std::string(item.title.UTF8String ?: "") : std::string();
+}
+void b32::appkit::carbonCheckMenuItemTitled(GuestAddr handle, const std::string &title) {
+    CMenu *menu = menuOf(handle);
+    if (!menu) return;
+    for (NSMenuItem *item in menu->menu.itemArray)
+        item.state = title == (item.title.UTF8String ?: "") ? NSControlStateValueOn : NSControlStateValueOff;
 }
 // OSErr SetMenuItemCommandKey(MenuRef, MenuItemIndex, Boolean virtualKey, UInt16 key): a character key becomes the
 // item's key equivalent; a virtual key code is left.
@@ -3089,9 +3169,17 @@ PumpedEvent pumpClassic(Call &c, double seconds) {
 namespace {
 // Fills an EventRecord (what 0, message 2, when 6, where 10, modifiers 14) with the next event, waiting up to the
 // time given; false for a null event.
+// Events the program posted itself (PostEvent), handed out before the host's.
+std::deque<PumpedEvent> postedEvents;
 bool fillEvent(Call &c, GuestAddr record, double seconds, bool highLevel = true) {
     if (highLevel && takeLaunchEvent(c, record)) return true;
-    PumpedEvent event = pumpClassic(c, seconds);
+    PumpedEvent event;
+    if (!postedEvents.empty()) {
+        event = postedEvents.front();
+        postedEvents.pop_front();
+    } else {
+        event = pumpClassic(c, seconds);
+    }
     if (event.mouse) releaseEvent(c.rt, event.mouse);
     NSPoint where = event.valid ? event.where : globalMouse();
     if (record) {
@@ -3107,6 +3195,17 @@ bool fillEvent(Call &c, GuestAddr record, double seconds, bool highLevel = true)
 }  // namespace
 namespace b32::appkit {
 }  // namespace b32::appkit
+// OSErr PostEvent(EventKind, UInt32 message): the event goes to the program's own queue, with the modifier keys held
+// now and the pointer where it is (Key Caps posts a key for a key clicked on its keyboard).
+B32_THUNK(_PostEvent) {
+    PumpedEvent event;
+    event.valid = true;
+    event.what = int16_t(c.args.u32());
+    event.message = c.args.u32();
+    event.where = globalMouse();
+    postedEvents.push_back(event);
+    c.ret(0);
+}
 B32_THUNK(_WaitNextEvent) {
     c.args.u32();
     GuestAddr record = c.args.ptr();
@@ -3589,6 +3688,37 @@ bool b32_buttonDown(Call &) {
     if (pthread_main_np()) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
     return pressedButtons() & 1;
 }
+// OSStatus TrackMouseRegion(GrafPtr, RgnHandle, Boolean *ioWasInRgn, MouseTrackingResult *): waits for the button to
+// come up (kMouseTrackingMouseUp, 2) or the pointer to leave or enter the region (kMouseTrackingMouseExited 3,
+// kMouseTrackingMouseEntered 4), the region in the port's coordinates (the current port's with none); ioWasInRgn
+// says where the pointer is after.
+B32_THUNK(_TrackMouseRegion) {
+    GuestAddr port = c.args.ptr(), region = c.args.ptr(), wasIn = c.args.ptr(), result = c.args.ptr();
+    GuestAddr saved = currentPort;
+    if (port) currentPort = port;
+    GuestAddr point = c.heap.calloc(1, 4);
+    bool was = wasIn && c.mem.read<uint8_t>(wasIn);
+    uint32_t outcome = 2;
+    for (;;) {
+        bool down = b32_buttonDown(c);
+        b32_getMouseLocal(c, point);
+        bool in = region && b32::appkit::qdPointInRegion(c, region, c.mem.read<int16_t>(point), c.mem.read<int16_t>(point + 2));
+        if (!down) {
+            was = in, outcome = 2;
+            break;
+        }
+        if (in != was) {
+            was = in, outcome = in ? 4 : 3;
+            break;
+        }
+        usleep(10000);
+    }
+    c.heap.free(point);
+    currentPort = saved;
+    if (wasIn) c.mem.write<uint8_t>(wasIn, was ? 1 : 0);
+    if (result) c.mem.write<uint16_t>(result, uint16_t(outcome));
+    c.ret(0);
+}
 void b32_endUpdate(Call &c, GuestAddr window) {
     if (CWindow *w = windowOf(window)) writeRectRegion(c.mem, c.mem.read<uint32_t>(w->handle + kUpdateRgn), 0, 0, 0, 0);
 }
@@ -3630,6 +3760,11 @@ B32_THUNK(_FindWindow) {
             if (trace) log("FindWindow(%d, %d): 0x%08x '%s'", h, v, handle, ns.title.UTF8String);
             return c.ret(NSPointInRect(cocoa, content) ? 3 : 4);
         }
+    }
+    if (getenv("B32_TRACE_WINDOWS")) {
+        std::string frames;
+        for (NSWindow *ns in ordered) frames += " '" + std::string(ns.title.UTF8String ?: "") + "' " + std::string(NSStringFromRect(ns.frame).UTF8String) + (ns.visible ? "" : " hidden");
+        log("FindWindow(%d, %d): no window there;%s", h, v, frames.c_str());
     }
     c.ret(v < 22 ? 1 : 0);
 }

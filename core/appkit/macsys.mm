@@ -524,6 +524,45 @@ GuestAddr guestUchr(Call &c) {
     }();
     return copy;
 }
+}  // namespace
+// A handle to that copy: the 'uchr' resource a program asks the System file for (Key Caps 10.1, by the keyboard
+// script's smScriptKeys id).
+GuestAddr b32_hostUchrHandle(Call &c) {
+    static GuestAddr handle = 0;
+    if (!handle) {
+        if (GuestAddr data = guestUchr(c)) {
+            handle = c.heap.calloc(1, 4);
+            c.mem.write<uint32_t>(handle, data);
+        }
+    }
+    return handle;
+}
+// The character a key code and classic modifiers (EventRecord's) type on the host's current layout, in Mac Roman;
+// false for none, one outside Mac Roman, or a control character.
+bool b32_hostKeyCharacter(uint16_t keyCode, uint16_t modifiers, uint8_t &out) {
+    TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
+    if (!source) return false;
+    CFDataRef data = (CFDataRef)TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+    bool ok = false;
+    if (data) {
+        UInt32 dead = 0;
+        UniChar chars[4];
+        UniCharCount length = 0;
+        if (UCKeyTranslate((const UCKeyboardLayout *)CFDataGetBytePtr(data), keyCode, kUCKeyActionDown, (modifiers >> 8) & 0xFF,
+                           LMGetKbdType(), kUCKeyTranslateNoDeadKeysMask, &dead, 4, &length, chars) == noErr &&
+            length == 1 && chars[0] >= 0x20 && chars[0] != 0x7F) {
+            CFStringRef text = CFStringCreateWithCharacters(nullptr, chars, 1);
+            UInt8 byte = 0;
+            CFIndex used = 0;
+            ok = CFStringGetBytes(text, CFRangeMake(0, 1), kCFStringEncodingMacRoman, 0, false, &byte, 1, &used) == 1 && used == 1;
+            if (ok) out = byte;
+            CFRelease(text);
+        }
+    }
+    CFRelease(source);
+    return ok;
+}
+namespace {
 GuestAddr keyboardLayoutRef(Call &c) {
     static GuestAddr ref = c.heap.calloc(1, 16);
     return ref;

@@ -51,6 +51,12 @@ struct PortPixels {
 
 // The port QuickDraw draws in now (SetPort, SetGWorld).
 GuestAddr currentQuickDrawPort();
+// Between OpenRgn and CloseRgn the outlines drawn make a region instead of reaching the port: whether one is open,
+// and a framed rectangle's area put into it (exclusive-or, as QuickDraw's inversion points combine).
+bool qdRegionOpen();
+void qdRegionAddRect(int top, int left, int bottom, int right);
+// Whether a point (the region's coordinates) is inside the region behind a handle.
+bool qdPointInRegion(Call &c, GuestAddr handle, int v, int h);
 // A port's pixels, when it has some of its own: a GWorld, or a port made over one. A window's port has none
 // here (the host draws windows).
 bool portPixels(Runtime &rt, GuestAddr port, PortPixels &out);
