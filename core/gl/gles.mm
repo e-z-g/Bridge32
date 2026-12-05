@@ -169,8 +169,26 @@ struct Mapping {
     GuestAddr shadow;
     uint32_t size;
 };
-std::unordered_map<uint32_t, Mapping> mappings;  // by target
 template <typename F> F glFunction(const char *name) { return reinterpret_cast<F>(dlsym(library(), name)); }
+// By the buffer bound to the target when it was mapped, not by target: a program may map several buffers of one
+// target at once, binding each in turn (core/gl/opengl.mm's mappings, where Unity 2.x's skinned meshes broke so).
+std::unordered_map<uint32_t, Mapping> mappings;
+uint32_t mappingKey(uint32_t target) {
+    uint32_t binding = 0;
+    switch (target) {
+    case 0x8892: binding = 0x8894; break;  // GL_ARRAY_BUFFER
+    case 0x8893: binding = 0x8895; break;  // GL_ELEMENT_ARRAY_BUFFER
+    case 0x88EB: binding = 0x88ED; break;  // GL_PIXEL_PACK_BUFFER
+    case 0x88EC: binding = 0x88EF; break;  // GL_PIXEL_UNPACK_BUFFER
+    case 0x8A11: binding = 0x8A28; break;  // GL_UNIFORM_BUFFER
+    case 0x8C8E: binding = 0x8C8F; break;  // GL_TRANSFORM_FEEDBACK_BUFFER
+    case 0x8F36: case 0x8F37: binding = target; break;  // the copy targets, their own bindings' names
+    }
+    int32_t name = 0;
+    static auto getInteger = glFunction<void (*)(uint32_t, int32_t *)>("glGetIntegerv");
+    if (binding && getInteger) getInteger(binding, &name);
+    return name > 0 ? uint32_t(name) : 0x80000000u | target;
+}
 }  // namespace
 
 // void *glMapBufferOES(GLenum target, GLenum access)
@@ -187,14 +205,14 @@ B32_THUNK(_glMapBufferOES) {
     getParam(target, GL_BUFFER_SIZE, &size);
     GuestAddr shadow = c.heap.alloc(uint32_t(size));
     c.mem.copyIn(shadow, host, uint32_t(size));
-    mappings[target] = {host, shadow, uint32_t(size)};
+    mappings[mappingKey(target)] = {host, shadow, uint32_t(size)};
     c.ret(shadow);
 }
 
 namespace {
 void unmapBuffer(Call &c, const char *name) {
     uint32_t target = c.args.u32();
-    auto it = mappings.find(target);
+    auto it = mappings.find(mappingKey(target));
     if (it != mappings.end()) {
         std::memcpy(it->second.host, c.mem.ptr<void>(it->second.shadow), it->second.size);
         c.heap.free(it->second.shadow);
@@ -227,13 +245,13 @@ void mapRange(Call &c, const char *name) {
     }
     GuestAddr shadow = c.heap.alloc(uint32_t(length));
     c.mem.copyIn(shadow, host, uint32_t(length));
-    mappings[target] = {host, shadow, uint32_t(length)};
+    mappings[mappingKey(target)] = {host, shadow, uint32_t(length)};
     c.ret(shadow);
 }
 void flushRange(Call &c, const char *name) {
     uint32_t target = c.args.u32();
     int32_t offset = c.args.i32(), length = c.args.i32();
-    auto it = mappings.find(target);
+    auto it = mappings.find(mappingKey(target));
     if (it != mappings.end() && offset >= 0 && length > 0 && uint32_t(offset) + uint32_t(length) <= it->second.size)
         std::memcpy(static_cast<char *>(it->second.host) + offset, c.mem.ptr<char>(it->second.shadow + offset), length);
     using Flush = void (*)(uint32_t, intptr_t, intptr_t);

@@ -695,8 +695,34 @@ struct Mapping {
     GuestAddr shadow;
     uint32_t size;
 };
+// By buffer: the current context and the buffer bound to the target when it was mapped. A program may map several
+// buffers of one target at once, binding each in turn (Unity 2.x maps every skinned mesh's vertex buffer, skins them
+// on its threads, then unmaps them); kept by target, each map took the place of the one before, an unmap wrote the
+// wrong buffer's vertices (some not yet skinned) and the others were never written back.
+using MappingKey = std::pair<CGLContextObj, uint32_t>;
 std::mutex mappingsLock;
-std::unordered_map<uint32_t, Mapping> mappings;  // by target (one context)
+std::map<MappingKey, Mapping> mappings;
+GLenum bindingOf(GLenum target) {
+    switch (target) {
+    case GL_ARRAY_BUFFER: return GL_ARRAY_BUFFER_BINDING;
+    case GL_ELEMENT_ARRAY_BUFFER: return GL_ELEMENT_ARRAY_BUFFER_BINDING;
+    case GL_PIXEL_PACK_BUFFER: return GL_PIXEL_PACK_BUFFER_BINDING;
+    case GL_PIXEL_UNPACK_BUFFER: return GL_PIXEL_UNPACK_BUFFER_BINDING;
+    // OpenGL 3's, which the legacy headers leave out: uniform and transform feedback buffers, and the copy targets
+    // (each its own binding's name).
+    case 0x8A11: return 0x8A28;
+    case 0x8C8E: return 0x8C8F;
+    case 0x8F36: return 0x8F36;
+    case 0x8F37: return 0x8F37;
+    default: return 0;
+    }
+}
+// The buffer now bound to the target (for a target with no binding to ask, the target itself, as before).
+MappingKey mappingKey(GLenum target) {
+    GLint name = 0;
+    if (GLenum binding = bindingOf(target)) glGetIntegerv(binding, &name);
+    return {CGLGetCurrentContext(), name ? uint32_t(name) : 0x80000000u | target};
+}
 
 void mapBuffer(Call &c, void *(*map)(GLenum, GLenum)) {
     uint32_t target = c.args.u32(), access = c.args.u32();
@@ -712,14 +738,14 @@ void mapBuffer(Call &c, void *(*map)(GLenum, GLenum)) {
     // The guest may write only part of it; the rest keeps the buffer's contents.
     c.mem.copyIn(shadow, host, uint32_t(size));
     std::lock_guard guard(mappingsLock);
-    mappings[target] = {host, shadow, uint32_t(size)};
+    mappings[mappingKey(target)] = {host, shadow, uint32_t(size)};
     c.ret(shadow);
 }
 void unmapBuffer(Call &c) {
     uint32_t target = c.args.u32();
     {
         std::lock_guard guard(mappingsLock);
-        if (auto it = mappings.find(target); it != mappings.end()) {
+        if (auto it = mappings.find(mappingKey(target)); it != mappings.end()) {
             std::memcpy(it->second.host, c.mem.ptr<void>(it->second.shadow), it->second.size);
             c.heap.free(it->second.shadow);
             mappings.erase(it);
@@ -752,7 +778,7 @@ B32_THUNK(_glMapBufferRange) {
     // What the guest doesn't write keeps the buffer's contents (or whatever the mapping holds, when it invalidates).
     c.mem.copyIn(shadow, host, uint32_t(length));
     std::lock_guard guard(mappingsLock);
-    mappings[target] = {host, shadow, uint32_t(length)};
+    mappings[mappingKey(target)] = {host, shadow, uint32_t(length)};
     c.ret(shadow);
 }
 static void thunkFlushMappedBufferRange(Call &c) {
@@ -760,7 +786,7 @@ static void thunkFlushMappedBufferRange(Call &c) {
     int32_t offset = c.args.i32(), length = c.args.i32();
     {
         std::lock_guard guard(mappingsLock);
-        if (auto it = mappings.find(target); it != mappings.end() && offset >= 0 && length > 0 &&
+        if (auto it = mappings.find(mappingKey(target)); it != mappings.end() && offset >= 0 && length > 0 &&
                                               uint32_t(offset) + uint32_t(length) <= it->second.size)
             std::memcpy(static_cast<char *>(it->second.host) + offset, c.mem.ptr<char>(it->second.shadow + uint32_t(offset)), size_t(length));
     }

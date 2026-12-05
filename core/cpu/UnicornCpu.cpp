@@ -146,6 +146,79 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
         }
     }
 
+    // B32_STEP=lo-hi, B32_STEP_FILE=path, B32_STEP_MAX=n (default 200000): each instruction run in [lo, hi) is
+    // recorded to the file, in binary: 'I', eip, eax ecx edx ebx esp ebp esi edi, eflags, xmm0-7 (the state before
+    // it), then its memory accesses, 'R' or 'W', eip, address, size, 16 bytes of value (what was there before a read
+    // or a write, and for a write the value written in the first 8), kept for instructions in the range. Memory hooks
+    // are added at the first instruction in the range. For checking an emulated
+    // instruction against x86's rules (tools/mac/b32step_check.py); one thread's records are not told from another's.
+    if (const char *range = getenv("B32_STEP")) {
+        struct Step {
+            FILE *out = nullptr;
+            uint64_t lo = 0, hi = 0, left = 0;
+            bool memHooked = false;
+            uc_hook readHook = 0, writeHook = 0;
+            UnicornCpu *cpu = nullptr;
+        };
+        static Step step;
+        char *end = nullptr;
+        step.lo = std::strtoull(range, &end, 0);
+        step.hi = end && *end == '-' ? std::strtoull(end + 1, nullptr, 0) : step.lo + 1;
+        step.left = getenv("B32_STEP_MAX") ? std::strtoull(getenv("B32_STEP_MAX"), nullptr, 0) : 200000;
+        step.out = std::fopen(getenv("B32_STEP_FILE") ? getenv("B32_STEP_FILE") : "b32step.bin", "wb");
+        step.cpu = this;
+        static auto memAccess = +[](uc_engine *uc, uc_mem_type type, uint64_t address, int size, int64_t value, void *) {
+            if (!step.out) return;
+            uint32_t eip = 0;
+            uc_reg_read(uc, UC_X86_REG_EIP, &eip);
+            if (eip < step.lo || eip >= step.hi) return;
+            uint8_t rec[1 + 12 + 16] = {};
+            rec[0] = type == UC_MEM_WRITE ? 'W' : 'R';
+            uint32_t a = uint32_t(address), sz = uint32_t(size);
+            std::memcpy(rec + 1, &eip, 4);
+            std::memcpy(rec + 5, &a, 4);
+            std::memcpy(rec + 9, &sz, 4);
+            if (type == UC_MEM_WRITE) std::memcpy(rec + 13, &value, 8);
+            else uc_mem_read(uc, address, rec + 13, std::min(size, 16));
+            std::fwrite(rec, 1, sizeof rec, step.out);
+        };
+        uc_hook stepHook;
+        check(uc_hook_add(uc_, &stepHook, UC_HOOK_CODE, reinterpret_cast<void *>(+[](uc_engine *uc, uint64_t at, uint32_t, void *) {
+                  if (!step.out) return;
+                  if (!step.memHooked) {
+                      step.memHooked = true;
+                      uc_hook_add(uc, &step.readHook, UC_HOOK_MEM_READ, reinterpret_cast<void *>(memAccess), nullptr, 1, 0);
+                      uc_hook_add(uc, &step.writeHook, UC_HOOK_MEM_WRITE, reinterpret_cast<void *>(memAccess), nullptr, 1, 0);
+                  }
+                  uint8_t rec[1 + 4 + 32 + 4 + 128];
+                  rec[0] = 'I';
+                  uint32_t eip = uint32_t(at);
+                  std::memcpy(rec + 1, &eip, 4);
+                  int ids[8] = {UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_EBX,
+                                UC_X86_REG_ESP, UC_X86_REG_EBP, UC_X86_REG_ESI, UC_X86_REG_EDI};
+                  for (int i = 0; i < 8; i++) {
+                      uint32_t v = 0;
+                      uc_reg_read(uc, ids[i], &v);
+                      std::memcpy(rec + 5 + 4 * i, &v, 4);
+                  }
+                  uint32_t flags = 0;
+                  uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags);
+                  std::memcpy(rec + 37, &flags, 4);
+                  for (int i = 0; i < 8; i++) {
+                      uint8_t x[16] = {};
+                      uc_reg_read(uc, UC_X86_REG_XMM0 + i, x);
+                      std::memcpy(rec + 41 + 16 * i, x, 16);
+                  }
+                  std::fwrite(rec, 1, sizeof rec, step.out);
+                  if (--step.left == 0) {
+                      std::fclose(step.out);
+                      step.out = nullptr;
+                      log("B32_STEP: recorded; the file is closed");
+                  }
+              }),
+              this, step.lo, step.hi - 1),
+              "step hook");
+    }
     // The sentinel's page, eagerly: it holds the GDT, which segment loads
     // read outside of emulation.
     uint32_t page = layout::kSentinel / GuestMemory::kPageSize;

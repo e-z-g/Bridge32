@@ -633,7 +633,9 @@ B32_THUNK(_SubAbsoluteFromAbsolute) {
 // Boolean _MPIsFullyInitialized(void) (Multiprocessing.h): the Multiprocessing Services are ready (Penny Arcade
 // Adventures' engine asks before each use; unanswered it asked thousands of times a second).
 B32_THUNK(__MPIsFullyInitialized) { c.ret(1); }
+// B32_PROCESSORS=n: the count given (a program that splits work across threads by it, run on one).
 B32_THUNK(_MPProcessors) {
+    if (const char *given = getenv("B32_PROCESSORS")) return c.ret(uint32_t(std::max(1, atoi(given))));
     unsigned n = std::thread::hardware_concurrency();
     c.ret(uint32_t(n ? std::min(n, 4u) : 1));
 }
