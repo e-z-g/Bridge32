@@ -5,6 +5,7 @@
 // and frameworks go in Contents/B32Guest, keeping their relative layout. The
 // guest's NSApplicationMain becomes the host's.
 
+#include "app/Sandbox.h"
 #include "core/Log.h"
 #include "core/Runtime.h"
 #if defined(B32_GUEST_PPC)
@@ -116,6 +117,7 @@ int main(int argc, char **argv) {
             OSStatus status = AudioObjectSetPropertyData(kAudioObjectSystemObject, &audible, 0, nullptr, sizeof no, &no);
             b32::log("B32_MUTE: this process's audio %s", status == noErr ? "not heard" : "could not be muted");
         }
+        b32::app::enterSandbox(bundle.bundlePath);
         rt.load(path.fileSystemRepresentation);
         b32::log("loaded %s", path.fileSystemRepresentation);
 

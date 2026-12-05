@@ -1,0 +1,68 @@
+// B32_SANDBOX=1: the process puts itself in a macOS sandbox before the guest is loaded, so a guest that goes wrong
+// can't reach the rest of the Mac. On 5 December 2026 HTML Stripper's crash handler sent SIGKILL to garbage pids,
+// one of them -1, and ended about sixty of the user's programs; a file manager under test could as easily delete
+// files. The sandbox holds for every process the guest starts, too.
+//
+// Signals: only to this process and its children. Files: written, made, renamed or deleted only in the folder the
+// app is in (the test copy), the user's Library folders a program keeps its own data in, the temporary folders and
+// /dev, and the folders in B32_SANDBOX_WRITE (colon-separated). Everything else is read-only; reading isn't limited.
+#pragma once
+
+#import <Foundation/Foundation.h>
+#include <sandbox.h>
+#include <cstdlib>
+#include <string>
+
+#include "core/Log.h"
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
+namespace b32::app {
+
+inline std::string sandboxQuote(NSString *path) {
+    // The kernel compares real paths (/private/var, not /var).
+    char real[PATH_MAX];
+    std::string p = realpath(path.fileSystemRepresentation, real) ? real : path.fileSystemRepresentation;
+    std::string out = "\"";
+    for (char ch : p) {
+        if (ch == '"' || ch == '\\') out += '\\';
+        out += ch;
+    }
+    return out + "\"";
+}
+
+inline void enterSandbox(NSString *bundlePath) {
+    const char *on = getenv("B32_SANDBOX");
+    if (!on || !*on || std::string(on) == "0") return;
+    NSString *home = NSHomeDirectory();
+    NSMutableArray<NSString *> *writable = [NSMutableArray arrayWithObjects:bundlePath.stringByDeletingLastPathComponent,
+                                                                           NSTemporaryDirectory(), @"/private/tmp",
+                                                                           @"/private/var/folders", @"/dev", nil];
+    for (NSString *library in @[@"Preferences", @"Application Support", @"Caches", @"Saved Application State", @"Logs",
+                                @"Cookies", @"HTTPStorages", @"WebKit", @"Autosave Information"])
+        [writable addObject:[[home stringByAppendingPathComponent:@"Library"] stringByAppendingPathComponent:library]];
+    if (const char *more = getenv("B32_SANDBOX_WRITE"))
+        for (NSString *dir in [@(more) componentsSeparatedByString:@":"])
+            if (dir.length) [writable addObject:dir];
+
+    std::string profile = "(version 1)\n(allow default)\n"
+                          "(deny signal)\n(allow signal (target self))\n(allow signal (target children))\n"
+                          "(deny file-write*)\n(allow file-write*";
+    for (NSString *dir in writable) profile += "\n  (subpath " + sandboxQuote(dir) + ")";
+    profile += ")\n";
+
+    char *error = nullptr;
+    if (sandbox_init(profile.c_str(), 0, &error) != 0) {
+        // Not running the guest unprotected when protection was asked for.
+        b32::log("B32_SANDBOX: the sandbox could not be entered (%s); stopping", error ? error : "no reason given");
+        if (error) sandbox_free_error(error);
+        std::exit(1);
+    }
+    b32::log("B32_SANDBOX: signals to this process and its children only; writes only in %lu folders. The profile:\n%s",
+             (unsigned long)writable.count, profile.c_str());
+}
+
+}  // namespace b32::app
+
+#pragma clang diagnostic pop
