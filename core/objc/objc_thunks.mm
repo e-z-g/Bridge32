@@ -227,6 +227,18 @@ B32_THUNK(_object_dispose) {
     if (object) bridge(c).disposeObject(object);
     c.ret(0);
 }
+// void NSDeallocateObject(id): as object_dispose (OmniBase's OBObject frees itself so).
+B32_THUNK(_NSDeallocateObject) {
+    GuestAddr object = c.args.ptr();
+    if (object) bridge(c).disposeObject(object);
+}
+// void NSRecordAllocationEvent(int, id): the allocation history kept for debugging (NSZombie, ObjectAlloc); none here.
+B32_THUNK(_NSRecordAllocationEvent) {}
+// Class objc_getOrigClass(const char *): the class of that name as it was before any posing; nothing poses here.
+B32_THUNK(_objc_getOrigClass) {
+    ClassInfo *info = bridge(c).classNamed(c.mem.cstr(c.args.ptr()));
+    c.ret(info ? info->addr : 0);
+}
 // Class objc_readClassPair(Class cls, const struct objc_image_info *)
 B32_THUNK(_objc_readClassPair) {
     GuestAddr cls = c.args.ptr();

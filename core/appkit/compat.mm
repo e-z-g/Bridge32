@@ -145,6 +145,59 @@ id textTemplateInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
 }();
 }  // namespace
 
+// An NSBrowser of version 60 (Interface Builder of Mac OS X 10.1; OmniDiskSweeper's FileTreeDisplay.nib), which
+// today's AppKit can't read: after NSControl's part it has two objects, an int and eight bytes before the
+// "@@@::#sssi" group today's reader expects first ("file inconsistency: read 'i', expecting '@@@::#sssi'"). As read
+// with tools/mac/typedstream.py: None, None, 8, [8c] {6 0 0 0 0 0 0 0}; then the cell prototype (an NSBrowserCell),
+// the path separator ("/"), another string ("/"), two selectors (none), the matrix class (NSMatrix), three shorts (1,
+// 2, 2) and an int of flags. The placeholder decodes NSView's and NSControl's parts as a plain NSControl, the rest is
+// read in that order, and an NSBrowser made with the frame takes its place in the archive and in its superview, with
+// the frame's resizing, the cell prototype, the path separator and the matrix class. The shorts and flags are not
+// applied (their meaning was not read; OmniDiskSweeper sets its browser's cell class, target, actions and column
+// count itself after loading). Other versions go to AppKit's own reader.
+namespace {
+id (*hostBrowserInitWithCoder)(id, SEL, NSCoder *);
+id browserInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
+    if (coder.allowsKeyedCoding || [coder versionForClassName:@"NSBrowser"] != 60) return hostBrowserInitWithCoder(self, _cmd, coder);
+    static auto controlInit = reinterpret_cast<id (*)(id, SEL, NSCoder *)>(class_getMethodImplementation([NSControl class], @selector(initWithCoder:)));
+    object_setClass(self, [NSControl class]);
+    self = controlInit(self, _cmd, coder);
+    if (!self) return nil;
+    id first = nil, second = nil, prototype = nil, separator = nil, other = nil;
+    int count = 0, flags = 0;
+    char bytes[8] = {};
+    SEL action = nullptr, doubleAction = nullptr;
+    Class matrixClass = Nil;
+    short a = 0, b = 0, c = 0;
+    [coder decodeValueOfObjCType:@encode(id) at:&first];
+    [coder decodeValueOfObjCType:@encode(id) at:&second];
+    [coder decodeValueOfObjCType:"i" at:&count];
+    [coder decodeArrayOfObjCType:"c" count:8 at:bytes];
+    [coder decodeValuesOfObjCTypes:"@@@::#sssi", &prototype, &separator, &other, &action, &doubleAction, &matrixClass, &a, &b, &c, &flags];
+    NSView *placeholder = (NSView *)self;
+    NSBrowser *browser = [[NSBrowser alloc] initWithFrame:placeholder.frame];
+    browser.autoresizingMask = placeholder.autoresizingMask;
+    if ([prototype isKindOfClass:[NSCell class]]) browser.cellPrototype = prototype;
+    if ([separator isKindOfClass:[NSString class]]) browser.pathSeparator = separator;
+    if (matrixClass && [matrixClass isSubclassOfClass:[NSMatrix class]]) browser.matrixClass = matrixClass;
+    if ([coder respondsToSelector:@selector(replaceObject:withObject:)]) [(NSUnarchiver *)coder replaceObject:self withObject:browser];
+    if (NSView *superview = placeholder.superview) {  // as for NSTextTemplate above
+        [superview addSubview:browser];
+        if (Ivar link = class_getInstanceVariable([NSView class], "_superview")) object_setIvar(placeholder, link, nil);
+    }
+    [first release], [second release], [prototype release], [separator release], [other release];
+    [self release];
+    return browser;
+}
+[[maybe_unused]] const bool oldBrowsersRead = [] {
+    if (Method m = class_getInstanceMethod([NSBrowser class], @selector(initWithCoder:))) {
+        hostBrowserInitWithCoder = reinterpret_cast<id (*)(id, SEL, NSCoder *)>(method_getImplementation(m));
+        method_setImplementation(m, reinterpret_cast<IMP>(browserInitWithCoder));
+    }
+    return true;
+}();
+}  // namespace
+
 // -[NSButtonCell setMouseIsOver:], private in the AppKit of the time and gone since, which Plants vs. Zombies' own
 // button cells call on their superclass: taken and ignored (the hover look is the cell's own drawing).
 namespace {

@@ -224,6 +224,37 @@ B32_THUNK(_class_copyMethodList) {
     c.ret(list);
 }
 
+// struct objc_method_list *class_nextMethodList(Class, void **iterator), the Objective-C 1 runtime's: the class's own
+// guest methods as one list {obsolete, count, {SEL, types, IMP}...}, then NULL. The list is a copy, made again when
+// the class's methods change; changing an IMP in it changes nothing (OmniBase's OBPostLoader only reads it).
+namespace {
+std::mutex methodListsLock;
+std::unordered_map<ClassInfo *, std::pair<size_t, GuestAddr>> methodLists;
+}  // namespace
+B32_THUNK(_class_nextMethodList) {
+    ClassInfo *cls = classArg(c);
+    GuestAddr iterator = c.args.ptr();
+    if (!cls || !iterator || c.mem.read<uint32_t>(iterator)) return c.ret(0);
+    std::vector<GuestAddr> entries;
+    for (const auto &[sel, method] : cls->methods)
+        if (method.entry) entries.push_back(method.entry);
+    if (entries.empty()) return c.ret(0);
+    std::lock_guard guard(methodListsLock);
+    auto &[count, list] = methodLists[cls];
+    if (!list || count != entries.size()) {
+        if (list) c.heap.free(list);
+        count = entries.size();
+        list = c.heap.calloc(1, uint32_t(8 + count * kMethodSize));
+        c.mem.write<uint32_t>(list + 4, uint32_t(count));
+        for (size_t i = 0; i < count; i++) {
+            GuestAddr to = list + 8 + uint32_t(i) * kMethodSize;
+            for (uint32_t f = 0; f < kMethodSize; f += 4) c.mem.write<uint32_t>(to + f, c.mem.read<uint32_t>(entries[i] + f));
+        }
+    }
+    c.mem.write<uint32_t>(iterator, list);
+    c.ret(list);
+}
+
 // --- ivars --------------------------------------------------------------------------------------
 
 namespace {

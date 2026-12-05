@@ -76,17 +76,32 @@ B32_THUNK(_mach_port_insert_right) {
     c.ret(::mach_port_insert_right(mach_task_self(), name, poly, c.args.u32()));
 }
 B32_THUNK(_task_set_exception_ports) { c.ret(KERN_SUCCESS); }
-// mach_msg_return_t mach_msg(msg, option, send_size, rcv_size, rcv_name, timeout, notify)
+// kern_return_t task_get_exception_ports(task, mask, masks[], *count, handlers[], behaviors[], flavors[]): none set
+// (OmniCrashCatcher keeps them to pass exceptions on, and raises when the call fails).
+B32_THUNK(_task_get_exception_ports) {
+    c.args.u32();
+    c.args.u32();
+    c.args.ptr();
+    if (GuestAddr count = c.args.ptr()) c.mem.write<uint32_t>(count, 0);
+    c.ret(KERN_SUCCESS);
+}
+// mach_msg_return_t mach_msg(msg, option, send_size, rcv_size, rcv_name, timeout, notify). For a big-endian guest the
+// header's six words are put in the host's order for the call and back after it; a body is passed as it is (a
+// complex message's descriptors are not converted: no guest has sent one).
 B32_THUNK(_mach_msg) {
-#if defined(B32_GUEST_BIG_ENDIAN)
-    // The message header's fields would need converting both ways; nothing on
-    // the PowerPC side has needed it yet.
-    fatal("mach_msg isn't converted for big-endian guests yet");
-#endif
-    auto *msg = static_cast<mach_msg_header_t *>(c.mem.ptr<void>(c.args.ptr()));
+    GuestAddr at = c.args.ptr();
+    auto *msg = static_cast<mach_msg_header_t *>(c.mem.ptr<void>(at));
     uint32_t option = c.args.u32(), sendSize = c.args.u32(), receiveSize = c.args.u32(), name = c.args.u32();
-    uint32_t timeout = c.args.u32();
-    c.ret(::mach_msg(msg, option, sendSize, receiveSize, name, timeout, c.args.u32()));
+    uint32_t timeout = c.args.u32(), notify = c.args.u32();
+#if defined(B32_GUEST_BIG_ENDIAN)
+    auto *words = reinterpret_cast<uint32_t *>(msg);
+    for (int i = 0; i < 6; i++) words[i] = __builtin_bswap32(words[i]);
+    mach_msg_return_t r = ::mach_msg(msg, option, sendSize, receiveSize, name, timeout, notify);
+    for (int i = 0; i < 6; i++) words[i] = __builtin_bswap32(words[i]);
+    c.ret(r);
+#else
+    c.ret(::mach_msg(msg, option, sendSize, receiveSize, name, timeout, notify));
+#endif
 }
 B32_THUNK(_exc_server) { c.ret(0); }
 B32_THUNK(_task_for_pid) {
@@ -342,7 +357,13 @@ B32_THUNK(_getmntinfo) {
         c.mem.write<uint32_t>(e + 40, m.f_owner);
         c.mem.write<int16_t>(e + 46, int16_t(m.f_type));
         c.mem.write<int32_t>(e + 48, int32_t(m.f_flags));
+#if defined(B32_GUEST_BIG_ENDIAN)
+        // A PowerPC program ran on Mac OS X 10.6 at the latest, years before APFS: an APFS volume is "hfs" to it, as
+        // its volumes were then (OmniDiskSweeper 1.x counts only "hfs" and "ufs" as local drives, the rest as network).
+        strlcpy(c.mem.ptr<char>(e + 60), std::strcmp(m.f_fstypename, "apfs") == 0 ? "hfs" : m.f_fstypename, 15);
+#else
         strlcpy(c.mem.ptr<char>(e + 60), m.f_fstypename, 15);
+#endif
         strlcpy(c.mem.ptr<char>(e + 75), m.f_mntonname, 90);
         strlcpy(c.mem.ptr<char>(e + 165), m.f_mntfromname, 90);
         for (const discs::Volume &d : discs)

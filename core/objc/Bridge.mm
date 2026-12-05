@@ -892,6 +892,17 @@ void Bridge::createShadowClass(ClassInfo *cls, GuestAddr ro) {
         if (GuestAddr properties = rt_.mem().read<uint32_t>(ro + layout32::kRoProperties))
             addGuestProperties(shadow, rt_.mem(), properties);
     for (auto &[sel, method] : cls->methods) installTrampoline(shadow, sel, method, cls);
+    // A guest class that counts its own references (OmniFoundation's OFObject: -retain, -release, -retainCount) gets
+    // them through the host's weak loads too: the runtime retains a weakly held object with -retainWeakReference,
+    // which by default counts on the host's side, and the autorelease after it sends -release to the guest, which
+    // then frees the object one release early (OmniDiskSweeper's controller, during its nib's loading).
+    if (auto it = cls->methods.find(guestSel("retain")); it != cls->methods.end()) {
+        IMP retainsInGuest = imp_implementationWithBlock(^BOOL(id self) {
+            ((id(*)(id, SEL))objc_msgSend)(self, @selector(retain));
+            return YES;
+        });
+        class_addMethod(shadow, sel_registerName("retainWeakReference"), retainsInGuest, "c@:");
+    }
     // The bridge runs +initialize itself (ensureInitialized), so the host's runtime doesn't get one.
     for (auto &[sel, method] : cls->meta->methods)
         if (selName(sel) != std::string("initialize")) installTrampoline(object_getClass(shadow), sel, method, cls->meta);

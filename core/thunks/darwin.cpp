@@ -322,8 +322,8 @@ B32_THUNK(_NXGetLocalArchInfo) {
 #define B32_MACH_FAILS(symbol) \
     B32_THUNK(symbol) { c.ret(KERN_FAILURE); }
 B32_MACH_FAILS(_task_swap_exception_ports)
-B32_MACH_FAILS(_task_get_exception_ports)
 #if !defined(B32_GUEST_MAC)  // the Mac's are in macos.cpp
+B32_MACH_FAILS(_task_get_exception_ports)
 B32_MACH_FAILS(_task_set_exception_ports)
 #endif
 B32_MACH_FAILS(_thread_swap_exception_ports)

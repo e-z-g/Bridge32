@@ -365,8 +365,15 @@ void latchPresses();
 }
 // Also where window dumps start for a program that makes its application itself, not through NSApplicationMain (Adobe
 // AIR's runtime).
-B32_OVERRIDE_WHEN(isApplicationClass, "sharedApplication") {
-    id application = [(Class)o.receiver sharedApplication];
+// A guest subclass's [super sharedApplication] (OmniAppKit's OAApplication) runs NSApplication's, on the subclass.
+B32_OVERRIDE_WHEN_SUPER(isApplicationClass, "sharedApplication") {
+    id application;
+    if (o.superClass) {
+        Class lookup = class_isMetaClass(o.superClass) ? o.superClass : object_getClass(o.superClass);
+        application = ((id(*)(id, SEL))class_getMethodImplementation(lookup, o.sel))(o.receiver, o.sel);
+    } else {
+        application = [(Class)o.receiver sharedApplication];
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         startWindowDumps();
         latchPresses();
@@ -510,6 +517,21 @@ bool launchWrapped(NSString *path) {
     return rc == 0;
 }
 }  // namespace
+// +[NSBundle loadNibNamed:owner:] with the name's ".nib" given (OmniDiskSweeper's "FileTreeDisplay.nib"), which Mac OS
+// X 10.1 found and today's AppKit refuses (it answers NO): the name without it.
+namespace {
+bool isBundleClass(id receiver) { return object_isClass(receiver) && [(Class)receiver isSubclassOfClass:[NSBundle class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isBundleClass, "loadNibNamed:owner:") {
+    NSString *name = (NSString *)o.bridge.toHost(o.args.ptr());
+    id owner = o.bridge.toHost(o.args.ptr());
+    if ([name isKindOfClass:[NSString class]] && [name.pathExtension isEqualToString:@"nib"]) name = name.stringByDeletingPathExtension;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    BOOL ok = [(Class)o.receiver loadNibNamed:name owner:owner];
+#pragma clang diagnostic pop
+    o.c.ret(ok ? 1u : 0u);
+}
 B32_OVERRIDE_WHEN(isWorkspace, "launchApplication:", "openFile:") {
     NSString *path = (NSString *)o.bridge.toHost(o.args.ptr());
     if ([path isKindOfClass:[NSString class]] && launchWrapped(path)) {
