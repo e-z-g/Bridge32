@@ -255,6 +255,39 @@ B32_THUNK(_SecKeychainSearchCopyNext) {
     c.ret(uint32_t(int32_t(-25300)));  // errSecItemNotFound (SecBase.h)
 }
 
+// OSStatus SecKeychainItemCopyContent(SecKeychainItemRef, SecItemClass *, SecKeychainAttributeList *, UInt32 *length,
+// void **data): no item is ever found here (see SecKeychainSearchCopyNext), so none has content: errSecItemNotFound.
+B32_THUNK(_SecKeychainItemCopyContent) {
+    c.args.ptr();
+    c.args.ptr();
+    c.args.ptr();
+    GuestAddr length = c.args.ptr(), data = c.args.ptr();
+    if (length) c.mem.write<uint32_t>(length, 0);
+    if (data) c.mem.write<uint32_t>(data, 0);
+    c.ret(uint32_t(int32_t(-25300)));
+}
+// OSStatus SecKeychainItemFreeContent(SecKeychainAttributeList *, void *data): nothing was given out to free.
+B32_THUNK(_SecKeychainItemFreeContent) {
+    c.args.ptr();
+    c.args.ptr();
+    c.ret(0);
+}
+// OSStatus SecCertificateGetData(SecCertificateRef, CSSM_DATA_PTR): the certificate's DER bytes, copied into the
+// guest ({ uint32 Length; uint8 *Data } on i386), from the host's certificate behind the guest's reference.
+B32_THUNK(_SecCertificateGetData) {
+    id certificate = c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!certificate || !out) return c.ret(uint32_t(int32_t(-50)));
+    CFDataRef der = SecCertificateCopyData((SecCertificateRef)certificate);
+    if (!der) return c.ret(uint32_t(int32_t(-50)));
+    uint32_t n = uint32_t(CFDataGetLength(der));
+    GuestAddr bytes = c.heap.alloc(std::max<uint32_t>(n, 1));
+    c.mem.copyIn(bytes, CFDataGetBytePtr(der), n);
+    CFRelease(der);
+    c.mem.write<uint32_t>(out, n);
+    c.mem.write<uint32_t>(out + 4, bytes);
+    c.ret(0);
+}
 // OSStatus SecKeychainAddCallback(SecKeychainCallback, SecKeychainEventMask, void *context): no keychain
 // events come, so the callback is never called.
 // --- code signing ---------------------------------------------------------------------------------

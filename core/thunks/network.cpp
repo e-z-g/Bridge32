@@ -312,13 +312,27 @@ GuestAddr guestHostent(Call &c, const struct hostent *h) {
 }
 }  // namespace
 
-B32_THUNK(_gethostbyname) { c.ret(guestHostent(c, ::gethostbyname(c.mem.cstr(c.args.ptr())))); }
+// int h_errno: the resolver's last error, which a guest reads after gethostbyname or gethostbyaddr failed.
+namespace {
+GuestAddr hErrnoVariable = 0;
+void keepHErrno(Call &c) {
+    if (hErrnoVariable) c.mem.write<int32_t>(hErrnoVariable, h_errno);
+}
+}  // namespace
+B32_DATA(_h_errno, 4) { hErrnoVariable = addr; }
+B32_THUNK(_gethostbyname) {
+    struct hostent *h = ::gethostbyname(c.mem.cstr(c.args.ptr()));
+    if (!h) keepHErrno(c);
+    c.ret(guestHostent(c, h));
+}
 
 // struct hostent *gethostbyaddr(const void *addr, socklen_t len, int type)
 B32_THUNK(_gethostbyaddr) {
     void *addr = hostPtr(c, c.args.ptr());
     socklen_t len = c.args.u32();
-    c.ret(guestHostent(c, ::gethostbyaddr(addr, len, c.args.i32())));
+    struct hostent *h = ::gethostbyaddr(addr, len, c.args.i32());
+    if (!h) keepHErrno(c);
+    c.ret(guestHostent(c, h));
 }
 
 // int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints,

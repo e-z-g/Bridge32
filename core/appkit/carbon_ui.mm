@@ -2061,6 +2061,115 @@ B32_THUNK(_CreateWindowGroup) {
     c.ret(0);
 }
 B32_THUNK(_SetWindowGroup) { c.ret(0); }
+// OSStatus CopyWindowGroupName(WindowGroupRef, CFStringRef *): groups have no names here (an empty string).
+B32_THUNK(_CopyWindowGroupName) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, bridge(c).toGuest(@""));
+    c.ret(0);
+}
+// ItemCount CountWindowGroupContents(WindowGroupRef, WindowGroupContentOptions), OSStatus GetWindowGroupContents(
+// WindowGroupRef, options, ItemCount allowed, ItemCount *count, void **items): no group holds windows here.
+B32_THUNK(_CountWindowGroupContents) {
+    c.args.ptr();
+    c.args.u32();
+    c.ret(0);
+}
+B32_THUNK(_GetWindowGroupContents) {
+    c.args.ptr();
+    c.args.u32();
+    c.args.u32();
+    GuestAddr count = c.args.ptr();
+    if (count) c.mem.write<uint32_t>(count, 0);
+    c.ret(0);
+}
+// WindowGroupRef GetWindowGroup(WindowRef): the token GetWindowGroupOfClass gives; groups are not kept.
+B32_THUNK(_GetWindowGroup) {
+    c.args.ptr();
+    static GuestAddr token = 0;
+    if (!token) token = c.heap.calloc(1, 16);
+    c.ret(token);
+}
+// Window properties (GetWindowProperty, SetWindowProperty, RemoveWindowProperty): bytes kept by window, creator
+// and tag.
+namespace {
+std::map<std::tuple<GuestAddr, uint32_t, uint32_t>, std::vector<uint8_t>> windowProperties;
+constexpr int32_t kErrWindowPropertyNotFound = -5604;
+}  // namespace
+// OSStatus GetWindowProperty(WindowRef, PropertyCreator, PropertyTag, ByteCount size, ByteCount *actual, void *buffer)
+B32_THUNK(_GetWindowProperty) {
+    GuestAddr window = c.args.ptr();
+    uint32_t creator = c.args.u32(), tag = c.args.u32(), size = c.args.u32();
+    GuestAddr actual = c.args.ptr(), buffer = c.args.ptr();
+    auto it = windowProperties.find({window, creator, tag});
+    if (it == windowProperties.end()) return c.ret(uint32_t(kErrWindowPropertyNotFound));
+    uint32_t n = std::min<uint32_t>(size, uint32_t(it->second.size()));
+    for (uint32_t i = 0; buffer && i < n; i++) c.mem.write<uint8_t>(buffer + i, it->second[i]);
+    if (actual) c.mem.write<uint32_t>(actual, uint32_t(it->second.size()));
+    c.ret(0);
+}
+// OSStatus GetWindowPropertySize(WindowRef, PropertyCreator, PropertyTag, ByteCount *)
+B32_THUNK(_GetWindowPropertySize) {
+    GuestAddr window = c.args.ptr();
+    uint32_t creator = c.args.u32(), tag = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    auto it = windowProperties.find({window, creator, tag});
+    if (it == windowProperties.end()) return c.ret(uint32_t(kErrWindowPropertyNotFound));
+    if (out) c.mem.write<uint32_t>(out, uint32_t(it->second.size()));
+    c.ret(0);
+}
+// OSStatus SetWindowProperty(WindowRef, PropertyCreator, PropertyTag, ByteCount, const void *)
+B32_THUNK(_SetWindowProperty) {
+    GuestAddr window = c.args.ptr();
+    uint32_t creator = c.args.u32(), tag = c.args.u32(), size = c.args.u32();
+    GuestAddr buffer = c.args.ptr();
+    std::vector<uint8_t> bytes(size);
+    for (uint32_t i = 0; buffer && i < size; i++) bytes[i] = c.mem.read<uint8_t>(buffer + i);
+    windowProperties[{window, creator, tag}] = std::move(bytes);
+    c.ret(0);
+}
+// OSStatus RemoveWindowProperty(WindowRef, PropertyCreator, PropertyTag)
+B32_THUNK(_RemoveWindowProperty) {
+    GuestAddr window = c.args.ptr();
+    uint32_t creator = c.args.u32(), tag = c.args.u32();
+    c.ret(windowProperties.erase({window, creator, tag}) ? 0 : uint32_t(kErrWindowPropertyNotFound));
+}
+// OSStatus SetWindowAlpha(WindowRef, CGFloat), GetWindowAlpha(WindowRef, CGFloat *): the NSWindow's alphaValue.
+B32_THUNK(_SetWindowAlpha) {
+    CWindow *w = windowOf(c.args.ptr());
+    float alpha = c.args.f32();
+    if (!w) return c.ret(uint32_t(int32_t(-5600)));  // errInvalidWindowRef
+    NSWindow *ns = w->window;
+    runOnMainThread(^{ ns.alphaValue = alpha; });
+    c.ret(0);
+}
+B32_THUNK(_GetWindowAlpha) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!w) return c.ret(uint32_t(int32_t(-5600)));
+    __block float alpha = 1;
+    NSWindow *ns = w->window;
+    runOnMainThread(^{ alpha = float(ns.alphaValue); });
+    if (out) c.mem.write<float>(out, alpha);
+    c.ret(0);
+}
+// OSStatus HIWindowChangeFeatures(WindowRef, UInt64 set, UInt64 clear): a window's features aren't kept here.
+B32_THUNK(_HIWindowChangeFeatures) {
+    c.args.ptr();
+    c.args.u64();
+    c.args.u64();
+    c.ret(0);
+}
+// OSStatus SetUserFocusWindow(WindowRef): the window made key; kUserFocusAuto (-1) and null leave it.
+B32_THUNK(_SetUserFocusWindow) {
+    GuestAddr handle = c.args.ptr();
+    CWindow *w = handle && handle != 0xFFFFFFFF ? windowOf(handle) : nullptr;
+    if (w) {
+        NSWindow *ns = w->window;
+        runOnMainThread(^{ if (ns.visible) [ns makeKeyWindow]; });
+    }
+    c.ret(0);
+}
 // WindowGroupRef GetWindowGroupOfClass(WindowClass): a token; window groups are not kept.
 B32_THUNK(_GetWindowGroupOfClass) {
     c.args.u32();
@@ -2535,6 +2644,132 @@ B32_THUNK(_HIViewSetNeedsDisplay) {
     }
     if (control) runOnMainThread(^{ ((NSView *)control->view).needsDisplay = YES; });
     c.ret(control ? 0 : uint32_t(kControlNotFound));
+}
+// OSStatus HIViewSetNeedsDisplayInRegion(HIViewRef, RgnHandle, Boolean): as HIViewSetNeedsDisplay; the region isn't
+// kept, the next HIViewRender draws the whole view.
+B32_THUNK(_HIViewSetNeedsDisplayInRegion) {
+    GuestAddr handle = c.args.ptr();
+    c.args.ptr();
+    bool needs = c.args.u32() & 0xff;
+    CControl *control = controlOf(handle);
+    if (control && needs) runOnMainThread(^{ ((NSView *)control->view).needsDisplay = YES; });
+    c.ret(control ? 0 : uint32_t(kControlNotFound));
+}
+namespace {
+constexpr uint32_t kCGContextParam = fourCC("cntx"), kRgnHandleParam = fourCC("rgnh");
+// The controls in a view's subtree, the view first, in the order their NSViews are stacked.
+void subtree(CControl *top, std::vector<CControl *> &out) {
+    out.push_back(top);
+    if (!top->window) return;
+    __block std::vector<NSView *> children;
+    NSView *view = top->view;
+    runOnMainThread(^{
+        for (NSView *child in view.subviews) children.push_back(child);
+    });
+    for (NSView *child : children)
+        for (CControl *control : top->window->controls)
+            if (control->view == child && control != top) subtree(control, out);
+}
+// kEventControlDraw (4) for a view with handlers of its own, with a CGContext over its place in the screen's pixels:
+// origin at the view's top left, y down, as HIToolbox gives a compositing view. The region is the view's bounds.
+void drawViewWithContext(Call &c, CControl *control) {
+    CWindow *w = control->window;
+    if (!w || !control->target) return;
+    GuestMemory &mem = c.mem;
+    GuestAddr map = mem.read<uint32_t>(b32::appkit::screenPixMap(c.rt));
+    GuestAddr base = map ? mem.read<uint32_t>(map) : 0;
+    if (!base) return;
+    uint32_t rowBytes = mem.read<uint16_t>(map + 4) & 0x3FFF;
+    int top = mem.read<int16_t>(map + 6), left = mem.read<int16_t>(map + 8);
+    int bottom = mem.read<int16_t>(map + 10), right = mem.read<int16_t>(map + 12);
+    __block NSRect frame;
+    NSView *view = control->view, *content = w->content;
+    runOnMainThread(^{ frame = [view convertRect:view.bounds toView:content]; });
+    NSRect g = globalBounds(w);
+    int vx = int(g.origin.x + frame.origin.x), vy = int(g.origin.y + frame.origin.y);
+    int vw = int(frame.size.width), vh = int(frame.size.height);
+    int cx = std::max(vx, left), cy = std::max(vy, top);
+    int cw = std::min(vx + vw, right) - cx, ch = std::min(vy + vh, bottom) - cy;
+    if (cw <= 0 || ch <= 0) return;
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+#if defined(B32_GUEST_BIG_ENDIAN)
+    CGBitmapInfo info = kCGBitmapByteOrder32Big | CGBitmapInfo(kCGImageAlphaNoneSkipFirst);
+#else
+    CGBitmapInfo info = kCGBitmapByteOrder32Little | CGBitmapInfo(kCGImageAlphaNoneSkipFirst);
+#endif
+    CGContextRef ctx = CGBitmapContextCreate(mem.ptr<uint8_t>(base + uint32_t(cy - top) * rowBytes + uint32_t(cx - left) * 4),
+                                             size_t(cw), size_t(ch), 8, rowBytes, space, info);
+    CGColorSpaceRelease(space);
+    if (!ctx) return;
+    CGContextTranslateCTM(ctx, vx - cx, ch + (cy - vy));
+    CGContextScaleCTM(ctx, 1, -1);
+    GuestAddr region = c.heap.calloc(1, 10), rgn = c.heap.calloc(1, 4);
+    mem.write<uint32_t>(rgn, region);
+    const int16_t box[5] = {10, 0, 0, int16_t(vh), int16_t(vw)};
+    mem.writeArray<int16_t>(region, box, 5);
+    GuestAddr guestContext = c.rt.bridge().toGuest((id)ctx);
+    GuestAddr event = makeEvent(c.rt, kClassControl, 4);
+    setParam<uint32_t>(event, kDirectObject, control->handle);
+    setParam<uint32_t>(event, kCGContextParam, guestContext);
+    setParam<uint32_t>(event, kRgnHandleParam, rgn);
+    dispatchTo(event, control->target);
+    releaseEvent(c.rt, event);
+    CGContextRelease(ctx);
+}
+}  // namespace
+// OSStatus HIViewRender(HIViewRef): the view and the views in it drawn now by their handlers, then shown.
+B32_THUNK(_HIViewRender) {
+    CControl *control = controlOf(c.args.ptr());
+    if (!control) return c.ret(uint32_t(kControlNotFound));
+    std::vector<CControl *> views;
+    subtree(control, views);
+    for (CControl *v : views) drawViewWithContext(c, v);
+    if (control->window) showWindowPixels(c.rt, control->window);
+    c.ret(0);
+}
+// OSErr GetRootControl(WindowRef, ControlRef *): the root view, as HIViewGetRoot.
+B32_THUNK(_GetRootControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!w) return c.ret(uint32_t(kControlNotFound));
+    if (out) c.mem.write<uint32_t>(out, rootViewOf(c, w)->handle);
+    c.ret(0);
+}
+namespace {
+std::vector<CControl *> subControls(CControl *parent) {
+    std::vector<CControl *> out;
+    if (!parent->window) return out;
+    __block std::vector<NSView *> children;
+    NSView *view = parent->view;
+    runOnMainThread(^{
+        for (NSView *child in view.subviews) children.push_back(child);
+    });
+    for (NSView *child : children)
+        for (CControl *control : parent->window->controls)
+            if (control->view == child && control != parent) out.push_back(control);
+    return out;
+}
+}  // namespace
+// OSErr CountSubControls(ControlRef, UInt16 *), GetIndexedSubControl(ControlRef, UInt16 index (from 1), ControlRef *).
+B32_THUNK(_CountSubControls) {
+    CControl *parent = controlOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!parent) return c.ret(uint32_t(kControlNotFound));
+    if (out) c.mem.write<uint16_t>(out, uint16_t(subControls(parent).size()));
+    c.ret(0);
+}
+B32_THUNK(_GetIndexedSubControl) {
+    CControl *parent = controlOf(c.args.ptr());
+    uint16_t index = uint16_t(c.args.u32());
+    GuestAddr out = c.args.ptr();
+    if (!parent) return c.ret(uint32_t(kControlNotFound));
+    std::vector<CControl *> children = subControls(parent);
+    if (index < 1 || index > children.size()) {
+        if (out) c.mem.write<uint32_t>(out, 0);
+        return c.ret(uint32_t(kControlNotFound));
+    }
+    if (out) c.mem.write<uint32_t>(out, children[index - 1]->handle);
+    c.ret(0);
 }
 // OSStatus SetThemeWindowBackground(WindowRef, ThemeBrush, Boolean): the window's own background stays.
 B32_THUNK(_SetThemeWindowBackground) {
@@ -3126,6 +3361,21 @@ B32_THUNK(_AppendMenuItemTextWithCFString) {
         item.tag = NSInteger(command);
         [menu->menu addItem:item];
         if (out) c.mem.write<uint16_t>(out, uint16_t(menu->menu.numberOfItems));
+    }
+    c.ret(0);
+}
+// OSStatus InsertMenuItemTextWithCFString(MenuRef, CFStringRef, MenuItemIndex after (0 at the top), MenuItemAttributes,
+// MenuCommand)
+B32_THUNK(_InsertMenuItemTextWithCFString) {
+    CMenu *menu = menuOf(c.args.ptr());
+    NSString *text = object(c);
+    uint16_t after = uint16_t(c.args.u32());
+    c.args.u32();
+    uint32_t command = c.args.u32();
+    if (menu) {
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:text ?: @"" action:nil keyEquivalent:@""];
+        item.tag = NSInteger(command);
+        [menu->menu insertItem:item atIndex:std::min<NSInteger>(after, menu->menu.numberOfItems)];
     }
     c.ret(0);
 }
@@ -4546,6 +4796,8 @@ B32_THUNK(_WaitMouseUp) {
 // void CalcMenuSize(MenuRef): AppKit sizes its menus.
 B32_THUNK(_CalcMenuSize) { c.args.ptr(); }
 B32_THUNK(_TickCount) { c.ret(uint32_t(NSProcessInfo.processInfo.systemUptime * 60)); }
+// EventTime GetCurrentEventTime(void): seconds since the system started, a double.
+B32_THUNK(_GetCurrentEventTime) { c.retF64(NSProcessInfo.processInfo.systemUptime); }
 B32_THUNK(_GetDblTime) { c.ret(30); }
 B32_THUNK(_LMGetDoubleTime) { c.ret(30); }  // half a second, in ticks
 

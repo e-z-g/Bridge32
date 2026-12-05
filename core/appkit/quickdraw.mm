@@ -555,7 +555,10 @@ B32_THUNK(_QTNewGWorldFromPtr) {
 // void DisposeGWorld(GWorldPtr): the heap holds what it allocated until the guest ends
 B32_THUNK(_DisposeGWorld) { c.args.ptr(); }
 // PixMapHandle GetGWorldPixMap(GWorldPtr)
-B32_THUNK(_GetGWorldPixMap) { c.ret(c.mem.read<uint32_t>(c.args.ptr() + b32::appkit::kPortPixMap)); }
+B32_THUNK(_GetGWorldPixMap) {
+    GuestAddr port = c.args.ptr();
+    c.ret(c.mem.read<uint32_t>(port + b32::appkit::kPortPixMap));
+}
 // Boolean LockPixels(PixMapHandle)
 B32_THUNK(_LockPixels) { c.ret(1); }
 // void UnlockPixels(PixMapHandle)

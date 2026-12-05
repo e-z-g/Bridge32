@@ -837,6 +837,18 @@ B32_THUNK(_ATSUGetLayoutControl) {
 // OSStatus ATSUGetRunStyle(ATSUTextLayout, UniCharArrayOffset, ATSUStyle *, UniCharArrayOffset *runStart,
 // UniCharCount *runLength): the last run set over the character. A layout with none is given a plain one over all
 // its text, as ATSUI's layouts start with a default style.
+// OSStatus ATSUMatchFontsToText(ATSUTextLayout, UniCharArrayOffset start, UniCharCount length, ATSUFontID *font,
+// UniCharArrayOffset *changedOffset, UniCharCount *changedLength): the host's text system finds a font for every
+// character itself when the layout is drawn, so no run needs another font: noErr, nothing changed.
+B32_THUNK(_ATSUMatchFontsToText) {
+    c.args.ptr();
+    uint32_t start = c.args.u32(), length = c.args.u32();
+    GuestAddr font = c.args.ptr(), offset = c.args.ptr(), changed = c.args.ptr();
+    if (font) c.mem.write<uint32_t>(font, 0);
+    if (offset) c.mem.write<uint32_t>(offset, start + length);
+    if (changed) c.mem.write<uint32_t>(changed, 0);
+    c.ret(0);
+}
 B32_THUNK(_ATSUGetRunStyle) {
     uint32_t handle = c.args.u32(), offset = c.args.u32();
     GuestAddr styleOut = c.args.ptr(), startOut = c.args.ptr(), lengthOut = c.args.ptr();

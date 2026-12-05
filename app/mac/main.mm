@@ -8,6 +8,11 @@
 #include "app/Sandbox.h"
 #include "core/Log.h"
 #include "core/Runtime.h"
+#include "core/thunks/Thunks.h"
+#include "core/arch/Arch.h"
+#include "core/objc/Bridge.h"
+#include <dlfcn.h>
+#include <set>
 #if defined(B32_GUEST_PPC)
 #include "core/cpu/UnicornPowerCpu.h"
 #else
@@ -53,6 +58,47 @@ int runStartedProgram(int argc, char **argv) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc >= 4 && std::strcmp(argv[1], "--b32-exec") == 0) return runStartedProgram(argc, argv);
+        // --b32-list-symbols: every import this build serves, one a line: functions as they are, name prefixes
+        // with a * after them, data symbols with "data " before them (tools/mac/bridge32_census.py reads it).
+        // --b32-unresolved FILE: of the lines "symbol<TAB>library" in FILE, prints the symbols this build would bind to
+        // a stub that fails when called, after loading each named host framework: the same routes Runtime::resolve
+        // takes (thunks, data symbols, Objective-C data, guest-native functions, constants the host exports).
+        if (argc == 3 && std::strcmp(argv[1], "--b32-unresolved") == 0) {
+            static b32::Runtime &rt = *new b32::Runtime(makeCpu);
+            std::vector<std::pair<std::string, std::string>> wanted;
+            std::set<std::string> libraries;
+            if (FILE *f = std::fopen(argv[2], "r")) {
+                char line[4096];
+                while (std::fgets(line, sizeof line, f)) {
+                    std::string text(line);
+                    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+                    size_t tab = text.find('\t');
+                    std::string symbol = text.substr(0, tab), library = tab == std::string::npos ? "" : text.substr(tab + 1);
+                    if (!symbol.empty()) wanted.push_back({symbol, library});
+                    if (!library.empty()) libraries.insert(library);
+                }
+                std::fclose(f);
+            }
+            for (const std::string &library : libraries) {
+                std::string path = "/System/Library/Frameworks/" + library + ".framework/" + library;
+                dlopen(path.c_str(), RTLD_LAZY | RTLD_GLOBAL);
+            }
+            for (const auto &[symbol, library] : wanted) {
+                bool served = b32::ThunkRegistry::find(symbol) || b32::DataSymbolRegistry::all().count(symbol) ||
+                              b32::DataSymbolRegistry::all().count(b32::baseSymbol(symbol)) ||
+                              rt.bridge().resolveDataSymbol(symbol) ||
+                              b32::arch::nativeFunction(rt.mem(), rt.heap(), symbol) ||
+                              rt.bridge().resolveHostConstant(symbol);
+                if (!served) std::printf("%s\n", symbol.c_str());
+            }
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--b32-list-symbols") == 0) {
+            for (const auto &[name, fn] : b32::ThunkRegistry::all()) std::printf("%s\n", name.c_str());
+            for (const auto &[prefix, fn] : b32::ThunkPrefix::all()) std::printf("%s*\n", prefix.c_str());
+            for (const auto &[name, entry] : b32::DataSymbolRegistry::all()) std::printf("data %s\n", name.c_str());
+            return 0;
+        }
 
         NSBundle *bundle = [NSBundle mainBundle];
         NSString *executable = [bundle objectForInfoDictionaryKey:@"B32GuestExecutable"];

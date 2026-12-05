@@ -1310,6 +1310,17 @@ B32_THUNK(_BackPixPat) {
         p.backPixPat = pp;
     });
 }
+// void PenPixPat(PixPatHandle): drawing with the pen uses its one-bit form (the pixel pattern's pixels aren't
+// used for the pen).
+B32_THUNK(_PenPixPat) {
+    GuestAddr pp = c.args.ptr();
+    GuestAddr pat = pp ? c.mem.read<uint32_t>(pp) : 0;
+    uint8_t bytes[8];
+    for (int i = 0; i < 8; i++) bytes[i] = pat ? c.mem.read<uint8_t>(pat + 20 + uint32_t(i)) : 0xFF;
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &p) { std::memcpy(p.penPattern, bytes, 8); });
+}
+// Boolean IsPortOffscreen(CGrafPtr): a GWorld's port.
+B32_THUNK(_IsPortOffscreen) { c.ret(b32::appkit::isWorldPort(c.args.ptr()) ? 1 : 0); }
 B32_THUNK(_PenNormal) {
     b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [](PortState &p) {
         p.penWidth = p.penHeight = 1;
