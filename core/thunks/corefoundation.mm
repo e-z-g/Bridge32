@@ -41,7 +41,7 @@ constexpr CFunction kCoreFoundation[] = {
     {"CFRunLoopGetCurrent", "o:"}, {"CFRunLoopGetMain", "o:"}, {"CFRunLoopPerformBlock", "v:ooo"},
     {"CFRunLoopWakeUp", "v:o"}, {"CFRunLoopRun", "v:"},
     {"CFRunLoopAddTimer", "v:ooo"}, {"CFRunLoopTimerInvalidate", "v:o"},
-    {"CFStringAppendCharacters", "v:opz"}, {"CFStringAppendCString", "v:opu"},
+    {"CFStringAppendCString", "v:opu"},
     {"CFStringCreateWithCString", "o:opu"}, {"CFStringGetCString", "B:opzu"},
     {"CFStringGetLength", "z:o"}, {"CFStringCreateMutable", "o:oz"}, {"CFStringCreateCopy", "o:oo"},
     {"CFStringGetFileSystemRepresentation", "B:opz"}, {"CFStringGetMaximumSizeOfFileSystemRepresentation", "z:o"},
@@ -58,7 +58,7 @@ constexpr CFunction kCoreFoundation[] = {
     {"CFBundleCopyResourceURL", "o:oooo"}, {"CFBundleCopyResourcesDirectoryURL", "o:o"},
     {"CFLocaleCopyCurrent", "o:"}, {"CFLocaleGetIdentifier", "o:o"}, {"CFLocaleGetSystem", "o:"},
     // Strings, locales, time zones, calendars and formatters (Adobe AIR).
-    {"CFStringNormalize", "v:oz"}, {"CFStringCreateWithBytes", "o:opzuu"}, {"CFStringCreateWithCharacters", "o:opz"},
+    {"CFStringNormalize", "v:oz"}, {"CFStringCreateWithBytes", "o:opzuu"},
     {"CFStringGetCharacterAtIndex", "u:oz"}, {"CFStringGetSystemEncoding", "u:"},
     {"CFStringCompareWithOptionsAndLocale", "z:oozzzo"}, {"CFStringConvertEncodingToWindowsCodepage", "u:u"},
     {"CFStringConvertWindowsCodepageToEncoding", "u:u"}, {"CFAllocatorGetDefault", "o:"}, {"CFDataCreateCopy", "o:oo"},
@@ -676,6 +676,25 @@ B32_THUNK(_CFStringGetCharacters) {
     std::vector<UniChar> characters(size_t(std::max<CFIndex>(length, 0)));
     CFStringGetCharacters(string, CFRangeMake(location, length), characters.data());
     c.mem.writeArray<UniChar>(out, characters.data(), characters.size());
+}
+
+// CFStringRef CFStringCreateWithCharacters(CFAllocatorRef, const UniChar *, CFIndex) and void
+// CFStringAppendCharacters(CFMutableStringRef, const UniChar *, CFIndex): the characters read in the guest's byte
+// order (a PowerPC program's are big-endian; passed as they were, REALbasic's folder names came out "䴀愀挀伀匀" for
+// "MacOS").
+B32_THUNK(_CFStringCreateWithCharacters) {
+    c.args.ptr();
+    GuestAddr chars = c.args.ptr();
+    CFIndex length = std::max<CFIndex>(c.args.i32(), 0);
+    std::vector<UniChar> text = c.mem.readArray<UniChar>(chars, size_t(length));
+    c.ret(bridge(c).toGuest((id)CFStringCreateWithCharacters(nullptr, text.data(), length)));
+}
+B32_THUNK(_CFStringAppendCharacters) {
+    auto string = (CFMutableStringRef)bridge(c).toHost(c.args.ptr());
+    GuestAddr chars = c.args.ptr();
+    CFIndex length = std::max<CFIndex>(c.args.i32(), 0);
+    std::vector<UniChar> text = c.mem.readArray<UniChar>(chars, size_t(length));
+    if (string) CFStringAppendCharacters(string, text.data(), length);
 }
 
 // CFRange CFStringFind(CFStringRef, CFStringRef toFind, CFStringCompareFlags): an 8-byte struct, which i386 returns

@@ -2585,12 +2585,73 @@ int16_t menuIdOf(GuestAddr handle) {
     GuestAddr record = handle ? runtime().mem().read<uint32_t>(handle) : 0;
     return record ? runtime().mem().read<int16_t>(record) : 0;
 }
+// The application menu, as Carbon made it for a program: About, Preferences (disabled until the program enables it),
+// Hide, Hide Others, Show All and Quit, with their HICommands ('abou', 'pref', 'hide', 'hido', 'shal', 'quit',
+// CarbonEvents.h), so GetIndMenuItemWithCommandID finds them (REALbasic's runtime asserts "newHome" when it finds no
+// 'pref' item) and EnableMenuCommand enables them. A choice there is sent to the program as that command; what it
+// doesn't handle AppKit does (hiding, quitting, its About panel). Made the first time it is asked for.
+CMenu *applicationMenu = nullptr;
+CMenu *appMenu(Runtime &rt) {
+    if (applicationMenu) return applicationMenu;
+    NSString *name = NSProcessInfo.processInfo.processName;
+    auto *menu = new CMenu;
+    __block NSMenu *built = nil;
+    runOnMainThread(^{
+        NSMenu *made = [[NSMenu alloc] initWithTitle:@""];
+        made.autoenablesItems = NO;
+        built = made;
+        auto add = [made](NSString *title, uint32_t command, BOOL enabled) {
+            NSMenuItem *item = [[[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""] autorelease];
+            item.tag = NSInteger(command);
+            item.enabled = enabled;
+            [made addItem:item];
+        };
+        add([NSString stringWithFormat:@"About %@", name], 'abou', YES);
+        [made addItem:[NSMenuItem separatorItem]];
+        add(@"Preferences\u2026", 'pref', NO);
+        [made addItem:[NSMenuItem separatorItem]];
+        add([NSString stringWithFormat:@"Hide %@", name], 'hide', YES);
+        add(@"Hide Others", 'hido', YES);
+        add(@"Show All", 'shal', YES);
+        [made addItem:[NSMenuItem separatorItem]];
+        add([NSString stringWithFormat:@"Quit %@", name], 'quit', YES);
+    });
+    menu->menu = built;
+    GuestAddr record = rt.heap().calloc(1, 512);
+    menu->handle = rt.heap().calloc(1, 4);
+    rt.mem().write<uint32_t>(menu->handle, record);
+    menus[menu->handle] = menu;
+    return applicationMenu = menu;
+}
 }  // namespace
 
 @interface B32MenuBarTarget : NSObject <NSMenuDelegate>
 @end
 @implementation B32MenuBarTarget
 - (void)chose:(NSMenuItem *)item {
+    if (applicationMenu && item.menu == applicationMenu->menu) {
+        uint32_t command = uint32_t(item.tag);
+        GuestAddr event = makeEvent(runtime(), kClassCommand, kCommandProcess);
+        uint8_t hc[16] = {};
+        const uint32_t commandGuest = GuestMemory::inGuestOrder(command), menuGuest = GuestMemory::inGuestOrder(applicationMenu->handle);
+        const uint16_t itemGuest = GuestMemory::inGuestOrder(uint16_t([item.menu indexOfItem:item] + 1));
+        std::memcpy(hc + 4, &commandGuest, 4);
+        std::memcpy(hc + 8, &menuGuest, 4);
+        std::memcpy(hc + 12, &itemGuest, 2);
+        setParamBytes(event, kDirectObject, hc, sizeof hc);
+        int32_t result = applicationTarget ? dispatchTo(event, applicationTarget) : kEventNotHandled;
+        releaseEvent(runtime(), event);
+        if (result != kEventNotHandled) return;
+        switch (command) {
+        case 'abou': [NSApp orderFrontStandardAboutPanel:nil]; break;
+        case 'hide': [NSApp hide:nil]; break;
+        case 'hido': [NSApp hideOtherApplications:nil]; break;
+        case 'shal': [NSApp unhideAllApplications:nil]; break;
+        case 'quit': [NSApp terminate:nil]; break;
+        default: break;
+        }
+        return;
+    }
     for (auto &[handle, menu] : menus)
         if (menu->menu == item.menu) {
             uint32_t index = uint32_t([item.menu indexOfItem:item] + 1);
@@ -2615,6 +2676,7 @@ B32MenuBarTarget *menuBarTarget() {
     return target;
 }
 void showMenuBar() {
+    appMenu(runtime());
     std::vector<CMenu *> shown;
     for (GuestAddr handle : menuBar)
         if (CMenu *menu = menuOf(handle)) shown.push_back(menu);
@@ -2623,13 +2685,24 @@ void showMenuBar() {
             for (NSMenuItem *top in NSApp.mainMenu.itemArray) top.submenu = nil;
         NSMenu *bar = [[[NSMenu alloc] initWithTitle:@""] autorelease];
         NSMenuItem *appItem = [[[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""] autorelease];
-        NSMenu *appMenu = [[[NSMenu alloc] initWithTitle:@""] autorelease];
-        // Quit without Command-Q, which a program's own Quit item has.
-        [appMenu addItemWithTitle:[NSString stringWithFormat:@"Quit %@", NSProcessInfo.processInfo.processName] action:@selector(terminate:)
-                    keyEquivalent:@""];
-        appItem.submenu = appMenu;
+        // The application menu (see appMenu), with no key equivalents but those the program gives.
+        NSMenu *application = applicationMenu->menu;
+        if (application.supermenu)
+            for (NSMenuItem *item in application.supermenu.itemArray)
+                if (item.submenu == application) item.submenu = nil;
+        [menuBarTarget() menuNeedsUpdate:application];
+        appItem.submenu = application;
         [bar addItem:appItem];
+        NSMutableSet *placed = [NSMutableSet set];
         for (CMenu *menu : shown) {
+            // A menu is one item's submenu at a time: one inserted twice goes in once, and one that is still another
+            // menu's submenu (REALbasic's, Turing Time) is taken from there ("Menu to be set as submenu is already a
+            // submenu of some menu").
+            if ([placed containsObject:menu->menu]) continue;
+            [placed addObject:menu->menu];
+            if (NSMenu *owner = menu->menu.supermenu)
+                for (NSMenuItem *item in owner.itemArray)
+                    if (item.submenu == menu->menu) item.submenu = nil;
             NSString *title = menu->menu.title;
             if (title.length == 1 && [title characterAtIndex:0] == 0x14) title = @"\uF8FF";  // the Apple menu's title
             NSMenuItem *top = [[[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""] autorelease];
@@ -2742,6 +2815,7 @@ B32_THUNK(_GetIndMenuItemWithCommandID) {
     GuestAddr handle = c.args.ptr();
     uint32_t command = c.args.u32(), wanted = c.args.u32();
     GuestAddr menuOut = c.args.ptr(), indexOut = c.args.ptr();
+    appMenu(c.rt);
     if (menuOut) c.mem.write<uint32_t>(menuOut, 0);
     if (indexOut) c.mem.write<uint16_t>(indexOut, 0);
     uint32_t seen = 0;
@@ -2837,8 +2911,22 @@ B32_THUNK(_CheckMenuItem) {
 }
 B32_THUNK(_EnableMenuItem) { itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff).enabled = YES; }
 B32_THUNK(_DisableMenuItem) { itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff).enabled = NO; }
-B32_THUNK(_EnableMenuCommand) {}
-B32_THUNK(_DisableMenuCommand) {}
+// void EnableMenuCommand(MenuRef, MenuCommand), DisableMenuCommand(...): the items with that command, in the menu or
+// (a null one) in every menu, the application menu's among them (a program enables Preferences so).
+namespace {
+void enableCommand(Call &c, bool enabled) {
+    GuestAddr handle = c.args.ptr();
+    uint32_t command = c.args.u32();
+    appMenu(c.rt);
+    for (auto &[h, menu] : menus) {
+        if (handle && h != handle) continue;
+        for (NSMenuItem *item in menu->menu.itemArray)
+            if (command && uint32_t(item.tag) == command) item.enabled = enabled;
+    }
+}
+}  // namespace
+B32_THUNK(_EnableMenuCommand) { enableCommand(c, true); }
+B32_THUNK(_DisableMenuCommand) { enableCommand(c, false); }
 // MenuRef GetMenuHandle(MenuID): a menu GetMenu, GetNewMBar or InsertMenu made known by its id, else 0.
 B32_THUNK(_GetMenuHandle) {
     int16_t id = int16_t(c.args.u32());
@@ -2937,11 +3025,205 @@ B32_THUNK(_SetMenuItemText) {
 }
 // long MenuSelect(Point): the item chosen in the Mac's menu bar that made the mouse-down being handled (menu id high,
 // item low), else 0. long MenuChoice(void): the same.
+namespace {
+uint32_t lastMenuSelected = 0;  // what MenuSelect gave last, for MenuChoice
+}  // namespace
 B32_THUNK(_MenuSelect) {
     c.args.u32();
     uint32_t choice = lastMenuChoice;
     lastMenuChoice = 0;
+    lastMenuSelected = choice;
     c.ret(choice);
+}
+B32_THUNK(_MenuChoice) { c.ret(lastMenuSelected); }
+// The Menu Manager's item calls REALbasic's runtime sets its menus up with (Walking Stick, Turing Time); its "newHome"
+// assertion failed when GetIndMenuItemWithCommandID found no item for a command it had set.
+// OSStatus SetMenuItemCommandID(MenuRef, MenuItemIndex, MenuCommand): the item's tag, as GetMenuItemCommandID reads.
+B32_THUNK(_SetMenuItemCommandID) {
+    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    uint32_t command = c.args.u32();
+    if (item) item.tag = NSInteger(command);
+    c.ret(item ? 0 : uint32_t(-5604));  // menuItemNotFoundErr
+}
+// OSStatus SetMenuItemModifiers(MenuRef, MenuItemIndex, UInt8): kMenuShiftModifier 1, kMenuOptionModifier 2,
+// kMenuControlModifier 4, kMenuNoCommandModifier 8 (Menus.h), as the key equivalent's modifiers.
+namespace {
+NSEventModifierFlags menuModifiers(uint8_t modifiers) {
+    NSEventModifierFlags mask = (modifiers & 8) ? 0 : NSEventModifierFlagCommand;
+    if (modifiers & 1) mask |= NSEventModifierFlagShift;
+    if (modifiers & 2) mask |= NSEventModifierFlagOption;
+    if (modifiers & 4) mask |= NSEventModifierFlagControl;
+    return mask;
+}
+}  // namespace
+B32_THUNK(_SetMenuItemModifiers) {
+    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    uint8_t modifiers = uint8_t(c.args.u32());
+    if (item) item.keyEquivalentModifierMask = menuModifiers(modifiers);
+    c.ret(item ? 0 : uint32_t(-5604));
+}
+// OSStatus GetMenuItemModifiers(MenuRef, MenuItemIndex, UInt8 *)
+B32_THUNK(_GetMenuItemModifiers) {
+    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    GuestAddr out = c.args.ptr();
+    uint8_t modifiers = 0;
+    if (item) {
+        NSEventModifierFlags mask = item.keyEquivalentModifierMask;
+        if (!(mask & NSEventModifierFlagCommand)) modifiers |= 8;
+        if (mask & NSEventModifierFlagShift) modifiers |= 1;
+        if (mask & NSEventModifierFlagOption) modifiers |= 2;
+        if (mask & NSEventModifierFlagControl) modifiers |= 4;
+    }
+    if (out) c.mem.write<uint8_t>(out, modifiers);
+    c.ret(item ? 0 : uint32_t(-5604));
+}
+// void SetItemStyle(MenuRef, MenuItemIndex, StyleParameter): QuickDraw's bold (1), italic (2) and underline (4) as
+// the item's attributed title.
+B32_THUNK(_SetItemStyle) {
+    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    uint32_t style = c.args.u32() & 0xff;
+    if (!item) return;
+    if (!style) {
+        item.attributedTitle = nil;
+        return;
+    }
+    NSFont *font = [NSFont menuFontOfSize:0];
+    NSFontTraitMask traits = 0;
+    if (style & 1) traits |= NSBoldFontMask;
+    if (style & 2) traits |= NSItalicFontMask;
+    if (traits) font = [NSFontManager.sharedFontManager convertFont:font toHaveTrait:traits];
+    NSMutableDictionary *attributes = [NSMutableDictionary dictionaryWithObject:font forKey:NSFontAttributeName];
+    if (style & 4) attributes[NSUnderlineStyleAttributeName] = @(NSUnderlineStyleSingle);
+    item.attributedTitle = [[[NSAttributedString alloc] initWithString:item.title attributes:attributes] autorelease];
+}
+// OSStatus SetMenuItemTextWithCFString(MenuRef, MenuItemIndex, CFStringRef), SetMenuTitleWithCFString(MenuRef,
+// CFStringRef), CopyMenuItemTextAsCFString(MenuRef, MenuItemIndex, CFStringRef *)
+B32_THUNK(_SetMenuItemTextWithCFString) {
+    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    id text = object(c);
+    if (item) item.title = [text isKindOfClass:[NSString class]] ? (NSString *)text : @"";
+    c.ret(item ? 0 : uint32_t(-5604));
+}
+B32_THUNK(_SetMenuTitleWithCFString) {
+    CMenu *menu = menuOf(c.args.ptr());
+    id text = object(c);
+    if (menu) menu->menu.title = [text isKindOfClass:[NSString class]] ? (NSString *)text : @"";
+    c.ret(menu ? 0 : uint32_t(-50));
+}
+B32_THUNK(_CopyMenuItemTextAsCFString) {
+    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, item ? bridge(c).toGuest([item.title copy]) : 0);
+    c.ret(item ? 0 : uint32_t(-5604));
+}
+// OSStatus ChangeMenuItemAttributes(MenuRef, MenuItemIndex, MenuItemAttributes set, MenuItemAttributes clear):
+// kMenuItemAttrDisabled (bit 0), kMenuItemAttrHidden (5) and kMenuItemAttrSeparator (6), Menus.h; a separator item
+// is replaced by NSMenuItem's own, keeping its tag.
+B32_THUNK(_ChangeMenuItemAttributes) {
+    CMenu *menu = menuOf(c.args.ptr());
+    int index = c.args.i32() & 0xffff;
+    uint32_t set = c.args.u32(), clear = c.args.u32();
+    NSMenuItem *item = itemOf(menu, index);
+    if (!item) return c.ret(uint32_t(-5604));
+    if (set & 1) item.enabled = NO;
+    if (clear & 1) item.enabled = YES;
+    if (set & (1 << 5)) item.hidden = YES;
+    if (clear & (1 << 5)) item.hidden = NO;
+    if ((set & (1 << 6)) && !item.separatorItem) {
+        NSMenuItem *separator = [NSMenuItem separatorItem];
+        separator.tag = item.tag;
+        [menu->menu removeItemAtIndex:index - 1];
+        [menu->menu insertItem:separator atIndex:index - 1];
+    }
+    c.ret(0);
+}
+// Menu item properties (Get/SetMenuItemProperty, GetMenuItemPropertySize, RemoveMenuItemProperty): bytes kept by menu,
+// item, creator and tag. menuPropertyNotFoundErr (-5603) for one never set.
+namespace {
+std::mutex menuPropertiesLock;
+std::map<std::tuple<GuestAddr, int, uint32_t, uint32_t>, std::vector<uint8_t>> menuProperties;
+}  // namespace
+B32_THUNK(_SetMenuItemProperty) {
+    GuestAddr menu = c.args.ptr();
+    int item = c.args.i32() & 0xffff;
+    uint32_t creator = c.args.u32(), tag = c.args.u32(), size = c.args.u32();
+    GuestAddr data = c.args.ptr();
+    std::vector<uint8_t> bytes(size);
+    if (size && data) std::memcpy(bytes.data(), c.mem.ptr<uint8_t>(data), size);
+    std::lock_guard guard(menuPropertiesLock);
+    menuProperties[{menu, item, creator, tag}] = std::move(bytes);
+    c.ret(0);
+}
+B32_THUNK(_GetMenuItemProperty) {
+    GuestAddr menu = c.args.ptr();
+    int item = c.args.i32() & 0xffff;
+    uint32_t creator = c.args.u32(), tag = c.args.u32(), size = c.args.u32();
+    GuestAddr actual = c.args.ptr(), out = c.args.ptr();
+    std::lock_guard guard(menuPropertiesLock);
+    auto it = menuProperties.find({menu, item, creator, tag});
+    if (it == menuProperties.end()) return c.ret(uint32_t(-5603));
+    uint32_t n = std::min<uint32_t>(size, uint32_t(it->second.size()));
+    if (out && n) c.mem.copyIn(out, it->second.data(), n);
+    if (actual) c.mem.write<uint32_t>(actual, uint32_t(it->second.size()));
+    c.ret(0);
+}
+B32_THUNK(_GetMenuItemPropertySize) {
+    GuestAddr menu = c.args.ptr();
+    int item = c.args.i32() & 0xffff;
+    uint32_t creator = c.args.u32(), tag = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    std::lock_guard guard(menuPropertiesLock);
+    auto it = menuProperties.find({menu, item, creator, tag});
+    if (it == menuProperties.end()) return c.ret(uint32_t(-5603));
+    if (out) c.mem.write<uint32_t>(out, uint32_t(it->second.size()));
+    c.ret(0);
+}
+B32_THUNK(_RemoveMenuItemProperty) {
+    GuestAddr menu = c.args.ptr();
+    int item = c.args.i32() & 0xffff;
+    uint32_t creator = c.args.u32(), tag = c.args.u32();
+    std::lock_guard guard(menuPropertiesLock);
+    c.ret(menuProperties.erase({menu, item, creator, tag}) ? 0 : uint32_t(-5603));
+}
+// OSErr SetMenuItemIconHandle(MenuRef, MenuItemIndex, UInt8 type, Handle): no icons in the menus here.
+B32_THUNK(_SetMenuItemIconHandle) { c.ret(0); }
+// void DisableScreenUpdates(void), EnableScreenUpdates(void): the window server's own updates aren't held.
+B32_THUNK(_DisableScreenUpdates) { c.ret(0); }
+B32_THUNK(_EnableScreenUpdates) { c.ret(0); }
+// OSStatus GetWindowAttributes(WindowRef, WindowAttributes *), ChangeWindowAttributes(WindowRef, set, clear): the close
+// box (bit 0), zoom (1, 2), collapse box (3) and resizing (4), MacWindows.h, read from and made the window's style.
+B32_THUNK(_GetWindowAttributes) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    uint32_t attributes = 0;
+    if (w) {
+        NSWindowStyleMask style = w->window.styleMask;
+        if (style & NSWindowStyleMaskClosable) attributes |= 1 << 0;
+        if (style & NSWindowStyleMaskMiniaturizable) attributes |= 1 << 3;
+        if (style & NSWindowStyleMaskResizable) attributes |= 1 << 1 | 1 << 2 | 1 << 4;
+    }
+    if (out) c.mem.write<uint32_t>(out, attributes);
+    c.ret(w ? 0 : uint32_t(-5600));  // errInvalidWindowRef
+}
+B32_THUNK(_ChangeWindowAttributes) {
+    CWindow *w = windowOf(c.args.ptr());
+    uint32_t set = c.args.u32(), clear = c.args.u32();
+    if (!w) return c.ret(uint32_t(-5600));
+    NSWindow *window = w->window;
+    runOnMainThread(^{
+        NSWindowStyleMask style = window.styleMask;
+        if (style & NSWindowStyleMaskTitled) {  // a borderless window takes none of these
+            auto apply = [&](uint32_t bits, NSWindowStyleMask flag) {
+                if (set & bits) style |= flag;
+                if (clear & bits) style &= ~flag;
+            };
+            apply(1 << 0, NSWindowStyleMaskClosable);
+            apply(1 << 3, NSWindowStyleMaskMiniaturizable);
+            apply(1 << 4, NSWindowStyleMaskResizable);
+            window.styleMask = style;
+        }
+    });
+    c.ret(0);
 }
 B32_THUNK(_GetMenuItemCommandID) {
     NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);

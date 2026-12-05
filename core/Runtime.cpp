@@ -633,18 +633,25 @@ uint32_t Runtime::cfmConnect(const std::string &name) {
     return uint32_t(cfmConnections_.size());
 }
 
-int32_t Runtime::runPefInit(Cpu &cpu, GuestAddr init, const std::string &file) {
-    GuestAddr block = heap_->calloc(1, 40), spec = heap_->calloc(1, 70);
-    pefFileSpec(*this, cpu, spec, file);
-    struct stat st{};
-    ::stat(file.c_str(), &st);
+int32_t Runtime::runPefInit(Cpu &cpu, GuestAddr init, const std::string &file, GuestAddr address, uint32_t length) {
+    GuestAddr block = heap_->calloc(1, 40);
     std::string leaf = file.substr(file.rfind('/') + 1);
     GuestAddr name = heap_->calloc(1, 256);
     mem_->write<uint8_t>(name, uint8_t(std::min<size_t>(leaf.size(), 255)));
     mem_->copyIn(name + 1, leaf.data(), std::min<size_t>(leaf.size(), 255));
-    mem_->write<uint32_t>(block + 12, 1);  // kDataForkCFragLocator
-    mem_->write<uint32_t>(block + 16, spec);
-    mem_->write<uint32_t>(block + 24, uint32_t(st.st_size));
+    if (address) {  // CFragSystem7MemoryLocator: { address, length, inPlace }
+        mem_->write<uint32_t>(block + 12, 0);  // kMemoryCFragLocator
+        mem_->write<uint32_t>(block + 16, address);
+        mem_->write<uint32_t>(block + 20, length);
+    } else {
+        GuestAddr spec = heap_->calloc(1, 70);
+        pefFileSpec(*this, cpu, spec, file);
+        struct stat st{};
+        ::stat(file.c_str(), &st);
+        mem_->write<uint32_t>(block + 12, 1);  // kDataForkCFragLocator
+        mem_->write<uint32_t>(block + 16, spec);
+        mem_->write<uint32_t>(block + 24, uint32_t(st.st_size));
+    }
     mem_->write<uint32_t>(block + 28, name);
     int32_t error = int32_t(cpu.call(init, {block}));
     if (error) log("%s's init routine returned %d", leaf.c_str(), error);
@@ -669,6 +676,35 @@ uint32_t Runtime::cfmLoadFile(Cpu &cpu, const std::string &path, uint32_t offset
         }
     }
     if (init) runPefInit(cpu, init, path);
+    if (main) *main = fragment->main;
+    std::lock_guard guard(openLock_);
+    for (size_t i = 0; i < cfmConnections_.size(); i++)
+        if (cfmConnections_[i] == key) return uint32_t(i + 1);
+    cfmConnections_.push_back(key);
+    return uint32_t(cfmConnections_.size());
+}
+
+uint32_t Runtime::cfmLoadMemory(Cpu &cpu, GuestAddr address, uint32_t length, const std::string &name, GuestAddr *main) {
+    char keyText[32];
+    std::snprintf(keyText, sizeof keyText, "memory:%08x", address);
+    std::string key = keyText;
+    const PefFragment *fragment = nullptr;
+    GuestAddr init = 0;
+    {
+        std::lock_guard guard(openLock_);
+        if (auto it = pefLibraries_.find(key); it != pefLibraries_.end()) {
+            fragment = &it->second;
+        } else {
+            if (length < 40 || std::memcmp(mem_->ptr<uint8_t>(address), "Joy!peffpwpc", 12) != 0) return 0;
+            std::vector<uint8_t> bytes(length);
+            std::memcpy(bytes.data(), mem_->ptr<uint8_t>(address), length);
+            PefFragment loaded = makePefLoader().loadBytes(std::move(bytes), name);
+            for (const auto &range : loaded.code) PowerCpu::addCfmCode(range.addr, range.size);
+            init = loaded.init;
+            fragment = &(pefLibraries_[key] = std::move(loaded));
+        }
+    }
+    if (init) runPefInit(cpu, init, name, address, length);
     if (main) *main = fragment->main;
     std::lock_guard guard(openLock_);
     for (size_t i = 0; i < cfmConnections_.size(); i++)

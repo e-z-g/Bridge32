@@ -1583,6 +1583,14 @@ ResFileRefNum openResFile(const FSRef *ref, SInt8 permission) {
     return number;
 }
 }  // namespace
+// The application's resource file, as LMGetCurApRefNum gives it: the program's own fork, or with none the first of its
+// bundle's resource files.
+namespace {
+std::atomic<int16_t> applicationResFile{0};
+}  // namespace
+// short LMGetCurApRefNum(void): REALbasic's runtime makes it current to look for its plugins ('PLCN'); 0, the System
+// file, had none (Turing Time: "can't find plugin method BevelButton.DeleteAllRows").
+B32_THUNK(_LMGetCurApRefNum) { c.ret(uint32_t(int32_t(applicationResFile.load()))); }
 // A program's own resource fork is the application's resource file, opened at launch and made current, as the
 // Process Manager did (Zoombinis Island Odyssey's alerts and dialogs are there).
 void b32::openProgramResources(Runtime &, const std::string &path) {
@@ -1591,6 +1599,7 @@ void b32::openProgramResources(Runtime &, const std::string &path) {
     ResFileRefNum number = openResFile(&ref, fsRdPerm);
     if (number > 0) {
         UseResFile(number);
+        applicationResFile = number;
         log("the program's resources: file %d", number);
     }
     // A packaged program keeps its resources in its bundle, Resources/<program>.rsrc and the localized ones in
@@ -1614,6 +1623,7 @@ void b32::openProgramResources(Runtime &, const std::string &path) {
         if (FSPathMakeRef(reinterpret_cast<const UInt8 *>(file.c_str()), &fileRef, nullptr) == noErr &&
             FSOpenResourceFile(&fileRef, dataFork.length, dataFork.unicode, fsRdPerm, &bundled) == noErr && bundled > 0) {
             UseResFile(bundled);
+            if (applicationResFile == 0) applicationResFile = bundled;
             log("the bundle's resources %s: file %d", file.c_str(), bundled);
         }
     }
@@ -1811,6 +1821,18 @@ B32_THUNK(_Get1Resource) {
     if (type == 'uchr') return c.ret(hostUchr(c));
     Handle h = Get1Resource(type, id);
     c.ret(toGuestHandle(c, h));
+}
+// Handle GetIndResource(ResType, ResourceIndex), Get1IndResource(...): the index'th resource of the type (from 1),
+// REALbasic's plugins ('PLCN') among them.
+B32_THUNK(_GetIndResource) {
+    uint32_t type = c.args.u32();
+    ResourceIndex index = ResourceIndex(c.args.u32() & 0xFFFF);
+    c.ret(toGuestHandle(c, GetIndResource(type, index)));
+}
+B32_THUNK(_Get1IndResource) {
+    uint32_t type = c.args.u32();
+    ResourceIndex index = ResourceIndex(c.args.u32() & 0xFFFF);
+    c.ret(toGuestHandle(c, Get1IndResource(type, index)));
 }
 // Handle GetNamedResource(ResType, ConstStr255Param), Get1NamedResource(...)
 B32_THUNK(_GetNamedResource) {
@@ -2021,6 +2043,26 @@ B32_THUNK(_GetDiskFragment) {
     GuestAddr main = 0;
     uint32_t connection = c.rt.cfmLoadFile(c.cpu, path, offset, length, &main);
     log("GetDiskFragment(%s, offset %u): %s", path.c_str(), offset, connection ? "loaded" : "not a fragment");
+    if (message) c.mem.write<uint8_t>(message, 0);
+    if (mainOut) c.mem.write<uint32_t>(mainOut, main);
+    if (connectionOut) c.mem.write<uint32_t>(connectionOut, connection);
+    c.ret(connection ? 0 : uint32_t(-2804));
+}
+// OSErr GetMemFragment(void *memAddr, UInt32 length, ConstStr63Param fragName, CFragLoadOptions, CFragConnectionID *,
+//                      Ptr *mainAddr, Str255 errMessage): the PEF container in memory, loaded and its init routine
+// run. REALbasic's Mach-O runtime loads its plugins so, from 'PLCN' resources (Turing Time). cfragNoLibraryErr
+// (-2804) for one that isn't.
+B32_THUNK(_GetMemFragment) {
+    GuestAddr address = c.args.ptr();
+    uint32_t length = c.args.u32();
+    GuestAddr namePtr = c.args.ptr();
+    c.args.u32();  // options: loaded once
+    GuestAddr connectionOut = c.args.ptr(), mainOut = c.args.ptr(), message = c.args.ptr();
+    std::string name = "fragment in memory";
+    if (namePtr && c.mem.read<uint8_t>(namePtr)) name = macRomanToUtf8(c.mem.ptr<char>(namePtr + 1), c.mem.read<uint8_t>(namePtr));
+    GuestAddr main = 0;
+    uint32_t connection = address ? c.rt.cfmLoadMemory(c.cpu, address, length, name, &main) : 0;
+    log("GetMemFragment(%s, %u bytes at 0x%08x): %s", name.c_str(), length, address, connection ? "loaded" : "not a fragment");
     if (message) c.mem.write<uint8_t>(message, 0);
     if (mainOut) c.mem.write<uint32_t>(mainOut, main);
     if (connectionOut) c.mem.write<uint32_t>(connectionOut, connection);

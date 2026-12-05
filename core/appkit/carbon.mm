@@ -1404,10 +1404,38 @@ std::mutex convertersLock;
 std::unordered_map<uint32_t, Converter> converters;
 uint32_t nextConverter = 0x5C000001;
 }  // namespace
+// A TextEncoding as CoreFoundation's. Unicode in its native 16- or 32-bit form (format 0 or 3, TextCommon.h) is in
+// the program's own byte order: big-endian for a PowerPC program (REALbasic's file names, from Mac Roman, came out
+// "䰀椀戀" for "Lib" in the host's order), the host's for an i386 one. Unicode's version bases (0x0101 to 0x01FF) are
+// Unicode to CoreFoundation too.
+namespace {
+CFStringEncoding cfEncoding(uint32_t encoding) {
+    uint32_t base = encoding & 0xFFFF, format = (encoding >> 26) & 0x3F;
+    if ((base & 0xFF00) != 0x0100) return encoding;
+    switch (format) {
+    case 0:  // kUnicode16BitFormat
+#if defined(B32_GUEST_BIG_ENDIAN)
+        return kCFStringEncodingUTF16BE;
+#else
+        return kCFStringEncodingUTF16LE;
+#endif
+    case 2: return kCFStringEncodingUTF8;
+    case 3:  // kUnicodeUTF32Format
+#if defined(B32_GUEST_BIG_ENDIAN)
+        return kCFStringEncodingUTF32BE;
+#else
+        return kCFStringEncodingUTF32LE;
+#endif
+    case 4: return kCFStringEncodingUTF16BE;
+    case 5: return kCFStringEncodingUTF16LE;
+    default: return encoding;
+    }
+}
+}  // namespace
 // OSStatus TECCreateConverter(TECObjectRef *, TextEncoding input, TextEncoding output)
 B32_THUNK(_TECCreateConverter) {
     GuestAddr out = c.args.ptr();
-    CFStringEncoding from = c.args.u32(), to = c.args.u32();
+    CFStringEncoding from = cfEncoding(c.args.u32()), to = cfEncoding(c.args.u32());
     if (!CFStringIsEncodingAvailable(from) || !CFStringIsEncodingAvailable(to)) {
         c.ret(uint32_t(int32_t(kTECNoConversionPathErr)));
         return;

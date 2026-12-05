@@ -147,7 +147,16 @@ B32_THUNK(_NSLookupSymbolInImage) {
     GuestAddr header = c.args.ptr();
     std::string name = c.mem.cstr(c.args.ptr());
     c.args.u32();
-    GuestAddr found = c.rt.lookUp(name, !systemImages.count(header));
+    // A guest image's own export first: every REALbasic plugin exports REALPluginMain, and a lookup in all images
+    // gave each plugin the first one's (Walking Stick's fifteen plugins all ran RBQT's, and "Picture.DrawPictureMBS"
+    // was never registered).
+    GuestAddr found = 0;
+    for (size_t i = 0; i < c.rt.imageCount() && !found; i++) {
+        const auto &image = c.rt.imageAt(i);
+        if (image.base != header) continue;
+        if (auto it = image.exports.find(name); it != image.exports.end()) found = it->second;
+    }
+    if (!found) found = c.rt.lookUp(name, !systemImages.count(header));
     if (!found) log("NSLookupSymbolInImage(%s): not found", name.c_str());
     c.ret(found);
 }

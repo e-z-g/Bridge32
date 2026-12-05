@@ -59,6 +59,9 @@ public:
 
     // Loads the container at `offset` in the file (0: the file is the container).
     PefFragment load(const std::string &path, uint32_t offset = 0, uint32_t length = 0);
+    // Loads a container held in memory (GetMemFragment: REALbasic's plugins, kept as 'PLCN' resources); `name` is
+    // for messages and the fragment's path.
+    PefFragment loadBytes(std::vector<uint8_t> data, const std::string &name);
 
 private:
     GuestMemory &mem_;

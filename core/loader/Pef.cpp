@@ -259,6 +259,10 @@ PefFragment PefLoader::load(const std::string &path, uint32_t offset, uint32_t l
         size_t end = length ? std::min<size_t>(data.size(), size_t(offset) + length) : data.size();
         data = std::vector<uint8_t>(data.begin() + offset, data.begin() + long(end));
     }
+    return loadBytes(std::move(data), path);
+}
+
+PefFragment PefLoader::loadBytes(std::vector<uint8_t> data, const std::string &path) {
     Reader r{data};
     if (data.size() < kSectionHeaders || std::memcmp(data.data(), "Joy!peffpwpc", 12) != 0)
         fatal("%s is not a PowerPC PEF container", path.c_str());

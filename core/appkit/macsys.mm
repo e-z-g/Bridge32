@@ -1423,9 +1423,32 @@ B32_THUNK(__CFCopySystemVersionDictionary) {
 
 // OSErr Gestalt(OSType selector, SInt32 *response): the guest sees Mac OS X 10.6.8,
 // the last system that ran both its PowerPC-era and Intel-era APIs.
+// Selectors a program set itself (SetGestaltValue, NewGestaltValue, ReplaceGestaltValue: REALbasic's runtime sets
+// one of its own), answered before the system's.
+namespace {
+std::mutex programGestaltLock;
+std::unordered_map<uint32_t, int32_t> programGestalt;
+void setProgramGestalt(Call &c) {
+    uint32_t selector = c.args.u32();
+    int32_t value = c.args.i32();
+    std::lock_guard guard(programGestaltLock);
+    programGestalt[selector] = value;
+    c.ret(0);
+}
+}  // namespace
+B32_THUNK(_SetGestaltValue) { setProgramGestalt(c); }
+B32_THUNK(_NewGestaltValue) { setProgramGestalt(c); }
+B32_THUNK(_ReplaceGestaltValue) { setProgramGestalt(c); }
 B32_THUNK(_Gestalt) {
     uint32_t selector = c.args.u32();
     GuestAddr out = c.args.ptr();
+    {
+        std::lock_guard guard(programGestaltLock);
+        if (auto it = programGestalt.find(selector); it != programGestalt.end()) {
+            if (out) c.mem.write<int32_t>(out, it->second);
+            return c.ret(0);
+        }
+    }
     int32_t value = -1;
     switch (selector) {
     case 'sysv': value = 0x1068; break;

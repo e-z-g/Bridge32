@@ -100,8 +100,12 @@ public:
     // GetDiskFragment: the PEF container at offset (length 0: to the end) of the file's data fork, loaded once and
     // its init routine run on the calling thread; a connection for cfmSymbol, 0 if it isn't one. *main gets its main.
     uint32_t cfmLoadFile(Cpu &cpu, const std::string &path, uint32_t offset, uint32_t length, GuestAddr *main);
-    // A fragment's init routine, given a CFragSystem7InitBlock that locates it in the file; its result.
-    int32_t runPefInit(Cpu &cpu, GuestAddr init, const std::string &file);
+    // GetMemFragment: the PEF container at `address` (length bytes) in guest memory, loaded once (by its address)
+    // and its init routine run; a connection, 0 if it isn't one.
+    uint32_t cfmLoadMemory(Cpu &cpu, GuestAddr address, uint32_t length, const std::string &name, GuestAddr *main);
+    // A fragment's init routine, given a CFragSystem7InitBlock that locates it in the file (or, with `address`, in
+    // memory: kMemoryCFragLocator); its result.
+    int32_t runPefInit(Cpu &cpu, GuestAddr init, const std::string &file, GuestAddr address = 0, uint32_t length = 0);
 #endif
     // A function the app or a guest library loaded so far exports under this name, or 0: for an import that
     // found nothing when its image was bound.
