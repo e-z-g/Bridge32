@@ -1,0 +1,211 @@
+// HITheme's drawing calls, forwarded to the host's HIToolbox, which still draws them (HIThemeDrawButton and the
+// others are in the 64-bit Carbon). The guest's draw-info records are read field by field at their i386 offsets
+// (the 10.4u SDK's HITheme.h, measured with tools/apple-docs/i386layout.py; 68k alignment, so 2-byte packing) into
+// the host's own records, whose layout is the host compiler's. HIRect is four floats in the guest, four doubles here.
+// Revolution (HTML Stripper) draws all its controls with these.
+#include "core/Log.h"
+#include "core/Runtime.h"
+#include "core/objc/Bridge.h"
+#include "core/thunks/Thunks.h"
+
+#import <Carbon/Carbon.h>
+
+using namespace b32;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
+namespace {
+
+CGRect guestRect(Call &c, GuestAddr p) {
+    if (!p) return CGRectZero;
+    return CGRectMake(c.mem.read<float>(p), c.mem.read<float>(p + 4), c.mem.read<float>(p + 8), c.mem.read<float>(p + 12));
+}
+void putRect(Call &c, GuestAddr p, CGRect r) {
+    if (!p) return;
+    c.mem.write<float>(p, float(r.origin.x));
+    c.mem.write<float>(p + 4, float(r.origin.y));
+    c.mem.write<float>(p + 8, float(r.size.width));
+    c.mem.write<float>(p + 12, float(r.size.height));
+}
+CGContextRef context(Call &c, GuestAddr guest) { return (CGContextRef)c.rt.bridge().toHost(guest); }
+
+// HIThemeTrackDrawInfo, i386: version 0, kind 4 (UInt16), bounds 6, min 22, max 26, value 30, reserved 34,
+// attributes 38 (UInt16), enableState 40, filler1 41, trackInfo 42 (scrollbar: viewsize 42, pressState 46;
+// slider: thumbDir 42, pressState 43; progress: phase 42). 48 bytes.
+HIThemeTrackDrawInfo trackInfo(Call &c, GuestAddr p) {
+    HIThemeTrackDrawInfo t{};
+    t.version = 0;
+    t.kind = c.mem.read<uint16_t>(p + 4);
+    t.bounds = guestRect(c, p + 6);
+    t.min = c.mem.read<int32_t>(p + 22);
+    t.max = c.mem.read<int32_t>(p + 26);
+    t.value = c.mem.read<int32_t>(p + 30);
+    t.attributes = c.mem.read<uint16_t>(p + 38);
+    t.enableState = c.mem.read<uint8_t>(p + 40);
+    switch (t.kind) {
+    case kThemeSmallScrollBar:
+    case kThemeMediumScrollBar:
+        t.trackInfo.scrollbar.viewsize = c.mem.read<int32_t>(p + 42);
+        t.trackInfo.scrollbar.pressState = c.mem.read<uint8_t>(p + 46);
+        break;
+    case kThemeMediumProgressBar:
+    case kThemeLargeProgressBar:
+    case kThemeMediumIndeterminateBar:
+    case kThemeLargeIndeterminateBar:
+        t.trackInfo.progress.phase = c.mem.read<uint8_t>(p + 42);
+        break;
+    default:
+        t.trackInfo.slider.thumbDir = c.mem.read<uint8_t>(p + 42);
+        t.trackInfo.slider.pressState = c.mem.read<uint8_t>(p + 43);
+        break;
+    }
+    return t;
+}
+
+}  // namespace
+
+// OSStatus HIThemeDrawTrack(const HIThemeTrackDrawInfo *, const HIRect *ghost, CGContextRef, HIThemeOrientation)
+B32_THUNK(_HIThemeDrawTrack) {
+    GuestAddr info = c.args.ptr(), ghost = c.args.ptr();
+    CGContextRef ctx = context(c, c.args.ptr());
+    HIThemeOrientation orientation = c.args.u32();
+    if (!info || !ctx) return c.ret(uint32_t(-50));
+    HIThemeTrackDrawInfo t = trackInfo(c, info);
+    CGRect g = guestRect(c, ghost);
+    c.ret(uint32_t(HIThemeDrawTrack(&t, ghost ? &g : nullptr, ctx, orientation)));
+}
+// OSStatus HIThemeDrawTrackTickMarks(const HIThemeTrackDrawInfo *, ItemCount, CGContextRef, HIThemeOrientation)
+B32_THUNK(_HIThemeDrawTrackTickMarks) {
+    GuestAddr info = c.args.ptr();
+    ItemCount ticks = c.args.u32();
+    CGContextRef ctx = context(c, c.args.ptr());
+    HIThemeOrientation orientation = c.args.u32();
+    if (!info || !ctx) return c.ret(uint32_t(-50));
+    HIThemeTrackDrawInfo t = trackInfo(c, info);
+    c.ret(uint32_t(HIThemeDrawTrackTickMarks(&t, ticks, ctx, orientation)));
+}
+// OSStatus HIThemeDrawButton(const HIRect *, const HIThemeButtonDrawInfo *, CGContextRef, HIThemeOrientation,
+// HIRect *outLabelRect). i386: version 0, state 4, kind 8 (UInt16), value 10, adornment 12, animation 14 (two
+// CFAbsoluteTimes, or a frame index UInt32).
+B32_THUNK(_HIThemeDrawButton) {
+    CGRect bounds = guestRect(c, c.args.ptr());
+    GuestAddr info = c.args.ptr();
+    CGContextRef ctx = context(c, c.args.ptr());
+    HIThemeOrientation orientation = c.args.u32();
+    GuestAddr label = c.args.ptr();
+    if (!info || !ctx) return c.ret(uint32_t(-50));
+    HIThemeButtonDrawInfo b{};
+    b.version = c.mem.read<uint32_t>(info) ? 1 : 0;
+    b.state = c.mem.read<uint32_t>(info + 4);
+    b.kind = c.mem.read<uint16_t>(info + 8);
+    b.value = c.mem.read<uint16_t>(info + 10);
+    b.adornment = c.mem.read<uint16_t>(info + 12);
+    if (b.version == 1) b.animation.frame.index = c.mem.read<uint32_t>(info + 14);
+    else b.animation.time.start = b.animation.time.current = 0;
+    CGRect out = CGRectZero;
+    OSStatus status = HIThemeDrawButton(&bounds, &b, ctx, orientation, label ? &out : nullptr);
+    putRect(c, label, out);
+    c.ret(uint32_t(status));
+}
+// OSStatus HIThemeDrawFocusRect(const HIRect *, Boolean hasFocus, CGContextRef, HIThemeOrientation)
+B32_THUNK(_HIThemeDrawFocusRect) {
+    CGRect bounds = guestRect(c, c.args.ptr());
+    Boolean focus = Boolean(c.args.u32() & 0xFF);
+    CGContextRef ctx = context(c, c.args.ptr());
+    HIThemeOrientation orientation = c.args.u32();
+    if (!ctx) return c.ret(uint32_t(-50));
+    c.ret(uint32_t(HIThemeDrawFocusRect(&bounds, focus, ctx, orientation)));
+}
+// OSStatus HIThemeDrawFrame(const HIRect *, const HIThemeFrameDrawInfo *, CGContextRef, HIThemeOrientation).
+// i386: version 0, kind 4, state 8, isFocused 12.
+B32_THUNK(_HIThemeDrawFrame) {
+    CGRect bounds = guestRect(c, c.args.ptr());
+    GuestAddr info = c.args.ptr();
+    CGContextRef ctx = context(c, c.args.ptr());
+    HIThemeOrientation orientation = c.args.u32();
+    if (!info || !ctx) return c.ret(uint32_t(-50));
+    HIThemeFrameDrawInfo f{};
+    f.kind = c.mem.read<uint32_t>(info + 4);
+    f.state = c.mem.read<uint32_t>(info + 8);
+    f.isFocused = c.mem.read<uint8_t>(info + 12);
+    c.ret(uint32_t(HIThemeDrawFrame(&bounds, &f, ctx, orientation)));
+}
+// OSStatus HIThemeDrawGroupBox(const HIRect *, const HIThemeGroupBoxDrawInfo *, CGContextRef, HIThemeOrientation).
+// i386: version 0, state 4, kind 8.
+B32_THUNK(_HIThemeDrawGroupBox) {
+    CGRect bounds = guestRect(c, c.args.ptr());
+    GuestAddr info = c.args.ptr();
+    CGContextRef ctx = context(c, c.args.ptr());
+    HIThemeOrientation orientation = c.args.u32();
+    if (!info || !ctx) return c.ret(uint32_t(-50));
+    HIThemeGroupBoxDrawInfo g{};
+    g.state = c.mem.read<uint32_t>(info + 4);
+    g.kind = c.mem.read<uint32_t>(info + 8);
+    c.ret(uint32_t(HIThemeDrawGroupBox(&bounds, &g, ctx, orientation)));
+}
+// OSStatus HIThemeDrawTab(const HIRect *, const HIThemeTabDrawInfo *, CGContextRef, HIThemeOrientation,
+// HIRect *outLabelRect). i386: version 0, style 4 (UInt16), direction 6 (UInt16), size 8, adornment 12; version 1
+// adds kind 16 and position 20.
+B32_THUNK(_HIThemeDrawTab) {
+    CGRect bounds = guestRect(c, c.args.ptr());
+    GuestAddr info = c.args.ptr();
+    CGContextRef ctx = context(c, c.args.ptr());
+    HIThemeOrientation orientation = c.args.u32();
+    GuestAddr label = c.args.ptr();
+    if (!info || !ctx) return c.ret(uint32_t(-50));
+    HIThemeTabDrawInfo t{};
+    t.version = 1;
+    t.style = c.mem.read<uint16_t>(info + 4);
+    t.direction = c.mem.read<uint16_t>(info + 6);
+    t.size = c.mem.read<uint32_t>(info + 8);
+    t.adornment = c.mem.read<uint32_t>(info + 12);
+    if (c.mem.read<uint32_t>(info) >= 1) {
+        t.kind = c.mem.read<uint32_t>(info + 16);
+        t.position = c.mem.read<uint32_t>(info + 20);
+    } else {
+        t.kind = kHIThemeTabKindNormal;
+        t.position = kHIThemeTabPositionOnly;
+    }
+    CGRect out = CGRectZero;
+    OSStatus status = HIThemeDrawTab(&bounds, &t, ctx, orientation, label ? &out : nullptr);
+    putRect(c, label, out);
+    c.ret(uint32_t(status));
+}
+// OSStatus HIThemeDrawTabPane(const HIRect *, const HIThemeTabPaneDrawInfo *, CGContextRef, HIThemeOrientation).
+// i386: version 0, state 4, direction 8 (UInt16), size 10; version 1 adds kind 14 and adornment 18.
+B32_THUNK(_HIThemeDrawTabPane) {
+    CGRect bounds = guestRect(c, c.args.ptr());
+    GuestAddr info = c.args.ptr();
+    CGContextRef ctx = context(c, c.args.ptr());
+    HIThemeOrientation orientation = c.args.u32();
+    if (!info || !ctx) return c.ret(uint32_t(-50));
+    HIThemeTabPaneDrawInfo t{};
+    t.version = 1;
+    t.state = c.mem.read<uint32_t>(info + 4);
+    t.direction = c.mem.read<uint16_t>(info + 8);
+    t.size = c.mem.read<uint32_t>(info + 10);
+    if (c.mem.read<uint32_t>(info) >= 1) {
+        t.kind = c.mem.read<uint32_t>(info + 14);
+        t.adornment = c.mem.read<uint32_t>(info + 18);
+    } else {
+        t.kind = kHIThemeTabKindNormal;
+        t.adornment = kHIThemeTabPaneAdornmentNormal;
+    }
+    c.ret(uint32_t(HIThemeDrawTabPane(&bounds, &t, ctx, orientation)));
+}
+// OSStatus HIThemeDrawBackground(const HIRect *, const HIThemeBackgroundDrawInfo *, CGContextRef,
+// HIThemeOrientation). i386: version 0, state 4, kind 8.
+B32_THUNK(_HIThemeDrawBackground) {
+    CGRect bounds = guestRect(c, c.args.ptr());
+    GuestAddr info = c.args.ptr();
+    CGContextRef ctx = context(c, c.args.ptr());
+    HIThemeOrientation orientation = c.args.u32();
+    if (!info || !ctx) return c.ret(uint32_t(-50));
+    HIThemeBackgroundDrawInfo b{};
+    b.state = c.mem.read<uint32_t>(info + 4);
+    b.kind = c.mem.read<uint32_t>(info + 8);
+    c.ret(uint32_t(HIThemeDrawBackground(&bounds, &b, ctx, orientation)));
+}
+
+#pragma clang diagnostic pop

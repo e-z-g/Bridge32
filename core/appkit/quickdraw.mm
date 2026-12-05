@@ -568,7 +568,13 @@ B32_THUNK(_GetPixBaseAddr) { c.ret(c.mem.read<uint32_t>(c.mem.read<uint32_t>(c.a
 // long GetPixRowBytes(PixMapHandle)
 B32_THUNK(_GetPixRowBytes) { c.ret(c.mem.read<uint16_t>(c.mem.read<uint32_t>(c.args.ptr()) + 4) & 0x3fff); }
 // void GetPixBounds(PixMapHandle, Rect *out)
-B32_THUNK(_GetPixBounds) { copyRect(c.rt, c.args.ptr(), c.mem.read<uint32_t>(c.args.ptr()) + 6); }
+// Rect *GetPixBounds(PixMapHandle, Rect *bounds). The arguments are read one at a time: as arguments of one call
+// their order isn't fixed, and clang read the handle as the place to write, writing the bounds over its master pointer.
+B32_THUNK(_GetPixBounds) {
+    GuestAddr handle = c.args.ptr(), bounds = c.args.ptr();
+    if (handle && bounds) copyRect(c.rt, bounds, c.mem.read<uint32_t>(handle) + 6);
+    c.ret(bounds);
+}
 
 // --- rect arithmetic and the drawing calls a game still makes ----------------
 // (SetRect itself is in carbon_ui.mm, with the windows.)

@@ -3177,6 +3177,13 @@ GuestAddr menuFromResource(Call &c, int16_t id) {
 NSMenuItem *itemOf(CMenu *menu, int index) {  // 1-based
     return menu && index >= 1 && index <= menu->menu.numberOfItems ? [menu->menu itemAtIndex:index - 1] : nil;
 }
+// The (MenuRef, MenuItemIndex) a menu item call starts with, read in order: two reads in one argument list have no
+// fixed order (GetPixBounds wrote to the wrong place that way).
+NSMenuItem *itemArg(Call &c) {
+    CMenu *menu = menuOf(c.args.ptr());
+    int index = c.args.i32() & 0xffff;
+    return itemOf(menu, index);
+}
 // The program's menu bar (SetMenuBar, InsertMenu, DeleteMenu), shown in the Mac's menu bar after the application
 // menu on DrawMenuBar and InvalMenuBar. A choice there comes back as the Menu Manager gave it: the next event is a
 // mouse-down in the menu bar (FindWindow answers inMenuBar for it), and MenuSelect returns the menu's id in the high
@@ -3479,7 +3486,7 @@ B32_THUNK(_IsWindowHilited) {
 B32_THUNK(_DrawGrowIcon) { c.args.ptr(); }
 // void SetItemCmd(MenuRef, short item, CharParameter): SetMenuItemCommandKey's character key.
 B32_THUNK(_SetItemCmd) {
-    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    NSMenuItem *item = itemArg(c);
     uint8_t key = uint8_t(c.args.u32());
     if (item) item.keyEquivalent = key > 0x20 && key < 0x7F ? [NSString stringWithFormat:@"%c", tolower(key)] : @"";
 }
@@ -3511,7 +3518,7 @@ void b32::appkit::carbonCheckMenuItemTitled(GuestAddr handle, const std::string 
 // OSErr SetMenuItemCommandKey(MenuRef, MenuItemIndex, Boolean virtualKey, UInt16 key): a character key becomes the
 // item's key equivalent; a virtual key code is left.
 B32_THUNK(_SetMenuItemCommandKey) {
-    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    NSMenuItem *item = itemArg(c);
     bool isVirtual = c.args.u32() & 0xff;
     uint16_t key = uint16_t(c.args.u32());
     if (item && !isVirtual && key > 0x20 && key < 0x7F) item.keyEquivalent = [NSString stringWithFormat:@"%c", tolower(key)];
@@ -3526,11 +3533,11 @@ B32_THUNK(_IsMenuItemEnabled) {
     c.ret(item && item.enabled ? 1 : 0);
 }
 B32_THUNK(_CheckMenuItem) {
-    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    NSMenuItem *item = itemArg(c);
     item.state = (c.args.u32() & 0xff) ? NSControlStateValueOn : NSControlStateValueOff;
 }
-B32_THUNK(_EnableMenuItem) { itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff).enabled = YES; }
-B32_THUNK(_DisableMenuItem) { itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff).enabled = NO; }
+B32_THUNK(_EnableMenuItem) { itemArg(c).enabled = YES; }
+B32_THUNK(_DisableMenuItem) { itemArg(c).enabled = NO; }
 // void EnableMenuCommand(MenuRef, MenuCommand), DisableMenuCommand(...): the items with that command, in the menu or
 // (a null one) in every menu, the application menu's among them (a program enables Preferences so).
 namespace {
@@ -3647,7 +3654,7 @@ B32_THUNK(_HMGetHelpMenu) {
 // void GetMenuItemText(MenuRef, MenuItemIndex, Str255), SetMenuItemText(MenuRef, MenuItemIndex, ConstStr255Param):
 // the item's title, in Mac Roman (CrossCards keeps its scenarios' names in a pop-up menu and reads the chosen one).
 B32_THUNK(_GetMenuItemText) {
-    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    NSMenuItem *item = itemArg(c);
     GuestAddr out = c.args.ptr();
     if (!out) return;
     NSData *bytes = [(item ? item.title : @"") dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
@@ -3656,7 +3663,7 @@ B32_THUNK(_GetMenuItemText) {
     c.mem.copyIn(out + 1, bytes.bytes, length);
 }
 B32_THUNK(_SetMenuItemText) {
-    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    NSMenuItem *item = itemArg(c);
     GuestAddr text = c.args.ptr();
     if (!item || !text) return;
     NSString *title = [[[NSString alloc] initWithBytes:c.mem.ptr<char>(text + 1) length:c.mem.read<uint8_t>(text)
@@ -3685,7 +3692,7 @@ B32_THUNK(_GetMenuID) {
 // assertion failed when GetIndMenuItemWithCommandID found no item for a command it had set.
 // OSStatus SetMenuItemCommandID(MenuRef, MenuItemIndex, MenuCommand): the item's tag, as GetMenuItemCommandID reads.
 B32_THUNK(_SetMenuItemCommandID) {
-    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    NSMenuItem *item = itemArg(c);
     uint32_t command = c.args.u32();
     if (item) item.tag = NSInteger(command);
     c.ret(item ? 0 : uint32_t(-5604));  // menuItemNotFoundErr
@@ -3702,14 +3709,14 @@ NSEventModifierFlags menuModifiers(uint8_t modifiers) {
 }
 }  // namespace
 B32_THUNK(_SetMenuItemModifiers) {
-    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    NSMenuItem *item = itemArg(c);
     uint8_t modifiers = uint8_t(c.args.u32());
     if (item) item.keyEquivalentModifierMask = menuModifiers(modifiers);
     c.ret(item ? 0 : uint32_t(-5604));
 }
 // OSStatus GetMenuItemModifiers(MenuRef, MenuItemIndex, UInt8 *)
 B32_THUNK(_GetMenuItemModifiers) {
-    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    NSMenuItem *item = itemArg(c);
     GuestAddr out = c.args.ptr();
     uint8_t modifiers = 0;
     if (item) {
@@ -3725,7 +3732,7 @@ B32_THUNK(_GetMenuItemModifiers) {
 // void SetItemStyle(MenuRef, MenuItemIndex, StyleParameter): QuickDraw's bold (1), italic (2) and underline (4) as
 // the item's attributed title.
 B32_THUNK(_SetItemStyle) {
-    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    NSMenuItem *item = itemArg(c);
     uint32_t style = c.args.u32() & 0xff;
     if (!item) return;
     if (!style) {
@@ -3744,7 +3751,7 @@ B32_THUNK(_SetItemStyle) {
 // OSStatus SetMenuItemTextWithCFString(MenuRef, MenuItemIndex, CFStringRef), SetMenuTitleWithCFString(MenuRef,
 // CFStringRef), CopyMenuItemTextAsCFString(MenuRef, MenuItemIndex, CFStringRef *)
 B32_THUNK(_SetMenuItemTextWithCFString) {
-    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    NSMenuItem *item = itemArg(c);
     id text = object(c);
     if (item) item.title = [text isKindOfClass:[NSString class]] ? (NSString *)text : @"";
     c.ret(item ? 0 : uint32_t(-5604));
@@ -3756,7 +3763,7 @@ B32_THUNK(_SetMenuTitleWithCFString) {
     c.ret(menu ? 0 : uint32_t(-50));
 }
 B32_THUNK(_CopyMenuItemTextAsCFString) {
-    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    NSMenuItem *item = itemArg(c);
     GuestAddr out = c.args.ptr();
     if (out) c.mem.write<uint32_t>(out, item ? bridge(c).toGuest([item.title copy]) : 0);
     c.ret(item ? 0 : uint32_t(-5604));
@@ -3887,7 +3894,7 @@ B32_THUNK(_ChangeWindowAttributes) {
     c.ret(0);
 }
 B32_THUNK(_GetMenuItemCommandID) {
-    NSMenuItem *item = itemOf(menuOf(c.args.ptr()), c.args.i32() & 0xffff);
+    NSMenuItem *item = itemArg(c);
     GuestAddr out = c.args.ptr();
     if (out) c.mem.write<uint32_t>(out, item ? uint32_t(item.tag) : 0);
     c.ret(0);
