@@ -504,6 +504,39 @@ B32_THUNK(_CGContextClipToRect) {
     auto ctx = ref<CGContextRef>(c);
     CGContextClipToRect(ctx, rect(c));
 }
+// void CGContextClipToRects(CGContextRef, const CGRect rects[], size_t count), CGContextAddRects, CGContextFillRects
+// and CGContextStrokeRect's array forms: the guest's CGRects are four floats.
+namespace {
+std::vector<CGRect> guestRects(Call &c, GuestAddr at, uint32_t count) {
+    std::vector<CGRect> rects(count);
+    for (uint32_t i = 0; i < count; i++) {
+        GuestAddr r = at + i * 16;
+        rects[i] = CGRectMake(c.mem.read<float>(r), c.mem.read<float>(r + 4), c.mem.read<float>(r + 8), c.mem.read<float>(r + 12));
+    }
+    return rects;
+}
+}  // namespace
+B32_THUNK(_CGContextClipToRects) {
+    auto ctx = ref<CGContextRef>(c);
+    GuestAddr at = c.args.ptr();
+    uint32_t count = c.args.u32();
+    auto rects = guestRects(c, at, count);
+    CGContextClipToRects(ctx, rects.data(), count);
+}
+B32_THUNK(_CGContextAddRects) {
+    auto ctx = ref<CGContextRef>(c);
+    GuestAddr at = c.args.ptr();
+    uint32_t count = c.args.u32();
+    auto rects = guestRects(c, at, count);
+    CGContextAddRects(ctx, rects.data(), count);
+}
+B32_THUNK(_CGContextFillRects) {
+    auto ctx = ref<CGContextRef>(c);
+    GuestAddr at = c.args.ptr();
+    uint32_t count = c.args.u32();
+    auto rects = guestRects(c, at, count);
+    CGContextFillRects(ctx, rects.data(), count);
+}
 B32_THUNK(_CGContextConcatCTM) {
     auto ctx = ref<CGContextRef>(c);
     CGContextConcatCTM(ctx, transform(c));

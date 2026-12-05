@@ -15,6 +15,7 @@
 
 #import <AppKit/AppKit.h>
 #include <vector>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <crt_externs.h>
 #include <cmath>
@@ -72,12 +73,18 @@ namespace {
 NSWindow *screenClickWindow = nil;  // set while a click given in screen coordinates (@x,y) is posted to its window
 // The application's visible windows, front to back: those of -orderedWindows, then visible ones it leaves out (Adobe
 // AIR's full-screen window, AIR_FullScreenContentWindow, is not in it, and a click went to AIR's hidden window).
+// AppKit's own windows are left out: macOS 26 keeps an _NSGlassEffectWindow (Swift's AppKit._NSGlassEffectWindow)
+// of the application's in front of the others, and Otis's clicks went to it.
+bool isAppKitsOwn(NSWindow *w) {
+    NSString *name = NSStringFromClass(w.class);
+    return [name hasPrefix:@"_NS"] || [name containsString:@"._NS"];
+}
 NSArray<NSWindow *> *visibleWindows() {
     NSMutableArray<NSWindow *> *found = [NSMutableArray array];
     for (NSWindow *w in NSApp.orderedWindows)
-        if (w.isVisible && w.contentView) [found addObject:w];
+        if (w.isVisible && w.contentView && !isAppKitsOwn(w)) [found addObject:w];
     for (NSWindow *w in NSApp.windows)
-        if (w.isVisible && w.contentView && ![found containsObject:w]) [found addObject:w];
+        if (w.isVisible && w.contentView && !isAppKitsOwn(w) && ![found containsObject:w]) [found addObject:w];
     return found;
 }
 NSWindow *inputWindow() {
@@ -93,6 +100,15 @@ void postMouse(NSEventType type, CGPoint topLeft) {
     NSPoint delta = scripted ? NSMakePoint(topLeft.x - scriptedContent.x, topLeft.y - scriptedContent.y) : NSZeroPoint;
     NSRect content = [w contentRectForFrameRect:w.frame];
     NSPoint at = NSMakePoint(topLeft.x, content.size.height - topLeft.y);
+    // A point on a sheet in front of the window goes to the sheet (Otis's New Game sheet, not in -orderedWindows),
+    // in its own coordinates: the window under it takes no clicks while it is up.
+    if (NSWindow *sheet = w.attachedSheet) {
+        NSPoint onScreen = [w convertPointToScreen:at];
+        if (NSPointInRect(onScreen, sheet.frame)) {
+            w = sheet;
+            at = [sheet convertPointFromScreen:onScreen];
+        }
+    }
     scripted = true;
     scriptedContent = NSMakePoint(topLeft.x, topLeft.y);
     scriptedAt = NSMakePoint(content.origin.x + topLeft.x, NSScreen.screens.firstObject.frame.size.height - NSMaxY(content) + topLeft.y);
@@ -112,6 +128,36 @@ void postMouse(NSEventType type, CGPoint topLeft) {
             if (withDelta.windowNumber == w.windowNumber) e = withDelta;
         }
         CFRelease(cg);
+    }
+    // B32_TRACE_EVENTS=1: the view a scripted press lands on, and the views above it, and whether the window is key.
+    static const bool traceEvents = getenv("B32_TRACE_EVENTS") != nullptr;
+    if (traceEvents && type == NSEventTypeLeftMouseDown) {
+        NSView *frameView = w.contentView.superview ?: w.contentView;
+        NSView *hit = [frameView hitTest:[frameView convertPoint:at fromView:nil]];
+        NSMutableString *chain = [NSMutableString string];
+        for (NSView *v = hit; v; v = v.superview) [chain appendFormat:@" %s", object_getClassName(v)];
+        log("scripted press at %.0f,%.0f of '%s' (key %d, main %d, app active %d) hits%s", at.x, at.y, w.title.UTF8String,
+            w.isKeyWindow, w.isMainWindow, NSApp.isActive, chain.UTF8String);
+        for (NSWindow *other in NSApp.orderedWindows)
+            log("    window %s '%s' frame %s visible %d onscreen %d level %ld alpha %.2f", object_getClassName(other),
+                other.title.UTF8String, NSStringFromRect(other.frame).UTF8String, other.isVisible, other.isOnActiveSpace,
+                (long)other.level, other.alphaValue);
+        if (NSApp.modalWindow) log("    an application-modal session is running for '%s'", NSApp.modalWindow.title.UTF8String);
+        // The text in the windows in front (an alert's message and buttons).
+        for (NSWindow *other in NSApp.orderedWindows) {
+            if (other == w || !other.isVisible) continue;
+            NSMutableArray<NSView *> *todo = [NSMutableArray arrayWithObject:other.contentView ?: [NSView new]];
+            NSMutableString *texts = [NSMutableString string];
+            while (todo.count) {
+                NSView *v = todo.lastObject;
+                [todo removeLastObject];
+                [todo addObjectsFromArray:v.subviews];
+                if ([v isKindOfClass:[NSTextField class]] && ((NSTextField *)v).stringValue.length)
+                    [texts appendFormat:@" [%@]", ((NSTextField *)v).stringValue];
+                if ([v isKindOfClass:[NSButton class]] && ((NSButton *)v).title.length) [texts appendFormat:@" <%@>", ((NSButton *)v).title];
+            }
+            log("    text in %s:%s", object_getClassName(other), texts.UTF8String);
+        }
     }
     [NSApp postEvent:e atStart:NO];
 }
@@ -499,6 +545,43 @@ NSRect guestRect(OverrideCall &o) {
     return rect;
 }
 }  // namespace
+// NSTextAlignment: an i386 program's right is 1 and centre 2 (the Mac's own order until the arm64 SDK), the
+// host's centre 1 and right 2 (iOS's order, which arm64 macOS took up); left 0, justified 3, natural 4 in both.
+// So every alignment passing through NSCell, NSControl, NSText, NSParagraphStyle and NSTextTab is turned round
+// (Otis's buttons, centred in its nib, drew their titles at the right).
+namespace {
+NSUInteger swapAlignment(NSUInteger a) { return a == 1 ? 2 : a == 2 ? 1 : a; }
+bool hasTextAlignment(id receiver) {
+    if (object_isClass(receiver)) return false;
+    for (Class c : {[NSCell class], [NSControl class], [NSText class], [NSParagraphStyle class], [NSTextTab class]})
+        if ([receiver isKindOfClass:c]) return true;
+    return false;
+}
+bool isAttributedTextWithAlignment(id receiver) {
+    return !object_isClass(receiver) && ([receiver isKindOfClass:[NSMutableAttributedString class]] || [receiver isKindOfClass:[NSText class]]);
+}
+}  // namespace
+B32_OVERRIDE_WHEN_SUPER(hasTextAlignment, "alignment") {
+    auto get = o.superClass ? (NSUInteger(*)(id, SEL))class_getMethodImplementation(o.superClass, o.sel)
+                            : (NSUInteger(*)(id, SEL))objc_msgSend;
+    o.c.ret(uint32_t(swapAlignment(get(o.receiver, o.sel))));
+}
+B32_OVERRIDE_WHEN_SUPER(hasTextAlignment, "setAlignment:") {
+    NSUInteger a = swapAlignment(o.args.u32());
+    auto set = o.superClass ? (void (*)(id, SEL, NSUInteger))class_getMethodImplementation(o.superClass, o.sel)
+                            : (void (*)(id, SEL, NSUInteger))objc_msgSend;
+    set(o.receiver, o.sel, a);
+}
+B32_OVERRIDE_WHEN_SUPER(isAttributedTextWithAlignment, "setAlignment:range:") {
+    NSUInteger a = swapAlignment(o.args.u32());
+    NSRange range;
+    range.location = o.args.u32();
+    range.length = o.args.u32();
+    auto set = o.superClass ? (void (*)(id, SEL, NSUInteger, NSRange))class_getMethodImplementation(o.superClass, o.sel)
+                            : (void (*)(id, SEL, NSUInteger, NSRange))objc_msgSend;
+    set(o.receiver, o.sel, a, range);
+}
+
 B32_OVERRIDE_WHEN_SUPER(isWindowInstance, "initWithContentRect:styleMask:backing:defer:") {
     NSRect rect = guestRect(o);
     NSWindowStyleMask style = o.args.u32();
@@ -1217,6 +1300,14 @@ AlertText alertText(Call &c) {
     t.message = formatted(c, format);
     return t;
 }
+// B32_AUTO_OK=1: the panel is logged and answered with its default button without being shown, as -[NSAlert
+// runModal] is (Sparkle's "Check for updates on startup?" in Otis held every scripted click).
+bool autoAnswered(const AlertText &t) {
+    static const bool autoOk = getenv("B32_AUTO_OK") != nullptr;
+    if (autoOk) b32::log("B32_AUTO_OK: answering the panel \"%s\" (%s) with \"%s\"", t.title.UTF8String, t.message.UTF8String,
+                         t.defaultButton.UTF8String ?: "OK");
+    return autoOk;
+}
 }  // namespace
 
 #pragma clang diagnostic push
@@ -1224,18 +1315,21 @@ AlertText alertText(Call &c) {
 // On the main thread, where AppKit runs a modal panel: Allegro's allegro_message comes from its game thread.
 B32_THUNK(_NSRunAlertPanel) {
     AlertText t = alertText(c);
+    if (autoAnswered(t)) return c.ret(uint32_t(NSAlertDefaultReturn));
     __block NSInteger answer = 0;
     b32::appkit::onMainThread(^{ answer = NSRunAlertPanel(t.title, @"%@", t.defaultButton, t.alternate, t.other, t.message); });
     c.ret(uint32_t(answer));
 }
 B32_THUNK(_NSRunCriticalAlertPanel) {
     AlertText t = alertText(c);
+    if (autoAnswered(t)) return c.ret(uint32_t(NSAlertDefaultReturn));
     __block NSInteger answer = 0;
     b32::appkit::onMainThread(^{ answer = NSRunCriticalAlertPanel(t.title, @"%@", t.defaultButton, t.alternate, t.other, t.message); });
     c.ret(uint32_t(answer));
 }
 B32_THUNK(_NSRunInformationalAlertPanel) {
     AlertText t = alertText(c);
+    if (autoAnswered(t)) return c.ret(uint32_t(NSAlertDefaultReturn));
     __block NSInteger answer = 0;
     b32::appkit::onMainThread(^{ answer = NSRunInformationalAlertPanel(t.title, @"%@", t.defaultButton, t.alternate, t.other, t.message); });
     c.ret(uint32_t(answer));
@@ -1248,6 +1342,29 @@ B32_THUNK(_NSReleaseAlertPanel) { NSReleaseAlertPanel(bridge(c).toHost(c.args.pt
 // title, default, alternate, other, window, delegate, didEnd:, didDismiss:, contextInfo, message format,
 // arguments... The delegate is the guest's, so the selectors reach its methods; contextInfo goes over as
 // a pointer into guest memory, which the bridge turns back into the guest's address.
+// NSColor *NSReadPixel(NSPoint): the host's, from the view that has the focus (an i386 NSPoint is two floats).
+B32_THUNK(_NSReadPixel) {
+    float x = c.args.f32(), y = c.args.f32();
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    NSColor *color = NSReadPixel(NSMakePoint(x, y));
+#pragma clang diagnostic pop
+    c.ret(c.rt.bridge().toGuest(color));
+}
+
+// The private window-server transitions (CGSNewTransition, CGSInvokeTransition, CGSReleaseTransition, on the
+// connection from _CGSDefaultConnection): a fade, cube or flip over a window while its contents change (Otis
+// between its screens). Each succeeds and draws nothing, so the window changes at once, without the effect.
+B32_THUNK(__CGSDefaultConnection) { c.ret(1); }
+B32_THUNK(_CGSNewTransition) {
+    c.args.u32(); c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 1);
+    c.ret(0);
+}
+B32_THUNK(_CGSInvokeTransition) { c.ret(0); }
+B32_THUNK(_CGSReleaseTransition) { c.ret(0); }
+
 // NSString *NSFileTypeForHFSTypeCode(OSType), OSType NSHFSTypeCodeFromFileType(NSString *): the host's (a type code
 // as a quoted string, "'TEXT'").
 B32_THUNK(_NSFileTypeForHFSTypeCode) {

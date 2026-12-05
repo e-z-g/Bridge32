@@ -325,7 +325,8 @@ uint32_t UnicornCpu::runUntilSvc() {
                 log("guest at eip=0x%08x esp=0x%08x ebp=0x%08x; frames%s", eip, reg(ESP), reg(EBP), frames.c_str());
                 log("  eax %08x ebx %08x ecx %08x edx %08x esi %08x edi %08x", reg(EAX), reg(EBX), reg(ECX), reg(EDX),
                     reg(ESI), reg(EDI));
-                continue;
+                // Not `continue`: the halt may have come just as the guest reached a stub's or the sentinel's
+                // hlt, which the checks below still have to take (resuming there ran past the sentinel).
             }
             GuestAddr trap = eip - 1;
             if (trap == layout::kSentinel) return kSentinelSvc;
