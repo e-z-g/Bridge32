@@ -479,9 +479,15 @@ B32_THUNK(_LSFindApplicationForInfo) {
     c.ret(uint32_t(-10814));  // kLSApplicationNotFoundErr
 }
 
-// --- keyboard layout: none, so SDL keeps its US key map --------------------------------
+// --- keyboard layout ------------------------------------------------------------------------
 
-B32_THUNK(_TISCopyCurrentKeyboardLayoutInputSource) { c.ret(0); }
+// TISInputSourceRef TISCopyCurrentKeyboardLayoutInputSource(void): the host's, at +1 (the guest releases it). It was
+// NULL, to leave SDL its US key map; but SDL 1.3 fills its keymap only when the layout differs from the one it last
+// saw, NULL at first, so every key's symbol stayed 0 (Giana's Return took no key at all).
+B32_THUNK(_TISCopyCurrentKeyboardLayoutInputSource) {
+    TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
+    c.ret(source ? c.rt.bridge().toGuest((id)source) : 0);
+}
 // The current input source itself is the host's (Unity 4 players read its type and compare it with
 // kTISTypeKeyboardLayout, and stopped on the NULL it was before): its properties are the host's, bridged.
 B32_THUNK(_TISGetInputSourceProperty) {
