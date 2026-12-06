@@ -775,6 +775,13 @@ B32_OVERRIDE_WHEN_SUPER(isWindow, "setContentSize:") {
         return;
     }
     if (window == b32::appkit::emulatedDisplayWindow()) b32::appkit::setEmulatedDisplayWindow(nil);
+    // The size it already has changes nothing. Today's AppKit lays the views out again even so, and StarCraft 1.18
+    // sets its content size again from its view's frame-change notification: the two went round until AppKit stopped
+    // the process (a re-entered -[NSView resizeSubviewsWithOldSize:]).
+    static const bool trace = getenv("B32_TRACE_WINDOWS") != nullptr;
+    NSSize now = [window contentRectForFrameRect:window.frame].size;
+    if (trace) log("setContentSize: %g x %g (now %g x %g)", size.width, size.height, now.width, now.height);
+    if (NSEqualSizes(now, size)) return;
     if (o.superClass)
         ((void (*)(id, SEL, NSSize))class_getMethodImplementation(o.superClass, o.sel))(window, o.sel, size);
     else

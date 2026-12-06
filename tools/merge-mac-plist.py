@@ -42,6 +42,10 @@ def main():
         merged["CFBundleIdentifier"] = "local.bridge32." + identifier
     merged.update({k: shell[k] for k in FROM_SHELL if k in shell})
     merged.setdefault("NSPrincipalClass", "NSApplication")
+    # A program that doesn't say it supports high-resolution displays ran on a Retina Mac at a backing scale of 1
+    # (magnified); the shell, built against today's SDK, would be given 2. StarCraft 1.18 sets its content size to its
+    # view's size in backing pixels from its frame-change notification, which at 2 doubled the window without end.
+    merged.setdefault("NSHighResolutionCapable", False)
     with open(out_path, "wb") as f:
         plistlib.dump(merged, f)
 
