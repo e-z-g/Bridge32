@@ -317,7 +317,7 @@ void dumpTexture(GLsizei width, GLsizei height, GLenum format, GLenum type, cons
     const uint16_t *s = static_cast<const uint16_t *>(data);
     for (size_t i = 0; i < size_t(width) * size_t(height); i++) {
         uint8_t *o = &rgba[i * 4];
-        if (type == GL_UNSIGNED_BYTE && format == GL_RGBA) std::memcpy(o, b + i * 4, 4);
+        if ((type == GL_UNSIGNED_BYTE || type == GL_UNSIGNED_INT_8_8_8_8_REV) && format == GL_RGBA) std::memcpy(o, b + i * 4, 4);
         else if (type == GL_UNSIGNED_BYTE && format == GL_RGB) o[0] = b[i * 3], o[1] = b[i * 3 + 1], o[2] = b[i * 3 + 2], o[3] = 255;
         else if (type == GL_UNSIGNED_BYTE && format == GL_BGR) o[0] = b[i * 3 + 2], o[1] = b[i * 3 + 1], o[2] = b[i * 3], o[3] = 255;
         else if (type == GL_UNSIGNED_BYTE && format == GL_ALPHA) o[0] = o[1] = o[2] = 255, o[3] = b[i];

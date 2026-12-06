@@ -208,4 +208,38 @@ B32_THUNK(_HIThemeDrawBackground) {
     c.ret(uint32_t(HIThemeDrawBackground(&bounds, &b, ctx, orientation)));
 }
 
+// OSStatus GetThemeTextColor(ThemeTextColor, SInt16 depth, Boolean colorDevice, RGBColor *) and
+// GetThemeBrushAsColor(ThemeBrush, SInt16, Boolean, RGBColor *): the host's answer, an RGBColor (three UInt16s).
+// In the host's 64-bit HIToolbox but left out of its headers; the prototypes are the 10.4u SDK's (Appearance.h).
+extern "C" OSStatus GetThemeTextColor(ThemeTextColor, SInt16, Boolean, RGBColor *);
+extern "C" OSStatus GetThemeBrushAsColor(ThemeBrush, SInt16, Boolean, RGBColor *);
+namespace {
+void putRGB(Call &c, GuestAddr out, const RGBColor &rgb) {
+    if (!out) return;
+    c.mem.write<uint16_t>(out, rgb.red);
+    c.mem.write<uint16_t>(out + 2, rgb.green);
+    c.mem.write<uint16_t>(out + 4, rgb.blue);
+}
+}  // namespace
+B32_THUNK(_GetThemeTextColor) {
+    ThemeTextColor which = ThemeTextColor(c.args.i32());
+    SInt16 depth = SInt16(c.args.i32());
+    Boolean colour = Boolean(c.args.u32() & 0xFF);
+    GuestAddr out = c.args.ptr();
+    RGBColor rgb{};
+    OSStatus status = GetThemeTextColor(which, depth, colour, &rgb);
+    if (status == noErr) putRGB(c, out, rgb);
+    c.ret(uint32_t(status));
+}
+B32_THUNK(_GetThemeBrushAsColor) {
+    ThemeBrush which = ThemeBrush(c.args.i32());
+    SInt16 depth = SInt16(c.args.i32());
+    Boolean colour = Boolean(c.args.u32() & 0xFF);
+    GuestAddr out = c.args.ptr();
+    RGBColor rgb{};
+    OSStatus status = GetThemeBrushAsColor(which, depth, colour, &rgb);
+    if (status == noErr) putRGB(c, out, rgb);
+    c.ret(uint32_t(status));
+}
+
 #pragma clang diagnostic pop

@@ -117,7 +117,10 @@ B32_THUNK(_truncate) {
 }
 B32_THUNK(_access) {
     const char *path = c.mem.cstr(c.args.ptr());
-    retErrno(c, ::access(path, c.args.i32()));
+    int mode = c.args.i32();
+    int r = ::access(path, mode);
+    B32_FILE_LOG("access(%s, %d) = %d", path, mode, r);
+    retErrno(c, r);
 }
 
 // The guest's struct stat comes in two layouts, each with 32-bit time_t and long.

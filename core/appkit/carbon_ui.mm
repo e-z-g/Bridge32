@@ -261,6 +261,21 @@ void deliverKey(NSView *view, NSEvent *event, uint32_t kind);
         }
     return YES;
 }
+// kEventWindowActivated (5) and kEventWindowDeactivated (6) to the window's handlers as it becomes or stops being the
+// key window. Lazarus keeps its forms' and application's active state from them, and Game Maker 7's runner (built with
+// Lazarus) freezes its game while the application isn't active.
+- (void)sendActivation:(NSNotification *)note kind:(uint32_t)kind {
+    for (auto &[handle, window] : windows)
+        if (window->window == note.object) {
+            GuestAddr event = makeEvent(runtime(), kClassWindow, kind);
+            setParam<uint32_t>(event, kDirectObject, handle);
+            dispatchTo(event, window->target);
+            releaseEvent(runtime(), event);
+            return;
+        }
+}
+- (void)windowDidBecomeKey:(NSNotification *)note { [self sendActivation:note kind:5]; }
+- (void)windowDidResignKey:(NSNotification *)note { [self sendActivation:note kind:6]; }
 @end
 
 // A borderless window refuses the keyboard unless it says otherwise, and a full-screen game needs it.
@@ -1617,6 +1632,10 @@ B32_THUNK(_ShowWindow) {
     if (w) runOnMainThread(^{
             wasVisible = w->window.visible;
             [w->window makeKeyAndOrderFront:nil];
+            // In a test run's background application the window never becomes key: say it did (B32_ASSUME_ACTIVE).
+            static const bool assume = getenv("B32_ASSUME_ACTIVE") != nullptr;
+            if (assume && !wasVisible && !w->window.keyWindow)
+                [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:w->window];
         });
     linkWindows(c);
     if (w && !wasVisible && !w->dialog && !w->panesOnly) {
@@ -2134,6 +2153,43 @@ B32_THUNK(_RemoveWindowProperty) {
     uint32_t creator = c.args.u32(), tag = c.args.u32();
     c.ret(windowProperties.erase({window, creator, tag}) ? 0 : uint32_t(kErrWindowPropertyNotFound));
 }
+// Control properties, as the window properties: Get, GetSize, Set and Remove(ControlRef, creator, tag, ...), kept by
+// control, creator and tag; controlPropertyNotFoundErr (-30715) when not there.
+std::map<std::tuple<GuestAddr, uint32_t, uint32_t>, std::vector<uint8_t>> controlProperties;
+B32_THUNK(_SetControlProperty) {
+    GuestAddr control = c.args.ptr();
+    uint32_t creator = c.args.u32(), tag = c.args.u32(), size = c.args.u32();
+    GuestAddr buffer = c.args.ptr();
+    std::vector<uint8_t> bytes(size);
+    for (uint32_t i = 0; buffer && i < size; i++) bytes[i] = c.mem.read<uint8_t>(buffer + i);
+    controlProperties[{control, creator, tag}] = std::move(bytes);
+    c.ret(0);
+}
+B32_THUNK(_GetControlProperty) {
+    GuestAddr control = c.args.ptr();
+    uint32_t creator = c.args.u32(), tag = c.args.u32(), size = c.args.u32();
+    GuestAddr actual = c.args.ptr(), buffer = c.args.ptr();
+    auto it = controlProperties.find({control, creator, tag});
+    if (it == controlProperties.end()) return c.ret(uint32_t(int32_t(-30715)));
+    uint32_t n = std::min<uint32_t>(size, uint32_t(it->second.size()));
+    for (uint32_t i = 0; buffer && i < n; i++) c.mem.write<uint8_t>(buffer + i, it->second[i]);
+    if (actual) c.mem.write<uint32_t>(actual, uint32_t(it->second.size()));
+    c.ret(0);
+}
+B32_THUNK(_GetControlPropertySize) {
+    GuestAddr control = c.args.ptr();
+    uint32_t creator = c.args.u32(), tag = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    auto it = controlProperties.find({control, creator, tag});
+    if (it == controlProperties.end()) return c.ret(uint32_t(int32_t(-30715)));
+    if (out) c.mem.write<uint32_t>(out, uint32_t(it->second.size()));
+    c.ret(0);
+}
+B32_THUNK(_RemoveControlProperty) {
+    GuestAddr control = c.args.ptr();
+    uint32_t creator = c.args.u32(), tag = c.args.u32();
+    c.ret(controlProperties.erase({control, creator, tag}) ? 0 : uint32_t(int32_t(-30715)));
+}
 // OSStatus SetWindowAlpha(WindowRef, CGFloat), GetWindowAlpha(WindowRef, CGFloat *): the NSWindow's alphaValue.
 B32_THUNK(_SetWindowAlpha) {
     CWindow *w = windowOf(c.args.ptr());
@@ -2644,6 +2700,29 @@ B32_THUNK(_HIViewSetNeedsDisplay) {
     }
     if (control) runOnMainThread(^{ ((NSView *)control->view).needsDisplay = YES; });
     c.ret(control ? 0 : uint32_t(kControlNotFound));
+}
+// OSStatus HIViewSetNeedsDisplayInRect(HIViewRef, const HIRect *, Boolean): as HIViewSetNeedsDisplay, the whole view.
+B32_THUNK(_HIViewSetNeedsDisplayInRect) {
+    CControl *control = controlOf(c.args.ptr());
+    c.args.ptr();
+    bool needs = c.args.u32() & 0xff;
+    if (control && needs) runOnMainThread(^{ ((NSView *)control->view).needsDisplay = YES; });
+    c.ret(control ? 0 : uint32_t(kControlNotFound));
+}
+// OSStatus HIViewChangeFeatures(HIViewRef, HIViewFeatures set, HIViewFeatures clear): the views here have no feature
+// bits to change; noErr.
+B32_THUNK(_HIViewChangeFeatures) { c.ret(0); }
+// OSStatus HIViewSetText(HIViewRef, CFStringRef): the text of a text field, else the title of a view that has one.
+B32_THUNK(_HIViewSetText) {
+    CControl *control = controlOf(c.args.ptr());
+    NSString *text = [[bridge(c).toHost(c.args.ptr()) copy] autorelease];
+    if (!control) return c.ret(uint32_t(kControlNotFound));
+    id view = control->view;
+    runOnMainThread(^{
+        if ([view isKindOfClass:[NSTextField class]]) ((NSTextField *)view).stringValue = text ?: @"";
+        else if ([view respondsToSelector:@selector(setTitle:)]) [view setTitle:text ?: @""];
+    });
+    c.ret(0);
 }
 // OSStatus HIViewSetNeedsDisplayInRegion(HIViewRef, RgnHandle, Boolean): as HIViewSetNeedsDisplay; the region isn't
 // kept, the next HIViewRender draws the whole view.
@@ -4096,6 +4175,20 @@ B32_THUNK(_ReceiveNextEvent) {
         else releaseEvent(c.rt, handle);
         return c.ret(0);
     }
+    // kEventDurationForever (-1) waits until something comes (Lazarus waits so in every idle moment; taken as 0, each
+    // wait failed with eventLoopTimedOutErr at once and it logged an error each time). An update due ends the wait too.
+    if (!event.valid && !event.mouse && timeout < 0) {
+        while (!event.valid && !event.mouse) {
+            event = pumpOne(0.1);
+            if (!event.valid && !event.mouse && takeUpdateEvent(c, updating)) {
+                GuestAddr handle = makeEvent(c.rt, kClassWindow, kWindowUpdate);
+                setParam<uint32_t>(handle, kDirectObject, updating);
+                if (out) c.mem.write<uint32_t>(out, handle);
+                else releaseEvent(c.rt, handle);
+                return c.ret(0);
+            }
+        }
+    }
     if (!event.valid && !event.mouse) event = pumpOne(std::max(timeout, 0.0));
     if (event.mouse) {
         if (out) c.mem.write<uint32_t>(out, event.mouse);
@@ -4760,6 +4853,70 @@ B32_THUNK(_FindWindow) {
         log("FindWindow(%d, %d): no window there;%s", h, v, frames.c_str());
     }
     c.ret(v < 22 ? 1 : 0);
+}
+// OSStatus FindWindowOfClass(const Point *where, WindowClass, WindowRef *out, WindowPartCode *part): FindWindow's
+// answer for a point given by address (the class not checked: Lazarus asks for kAllWindowClasses);
+// errWindowNotFound (-5603) when no window is there.
+B32_THUNK(_FindWindowOfClass) {
+    GuestAddr where = c.args.ptr();
+    c.args.u32();
+    GuestAddr out = c.args.ptr(), part = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    if (part) c.mem.write<int16_t>(part, 0);
+    if (!where) return c.ret(uint32_t(int32_t(-50)));
+    int16_t v = c.mem.read<int16_t>(where), h = c.mem.read<int16_t>(where + 2);
+    __block GuestAddr found = 0;
+    __block int16_t code = 0;
+    runOnMainThread(^{
+        CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
+        NSPoint cocoa = NSMakePoint(h, screen - v);
+        for (NSWindow *ns in NSApp.orderedWindows) {
+            if (!ns.visible || !NSPointInRect(cocoa, ns.frame)) continue;
+            for (auto &[handle, w] : windows)
+                if (w->window == ns) {
+                    found = handle;
+                    code = NSPointInRect(cocoa, [ns contentRectForFrameRect:ns.frame]) ? 3 : 4;  // inContent, inDrag
+                    return;
+                }
+        }
+    });
+    if (!found) return c.ret(uint32_t(int32_t(-5603)));
+    if (out) c.mem.write<uint32_t>(out, found);
+    if (part) c.mem.write<int16_t>(part, code);
+    c.ret(0);
+}
+// WindowRef GetUserFocusWindow(void): the front window, as FrontNonFloatingWindow.
+B32_THUNK(_GetUserFocusWindow) { c.ret(b32_frontWindow(c)); }
+// Boolean IsWindowActive(WindowRef): its NSWindow is the key or main window.
+B32_THUNK(_IsWindowActive) {
+    CWindow *w = windowOf(c.args.ptr());
+    if (!w) return c.ret(0);
+    static const bool assume = getenv("B32_ASSUME_ACTIVE") != nullptr;
+    __block bool active = false;
+    NSWindow *ns = w->window;
+    runOnMainThread(^{ active = ns.keyWindow || ns.mainWindow || (assume && ns.visible); });
+    c.ret(active ? 1 : 0);
+}
+// OSStatus SetWindowModality(WindowRef, WindowModality, WindowRef unavailable): the window works as before, modal
+// or not (nothing here blocks other windows' clicks); noErr.
+B32_THUNK(_SetWindowModality) {
+    CWindow *w = windowOf(c.args.ptr());
+    c.ret(w ? 0 : uint32_t(int32_t(-5600)));
+}
+// OSStatus MoveWindowStructure(WindowRef, short h, short v): the frame's top left (title bar included) to (h, v).
+B32_THUNK(_MoveWindowStructure) {
+    GuestAddr handle = c.args.ptr();
+    int h = int16_t(c.args.u32()), v = int16_t(c.args.u32());
+    CWindow *w = windowOf(handle);
+    if (!w) return c.ret(uint32_t(int32_t(-5600)));
+    runOnMainThread(^{
+        CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
+        NSRect frame = w->window.frame;
+        [w->window setFrameTopLeftPoint:NSMakePoint(h, screen - v)];
+        (void)frame;
+    });
+    b32::appkit::syncWindowPort(c.rt, handle);
+    c.ret(0);
 }
 B32_THUNK(_InitCursor) {}
 // void HideCursor(void), ShowCursor(void): AppKit's hides, counted (the anaglyph calibration panel shows the cursor

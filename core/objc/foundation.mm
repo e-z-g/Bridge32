@@ -47,7 +47,12 @@ B32_THUNK(_NSGetUncaughtExceptionHandler) { c.ret(exceptionHandler); }
 // --- strings and geometry ------------------------------------------------------------------------
 
 B32_THUNK(_NSHomeDirectory) { c.ret(bridge(c).toGuest(NSHomeDirectory())); }
-B32_THUNK(_NSTemporaryDirectory) { c.ret(bridge(c).toGuest(NSTemporaryDirectory())); }
+// NSString *NSTemporaryDirectory(void): B32_TEMP_DIR if given (a test run keeps a program's temporary files, its own
+// logs among them, in its run folder), else the host's.
+B32_THUNK(_NSTemporaryDirectory) {
+    const char *own = getenv("B32_TEMP_DIR");
+    c.ret(bridge(c).toGuest(own && *own ? [@(own) stringByAppendingString:@"/"] : NSTemporaryDirectory()));
+}
 #if TARGET_OS_MACCATALYST
 B32_THUNK(_NSUserName) { c.ret(bridge(c).toGuest(@"mobile")); }  // the iOS user
 B32_THUNK(_NSFullUserName) { c.ret(bridge(c).toGuest(@"Mobile User")); }

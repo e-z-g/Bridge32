@@ -112,7 +112,7 @@ constexpr CFunction kCoreFoundation[] = {
     {"CFSetRemoveValue", "v:oo"}, {"CFSetSetValue", "v:oo"}, {"CFSetGetValue", "o:oo"},
     {"CFDictionaryRemoveAllValues", "v:o"}, {"CFDataDeleteBytes", "v:ozz"},
     {"CFURLCopyAbsoluteURL", "o:o"}, {"CFURLCreateWithFileSystemPathRelativeToBase", "o:oozuo"},
-    {"CFBundleCopyExecutableURL", "o:o"}, {"CFBundleCopyResourceURLsOfType", "o:ooo"},
+    {"CFBundleCopyResourceURLsOfType", "o:ooo"},
     {"CFBundleCopyResourceURLForLocalization", "o:ooooo"},
     {"CFBundleCopyBundleLocalizations", "o:o"}, {"CFBundleCopyPreferredLocalizationsFromArray", "o:o"}, {"CFBundleCopyLocalizationsForPreferences", "o:oo"},
     {"CFBundleCopyResourceURLsOfTypeForLocalization", "o:oooo"},
@@ -851,6 +851,18 @@ B32_THUNK(_CFBundleCopyAuxiliaryExecutableURL) {
         path = [path stringByAppendingPathComponent:(__bridge NSString *)name];
         if ([NSFileManager.defaultManager isExecutableFileAtPath:path]) url = (CFURLRef)CFBridgingRetain([NSURL fileURLWithPath:path]);
     }
+    c.ret(url ? bridge(c).toGuest((id)url) : 0);
+}
+// CFURLRef CFBundleCopyExecutableURL(CFBundleRef): for a wrapped app's main bundle, the guest's own program
+// (Contents/B32Guest/MacOS/<name>), not the wrapper's Bridge32. Game Maker 7's runner takes its working_directory
+// from it and loads the pictures beside its program from there (Animosity's sprite_add of its PNG files).
+B32_THUNK(_CFBundleCopyExecutableURL) {
+    auto bundle = (CFBundleRef)bridge(c).toHost(c.args.ptr());
+    CFURLRef url = nullptr;
+    if (bundle && bundle == CFBundleGetMainBundle() && NSBundle.mainBundle.infoDictionary[@"B32GuestExecutable"])
+        url = (CFURLRef)CFBridgingRetain([NSURL fileURLWithPath:@(c.rt.image().path.c_str())]);
+    else if (bundle)
+        url = CFBundleCopyExecutableURL(bundle);
     c.ret(url ? bridge(c).toGuest((id)url) : 0);
 }
 B32_THUNK(_CFBundleGetBundleWithIdentifier) {
