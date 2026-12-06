@@ -313,7 +313,21 @@ B32_THUNK(_madvise) { c.ret(0); }
 B32_THUNK(_tcflush) { c.ret(0); }
 B32_THUNK(_sigsetmask) { c.ret(0); }
 // Nothing delivers SIGALRM or the profiling signals to a guest.
-B32_THUNK(_setitimer) { c.ret(0); }
+// int setitimer(int which, const struct itimerval *value, struct itimerval *ovalue): no signal but a guest fault
+// is ever delivered to the guest (libsystem.cpp's sigaction), so a timer that is armed would never fire. Arming one
+// fails (EINVAL) rather than seem to succeed: ZDoom (strife) then counts time by polling, where with a success it
+// waited for SIGALRM's handler to post a semaphore and hung. Disarming one succeeds; the old value is always zero.
+B32_THUNK(_setitimer) {
+    c.args.i32();
+    GuestAddr value = c.args.ptr(), old = c.args.ptr();
+    if (old) for (int i = 0; i < 4; ++i) c.mem.write<uint32_t>(old + 4 * i, 0);
+    bool arms = value && (c.mem.read<uint32_t>(value + 8) || c.mem.read<uint32_t>(value + 12));
+    if (arms) {
+        setGuestErrno(c, EINVAL);
+        return c.ret(uint32_t(-1));
+    }
+    c.ret(0);
+}
 B32_THUNK(_proc_name) { c.ret(0); }
 // int proc_pidpath(int pid, void *buffer, uint32_t size): for this process the guest's executable, for
 // another the host's answer; the path's length, or 0.

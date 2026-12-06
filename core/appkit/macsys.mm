@@ -13,6 +13,7 @@
 #include "core/thunks/Discs.h"
 
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 #include <ApplicationServices/ApplicationServices.h>
 #include <Carbon/Carbon.h>
 #include <CoreVideo/CoreVideo.h>
@@ -342,15 +343,113 @@ B32_THUNK(_CGDisplayBestModeForParameters) {
 }
 // Display palettes, gamma and direct framebuffer access, gone from 64-bit
 // CoreGraphics; SDL 1.2's Quartz driver asks for them while setting up. None
-// is available: a null palette, no framebuffer address, and gamma calls fail,
+// is available but the framebuffer (below): a null palette, and gamma calls fail,
 // so SDL skips its fades.
 B32_THUNK(_CGPaletteCreateDefaultColorPalette) { c.ret(0); }
 B32_THUNK(_CGPaletteRelease) { c.args.ptr(); }
 B32_THUNK(_CGPaletteSetColorAtIndex) {}
 B32_THUNK(_CGDisplayCanSetPalette) { c.args.u32(); c.ret(0); }
 B32_THUNK(_CGDisplaySetPalette) { c.ret(1001); }  // kCGErrorIllegalArgument
-B32_THUNK(_CGDisplayBaseAddress) { c.args.u32(); c.ret(0); }
-B32_THUNK(_CGDisplayBytesPerRow) { c.args.u32(); c.ret(0); }
+// void *CGDisplayBaseAddress(display), size_t CGDisplayBytesPerRow(display): the display's memory, which a program
+// with a captured display draws its picture into (SDL 1.2.15 on 10.6 and before, for a software surface in full
+// screen: strife's ZDoom). No Mac today hands that out, so the guest gets a buffer of its own at the display's size
+// (the mode the game set, or the screen's), 32 bits a pixel as the mode says, and a timer shows it 60 times a second
+// in the game's full-screen view (carbonFullScreenView: scaled to the screen, or a window with B32_WINDOWED). With 0
+// here SDL's flip thread copied each frame to address 0 and its main thread waited for it.
+namespace {
+struct FrameBuffer {
+    std::mutex lock;
+    GuestAddr guest = 0;
+    uint8_t *pixels = nullptr;
+    int width = 0, height = 0;
+    CALayer *layer = nil;
+    dispatch_source_t timer = nullptr;
+};
+FrameBuffer frameBuffer;
+
+void frameBufferSize(CGDirectDisplayID display, int &width, int &height) {
+    if (!appkit::emulatedDisplaySize(width, height) || width <= 0 || height <= 0) {
+        width = int(CGDisplayPixelsWide(display ? display : CGMainDisplayID()));
+        height = int(CGDisplayPixelsHigh(display ? display : CGMainDisplayID()));
+    }
+}
+
+void showFrameBuffer() {
+    CGImageRef image = nullptr;
+    CALayer *layer = nil;
+    {
+        std::lock_guard guard(frameBuffer.lock);
+        if (!frameBuffer.pixels || !frameBuffer.layer) return;
+        static CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+#if defined(B32_GUEST_BIG_ENDIAN)
+        const CGBitmapInfo order = kCGBitmapByteOrder32Big;
+#else
+        const CGBitmapInfo order = kCGBitmapByteOrder32Little;
+#endif
+        CGContextRef context = CGBitmapContextCreate(frameBuffer.pixels, frameBuffer.width, frameBuffer.height, 8,
+                                                     size_t(frameBuffer.width) * 4, space,
+                                                     kCGImageAlphaNoneSkipFirst | order);
+        if (context) {
+            image = CGBitmapContextCreateImage(context);  // a copy, so the guest may go on drawing
+            CGContextRelease(context);
+        }
+        layer = frameBuffer.layer;
+    }
+    if (!image) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.contents = (__bridge id)image;
+    [CATransaction commit];
+    CGImageRelease(image);
+}
+
+GuestAddr frameBufferFor(Call &c, CGDirectDisplayID display) {
+    int width, height;
+    frameBufferSize(display, width, height);
+    bool first;
+    GuestAddr guest;
+    {
+        std::lock_guard guard(frameBuffer.lock);
+        if (frameBuffer.guest && frameBuffer.width == width && frameBuffer.height == height) return frameBuffer.guest;
+        // A buffer of a new size; an older one is kept, as the guest may still write to it.
+        frameBuffer.guest = guest = c.heap.calloc(uint32_t(width) * uint32_t(height), 4);
+        frameBuffer.pixels = c.mem.ptr<uint8_t>(frameBuffer.guest);
+        frameBuffer.width = width;
+        frameBuffer.height = height;
+        first = !frameBuffer.timer;
+        if (first) frameBuffer.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                              dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+    }
+    // Outside the lock: the view is made on the main thread, which may be this one.
+    if (first) {
+        __block int w = width, h = height;
+        appkit::onMainThread(^{
+            NSView *view = appkit::carbonFullScreenView(w, h);
+            view.wantsLayer = YES;
+            CALayer *layer = [CALayer layer];
+            layer.frame = view.bounds;
+            layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+            layer.contentsGravity = kCAGravityResize;
+            layer.magnificationFilter = kCAFilterNearest;
+            layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+            [view.layer addSublayer:layer];
+            std::lock_guard inner(frameBuffer.lock);
+            frameBuffer.layer = [layer retain];
+        });
+        dispatch_source_set_timer(frameBuffer.timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 60, NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(frameBuffer.timer, ^{ showFrameBuffer(); });
+        dispatch_resume(frameBuffer.timer);
+    }
+    if (getenv("B32_TRACE_WINDOWS")) log("CGDisplayBaseAddress: a %d x %d frame buffer at 0x%08x", width, height, guest);
+    return guest;
+}
+}  // namespace
+B32_THUNK(_CGDisplayBaseAddress) { c.ret(frameBufferFor(c, c.args.u32())); }
+B32_THUNK(_CGDisplayBytesPerRow) {
+    int width, height;
+    frameBufferSize(c.args.u32(), width, height);
+    c.ret(uint32_t(width) * 4);
+}
 B32_THUNK(_CGDisplayBeamPosition) { c.args.u32(); c.ret(0); }
 B32_THUNK(_CGGetDisplayTransferByFormula) { c.ret(1000); }  // kCGErrorFailure
 B32_THUNK(_CGSetDisplayTransferByFormula) { c.ret(1000); }
