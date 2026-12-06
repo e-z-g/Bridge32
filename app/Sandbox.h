@@ -4,8 +4,9 @@
 // files. The sandbox holds for every process the guest starts, too.
 //
 // Signals: only to this process and its children. Files: written, made, renamed or deleted only in the folder the
-// app is in (the test copy), the user's Library folders a program keeps its own data in, the temporary folders and
-// /dev, and the folders in B32_SANDBOX_WRITE (colon-separated). Everything else is read-only; reading isn't limited.
+// app is in (the test copy), the user's Library (not its folders of the user's own data, nor LaunchAgents and the
+// like), the temporary folders and /dev, and the folders in B32_SANDBOX_WRITE (colon-separated). Everything else is
+// read-only; reading isn't limited.
 #pragma once
 
 #import <Foundation/Foundation.h>
@@ -39,9 +40,6 @@ inline void enterSandbox(NSString *bundlePath) {
     NSMutableArray<NSString *> *writable = [NSMutableArray arrayWithObjects:bundlePath.stringByDeletingLastPathComponent,
                                                                            NSTemporaryDirectory(), @"/private/tmp",
                                                                            @"/private/var/folders", @"/dev", nil];
-    for (NSString *library in @[@"Preferences", @"Application Support", @"Caches", @"Saved Application State", @"Logs",
-                                @"Cookies", @"HTTPStorages", @"WebKit", @"Autosave Information"])
-        [writable addObject:[[home stringByAppendingPathComponent:@"Library"] stringByAppendingPathComponent:library]];
     if (const char *more = getenv("B32_SANDBOX_WRITE"))
         for (NSString *dir in [@(more) componentsSeparatedByString:@":"])
             if (dir.length) [writable addObject:dir];
@@ -50,6 +48,18 @@ inline void enterSandbox(NSString *bundlePath) {
                           "(deny signal)\n(allow signal (target self))\n(allow signal (target children))\n"
                           "(deny file-write*)\n(allow file-write*";
     for (NSString *dir in writable) profile += "\n  (subpath " + sandboxQuote(dir) + ")";
+    // The user's Library, where programs keep their data in folders of every name (Game Maker's runner in
+    // ~/Library/<company>/<game>: Animosity), but not the folders that hold the user's own data or start programs
+    // (the maintainer's choice, 5 December 2026).
+    NSString *library = [home stringByAppendingPathComponent:@"Library"];
+    profile += "\n  (require-all (subpath " + sandboxQuote(library) + ")\n    (require-not (require-any";
+    for (NSString *kept in @[@"Keychains", @"Mail", @"Messages", @"Safari", @"Containers", @"Group Containers",
+                             @"Mobile Documents", @"CloudStorage", @"Calendars", @"Accounts", @"LaunchAgents",
+                             @"Daemon Containers", @"Application Scripts", @"Biome", @"IdentityServices", @"Photos",
+                             @"Passes", @"Shortcuts", @"Developer", @"Sharing", @"Suggestions", @"Reminders",
+                             @"Services", @"Application Support/AddressBook", @"Application Support/com.apple.TCC"])
+        profile += "\n      (subpath " + sandboxQuote([library stringByAppendingPathComponent:kept]) + ")";
+    profile += ")))";
     profile += ")\n";
 
     char *error = nullptr;
