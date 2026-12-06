@@ -837,6 +837,25 @@ NSUInteger fastEnumerate(Bridge &bridge, Trampoline *t, void **args) {
     return n;
 }
 
+// Today's NSOpenGLView is backed by a layer whose -display calls -[NSOpenGLContext setView:], which holds the
+// context's lock while it calls the view's -update and -reshape. A guest's -reshape that waits for its own render
+// thread (Funky Smugglers' GameThreadInterface::Resize) then waits for ever: that thread is in -flushBuffer,
+// waiting for the same lock. setView: is replaced in AppKit with a call of the original that marks the thread
+// while it runs, and trampolineEntry sends such a call again from the main queue after. The class is found by
+// name: a shell without AppKit has none, and nothing is replaced.
+thread_local int openGLSetViewDepth = 0;
+IMP originalSetView = nullptr;
+void markedSetView(id self, SEL cmd, id view) {
+    openGLSetViewDepth++;
+    reinterpret_cast<void (*)(id, SEL, id)>(originalSetView)(self, cmd, view);
+    openGLSetViewDepth--;
+}
+__attribute__((constructor)) void markOpenGLSetView() {
+    Class context = objc_getClass("NSOpenGLContext");
+    Method m = context ? class_getInstanceMethod(context, sel_registerName("setView:")) : nullptr;
+    if (m) originalSetView = method_setImplementation(m, reinterpret_cast<IMP>(markedSetView));
+}
+
 void trampolineEntry(ffi_cif *cif, void *ret, void **args, void *user) {
     auto *t = static_cast<Trampoline *>(user);
     if (t->hostOriginal) {
@@ -855,6 +874,20 @@ void trampolineEntry(ffi_cif *cif, void *ret, void **args, void *user) {
     if (trace && (traceAll || std::strstr(bridge.selName(t->sel), trace)))
         log("host -> guest %c[%s %s]", object_isClass(*static_cast<id *>(args[0])) ? '+' : '-',
             object_getClassName(*static_cast<id *>(args[0])), bridge.selName(t->sel));
+    // A guest view's -update or -reshape called from inside -[NSOpenGLContext setView:] (above): sent again once
+    // the main queue runs, when the context's lock is free.
+    if (openGLSetViewDepth > 0 && t->call->sig.ret.code == 'v') {
+        const char *name = bridge.selName(t->sel);
+        if (std::strcmp(name, "reshape") == 0 || std::strcmp(name, "update") == 0) {
+            id receiver = [*static_cast<id *>(args[0]) retain];
+            SEL sel = sel_registerName(name);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(receiver, sel);
+                [receiver release];
+            });
+            return;
+        }
+    }
     Runtime &rt = bridge.runtime();
     Cpu *cpu = &Runtime::threadCpu();
     const Signature &sig = t->call->sig;
