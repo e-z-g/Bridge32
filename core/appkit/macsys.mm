@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <set>
@@ -945,9 +946,21 @@ const char *const kHidKeyNames[0xe8] = {
 constexpr uint32_t kCookieBase = 0x100;
 constexpr int32_t kUnsupported = int32_t(0xe00002c7);  // kIOReturnUnsupported
 
-uint32_t virtualKeyboard() {
-    static uint32_t handle = mintFake("IOHIDDevice", "", 0);
+// The keyboard sits under an IOUSBInterface under an IOUSBDevice, as a USB keyboard does: Apple's HID Utilities
+// (Unity 1.x and 2.x players) read a device's usage, vendor and name only after finding its two parents in the
+// IOService plane and the second one's properties, and queue only devices whose usage they read.
+uint32_t usbDevice() {
+    static uint32_t handle = mintFake("IOUSBDevice", "", 0);
     return handle;
+}
+uint32_t virtualKeyboard() {
+    static uint32_t handle = mintFake("IOHIDDevice", "", mintFake("IOUSBInterface", "", usbDevice()));
+    return handle;
+}
+NSDictionary *usbDeviceProperties() {
+    static NSDictionary *properties = [@{@"USB Product Name": @"Bridge32 Keyboard", @"USB Vendor Name": @"Bridge32",
+                                         @"idVendor": @0x05ac, @"idProduct": @0x0221, @"locationID": @0x1d100000} retain];
+    return properties;
 }
 NSDictionary *keyboardProperties() {
     static NSDictionary *properties = [] {
@@ -962,7 +975,7 @@ NSDictionary *keyboardProperties() {
                                      @"Usage": @6, @"Min": @0, @"Max": @0, @"ScaledMin": @0, @"ScaledMax": @0,
                                      @"Name": @"Keyboard", @"Elements": keys};
         return [@{@"Product": @"Bridge32 Keyboard", @"Manufacturer": @"Bridge32", @"VendorID": @0x05ac,
-                  @"ProductID": @0x0221, @"LocationID": @0x1d100000, @"PrimaryUsagePage": @1, @"PrimaryUsage": @6,
+                  @"ProductID": @0x0221, @"VersionNumber": @1, @"LocationID": @0x1d100000, @"PrimaryUsagePage": @1, @"PrimaryUsage": @6,
                   @"Transport": @"USB", @"Elements": @[collection]} retain];
     }();
     return properties;
@@ -1001,7 +1014,7 @@ GuestAddr keyboardDevice(Call &c) {
             "_b32hid_success", "_b32hid_success", "_b32hid_success",                     // open, close, setRemovalCallback
             "_b32hid_getElementValue", "_b32hid_unsupported", "_b32hid_getElementValue",   // get, set, query
             "_b32hid_success", "_b32hid_success",                                          // start, stop all queues
-            "_b32hid_null", "_b32hid_null",                                                // allocQueue, allocOutputTransaction
+            "_b32hid_allocQueue", "_b32hid_null",                                          // allocQueue, allocOutputTransaction
             "_b32hid_unsupported", "_b32hid_unsupported", "_b32hid_unsupported", "_b32hid_unsupported",
         };
         device = makeComObject(c, kDevice, sizeof kDevice / sizeof *kDevice);
@@ -1036,6 +1049,138 @@ B32_THUNK(_b32hid_Release) { c.ret(1); }
 B32_THUNK(_b32hid_success) { c.ret(0); }
 B32_THUNK(_b32hid_null) { c.ret(0); }
 B32_THUNK(_b32hid_unsupported) { c.ret(uint32_t(kUnsupported)); }
+// The keyboard's event queues (IOHIDQueueInterface), as Apple's HID Utilities use them (Unity 1.x and 2.x
+// players: allocQueue, create, addElement for each key, start, then getNextEvent each frame until it underruns).
+// Each key's change of state, as noteKey records it, goes to every started queue that has the key's element.
+namespace {
+struct HidEvent {
+    uint32_t cookie;
+    int32_t value;
+    uint64_t when;
+};
+struct HidQueue {
+    uint32_t depth = 0;
+    bool started = false;
+    std::set<uint32_t> cookies;
+    std::deque<HidEvent> events;
+};
+std::mutex hidQueueLock;
+std::map<GuestAddr, HidQueue> hidQueues;
+constexpr int32_t kUnderrun = int32_t(0xe00002e7);  // kIOReturnUnderrun
+HidQueue *hidQueue(GuestAddr self) {  // under hidQueueLock
+    auto it = hidQueues.find(self);
+    return it == hidQueues.end() ? nullptr : &it->second;
+}
+}  // namespace
+namespace b32::appkit {
+void noteHidKey(unsigned short code, bool down) {
+    uint32_t usage = 0;
+    for (uint32_t u = 0; u < sizeof kHidToMacKey; u++)
+        if (kHidToMacKey[u] == code) { usage = u; break; }
+    if (!usage) return;
+    uint32_t cookie = kCookieBase + usage;
+    uint64_t now = mach_absolute_time();
+    std::lock_guard guard(hidQueueLock);
+    for (auto &[self, q] : hidQueues) {
+        if (!q.started || !q.cookies.count(cookie)) continue;
+        if (q.depth && q.events.size() >= q.depth) q.events.pop_front();
+        q.events.push_back({cookie, down ? 1 : 0, now});
+    }
+}
+}  // namespace b32::appkit
+// IOHIDQueueInterface **allocQueue(void *self)
+B32_THUNK(_b32hid_allocQueue) {
+    static const char *const kQueue[] = {
+        nullptr, "_b32hid_QueryInterface", "_b32hid_AddRef", "_b32hid_Release",
+        "_b32hid_unsupported", "_b32hid_null", "_b32hid_unsupported", "_b32hid_null",  // async source, port
+        "_b32hidq_create", "_b32hidq_dispose", "_b32hidq_addElement", "_b32hidq_removeElement",
+        "_b32hidq_hasElement", "_b32hidq_start", "_b32hidq_stop", "_b32hidq_getNextEvent",
+        "_b32hid_unsupported", "_b32hid_unsupported",  // setEventCallout, getEventCallout
+    };
+    GuestAddr queue = makeComObject(c, kQueue, sizeof kQueue / sizeof *kQueue);
+    b32::appkit::keyIsDown(0);  // the key monitor, on the first call
+    std::lock_guard guard(hidQueueLock);
+    hidQueues[queue];
+    c.ret(queue);
+}
+// IOReturn create(void *self, UInt32 flags, UInt32 depth)
+B32_THUNK(_b32hidq_create) {
+    GuestAddr self = c.args.ptr();
+    c.args.u32();
+    uint32_t depth = c.args.u32();
+    std::lock_guard guard(hidQueueLock);
+    HidQueue *q = hidQueue(self);
+    if (q) q->depth = depth;
+    c.ret(q ? 0 : uint32_t(kUnsupported));
+}
+// IOReturn dispose(void *self)
+B32_THUNK(_b32hidq_dispose) {
+    GuestAddr self = c.args.ptr();
+    std::lock_guard guard(hidQueueLock);
+    if (HidQueue *q = hidQueue(self)) *q = HidQueue{};
+    c.ret(0);
+}
+// IOReturn addElement(void *self, IOHIDElementCookie, UInt32 flags), removeElement(void *self, cookie)
+B32_THUNK(_b32hidq_addElement) {
+    GuestAddr self = c.args.ptr();
+    uint32_t cookie = c.args.u32();
+    std::lock_guard guard(hidQueueLock);
+    if (HidQueue *q = hidQueue(self)) q->cookies.insert(cookie);
+    c.ret(0);
+}
+B32_THUNK(_b32hidq_removeElement) {
+    GuestAddr self = c.args.ptr();
+    uint32_t cookie = c.args.u32();
+    std::lock_guard guard(hidQueueLock);
+    if (HidQueue *q = hidQueue(self)) q->cookies.erase(cookie);
+    c.ret(0);
+}
+// Boolean hasElement(void *self, IOHIDElementCookie)
+B32_THUNK(_b32hidq_hasElement) {
+    GuestAddr self = c.args.ptr();
+    uint32_t cookie = c.args.u32();
+    std::lock_guard guard(hidQueueLock);
+    HidQueue *q = hidQueue(self);
+    c.ret(q && q->cookies.count(cookie) ? 1 : 0);
+}
+// IOReturn start(void *self), stop(void *self)
+B32_THUNK(_b32hidq_start) {
+    GuestAddr self = c.args.ptr();
+    std::lock_guard guard(hidQueueLock);
+    if (HidQueue *q = hidQueue(self)) q->started = true;
+    c.ret(0);
+}
+B32_THUNK(_b32hidq_stop) {
+    GuestAddr self = c.args.ptr();
+    std::lock_guard guard(hidQueueLock);
+    if (HidQueue *q = hidQueue(self)) q->started = false;
+    c.ret(0);
+}
+// IOReturn getNextEvent(void *self, IOHIDEventStruct *, AbsoluteTime maxTime, UInt32 timeoutMS): the oldest
+// event, or kIOReturnUnderrun when there is none.
+B32_THUNK(_b32hidq_getNextEvent) {
+    GuestAddr self = c.args.ptr();
+    GuestAddr event = c.args.ptr();
+    HidEvent e{};
+    {
+        std::lock_guard guard(hidQueueLock);
+        HidQueue *q = hidQueue(self);
+        if (!q || q->events.empty() || !event) {
+            c.ret(uint32_t(kUnderrun));
+            return;
+        }
+        e = q->events.front();
+        q->events.pop_front();
+    }
+    c.mem.write<uint32_t>(event, 2);  // kIOHIDElementTypeInput_Button
+    c.mem.write<uint32_t>(event + 4, e.cookie);
+    c.mem.write<int32_t>(event + 8, e.value);
+    c.mem.write<uint32_t>(event + 12, uint32_t(e.when));
+    c.mem.write<uint32_t>(event + 16, uint32_t(e.when >> 32));
+    c.mem.write<uint32_t>(event + 20, 0);
+    c.mem.write<uint32_t>(event + 24, 0);
+    c.ret(0);
+}
 // IOReturn getElementValue(void *self, IOHIDElementCookie, IOHIDEventStruct *): type 0, cookie 4, value 8,
 // timestamp 12, longValueSize 20, longValue 24 (28 bytes in i386).
 B32_THUNK(_b32hid_getElementValue) {
@@ -1069,12 +1214,13 @@ B32_THUNK(_CFUUIDGetConstantUUIDWithBytes) {
     c.ret(uuid ? bridge(c).toGuest((id)uuid) : 0);
 }
 // kern_return_t IORegistryEntryCreateCFProperties(entry, CFMutableDictionaryRef *, allocator, options): the
-// keyboard's; no other entry's are read.
+// keyboard's and its USB device's; no other entry's are read.
 B32_THUNK(_IORegistryEntryCreateCFProperties) {
     uint32_t entry = c.args.u32();
     GuestAddr out = c.args.ptr();
-    if (entry && entry == virtualKeyboard()) {
-        if (out) c.mem.write<uint32_t>(out, bridge(c).toGuest([keyboardProperties() mutableCopy]));
+    if (entry && (entry == virtualKeyboard() || entry == usbDevice())) {
+        NSDictionary *properties = entry == usbDevice() ? usbDeviceProperties() : keyboardProperties();
+        if (out) c.mem.write<uint32_t>(out, bridge(c).toGuest([properties mutableCopy]));
         c.ret(kIOReturnSuccess);
         return;
     }
@@ -1341,8 +1487,9 @@ B32_THUNK(_IORegistryEntryCreateCFProperty) {
     uint32_t options = c.args.u32();
     if (FakeEntry fake = fakeEntry(entry); fake.cls) {
         id value = nil;
-        if (!strcmp(fake.cls, "IOHIDDevice")) {
-            value = [keyboardProperties()[key] retain];
+        if (!strcmp(fake.cls, "IOHIDDevice") || !strcmp(fake.cls, "IOUSBDevice") || !strcmp(fake.cls, "IOUSBInterface")) {
+            if (!strcmp(fake.cls, "IOHIDDevice")) value = [keyboardProperties()[key] retain];
+            else if (!strcmp(fake.cls, "IOUSBDevice")) value = [usbDeviceProperties()[key] retain];
             c.ret(value ? bridge(c).toGuest(value) : 0);
             return;
         }

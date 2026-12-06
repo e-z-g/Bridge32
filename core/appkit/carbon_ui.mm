@@ -137,8 +137,10 @@ GuestAddr appTarget(Call &c) {
 uint8_t keyState[16];
 void noteKey(unsigned short code, bool down) {
     if (code >= 128) return;
+    bool was = (keyState[code >> 3] >> (code & 7)) & 1;
     if (down) keyState[code >> 3] |= 1 << (code & 7);
     else keyState[code >> 3] &= ~(1 << (code & 7));
+    if (was != down) b32::appkit::noteHidKey(code, down);
 }
 
 GuestAddr makeEvent(Runtime &rt, uint32_t cls, uint32_t kind) {

@@ -48,6 +48,8 @@ bool scriptedPointer(double &x, double &y, bool &down);
 bool takeLatchedPress();
 // Whether a key (a Mac virtual key code) is down now, as GetKeys reports it (the HID keyboard in macsys.mm).
 bool keyIsDown(unsigned short code);
+// A key's change of state (a Cocoa key code), for the HID keyboard's event queues (core/appkit/macsys.mm).
+void noteHidKey(unsigned short code, bool down);
 // The path of a guest FSSpec, as the File Manager calls here resolve it (carbon_files.mm).
 std::string specFilePath(b32::Call &c, GuestAddr spec);
 // The same pointer in the frontmost window's content, from its top left, as B32_CLICKS gives it.
