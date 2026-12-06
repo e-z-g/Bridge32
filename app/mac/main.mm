@@ -38,17 +38,52 @@ std::unique_ptr<b32::Cpu> makeCpu(b32::GuestMemory &mem, b32::Cpu::SvcHandler ha
 #endif
 }
 
-// A program with an SBCL core saved into it (its last four bytes are the core's magic, "LCBS": xiotank, Thopter,
-// sanctuary) maps its 1.5 GB dynamic space at 0x10000000: it gets the high layout (libraries from 0x78000000, the heap
-// from 0x80000000), unless B32_HIGH_MEMORY says otherwise.
+// The high layout (libraries from 0x78000000, the heap from 0x81000000), unless B32_HIGH_MEMORY says otherwise, for
+// a program that wants the low address space: one with an SBCL core saved into it (its last four bytes are the core's
+// magic, "LCBS": xiotank, Thopter, sanctuary), whose 1.5 GB dynamic space is fixed at 0x10000000, and one whose i386
+// slice has a segment at 0x70000000 or above or a zero-filled one from 0 other than __PAGEZERO (TransGaming's Cider:
+// GTA Vice City).
+static bool wantsLowMemory(FILE *f) {
+    char tail[4] = {};
+    if (std::fseek(f, -4, SEEK_END) == 0 && std::fread(tail, 1, 4, f) == 4 && std::memcmp(tail, "LCBS", 4) == 0)
+        return true;
+    auto word = [f](long at, bool big) -> uint32_t {
+        uint32_t w = 0;
+        if (std::fseek(f, at, SEEK_SET) != 0 || std::fread(&w, 4, 1, f) != 1) return 0;
+        return big ? OSSwapBigToHostInt32(w) : w;
+    };
+    long base = 0;
+    if (word(0, true) == 0xcafebabe) {  // fat: the i386 slice
+        uint32_t n = word(4, true);
+        for (uint32_t i = 0; i < n && i < 16 && !base; i++)
+            if (word(8 + i * 20, true) == 7 /* CPU_TYPE_X86 */) base = long(word(8 + i * 20 + 8, true));
+        if (!base) return false;
+    }
+    if (word(base, false) != 0xfeedface) return false;
+    uint32_t ncmds = word(base + 16, false);
+    long cmd = base + 28;
+    for (uint32_t i = 0; i < ncmds && i < 256; i++) {
+        uint32_t kind = word(cmd, false), size = word(cmd + 4, false);
+        if (kind == 1 /* LC_SEGMENT */) {
+            char name[17] = {};
+            std::fseek(f, cmd + 8, SEEK_SET);
+            if (std::fread(name, 1, 16, f) != 16) return false;
+            uint32_t vmaddr = word(cmd + 24, false), vmsize = word(cmd + 28, false), filesize = word(cmd + 36, false);
+            if (vmsize && vmaddr >= 0x70000000 && vmaddr < 0xC0000000) return true;
+            if (vmaddr == 0 && filesize == 0 && vmsize > 0x10000000 && std::strcmp(name, "__PAGEZERO") != 0) return true;
+        }
+        if (size < 8) return false;
+        cmd += size;
+    }
+    return false;
+}
 static void chooseLayoutFor(const char *executable) {
     if (getenv("B32_HIGH_MEMORY")) return;
     FILE *f = std::fopen(executable, "rb");
     if (!f) return;
-    char tail[4] = {};
-    bool sbcl = std::fseek(f, -4, SEEK_END) == 0 && std::fread(tail, 1, 4, f) == 4 && std::memcmp(tail, "LCBS", 4) == 0;
+    bool wants = wantsLowMemory(f);
     std::fclose(f);
-    if (sbcl) setenv("B32_HIGH_MEMORY", "1", 0);
+    if (wants) setenv("B32_HIGH_MEMORY", "1", 0);
 }
 
 // Bridge32 --b32-exec <guest executable> <argv0> [args...]: another program the guest started (with
@@ -187,7 +222,12 @@ int main(int argc, char **argv) {
         // Started from Finder or open (by launchd) with no arguments: the guest gets the process serial
         // number argument older macOS passed then, which SDL 1.2's SDLMain and others read as a Finder
         // start (it then works from the folder the app is in).
-        if (argc == 1 && getppid() == 1) guestArgv.push_back("-psn_0_0");
+        // Not for a TransGaming Cider app with no CiderGameOptions in its Info.plist (GTA Vice City's Steam copy):
+        // on a Finder start Cider copies that key's string with strdup, NULL when it is missing, and Steam started
+        // the game with no arguments.
+        NSDictionary *info = bundle.infoDictionary;
+        bool ciderWithoutOptions = info[@"CiderBuild"] && !info[@"CiderGameOptions"];
+        if (argc == 1 && getppid() == 1 && !ciderWithoutOptions) guestArgv.push_back("-psn_0_0");
         std::vector<std::string> envp = {std::string("HOME=") + NSHomeDirectory().fileSystemRepresentation,
                                          std::string("TMPDIR=") + NSTemporaryDirectory().fileSystemRepresentation,
                                          std::string("USER=") + NSUserName().UTF8String, "PATH=/usr/bin:/bin:/usr/sbin:/sbin"};

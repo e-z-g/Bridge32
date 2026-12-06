@@ -112,6 +112,12 @@ if [ -d "$input/Contents" ]; then
            [ -e "$out/Contents/$(basename "$dir")" ] || ln -s "B32Guest/$(basename "$dir")" "$out/Contents/$(basename "$dir")" ;;
         esac
     done
+    # A program in the copy that lost its execute bit gets it back: a Steam download made with DepotDownloader
+    # leaves them off, and Wine (TransGaming's Cider: GTA Vice City) checks Frameworks/wineserver with access(X_OK)
+    # before starting it.
+    find "$out/Contents/B32Guest" -type f ! -perm -u+x -size -64M 2>/dev/null | while IFS= read -r file; do
+        case "$(file -b "$file")" in *Mach-O*executable*) chmod +x "$file" ;; esac
+    done
     fi
     python3 -I "$here/merge-mac-plist.py" "$guest/Contents/Info.plist" "$root/app/mac/Info.plist" "$out/Contents/Info.plist" "$executable"
     [ -n "$chdir_flag" ] && /usr/libexec/PlistBuddy -c "Add :B32GuestChdir bool true" "$out/Contents/Info.plist"

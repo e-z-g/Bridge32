@@ -388,6 +388,75 @@ B32_THUNK(_CGLDestroyContext) {
     if (handle) CGLDestroyContext((CGLContextObj)hostPointer(handle));
     c.ret(0);
 }
+// The rest of CGL's context calls a Wine port makes (TransGaming's Cider: GTA Vice City), on the host's context
+// through its handle. A parameter's values are as many as it has: four for the swap rectangle, two for the surface
+// backing size, one for the others.
+namespace {
+CGLContextObj cglContext(Call &c) { return (CGLContextObj)hostPointer(c.args.u32()); }
+int cglParameterCount(CGLContextParameter p) {
+    if (p == kCGLCPSwapRectangle) return 4;
+    if (p == kCGLCPSurfaceBackingSize) return 2;
+    return 1;
+}
+}  // namespace
+B32_THUNK(_CGLGetCurrentContext) { c.ret(hostHandle(CGLGetCurrentContext())); }
+B32_THUNK(_CGLSetCurrentContext) {
+    uint32_t handle = c.args.u32();
+    c.ret(uint32_t(CGLSetCurrentContext(handle ? (CGLContextObj)hostPointer(handle) : nullptr)));
+}
+B32_THUNK(_CGLLockContext) { c.ret(uint32_t(CGLLockContext(cglContext(c)))); }
+B32_THUNK(_CGLUnlockContext) { c.ret(uint32_t(CGLUnlockContext(cglContext(c)))); }
+// CGLError CGLGetVirtualScreen(CGLContextObj, GLint *screen)
+B32_THUNK(_CGLGetVirtualScreen) {
+    CGLContextObj context = cglContext(c);
+    GuestAddr out = c.args.ptr();
+    GLint screen = 0;
+    CGLError error = CGLGetVirtualScreen(context, &screen);
+    if (out) c.mem.write<int32_t>(out, screen);
+    c.ret(uint32_t(error));
+}
+B32_THUNK(_CGLSetVirtualScreen) {
+    CGLContextObj context = cglContext(c);
+    c.ret(uint32_t(CGLSetVirtualScreen(context, c.args.i32())));
+}
+// CGLPixelFormatObj CGLGetPixelFormat(CGLContextObj)
+B32_THUNK(_CGLGetPixelFormat) { c.ret(hostHandle(CGLGetPixelFormat(cglContext(c)))); }
+// CGLError CGLEnable(ctx, CGLContextEnable), CGLDisable, CGLIsEnabled(ctx, pname, GLint *enable)
+B32_THUNK(_CGLEnable) {
+    CGLContextObj context = cglContext(c);
+    c.ret(uint32_t(CGLEnable(context, CGLContextEnable(c.args.u32()))));
+}
+B32_THUNK(_CGLDisable) {
+    CGLContextObj context = cglContext(c);
+    c.ret(uint32_t(CGLDisable(context, CGLContextEnable(c.args.u32()))));
+}
+B32_THUNK(_CGLIsEnabled) {
+    CGLContextObj context = cglContext(c);
+    auto pname = CGLContextEnable(c.args.u32());
+    GuestAddr out = c.args.ptr();
+    GLint enabled = 0;
+    CGLError error = CGLIsEnabled(context, pname, &enabled);
+    if (out) c.mem.write<int32_t>(out, enabled);
+    c.ret(uint32_t(error));
+}
+// CGLError CGLSetParameter(ctx, CGLContextParameter, const GLint *params), CGLGetParameter(ctx, pname, GLint *params)
+B32_THUNK(_CGLSetParameter) {
+    CGLContextObj context = cglContext(c);
+    auto pname = CGLContextParameter(c.args.u32());
+    GuestAddr in = c.args.ptr();
+    GLint values[4] = {};
+    for (int i = 0; i < cglParameterCount(pname) && in; i++) values[i] = c.mem.read<int32_t>(in + i * 4);
+    c.ret(uint32_t(CGLSetParameter(context, pname, values)));
+}
+B32_THUNK(_CGLGetParameter) {
+    CGLContextObj context = cglContext(c);
+    auto pname = CGLContextParameter(c.args.u32());
+    GuestAddr out = c.args.ptr();
+    GLint values[4] = {};
+    CGLError error = CGLGetParameter(context, pname, values);
+    for (int i = 0; i < cglParameterCount(pname) && out; i++) c.mem.write<int32_t>(out + i * 4, values[i]);
+    c.ret(uint32_t(error));
+}
 // CGLError CGLSetFullScreen(CGLContextObj) and CGLSetFullScreenOnDisplay(ctx, displayMask): a context
 // can no longer take over a display, so the context draws into the full-screen view instead, as an
 // AGL one does (aglSetFullScreen), at the size of the mode the game switched to.

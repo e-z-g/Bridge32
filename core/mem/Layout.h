@@ -11,11 +11,13 @@ constexpr uint32_t kLibraryAlignment = 0x00100000;  // each library's window is 
 constexpr GuestAddr kHeapBase = 0x20000000;
 constexpr GuestAddr kHeapEnd = 0xC0000000;
 // The high layout, for a program that wants most of the low address space for itself: SBCL's dynamic space, 1.6 GB
-// fixed at 0x10000000 (xiotank, Thopter, sanctuary). Guest libraries from 0x78000000 and the heap from 0x80000000;
-// everything below 0x78000000 is the program's. Chosen with B32_HIGH_MEMORY=1 or B32HighMemory in the app's
-// Info.plist (Runtime.cpp), before the Runtime is made.
+// fixed at 0x10000000 (xiotank, Thopter, sanctuary), and TransGaming's Cider (Wine), which reserves 0 to 0x70000000
+// and is linked at 0x80000000 (GTA Vice City). Guest libraries from 0x78000000 and the heap from 0x81000000;
+// everything below 0x78000000, and 0x80000000 to 0x81000000, is the program's. Chosen with B32_HIGH_MEMORY=1 or
+// B32HighMemory in the app's Info.plist (Runtime.cpp), or by app/mac/main.mm for such a program, before the Runtime
+// is made.
 constexpr GuestAddr kHighLibraryBase = 0x78000000;
-constexpr GuestAddr kHighHeapBase = 0x80000000;
+constexpr GuestAddr kHighHeapBase = 0x81000000;
 bool highMemory();
 inline GuestAddr libraryBase() { return highMemory() ? kHighLibraryBase : kLibraryBase; }
 inline GuestAddr heapBase() { return highMemory() ? kHighHeapBase : kHeapBase; }
@@ -29,9 +31,10 @@ constexpr uint32_t kMaxThreads = 64;
 // The stack a Mach exception server's handler runs on (X86Cpu::raiseMachException), one at a time.
 constexpr GuestAddr kExceptionStackBase = 0xE0000000;
 constexpr uint32_t kExceptionStackSize = 0x00040000;
-// The process's local descriptor table (i386_set_ldt: SBCL's per-thread storage, selected by %fs), every CPU's LDTR.
+// The process's local descriptor table (i386_set_ldt: SBCL's per-thread storage, selected by %fs, and Wine's
+// selectors), every CPU's LDTR.
 constexpr GuestAddr kLdtBase = 0xE0040000;
-constexpr uint32_t kLdtEntries = 1024;
+constexpr uint32_t kLdtEntries = 8192;  // as many as the i386 LDT holds: Wine uses 512 to 8191
 constexpr GuestAddr kStubBase = 0xF0000000;   // SVC thunk stubs, 8 bytes each
 constexpr uint32_t kStubRegionSize = 0x00800000;
 constexpr GuestAddr kSentinel = 0xF0800000;   // return address that stops a guest call
