@@ -32,6 +32,7 @@
 #include <signal.h>
 #include <sys/event.h>
 #include <sys/ioctl.h>
+#include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/resource.h>
@@ -49,6 +50,7 @@
 #include <pthread.h>
 #include <condition_variable>
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <ctime>
 #include <unordered_map>
@@ -328,6 +330,9 @@ B32_THUNK(_setitimer) {
     }
     c.ret(0);
 }
+// unsigned alarm(unsigned seconds): SIGALRM is never delivered to a guest (setitimer above), and alarm can't fail,
+// so nothing is armed and no earlier alarm is left: 0.
+B32_THUNK(_alarm) { c.ret(0); }
 B32_THUNK(_proc_name) { c.ret(0); }
 // int proc_pidpath(int pid, void *buffer, uint32_t size): for this process the guest's executable, for
 // another the host's answer; the path's length, or 0.
@@ -678,8 +683,8 @@ B32_THUNK(_kevent) {
     retErrno(c, n);
 }
 
-// --- System V IPC and POSIX shared memory: Mono's cross-process handle table, which it
-// does without when these fail. They'd otherwise leave objects behind in the system. -----
+// --- System V IPC and POSIX shared memory: Mono's cross-process handle table. Shared memory and messages fail
+// (they'd leave objects behind in the system); Mono does without them. Semaphores are this process's own. -----
 
 namespace {
 void unavailable(Call &c) {
@@ -688,10 +693,121 @@ void unavailable(Call &c) {
 }
 }  // namespace
 
-B32_THUNK(_ftok) { unavailable(c); }
-B32_THUNK(_semget) { unavailable(c); }  // Mono (Unity 2.x) is told not to ask: MONO_DISABLE_SHM, in main.mm
-B32_THUNK(_semop) { unavailable(c); }
-B32_THUNK(_semctl) { unavailable(c); }
+// System V semaphores, kept in this process: they only coordinate processes, and a guest is alone in its own, so
+// a set here behaves as the system's would and leaves nothing in the system after. Mono 1.2 (Unity 1.x: Phoenix
+// Final) can't do without them (it has no MONO_DISABLE_SHM, which later Monos are told in main.mm) and asks again
+// for ever when semget fails. Numbers and layouts from the 10.4u sys/ipc.h and sys/sem.h: struct sembuf is
+// {unsigned short sem_num; short sem_op; short sem_flg}, IPC_CREAT 01000, IPC_EXCL 02000, IPC_NOWAIT 04000,
+// IPC_RMID 0, GETVAL 5, GETALL 6, SETVAL 8, SETALL 9.
+namespace {
+struct SemSet {
+    int32_t key;
+    std::vector<int32_t> values;
+};
+std::mutex semLock;
+std::condition_variable semChanged;
+std::map<int32_t, SemSet> semSets;  // by id
+int32_t nextSemId = 1;
+}  // namespace
+
+// key_t ftok(const char *, int): the host's, from the file's inode and device.
+B32_THUNK(_ftok) {
+    std::string path = c.mem.cstr(c.args.ptr());
+    int id = c.args.i32();
+    key_t key = ::ftok(path.c_str(), id);
+    if (key == -1) setGuestErrno(c, errno);
+    c.ret(uint32_t(key));
+}
+// int semget(key_t, int nsems, int flags)
+B32_THUNK(_semget) {
+    int32_t key = c.args.i32(), count = c.args.i32(), flags = c.args.i32();
+    std::lock_guard guard(semLock);
+    if (key != 0)  // IPC_PRIVATE is always a new set
+        for (auto &[id, set] : semSets)
+            if (set.key == key) {
+                if ((flags & 01000) && (flags & 02000)) return setGuestErrno(c, EEXIST), c.ret(uint32_t(-1));
+                if (count > int32_t(set.values.size())) return setGuestErrno(c, EINVAL), c.ret(uint32_t(-1));
+                return c.ret(uint32_t(id));
+            }
+    if (!(flags & 01000) && key != 0) return setGuestErrno(c, ENOENT), c.ret(uint32_t(-1));
+    if (count <= 0 || count > 1024) return setGuestErrno(c, EINVAL), c.ret(uint32_t(-1));
+    int32_t id = nextSemId++;
+    semSets[id] = SemSet{key, std::vector<int32_t>(size_t(count), 0)};
+    c.ret(uint32_t(id));
+}
+// int semop(int, struct sembuf *, size_t): all the operations at once or none, waiting unless IPC_NOWAIT. SEM_UNDO
+// needs no record: the set ends with the process.
+B32_THUNK(_semop) {
+    int32_t id = c.args.i32();
+    GuestAddr ops = c.args.ptr();
+    uint32_t count = c.args.u32();
+    struct Op {
+        uint16_t num;
+        int16_t op, flags;
+    };
+    std::vector<Op> list(count);
+    for (uint32_t i = 0; i < count; i++)
+        list[i] = {c.mem.read<uint16_t>(ops + i * 6), c.mem.read<int16_t>(ops + i * 6 + 2), c.mem.read<int16_t>(ops + i * 6 + 4)};
+    std::unique_lock guard(semLock);
+    for (;;) {
+        auto it = semSets.find(id);
+        if (it == semSets.end()) return setGuestErrno(c, EIDRM), c.ret(uint32_t(-1));
+        std::vector<int32_t> &values = it->second.values;
+        bool ready = true, noWait = false;
+        for (const Op &o : list) {
+            if (o.num >= values.size()) return setGuestErrno(c, EFBIG), c.ret(uint32_t(-1));
+            if ((o.op < 0 && values[o.num] < -o.op) || (o.op == 0 && values[o.num] != 0)) {
+                ready = false;
+                noWait |= (o.flags & 04000) != 0;
+            }
+        }
+        if (ready) {
+            for (const Op &o : list) values[o.num] += o.op;
+            semChanged.notify_all();
+            return c.ret(0);
+        }
+        if (noWait) return setGuestErrno(c, EAGAIN), c.ret(uint32_t(-1));
+        semChanged.wait(guard);
+    }
+}
+// int semctl(int, int semnum, int cmd, ...): the fourth argument a union semun (an int or a pointer, one word).
+B32_THUNK(_semctl) {
+    int32_t id = c.args.i32(), num = c.args.i32(), cmd = c.args.i32();
+    uint32_t arg = c.args.u32();
+    std::lock_guard guard(semLock);
+    auto it = semSets.find(id);
+    if (it == semSets.end()) return setGuestErrno(c, EINVAL), c.ret(uint32_t(-1));
+    std::vector<int32_t> &values = it->second.values;
+    bool hasNum = num >= 0 && uint32_t(num) < values.size();
+    switch (cmd) {
+    case 0:  // IPC_RMID: waiters see EIDRM
+        semSets.erase(it);
+        semChanged.notify_all();
+        return c.ret(0);
+    case 5:  // GETVAL
+        if (!hasNum) break;
+        return c.ret(uint32_t(values[size_t(num)]));
+    case 8:  // SETVAL
+        if (!hasNum) break;
+        values[size_t(num)] = int32_t(arg);
+        semChanged.notify_all();
+        return c.ret(0);
+    case 6:  // GETALL
+        for (size_t i = 0; i < values.size(); i++) c.mem.write<uint16_t>(arg + uint32_t(i) * 2, uint16_t(values[i]));
+        return c.ret(0);
+    case 9:  // SETALL
+        for (size_t i = 0; i < values.size(); i++) values[i] = c.mem.read<uint16_t>(arg + uint32_t(i) * 2);
+        semChanged.notify_all();
+        return c.ret(0);
+    case 3:  // GETNCNT, GETZCNT: waiters aren't counted
+    case 7:
+        return c.ret(0);
+    case 4:  // GETPID: the last process to operate, this one
+        return c.ret(uint32_t(getpid()));
+    }
+    setGuestErrno(c, EINVAL);  // IPC_STAT and IPC_SET (a struct semid_ds) aren't served
+    c.ret(uint32_t(-1));
+}
 B32_THUNK(_shm_open) { unavailable(c); }
 B32_THUNK(_shm_unlink) { unavailable(c); }
 B32_THUNK(_sendmsg) { unavailable(c); }

@@ -558,6 +558,12 @@ B32_THUNK(_fts_close) {
     c.ret(uint32_t(rc));
 }
 
+// void rewinddir(DIR *)
+B32_THUNK(_rewinddir) {
+    GuestAddr handle = c.args.ptr();
+    std::lock_guard guard(dirsLock);
+    if (auto it = dirs.find(handle); it != dirs.end()) ::rewinddir(it->second.host);
+}
 B32_THUNK(_closedir) {
     GuestAddr handle = c.args.ptr();
     std::lock_guard guard(dirsLock);
@@ -597,6 +603,11 @@ B32_THUNK(_inet_net_pton) {
     c.ret(uint32_t(::inet_net_pton(af == 30 ? AF_INET6 : af, c.mem.cstr(text), c.mem.ptr<void>(dst), size)));
 }
 B32_THUNK(_strerror) { c.ret(c.rt.internString(std::strerror(c.args.i32()))); }
+// char *strsignal(int)
+B32_THUNK(_strsignal) { c.ret(c.rt.internString(::strsignal(c.args.i32()))); }
+// void setpwent(void), endpwent(void): the host's user database, which getpwuid and the like read.
+B32_THUNK(_setpwent) { ::setpwent(); }
+B32_THUNK(_endpwent) { ::endpwent(); }
 // const char *hstrerror(int) (netdb.h): the resolver error h_errno names.
 B32_THUNK(_hstrerror) { c.ret(c.rt.internString(::hstrerror(c.args.i32()))); }
 // char *basename(char *): the last part of a path, in a buffer of its own that the next call reuses.

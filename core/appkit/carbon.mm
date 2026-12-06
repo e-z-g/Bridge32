@@ -15,6 +15,9 @@
 #include "core/thunks/CTable.h"
 
 #import <AppKit/AppKit.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <Carbon/Carbon.h>
 #include <CoreServices/CoreServices.h>
 #include <dlfcn.h>
@@ -287,11 +290,8 @@ const CFunction kFiles[] = {
     {"FSFindFolder", "i:iuup"},
     {"FSRefMakePath", "i:ppu"},
     {"FSDeleteObject", "i:p"},
-    {"FSCloseFork", "i:i"},
 #if !defined(B32_GUEST_BIG_ENDIAN)
     {"FSGetDataForkName", "i:p"},
-    {"FSGetForkSize", "i:ip"},
-    {"FSGetForkPosition", "i:ip"},
 #endif
 };
 }  // namespace
@@ -328,20 +328,6 @@ B32_THUNK(_FSGetDataForkName) {
     c.ret(uint32_t(int32_t(error)));
 }
 // OSErr FSCreateFileUnicode(parent, UniCharCount, name, whichInfo, const FSCatalogInfo *, FSRef *, FSSpec *):
-B32_THUNK(_FSGetForkSize) {
-    FSIORefNum number = c.args.i32();
-    SInt64 size = 0;
-    OSErr error = FSGetForkSize(number, &size);
-    c.mem.write<int64_t>(c.args.ptr(), size);
-    c.ret(uint32_t(int32_t(error)));
-}
-B32_THUNK(_FSGetForkPosition) {
-    FSIORefNum number = c.args.i32();
-    SInt64 position = 0;
-    OSErr error = FSGetForkPosition(number, &position);
-    c.mem.write<int64_t>(c.args.ptr(), position);
-    c.ret(uint32_t(int32_t(error)));
-}
 #endif
 
 // --- catalog info --------------------------------------------------------------------------------
@@ -451,21 +437,83 @@ B32_THUNK(_FSCreateDirectoryUnicode) {
     if (directoryID) c.mem.write<uint32_t>(directoryID, id);
     c.ret(uint32_t(int32_t(error)));
 }
-// OSErr FSOpenFork(ref, nameLength, name, permissions, FSIORefNum *): the
-// reference number is 16 bits in the guest and 32 on the host.
+// --- forks: Unix file descriptors, as the older calls' reference numbers are (carbon_files.mm) -----------------
+//
+// On Mac OS X one numbering serves both: a fork FSOpenFork opened is read with FSRead or PBReadSync, sized with
+// GetEOF and closed with FSClose (Unity 1.x's FileObject2: Phoenix Final), and FSpOpenDF's number works with
+// FSReadFork. The older calls here take a file descriptor, so the fork calls do too. Positioning modes (Files.h):
+// fsAtMark 0, fsFromStart 1, fsFromLEOF 2, fsFromMark 3, in the low two bits (the rest are cache hints).
+namespace {
+// The absolute position a mode and offset name, or -1.
+off_t forkPosition(int fd, UInt16 mode, SInt64 offset) {
+    switch (mode & 3) {
+    case 0: return ::lseek(fd, 0, SEEK_CUR);
+    case 1: return off_t(offset);
+    case 2: {
+        struct stat st;
+        return ::fstat(fd, &st) == 0 ? st.st_size + off_t(offset) : -1;
+    }
+    default: {
+        off_t mark = ::lseek(fd, 0, SEEK_CUR);
+        return mark < 0 ? -1 : mark + off_t(offset);
+    }
+    }
+}
+bool isOpen(int fd) { return fd >= 0 && ::fcntl(fd, F_GETFD) != -1; }
+}  // namespace
+
+// OSErr FSOpenFork(const FSRef *, UniCharCount forkNameLength, const UniChar *forkName, SInt8 permissions,
+// SInt16 *forkRefNum): the data fork for an empty name, the resource fork for FSGetResourceForkName's.
 B32_THUNK(_FSOpenFork) {
     const FSRef *ref = fsRef(c, c.args.ptr());
     uint32_t nameLength = c.args.u32();
     std::vector<UniChar> name = c.mem.readArray<UniChar>(c.args.ptr(), nameLength);
     SInt8 permissions = SInt8(c.args.u32());
     GuestAddr out = c.args.ptr();
-    FSIORefNum number = 0;
-    OSErr error = FSOpenFork(ref, nameLength, name.data(), permissions, &number);
-    if (out) c.mem.write<int16_t>(out, int16_t(number));
-    c.ret(uint32_t(int32_t(error)));
+    UInt8 base[PATH_MAX];
+    OSErr error = FSRefMakePath(ref, base, sizeof base);
+    if (error != noErr) return c.ret(uint32_t(int32_t(error)));
+    std::string path = reinterpret_cast<const char *>(base);
+    HFSUniStr255 resource;
+    FSGetResourceForkName(&resource);
+    if (nameLength == resource.length && std::equal(name.begin(), name.end(), resource.unicode)) path += "/..namedfork/rsrc";
+    else if (nameLength != 0) return c.ret(uint32_t(int32_t(errFSForkNotFound)));
+    int flags = permissions == fsRdPerm ? O_RDONLY : permissions == fsWrPerm ? O_WRONLY : O_RDWR;
+    int fd = ::open(path.c_str(), flags);
+    if (fd < 0 && flags == O_RDWR && permissions == fsCurPerm) fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0 || fd > 0x7fff) {
+        if (fd >= 0) ::close(fd);
+        return c.ret(uint32_t(int32_t(errno == ENOENT ? fnfErr : errno == EACCES || errno == EPERM ? permErr : ioErr)));
+    }
+    ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (out) c.mem.write<int16_t>(out, int16_t(fd));
+    c.ret(0);
 }
+// OSErr FSCloseFork(FSIORefNum)
+B32_THUNK(_FSCloseFork) { c.ret(uint32_t(int32_t(::close(int16_t(c.args.i32())) == 0 ? noErr : rfNumErr))); }
 // OSErr FSFlushFork(FSIORefNum)
-B32_THUNK(_FSFlushFork) { c.ret(uint32_t(int32_t(FSFlushFork(FSIORefNum(c.args.i32()))))); }
+B32_THUNK(_FSFlushFork) {
+    int fd = int16_t(c.args.i32());
+    c.ret(uint32_t(int32_t(!isOpen(fd) ? rfNumErr : ::fsync(fd) == 0 ? noErr : ioErr)));
+}
+// OSErr FSGetForkSize(FSIORefNum, SInt64 *forkSize)
+B32_THUNK(_FSGetForkSize) {
+    int fd = int16_t(c.args.i32());
+    GuestAddr out = c.args.ptr();
+    struct stat st;
+    if (::fstat(fd, &st) != 0) return c.ret(uint32_t(int32_t(rfNumErr)));
+    if (out) c.mem.write<int64_t>(out, st.st_size);
+    c.ret(0);
+}
+// OSErr FSGetForkPosition(FSIORefNum, SInt64 *position)
+B32_THUNK(_FSGetForkPosition) {
+    int fd = int16_t(c.args.i32());
+    GuestAddr out = c.args.ptr();
+    off_t at = ::lseek(fd, 0, SEEK_CUR);
+    if (at < 0) return c.ret(uint32_t(int32_t(rfNumErr)));
+    if (out) c.mem.write<int64_t>(out, at);
+    c.ret(0);
+}
 // OSErr FSCreateFork(const FSRef *, UniCharCount nameLength, const UniChar *name)
 B32_THUNK(_FSCreateFork) {
     const FSRef *ref = fsRef(c, c.args.ptr());
@@ -474,18 +522,18 @@ B32_THUNK(_FSCreateFork) {
     c.ret(uint32_t(int32_t(FSCreateFork(ref, nameLength, name.data()))));
 }
 // OSErr FSAllocateFork(FSIORefNum, FSAllocationFlags, UInt16 positionMode, SInt64 positionOffset,
-//                      UInt64 requestCount, UInt64 *actualCount)
+//                      UInt64 requestCount, UInt64 *actualCount): space is the file system's to find as written;
+// all of it is granted.
 B32_THUNK(_FSAllocateFork) {
-    FSIORefNum number = c.args.i32();
-    FSAllocationFlags flags = FSAllocationFlags(c.args.u32());
-    UInt16 mode = UInt16(c.args.u32());
-    SInt64 offset = SInt64(c.args.u64());
+    int fd = int16_t(c.args.i32());
+    c.args.u32();
+    c.args.u32();
+    c.args.u64();
     UInt64 request = c.args.u64();
     GuestAddr actualOut = c.args.ptr();
-    UInt64 actual = 0;
-    OSErr error = FSAllocateFork(number, flags, mode, offset, request, &actual);
-    if (actualOut) c.mem.write<uint64_t>(actualOut, actual);
-    c.ret(uint32_t(int32_t(error)));
+    if (!isOpen(fd)) return c.ret(uint32_t(int32_t(rfNumErr)));
+    if (actualOut) c.mem.write<uint64_t>(actualOut, request);
+    c.ret(0);
 }
 // OSErr FSIterateForks(const FSRef *, CatPositionRec *iterator, HFSUniStr255 *forkName, SInt64 *forkSize,
 //                      UInt64 *forkPhysicalSize): the iterator is a long that starts at 0 and six shorts the
@@ -513,31 +561,54 @@ B32_THUNK(_FSIterateForks) {
     c.ret(uint32_t(int32_t(error)));
 }
 namespace {
-// The count written comes back as a 32-bit ByteCount.
+// OSErr FSReadFork/FSWriteFork(FSIORefNum, UInt16 positionMode, SInt64 positionOffset, ByteCount requestCount,
+// void *buffer, ByteCount *actualCount): from the position named, the mark left after what was moved; a read that
+// reaches the end of the fork early is eofErr, with the count read.
 void forkTransfer(Call &c, bool write) {
-    FSIORefNum number = c.args.i32();
+    int fd = int16_t(c.args.i32());
     UInt16 mode = UInt16(c.args.u32());
     SInt64 offset = SInt64(c.args.u64());
     ByteCount count = c.args.u32();
     GuestAddr buffer = c.args.ptr(), actualOut = c.args.ptr();
-    ByteCount actual = 0;
-    OSErr error = write ? FSWriteFork(number, mode, offset, count, c.mem.ptr<void>(buffer), &actual)
-                        : FSReadFork(number, mode, offset, count, c.mem.ptr<void>(buffer), &actual);
-    if (actualOut) c.mem.write<uint32_t>(actualOut, uint32_t(actual));
-    c.ret(uint32_t(int32_t(error)));
+    if (actualOut) c.mem.write<uint32_t>(actualOut, 0);
+    if (!isOpen(fd)) return c.ret(uint32_t(int32_t(rfNumErr)));
+    off_t at = forkPosition(fd, mode, offset);
+    if (at < 0 || ::lseek(fd, at, SEEK_SET) < 0) return c.ret(uint32_t(int32_t(posErr)));
+    ByteCount done = 0;
+    uint8_t *p = count ? c.mem.ptr<uint8_t>(buffer) : nullptr;
+    while (done < count) {
+        ssize_t n = write ? ::write(fd, p + done, count - done) : ::read(fd, p + done, count - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += ByteCount(n);
+    }
+    if (actualOut) c.mem.write<uint32_t>(actualOut, uint32_t(done));
+    c.ret(uint32_t(int32_t(done == count ? noErr : write ? (errno == ENOSPC ? dskFulErr : ioErr) : eofErr)));
 }
 }  // namespace
 B32_THUNK(_FSReadFork) { forkTransfer(c, false); }
 B32_THUNK(_FSWriteFork) { forkTransfer(c, true); }
+// OSErr FSSetForkPosition(FSIORefNum, UInt16 positionMode, SInt64 positionOffset)
 B32_THUNK(_FSSetForkPosition) {
-    FSIORefNum number = c.args.i32();
+    int fd = int16_t(c.args.i32());
     UInt16 mode = UInt16(c.args.u32());
-    c.ret(uint32_t(int32_t(FSSetForkPosition(number, mode, SInt64(c.args.u64())))));
+    SInt64 offset = SInt64(c.args.u64());
+    if (!isOpen(fd)) return c.ret(uint32_t(int32_t(rfNumErr)));
+    off_t at = forkPosition(fd, mode, offset);
+    c.ret(uint32_t(int32_t(at >= 0 && ::lseek(fd, at, SEEK_SET) >= 0 ? noErr : posErr)));
 }
+// OSErr FSSetForkSize(FSIORefNum, UInt16 positionMode, SInt64 positionOffset): the end of the fork moved to the
+// position named; a mark past it comes back to it.
 B32_THUNK(_FSSetForkSize) {
-    FSIORefNum number = c.args.i32();
+    int fd = int16_t(c.args.i32());
     UInt16 mode = UInt16(c.args.u32());
-    c.ret(uint32_t(int32_t(FSSetForkSize(number, mode, SInt64(c.args.u64())))));
+    SInt64 offset = SInt64(c.args.u64());
+    if (!isOpen(fd)) return c.ret(uint32_t(int32_t(rfNumErr)));
+    off_t size = forkPosition(fd, mode, offset);
+    if (size < 0) return c.ret(uint32_t(int32_t(posErr)));
+    if (::ftruncate(fd, size) != 0) return c.ret(uint32_t(int32_t(errno == ENOSPC ? dskFulErr : ioErr)));
+    if (::lseek(fd, 0, SEEK_CUR) > size) ::lseek(fd, size, SEEK_SET);
+    c.ret(0);
 }
 
 // --- Memory Manager: blocks from the guest heap -----------------------------------------

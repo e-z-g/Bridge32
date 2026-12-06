@@ -993,6 +993,10 @@ B32_THUNK(_localeconv) {
 B32_THUNK(_llroundl) { c.ret64(uint64_t(std::llround(c.args.longDouble()))); }
 // long double floorl, ceill, log10l(long double), powl(long double, long double) (architecture/i386/math.h): in
 // double precision, the result in ST(0) as a long double's is (Twin Moons).
+// int __signbitf(float), __signbitd(double), __signbitl(long double): signbit()'s functions in the i386 math.h.
+B32_THUNK(___signbitf) { c.ret(std::signbit(c.args.f32()) ? 1 : 0); }
+B32_THUNK(___signbitd) { c.ret(std::signbit(c.args.f64()) ? 1 : 0); }
+B32_THUNK(___signbitl) { c.ret(std::signbit(c.args.longDouble()) ? 1 : 0); }
 B32_THUNK(_floorl) { c.retF64(std::floor(c.args.longDouble())); }
 B32_THUNK(_ceill) { c.retF64(std::ceil(c.args.longDouble())); }
 B32_THUNK(_log10l) { c.retF64(std::log10(c.args.longDouble())); }

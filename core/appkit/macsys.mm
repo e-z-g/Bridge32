@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -751,6 +752,40 @@ B32_THUNK(_UCKeyTranslate) {
     if (charsOut && length) c.mem.writeArray<uint16_t>(charsOut, chars.data(), std::min<size_t>(length, maximum));
     c.ret(uint32_t(status));
 }
+
+// --- symbolic hot keys (CarbonEvents.h) -----------------------------------------------------------------------
+
+// OSStatus CopySymbolicHotKeys(CFArrayRef *outHotKeyArray): the host's list of system-wide hot keys, the array
+// at +1 for the caller to release (StarCraft).
+B32_THUNK(_CopySymbolicHotKeys) {
+    GuestAddr out = c.args.ptr();
+    CFArrayRef keys = nullptr;
+    OSStatus status = CopySymbolicHotKeys(&keys);
+    if (out) c.mem.write<uint32_t>(out, status == noErr && keys ? bridge(c).toGuest((id)keys) : 0);
+    c.ret(uint32_t(status));
+}
+// void *PushSymbolicHotKeyMode(OptionBits), PopSymbolicHotKeyMode(void *token), OptionBits GetSymbolicHotKeyMode():
+// "applications are only allowed to disable hotkeys if the 'Enable access for assistive devices' checkbox is
+// checked ... If this feature is not enabled, PushSymbolicHotKeyMode will still push the mode request onto the mode
+// stack and return a valid token, but the actual hotkey mode will not change" (CarbonEvents.h). Bridge32 is not
+// trusted for that, so the stack is its own and the mode stays all enabled: the host's hot keys are never changed.
+namespace {
+std::mutex hotKeyLock;
+std::vector<uint32_t> hotKeyModes;  // the tokens pushed, oldest first
+uint32_t nextHotKeyToken = 0x484b0001;  // 'HK', any non-null value
+}  // namespace
+B32_THUNK(_PushSymbolicHotKeyMode) {
+    c.args.u32();
+    std::lock_guard guard(hotKeyLock);
+    hotKeyModes.push_back(nextHotKeyToken);
+    c.ret(nextHotKeyToken++);
+}
+B32_THUNK(_PopSymbolicHotKeyMode) {
+    uint32_t token = c.args.u32();
+    std::lock_guard guard(hotKeyLock);
+    hotKeyModes.erase(std::remove(hotKeyModes.begin(), hotKeyModes.end(), token), hotKeyModes.end());
+}
+B32_THUNK(_GetSymbolicHotKeyMode) { c.ret(0); }  // kHIHotKeyModeAllEnabled
 
 // --- IOKit: the registry where a device name leads, and discs of its own --------------
 //
