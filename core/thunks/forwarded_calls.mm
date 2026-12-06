@@ -218,8 +218,11 @@ constexpr b32::CFunction kCalls2[] = {
     {"CGPatternGetTypeID", "z:"},  // 3 programs
     {"CGShadingGetTypeID", "z:"},  // 3 programs
     {"CGWindowServerCFMachPort", "o:"},  // 1 programs
+    {"ConvertLocalTimeToUTC", "i:Zp"},  // 31 programs
     {"FPIsFontPanelVisible", "C:"},  // 53 programs
     {"FPShowHideFontPanel", "i:"},  // 53 programs
+    {"GetLocalDateTime", "i:pZ"},  // 2 programs
+    {"HIGetScaleFactor", "f:"},  // 18 programs
     {"HIThemeBrushCreateCGColor", "i:wO"},  // 35 programs
     {"HIThemeGetUIFontType", "u:W"},  // 13 programs
     {"HIThemeSetFill", "i:wpoZ"},  // 46 programs
@@ -519,6 +522,9 @@ constexpr b32::CFunction kCalls5[] = {
     {"CSIdentityQueryCopyResults", "o:o"},  // 1 programs
     {"CSIdentityQueryCreateForName", "o:oozzo"},  // 1 programs
     {"CSIdentityQueryExecute", "C:oZO"},  // 1 programs
+    {"ConvertLocalToUTCDateTime", "i:pp"},  // 5 programs
+    {"ConvertUTCToLocalDateTime", "i:pp"},  // 8 programs
+    {"ConvertUTCToLocalTime", "i:Zp"},  // 4 programs
     {"DebugAssert", "v:ZZppppzp"},  // 3 programs
     {"DebugStr", "v:p"},  // 139 programs
     {"Debugger", "v:"},  // 25 programs
@@ -534,6 +540,7 @@ constexpr b32::CFunction kCalls5[] = {
     {"FSEventsGetCurrentEventId", "q:"},  // 5 programs
     {"GetMacOSStatusCommentString", "s:z"},  // 31 programs
     {"GetMacOSStatusErrorString", "s:z"},  // 39 programs
+    {"GetUTCDateTime", "i:pZ"},  // 107 programs
     {"KCCountKeychains", "W:"},  // 65 programs
     {"KCGetKeychainManagerVersion", "i:p"},  // 3 programs
     {"KCIsInteractionAllowed", "C:"},  // 2 programs
@@ -763,6 +770,7 @@ constexpr b32::CFunction kCalls11[] = {
     {"fdim", "d:dd"},  // 2 programs
     {"fdimf", "f:ff"},  // 2 programs
     {"fma", "d:ddd"},  // 3 programs
+    {"htonl", "u:Z"},  // 4 programs
     {"ilogbf", "i:f"},  // 1 programs
     {"j0", "d:d"},  // 5 programs
     {"j1", "d:d"},  // 5 programs
@@ -776,6 +784,7 @@ constexpr b32::CFunction kCalls11[] = {
     {"nan", "d:p"},  // 26 programs
     {"nanf", "f:p"},  // 3 programs
     {"nextafterf", "f:ff"},  // 32 programs
+    {"ntohl", "u:Z"},  // 4 programs
     {"remquof", "f:ffp"},  // 1 programs
     {"scalb", "d:dd"},  // 82 programs
     {"scalbln", "d:dz"},  // 1 programs
