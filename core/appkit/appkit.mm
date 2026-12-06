@@ -842,16 +842,43 @@ bool isWindowWhenWindowed(id receiver) { return windowedRun() && isWindow(receiv
 bool isViewWhenWindowed(id receiver) {
     return windowedRun() && !object_isClass(receiver) && [receiver isKindOfClass:[NSView class]];
 }
+// Lowered, a raised window would lose its place over the game's other windows (Fortress Under Siege's titled window
+// came in front of its full-screen one and took the clicks), so it is ordered in front of them again whenever one of
+// them becomes key or main, or the application becomes active.
+NSHashTable<NSWindow *> *raisedWindows() {
+    static NSHashTable<NSWindow *> *windows = [[NSHashTable weakObjectsHashTable] retain];
+    return windows;
+}
+void keepRaisedInFront() {
+    static bool watching = false;
+    if (watching) return;
+    watching = true;
+    void (^front)(NSNotification *) = ^(NSNotification *note) {
+        NSWindow *changed = [note.object isKindOfClass:[NSWindow class]] ? note.object : nil;
+        if (changed && [raisedWindows() containsObject:changed]) return;
+        for (NSWindow *w in raisedWindows().allObjects)
+            if (w.isVisible) [w orderFront:nil];
+    };
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    for (NSNotificationName name in @[NSWindowDidBecomeKeyNotification, NSWindowDidBecomeMainNotification,
+                                      NSApplicationDidBecomeActiveNotification])
+        [center addObserverForName:name object:nil queue:nil usingBlock:front];
+}
 }  // namespace
 B32_OVERRIDE_WHEN(isWindowWhenWindowed, "setLevel:") {
     NSInteger level = o.args.i32();
+    NSWindow *window = o.receiver;
     if (level > NSNormalWindowLevel) {
         static bool said = false;
         if (!said) log("B32_WINDOWED: window level %ld lowered to the normal level", (long)level);
         said = true;
         level = NSNormalWindowLevel;
+        [raisedWindows() addObject:window];
+        keepRaisedInFront();
+    } else {
+        [raisedWindows() removeObject:window];
     }
-    [(NSWindow *)o.receiver setLevel:level];
+    window.level = level;
 }
 B32_OVERRIDE_WHEN(isWindowWhenWindowed, "toggleFullScreen:") { log("B32_WINDOWED: -toggleFullScreen: left out"); }
 B32_OVERRIDE_WHEN(isViewWhenWindowed, "enterFullScreenMode:withOptions:") {

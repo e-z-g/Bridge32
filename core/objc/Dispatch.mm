@@ -435,6 +435,12 @@ void Bridge::msgSend(Call &c, bool stret, SuperKind kind, bool fpret) {
     for (; info && info->isGuest; info = info->super) {
         auto it = info->methods.find(sel);
         if (it == info->methods.end()) continue;
+        // B32_TRACE_GUEST_SENDS=1 logs every send that lands on a guest method; any other value, those whose
+        // selector contains it (Fortress Under Siege's startAnimation, 6 December 2026).
+        static const char *traceGuest = getenv("B32_TRACE_GUEST_SENDS");
+        if (traceGuest && (!std::strcmp(traceGuest, "1") || std::strstr(selName(sel), traceGuest)))
+            log("guest -> guest %c[%s %s]%s (receiver 0x%08x, from 0x%08x)", info->isMeta ? '+' : '-', info->name.c_str(),
+                selName(sel), kind != SuperKind::None ? " (super)" : "", receiver, cpu.returnAddress());
         if (kind != SuperKind::None) cpu.setArg(selfArg, receiver);
         cpu.jump(it->second.imp);
         return;
