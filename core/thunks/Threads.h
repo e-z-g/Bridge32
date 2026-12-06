@@ -18,5 +18,7 @@ GuestAddr startGuestThread(Runtime &rt, GuestAddr fn, GuestAddr arg, std::functi
                            std::function<void()> started = nullptr);
 // The pthread_t of the calling thread when the guest started it (pthread_create, startGuestThread), else 0.
 GuestAddr startedGuestThread();
+// Lets a thread pthread_create_suspended_np made start, given its Mach port; false if there is none waiting.
+bool resumeSuspendedStart(uint32_t port);
 
 }  // namespace b32

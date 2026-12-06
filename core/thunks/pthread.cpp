@@ -163,10 +163,17 @@ std::condition_variable_any &condAt(GuestAddr cv) {
     return *slot;
 }
 
-}  // namespace
+// Threads started by pthread_create_suspended_np that thread_resume has not yet let go, by host Mach port.
+struct StartGate {
+    std::mutex lock;
+    std::condition_variable opened;
+    bool open = false;
+};
+std::unordered_map<uint32_t, std::shared_ptr<StartGate>> startGates;
 
-// int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *), void *arg)
-B32_THUNK(_pthread_create) {
+// pthread_create, and pthread_create_suspended_np ("Like pthread_create(), but leaves the thread suspended", the
+// 10.4u pthread.h), whose thread runs no guest code until thread_resume of its Mach port.
+void createThread(Call &c, bool suspended) {
     GuestAddr out = c.args.ptr();
     c.args.ptr();  // attributes: stack size and detach state are ignored
     GuestAddr start = c.args.ptr();
@@ -179,20 +186,50 @@ B32_THUNK(_pthread_create) {
         std::lock_guard guard(threadsLock);
         threads[handle] = thread;
     }
+    std::shared_ptr<StartGate> gate = suspended ? std::make_shared<StartGate>() : nullptr;
     Runtime &rt = c.rt;
     std::lock_guard guard(threadsLock);
-    thread->host = std::thread([&rt, thread, handle, start, arg] {
+    thread->host = std::thread([&rt, thread, handle, start, arg, gate] {
         selfHandle = handle;
+        if (gate) {
+            std::unique_lock wait(gate->lock);
+            gate->opened.wait(wait, [&] { return gate->open; });
+        }
         thread->result = rt.runThread(thread->slot, start, arg);
         std::lock_guard guard(threadsLock);
         slotsUsed[thread->slot] = false;
         ports.erase(handle);
     });
     // Recorded before the creator can ask for it with pthread_mach_thread_np.
-    ports[handle] = pthread_mach_thread_np(thread->host.native_handle());
+    uint32_t port = pthread_mach_thread_np(thread->host.native_handle());
+    ports[handle] = port;
+    if (gate) startGates[port] = gate;
     c.mem.write<uint32_t>(out, handle);
     c.ret(0);
 }
+
+}  // namespace
+
+// int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *), void *arg)
+B32_THUNK(_pthread_create) { createThread(c, false); }
+B32_THUNK(_pthread_create_suspended_np) { createThread(c, true); }
+
+namespace b32 {
+bool resumeSuspendedStart(uint32_t port) {
+    std::shared_ptr<StartGate> gate;
+    {
+        std::lock_guard guard(threadsLock);
+        auto it = startGates.find(port);
+        if (it == startGates.end()) return false;
+        gate = it->second;
+        startGates.erase(it);
+    }
+    std::lock_guard guard(gate->lock);
+    gate->open = true;
+    gate->opened.notify_all();
+    return true;
+}
+}  // namespace b32
 
 namespace b32 {
 GuestAddr startedGuestThread() { return selfHandle; }

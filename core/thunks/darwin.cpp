@@ -10,6 +10,7 @@
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/mem/Layout.h"
+#include "core/thunks/Threads.h"
 
 #include <langinfo.h>
 #include <mach/clock.h>
@@ -421,7 +422,8 @@ B32_THUNK(_thread_resume) {
         return;
     }
     if (!cpu) {
-        c.ret(KERN_INVALID_ARGUMENT);
+        // A thread pthread_create_suspended_np made, not yet started (Bink's decoder threads: Hector).
+        c.ret(b32::resumeSuspendedStart(port) ? KERN_SUCCESS : KERN_INVALID_ARGUMENT);
         return;
     }
     if (cpu != &c.cpu) cpu->resume();
