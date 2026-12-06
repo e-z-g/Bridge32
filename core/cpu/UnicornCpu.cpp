@@ -335,6 +335,14 @@ void UnicornCpu::writeGdt() {
     gdtr.base = gdt_;
     gdtr.limit = kGdtSize - 1;
     check(uc_reg_write(uc_, UC_X86_REG_GDTR, &gdtr), "gdtr");
+    // The process's LDT (i386_set_ldt), which a selector with its TI bit set reads from; its page is mapped when
+    // the first descriptor is written.
+    uc_x86_mmr ldtr{};
+    ldtr.selector = 0;
+    ldtr.base = layout::kLdtBase;
+    ldtr.limit = layout::kLdtEntries * 8 - 1;
+    ldtr.flags = 0x82 << 8;  // present, type 2 (LDT)
+    check(uc_reg_write(uc_, UC_X86_REG_LDTR, &ldtr), "ldtr");
     // Every segment comes from the GDT: QEMU recomputes the 32-bit code and
     // stack flags from the CS and SS descriptors on any segment load, and
     // the reset-state descriptors would make them 16-bit.

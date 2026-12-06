@@ -2,6 +2,7 @@
 // (Mono's runtime, SDL and friends on the i386 guest).
 
 #include "Thunks.h"
+#include "core/mem/Layout.h"
 #if !defined(B32_GUEST_PPC)
 #include "core/arch/i386/X86Cpu.h"
 #endif
@@ -120,6 +121,49 @@ B32_THUNK(_thread_set_exception_ports) {
 #endif
     c.ret(KERN_SUCCESS);
 }
+#if !defined(B32_GUEST_PPC)
+// int i386_set_ldt(int start_sel, const union ldt_entry *descs, int num_sels): the descriptors go into the process's
+// LDT (layout::kLdtBase), which every guest thread's LDTR points at; LDT_AUTO_ALLOC (-1) takes the first free run of
+// slots from 1, and a null descs frees them. The result is the first slot. SBCL built with threads gives each thread
+// a data segment based at its thread structure and loads its selector into %fs (Thopter).
+namespace {
+std::mutex ldtLock;
+std::vector<bool> ldtUsed(layout::kLdtEntries, false);
+}  // namespace
+B32_THUNK(_i386_set_ldt) {
+    int32_t start = c.args.i32();
+    GuestAddr descs = c.args.ptr();
+    int32_t count = c.args.i32();
+    std::lock_guard guard(ldtLock);
+    if (count <= 0 || count > int32_t(layout::kLdtEntries)) {
+        setGuestErrno(c, EINVAL);
+        return c.ret(uint32_t(-1));
+    }
+    if (!c.mem.isMapped(layout::kLdtBase)) c.mem.map(layout::kLdtBase, layout::kLdtEntries * 8);
+    if (start == -1) {
+        start = 0;
+        for (int32_t i = 1; i + count <= int32_t(layout::kLdtEntries) && !start; i++) {
+            bool free = true;
+            for (int32_t j = 0; j < count && free; j++) free = !ldtUsed[i + j];
+            if (free) start = i;
+        }
+        if (!start) {
+            setGuestErrno(c, ENOMEM);
+            return c.ret(uint32_t(-1));
+        }
+    }
+    if (start < 0 || start + count > int32_t(layout::kLdtEntries)) {
+        setGuestErrno(c, EINVAL);
+        return c.ret(uint32_t(-1));
+    }
+    for (int32_t i = 0; i < count; i++) {
+        uint64_t d = descs ? c.mem.read<uint64_t>(descs + i * 8) : 0;
+        c.mem.write<uint64_t>(layout::kLdtBase + (start + i) * 8, d);
+        ldtUsed[start + i] = descs != 0;
+    }
+    c.ret(uint32_t(start));
+}
+#endif
 // mach_msg_return_t mach_msg_server(demux, max_size, rcv_name, options): with exc_server as the demux, the program's
 // catch_exception_raise serves its exceptions, called on the faulting thread itself; this thread just waits.
 B32_THUNK(_mach_msg_server) {

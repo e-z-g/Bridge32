@@ -29,6 +29,9 @@ constexpr uint32_t kMaxThreads = 64;
 // The stack a Mach exception server's handler runs on (X86Cpu::raiseMachException), one at a time.
 constexpr GuestAddr kExceptionStackBase = 0xE0000000;
 constexpr uint32_t kExceptionStackSize = 0x00040000;
+// The process's local descriptor table (i386_set_ldt: SBCL's per-thread storage, selected by %fs), every CPU's LDTR.
+constexpr GuestAddr kLdtBase = 0xE0040000;
+constexpr uint32_t kLdtEntries = 1024;
 constexpr GuestAddr kStubBase = 0xF0000000;   // SVC thunk stubs, 8 bytes each
 constexpr uint32_t kStubRegionSize = 0x00800000;
 constexpr GuestAddr kSentinel = 0xF0800000;   // return address that stops a guest call
