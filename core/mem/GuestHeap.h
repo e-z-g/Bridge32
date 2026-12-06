@@ -1,5 +1,6 @@
 // malloc for the guest: every allocation the guest can see lives in guest
-// memory, so this manages [kHeapBase, kHeapEnd) on the host side.
+// memory, so this manages [heapBase(), kHeapEnd) on the host side (heapBase() is kHeapBase, or kHighHeapBase in the
+// high layout).
 #pragma once
 
 #include "GuestMemory.h"

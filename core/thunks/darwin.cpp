@@ -11,6 +11,9 @@
 #include "core/Runtime.h"
 #include "core/mem/Layout.h"
 #include "core/thunks/Threads.h"
+#if defined(B32_GUEST_MAC) && !defined(B32_GUEST_PPC)
+#include "core/arch/i386/X86Cpu.h"
+#endif
 
 #include <langinfo.h>
 #include <mach/clock.h>
@@ -123,6 +126,7 @@ std::map<GuestAddr, std::string> systemImages;  // a stand-in header for each sy
 }  // namespace
 B32_THUNK(_NSAddImage) {
     std::string path = c.mem.cstr(c.args.ptr());
+    if (getenv("B32_TRACE_LOOKUP")) log("NSAddImage(%s)", path.c_str());
     c.args.u32();
     GuestAddr header = 0;
     if (path.rfind("/System/", 0) == 0 || path.rfind("/usr/lib/", 0) == 0) {
@@ -147,30 +151,62 @@ B32_THUNK(_NSAddImage) {
 // void __sinit(void): libc's stdio set-up (its streams), which a PowerPC program's C++ runtime calls first
 // (REALbasic's rbframework); the host's stdio is set up already.
 B32_THUNK(___sinit) {}
+namespace {
+// A symbol in the image whose header is given: a guest image's own export first (every REALbasic plugin exports
+// REALPluginMain, and a lookup in all images gave each plugin the first one's: Walking Stick's fifteen plugins all
+// ran RBQT's, and "Picture.DrawPictureMBS" was never registered); in a system library's stand-in, the host's thunks
+// and constants.
+GuestAddr symbolInImage(Call &c, GuestAddr header, const std::string &name) {
+    for (size_t i = 0; i < c.rt.imageCount(); i++) {
+        const auto &image = c.rt.imageAt(i);
+        if (image.base != header) continue;
+        if (auto it = image.exports.find(name); it != image.exports.end()) return it->second;
+    }
+    return c.rt.lookUp(name, !systemImages.count(header));
+}
+}  // namespace
 B32_THUNK(_NSLookupSymbolInImage) {
     GuestAddr header = c.args.ptr();
     std::string name = c.mem.cstr(c.args.ptr());
     c.args.u32();
-    // A guest image's own export first: every REALbasic plugin exports REALPluginMain, and a lookup in all images
-    // gave each plugin the first one's (Walking Stick's fifteen plugins all ran RBQT's, and "Picture.DrawPictureMBS"
-    // was never registered).
-    GuestAddr found = 0;
-    for (size_t i = 0; i < c.rt.imageCount() && !found; i++) {
-        const auto &image = c.rt.imageAt(i);
-        if (image.base != header) continue;
-        if (auto it = image.exports.find(name); it != image.exports.end()) found = it->second;
-    }
-    if (!found) found = c.rt.lookUp(name, !systemImages.count(header));
-    if (!found) log("NSLookupSymbolInImage(%s): not found", name.c_str());
+    GuestAddr found = symbolInImage(c, header, name);
+    // SBCL's dlopen shim looks up "" to have an image's symbols bound.
+    if (!found && !name.empty()) log("NSLookupSymbolInImage(%s): not found", name.c_str());
     c.ret(found);
+}
+// bool NSIsSymbolNameDefinedInImage(const struct mach_header *, const char *name)
+B32_THUNK(_NSIsSymbolNameDefinedInImage) {
+    GuestAddr header = c.args.ptr();
+    c.ret(symbolInImage(c, header, c.mem.cstr(c.args.ptr())) ? 1u : 0u);
 }
 B32_THUNK(_NSAddressOfSymbol) { c.ret(c.args.ptr()); }
 // bool NSIsSymbolNameDefinedWithHint(const char *, const char *libraryHint), NSIsSymbolNameDefined(const char *)
 B32_THUNK(_NSIsSymbolNameDefinedWithHint) { c.ret(c.rt.lookUp(c.mem.cstr(c.args.ptr())) ? 1u : 0u); }
-B32_THUNK(_NSIsSymbolNameDefined) { c.ret(c.rt.lookUp(c.mem.cstr(c.args.ptr())) ? 1u : 0u); }
+B32_THUNK(_NSIsSymbolNameDefined) {
+    std::string name = c.mem.cstr(c.args.ptr());
+    GuestAddr found = c.rt.lookUp(name);
+    if (!found) log("NSIsSymbolNameDefined(%s): no", name.c_str());
+    c.ret(found ? 1u : 0u);
+}
+// void NSLinkEditError(NSLinkEditErrors *, int *errorNumber, const char **fileName, const char **errorString): what
+// the last failed call above left, which here is nothing (NSLinkEditOtherError 0, empty strings); SBCL reports it.
+B32_THUNK(_NSLinkEditError) {
+    GuestAddr kind = c.args.ptr(), number = c.args.ptr(), file = c.args.ptr(), message = c.args.ptr();
+    static GuestAddr empty = 0;
+    if (!empty) empty = c.heap.calloc(1, 4);
+    if (kind) c.mem.write<uint32_t>(kind, 0);
+    if (number) c.mem.write<uint32_t>(number, 0);
+    if (file) c.mem.write<uint32_t>(file, empty);
+    if (message) c.mem.write<uint32_t>(message, empty);
+}
 // NSSymbol NSLookupAndBindSymbolWithHint(const char *, const char *), NSLookupAndBindSymbol(const char *)
 B32_THUNK(_NSLookupAndBindSymbolWithHint) { c.ret(c.rt.lookUp(c.mem.cstr(c.args.ptr()))); }
-B32_THUNK(_NSLookupAndBindSymbol) { c.ret(c.rt.lookUp(c.mem.cstr(c.args.ptr()))); }
+B32_THUNK(_NSLookupAndBindSymbol) {
+    std::string name = c.mem.cstr(c.args.ptr());
+    GuestAddr found = c.rt.lookUp(name);
+    if (getenv("B32_TRACE_LOOKUP")) log("NSLookupAndBindSymbol(%s) -> 0x%08x (darwin.cpp)", name.c_str(), found);
+    c.ret(found);
+}
 namespace {
 // The section named, in the 32-bit Mach-O whose header is at `header` in guest memory: the address of its
 // struct section (68 bytes: sectname, segname, addr, size, ...) among the load commands, or 0.
@@ -341,7 +377,9 @@ B32_MACH_FAILS(_task_set_exception_ports)
 #endif
 B32_MACH_FAILS(_thread_swap_exception_ports)
 B32_MACH_FAILS(_thread_get_exception_ports)
+#if !defined(B32_GUEST_MAC)  // the Mac's are in macos.cpp
 B32_MACH_FAILS(_thread_set_exception_ports)
+#endif
 #if !defined(B32_GUEST_MAC)  // the Mac's are in macos.cpp
 B32_MACH_FAILS(_mach_port_allocate)
 #endif
@@ -349,7 +387,9 @@ B32_MACH_FAILS(_mach_port_allocate)
 B32_MACH_FAILS(_mach_port_insert_right)
 #endif
 B32_MACH_FAILS(_mach_port_mod_refs)
+#if !defined(B32_GUEST_MAC)  // the Mac's are in macos.cpp
 B32_MACH_FAILS(_mach_port_move_member)
+#endif
 B32_MACH_FAILS(_mach_port_request_notification)
 #if !defined(B32_GUEST_MAC)  // the Mac's are in macos.cpp
 B32_MACH_FAILS(_mach_msg)
@@ -437,6 +477,10 @@ B32_THUNK(_thread_get_state) {
     Cpu *cpu = guestThread(port);
     int flavor = c.args.i32();
     GuestAddr state = c.args.ptr(), countOut = c.args.ptr();
+#if defined(B32_GUEST_MAC) && !defined(B32_GUEST_PPC)
+    // A thread in a Mach exception: the state it faulted in (SBCL's catch_exception_raise).
+    if (machexc::getState(c.mem, port, flavor, state, countOut)) return c.ret(KERN_SUCCESS);
+#endif
 #if !defined(B32_GUEST_PPC)
     // An ended thread (thread_suspend above): its registers as it left, empty but for its stack pointer, so a
     // collector scans only what was left on its stack (x86_THREAD_STATE32, 16 words: esp the eighth, ebp the seventh).
@@ -697,6 +741,10 @@ B32_THUNK(_mmap) {
     int flags = c.args.i32();
     int fd = c.args.i32();
     off_t offset = off_t(c.args.u64());
+    // B32_TRACE_VM=1: each mmap and munmap.
+    static const bool traceVm = getenv("B32_TRACE_VM") != nullptr;
+    if (traceVm)
+        log("mmap(0x%08x, 0x%x, flags 0x%x, fd %d, offset 0x%llx)", addr, length, flags, fd, (long long)offset);
     if (flags & MAP_FIXED) {
         // Garbage collectors reserve a region with one mmap and commit pages
         // in it with MAP_FIXED. The region is already real guest memory, so
@@ -707,7 +755,8 @@ B32_THUNK(_mmap) {
         // Below the guest libraries, past the main program, the address space is otherwise unused: a fixed mapping
         // there gets fresh pages if none of them is in use (SBCL maps its spaces at 0x04000000 and up: xiotank).
         uint64_t end = uint64_t(addr) + length;
-        bool low = addr >= 0x1000 && end <= b32::layout::kLibraryBase;
+        bool low = addr >= 0x1000 && end <= b32::layout::libraryBase();
+        bool fresh = false;  // mapped just now, so already zero: SBCL's 1.5 GB dynamic space is not touched
         if (low && !mappingHolding(addr, length)) {
             for (uint64_t a = addr; a < end; a += 4096)
                 if (c.mem.isMapped(GuestAddr(a))) {
@@ -717,6 +766,7 @@ B32_THUNK(_mmap) {
             if (low) {
                 c.mem.map(addr, length);
                 mappings[addr] = {addr, length};
+                fresh = true;
             }
         }
         if (!mappingHolding(addr, length)) {
@@ -727,7 +777,9 @@ B32_THUNK(_mmap) {
             }
             mappings[addr] = {addr, length};
         }
-        if ((flags & MAP_ANON) || fd < 0) std::memset(c.mem.ptr<void>(addr), 0, length);
+        if ((flags & MAP_ANON) || fd < 0) {
+            if (!fresh) std::memset(c.mem.ptr<void>(addr), 0, length);
+        }
         else if (::pread(fd, c.mem.ptr<void>(addr), length, offset) < 0) {
             setGuestErrno(c, errno);
             c.ret(uint32_t(-1));
@@ -763,6 +815,7 @@ B32_THUNK(_msync) { c.ret(0); }
 B32_THUNK(_munmap) {
     GuestAddr addr = c.args.ptr();
     uint32_t length = c.args.u32();
+    if (getenv("B32_TRACE_VM")) log("munmap(0x%08x, 0x%x)", addr, length);
     std::lock_guard guard(vmLock);
     if (auto it = mappings.find(addr); it != mappings.end() && length >= it->second.size) {
         c.heap.free(it->second.raw);

@@ -43,6 +43,8 @@ struct Image {
     uint32_t bindCount = 0;
     // External definitions (slid), which other images bind to.
     std::unordered_map<std::string, GuestAddr> exports;
+    // The few local (non-external) functions Bridge32 changes in a program, by name (kWantedLocals in MachO.cpp).
+    std::unordered_map<std::string, GuestAddr> locals;
 
     const Section *section(const char *segment, const char *name) const;
     // Whether an address is in one of the image's sections. A split-segment image's base-to-end range also

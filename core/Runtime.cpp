@@ -5,6 +5,7 @@
 #include "core/mem/Layout.h"
 #include "core/objc/Bridge.h"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <atomic>
 #include <dirent.h>
 #include <dispatch/dispatch.h>
@@ -156,12 +157,24 @@ std::unordered_map<std::string, DataSymbolRegistry::Entry> &DataSymbolRegistry::
     return registry;
 }
 
+namespace layout {
+bool highMemory() {
+    static const bool high = [] {
+        if (const char *e = getenv("B32_HIGH_MEMORY")) return e[0] && e[0] != '0';
+        CFBundleRef bundle = CFBundleGetMainBundle();
+        CFTypeRef value = bundle ? CFBundleGetValueForInfoDictionaryKey(bundle, CFSTR("B32HighMemory")) : nullptr;
+        return value && CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)value);
+    }();
+    return high;
+}
+}  // namespace layout
+
 Runtime::Runtime(CpuFactory makeCpu)
     : mem_(std::make_unique<GuestMemory>()),
       heap_(std::make_unique<GuestHeap>(*mem_)),
       thunks_(std::make_unique<ThunkTable>(*mem_)),
       makeCpu_(std::move(makeCpu)),
-      nextLibraryBase_(layout::kLibraryBase) {
+      nextLibraryBase_(layout::libraryBase()) {
     instance = this;
     bridge_ = std::make_unique<objc::Bridge>(*this);
     cpu_ = newCpu();
@@ -468,7 +481,7 @@ size_t Runtime::loadGuestLibrary(const std::string &path) {
         uint32_t window = (MachOLoader::span(path) + layout::kLibraryAlignment - 1) & ~(layout::kLibraryAlignment - 1);
         base = nextLibraryBase_;
         nextLibraryBase_ += std::max(window, layout::kLibraryAlignment);
-        if (nextLibraryBase_ > layout::kHeapBase) fatal("guest libraries have used up their address space");
+        if (nextLibraryBase_ > layout::heapBase()) fatal("guest libraries have used up their address space");
     }
     Image lib = makeLoader().load(path, base);
     for (const auto &[name, addr] : lib.exports) libraryExports_.emplace(name, addr);
@@ -492,15 +505,58 @@ uint32_t Runtime::openLibrary(const std::string &requested, Cpu &cpu) {
     std::string path;
     // Also the bundle's Frameworks folder beside MacOS, with the path as given (wormed's GameMaker runner opens
     // "mac_modules/GMX_mod_stdmain.dylib", which ships in Contents/Frameworks/mac_modules).
+    // A file only: a framework's folder (SBCL's xiotank opens one by its folder) stands for the binary of its name
+    // inside it, and any other folder is passed over (read as an empty file, it stopped the loader).
+    // A framework whose links were lost in copying (xiotank's, on the drive: Versions/A alone) is opened through
+    // Versions/A or Versions/Current, where the link pointed.
+    auto file = [](std::string candidate) -> std::string {
+        struct stat st;
+        if (candidate.empty()) return "";
+        if (stat(candidate.c_str(), &st) != 0) {
+            size_t at = candidate.find(".framework/");
+            if (at == std::string::npos) at = candidate.find(".Framework/");
+            if (at == std::string::npos || candidate.find("/Versions/", at) != std::string::npos) return "";
+            at += 11;
+            bool found = false;
+            for (const char *version : {"Versions/A/", "Versions/Current/"}) {
+                std::string inside = candidate.substr(0, at) + version + candidate.substr(at);
+                if (stat(inside.c_str(), &st) == 0) {
+                    candidate = inside;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return "";
+        }
+        if (S_ISDIR(st.st_mode)) {
+            while (!candidate.empty() && candidate.back() == '/') candidate.pop_back();
+            std::string name = candidate.substr(candidate.rfind('/') + 1);
+            if (name.size() <= 10 || name.compare(name.size() - 10, 10, ".framework") != 0) return "";
+            candidate += "/" + name.substr(0, name.size() - 10);
+            if (stat(candidate.c_str(), &st) != 0) return "";
+        }
+        return S_ISREG(st.st_mode) && access(candidate.c_str(), R_OK) == 0 ? candidate : "";
+    };
     for (const std::string &candidate : {requested, mainDir_ + "/" + requested, mainDir_ + "/" + base,
                                          mainDir_ + "/Frameworks/" + base, mainDir_ + "/../Frameworks/" + requested,
                                          mainDir_ + "/../Frameworks/" + base})
-        if (!candidate.empty() && access(candidate.c_str(), R_OK) == 0) {
-            path = candidate;
+        if (std::string found = file(candidate); !found.empty()) {
+            path = found;
             break;
         }
     if (path.empty()) path = findGuestLibrary(requested);
     if (path.empty()) return 0;
+    // Only a Mach-O file (thin or fat) is loaded; anything else is not found, as dlopen and NSAddImage say.
+    {
+        uint32_t magic = 0;
+        FILE *f = std::fopen(path.c_str(), "rb");
+        size_t got = f ? std::fread(&magic, 4, 1, f) : 0;
+        if (f) std::fclose(f);
+        if (got != 1 || (magic != 0xfeedface && magic != 0xcefaedfe && magic != 0xbebafeca && magic != 0xcafebabe)) {
+            log("openLibrary(%s): %s is not a Mach-O file", requested.c_str(), path.c_str());
+            return 0;
+        }
+    }
     char resolved[PATH_MAX];
     if (realpath(path.c_str(), resolved)) path = resolved;
     if (auto it = librariesByPath_.find(path); it != librariesByPath_.end()) return uint32_t(it->second + 1);
@@ -859,6 +915,40 @@ int Runtime::run(const std::vector<std::string> &argv, const std::vector<std::st
         });
     }
 #endif
+#if defined(B32_GUEST_I386)
+    // SBCL's generational collector (xiotank, Thopter, sanctuary) write-protects older pages with mprotect, marks
+    // them so in its page table and scans only those whose write fault cleared the mark. Guest memory is never
+    // protected here, so no write clears it: a collection skipped the core's pages and freed objects they still held
+    // (a type cache's lines: "Object is not of type SIMPLE-VECTOR" at start). With enable_page_protection off it
+    // marks no page after a collection, and write_protect_generation_pages, which marks the core's pages at start
+    // whatever that says, returns at once: every older page is scanned.
+    if (auto flag = image_.exports.find("_enable_page_protection");
+        flag != image_.exports.end() && image_.exports.count("_gencgc_handle_wp_violation")) {
+        mem_->write<uint32_t>(flag->second, 0);
+        auto marking = image_.locals.find("_write_protect_generation_pages");
+        if (marking != image_.locals.end()) mem_->write<uint8_t>(marking->second, 0xC3);  // ret
+        log("SBCL runtime: page protection off (enable_page_protection at 0x%08x, write_protect_generation_pages %s)",
+            flag->second, marking != image_.locals.end() ? "returns at once" : "not found");
+    }
+#endif
+    // B32_POKE=address=value,...: words written into guest memory before the program starts (a runtime's debug
+    // switches: SBCL's gencgc_verbose).
+    if (const char *pokes = getenv("B32_POKE")) {
+        std::string list = pokes;
+        for (size_t at = 0; at < list.size();) {
+            size_t comma = list.find(',', at);
+            std::string one = list.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+            size_t eq = one.find('=');
+            if (eq != std::string::npos) {
+                GuestAddr where = GuestAddr(std::stoul(one.substr(0, eq), nullptr, 0));
+                uint32_t value = uint32_t(std::stoul(one.substr(eq + 1), nullptr, 0));
+                if (mem_->isMapped(where)) mem_->write<uint32_t>(where, value);
+                log("B32_POKE: 0x%08x = 0x%x", where, value);
+            }
+            if (comma == std::string::npos) break;
+            at = comma + 1;
+        }
+    }
     GuestAddr argvAddr, envpAddr, appleAddr;
     GuestAddr sp = buildProcessStack(stackBottom + layout::kStackSize, argv, envp, &argvAddr, &envpAddr, &appleAddr);
     cpu_->setSp(sp);

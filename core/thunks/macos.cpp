@@ -2,6 +2,9 @@
 // (Mono's runtime, SDL and friends on the i386 guest).
 
 #include "Thunks.h"
+#if !defined(B32_GUEST_PPC)
+#include "core/arch/i386/X86Cpu.h"
+#endif
 
 #include "Discs.h"
 #include "Threads.h"
@@ -54,6 +57,7 @@
 #include <mutex>
 #include <ctime>
 #include <unordered_map>
+#include <set>
 
 using namespace b32;
 
@@ -72,10 +76,75 @@ B32_THUNK(_mach_port_allocate) {
     c.mem.write<uint32_t>(out, name);
     c.ret(kr);
 }
+// SBCL's exception ports (xiotank, Thopter, sanctuary): each thread gets a receive right named for its thread
+// structure (mach_port_allocate_name), a send right, a place in a port set and the thread's EXC_BAD_ACCESS
+// exceptions, and a thread serves the set with mach_msg_server. Guest faults reach the guest as signals here, so the
+// names are the guest's alone, with no host port behind them, every call on them succeeds and nothing is ever sent:
+// mach_msg_server waits for good.
+std::mutex guestPortsLock;
+std::set<uint32_t> guestPortNames;
+bool isGuestPortName(uint32_t name) {
+    std::lock_guard guard(guestPortsLock);
+    return guestPortNames.count(name) != 0;
+}
+// kern_return_t mach_port_allocate_name(ipc_space_t, mach_port_right_t, mach_port_name_t name)
+B32_THUNK(_mach_port_allocate_name) {
+    c.args.u32();
+    c.args.u32();
+    uint32_t name = c.args.u32();
+    std::lock_guard guard(guestPortsLock);
+    c.ret(guestPortNames.insert(name).second ? KERN_SUCCESS : KERN_NAME_EXISTS);
+}
 B32_THUNK(_mach_port_insert_right) {
     c.args.u32();
     uint32_t name = c.args.u32(), poly = c.args.u32();
-    c.ret(::mach_port_insert_right(mach_task_self(), name, poly, c.args.u32()));
+    uint32_t type = c.args.u32();
+    if (isGuestPortName(name)) return c.ret(KERN_SUCCESS);
+    c.ret(::mach_port_insert_right(mach_task_self(), name, poly, type));
+}
+// kern_return_t mach_port_move_member(ipc_space_t, mach_port_name_t member, mach_port_name_t after)
+B32_THUNK(_mach_port_move_member) {
+    c.args.u32();
+    uint32_t member = c.args.u32(), after = c.args.u32();
+    if (isGuestPortName(member)) return c.ret(KERN_SUCCESS);
+    c.ret(::mach_port_move_member(mach_task_self(), member, after));
+}
+// kern_return_t thread_set_exception_ports(thread, mask, port, behavior, flavor): the thread's faults and invalid
+// instructions in the mask go to the port's server (X86Cpu::raiseMachException) once one runs.
+B32_THUNK(_thread_set_exception_ports) {
+    uint32_t thread = c.args.u32(), mask = c.args.u32(), port = c.args.u32();
+#if !defined(B32_GUEST_PPC)
+    machexc::setThreadPort(thread, mask, port);
+#else
+    (void)thread, (void)mask, (void)port;
+#endif
+    c.ret(KERN_SUCCESS);
+}
+// mach_msg_return_t mach_msg_server(demux, max_size, rcv_name, options): with exc_server as the demux, the program's
+// catch_exception_raise serves its exceptions, called on the faulting thread itself; this thread just waits.
+B32_THUNK(_mach_msg_server) {
+#if !defined(B32_GUEST_PPC)
+    if (GuestAddr handler = c.rt.lookUp("_catch_exception_raise")) {
+        machexc::setServer(handler);
+        log("mach_msg_server: exceptions go to catch_exception_raise at 0x%08x", handler);
+    }
+#endif
+    for (;;) pause();
+}
+// kern_return_t thread_set_state(thread, flavor, state, count): a thread whose exception is being handled goes on
+// from the state given; any other thread is not changed.
+B32_THUNK(_thread_set_state) {
+    uint32_t thread = c.args.u32();
+    int flavor = c.args.i32();
+    GuestAddr state = c.args.ptr();
+    uint32_t count = c.args.u32();
+#if !defined(B32_GUEST_PPC)
+    if (machexc::setState(c.mem, thread, flavor, state, count)) return c.ret(KERN_SUCCESS);
+#else
+    (void)thread, (void)flavor, (void)state, (void)count;
+#endif
+    log("thread_set_state(0x%x, flavor %d): not a thread in an exception", thread, flavor);
+    c.ret(KERN_INVALID_ARGUMENT);
 }
 B32_THUNK(_task_set_exception_ports) { c.ret(KERN_SUCCESS); }
 // kern_return_t task_get_exception_ports(task, mask, masks[], *count, handlers[], behaviors[], flavors[]): none set
@@ -209,6 +278,8 @@ B32_THUNK(_kill) {
             return c.ret(uint32_t(-1));
         }
     }
+    if (pid == getpid() && sig != 0)
+        log("guest kill(self, %d) from 0x%08x with no handler: the signal's own action", sig, c.cpu.returnAddress());
     retErrno(c, ::kill(pid, sig));
 }
 // exec, posix_spawn and wait are in spawn.cpp.
@@ -313,7 +384,6 @@ B32_THUNK(_setpriority) { c.ret(0); }
 B32_THUNK(_umask) { c.ret(::umask(mode_t(c.args.u32()))); }
 B32_THUNK(_madvise) { c.ret(0); }
 B32_THUNK(_tcflush) { c.ret(0); }
-B32_THUNK(_sigsetmask) { c.ret(0); }
 // Nothing delivers SIGALRM or the profiling signals to a guest.
 // int setitimer(int which, const struct itimerval *value, struct itimerval *ovalue): no signal but a guest fault
 // is ever delivered to the guest (libsystem.cpp's sigaction), so a timer that is armed would never fire. Arming one
@@ -1389,6 +1459,7 @@ B32_THUNK(_NSIsSymbolNameDefinedWithHint) { c.ret(ThunkRegistry::find(c.mem.cstr
 // NSSymbol NSLookupAndBindSymbol(const char *) and NSLookupAndBindSymbolWithHint(name, libraryHint)
 B32_THUNK(_NSLookupAndBindSymbol) {
     std::string name = c.mem.cstr(c.args.ptr());
+    if (getenv("B32_TRACE_LOOKUP")) log("NSLookupAndBindSymbol(%s) (macos.cpp)", name.c_str());
     c.ret(ThunkRegistry::find(name) ? c.rt.thunks().stubFor(name) : 0);
 }
 B32_THUNK(_NSLookupAndBindSymbolWithHint) {

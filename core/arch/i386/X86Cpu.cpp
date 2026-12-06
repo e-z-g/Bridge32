@@ -12,6 +12,9 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <unordered_map>
+#include <mutex>
+#include <mach/mach.h>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -85,7 +88,108 @@ void X86Cpu::popStructPointer() {
 // si_band, pad }. Only the control words of __fs are filled in; the floating
 // point state the handler runs with is the faulting code's, and is put back
 // when it returns, so a handler can't change it through the context.
+namespace machexc {
+namespace {
+std::mutex portsLock;
+std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> exceptionPorts;  // thread -> mask, port
+std::atomic<GuestAddr> server{0};
+std::mutex handlerLock;  // the one exception stack
+bool stackMapped = false;
+// The exception being handled on this host thread: x86_thread_state32 and x86_exception_state32.
+struct Active {
+    uint32_t thread;
+    uint32_t regs[16];
+    uint32_t exception[3];
+};
+thread_local Active *active = nullptr;
+constexpr uint32_t kThreadStateCount = 16, kFloatStateCount = 131, kExceptionStateCount = 3;
+}  // namespace
+void setThreadPort(uint32_t thread, uint32_t mask, uint32_t port) {
+    std::lock_guard guard(portsLock);
+    exceptionPorts[thread] = {mask, port};
+}
+void setServer(GuestAddr demux) { server = demux; }
+// x86_THREAD_STATE32 (1), x86_FLOAT_STATE32 (2: the defaults, fcw and mxcsr), x86_EXCEPTION_STATE32 (3).
+bool getState(GuestMemory &mem, uint32_t thread, int flavor, GuestAddr state, GuestAddr countOut) {
+    if (!active || active->thread != thread) return false;
+    uint32_t room = mem.read<uint32_t>(countOut);
+    if (flavor == 1 && room >= kThreadStateCount) {
+        for (uint32_t i = 0; i < kThreadStateCount; i++) mem.write<uint32_t>(state + i * 4, active->regs[i]);
+        mem.write<uint32_t>(countOut, kThreadStateCount);
+    } else if (flavor == 2 && room >= kFloatStateCount) {
+        for (uint32_t i = 0; i < kFloatStateCount; i++) mem.write<uint32_t>(state + i * 4, 0);
+        mem.write<uint16_t>(state + 8, 0x037F);
+        mem.write<uint32_t>(state + 32, 0x1F80);
+        mem.write<uint32_t>(countOut, kFloatStateCount);
+    } else if (flavor == 3 && room >= kExceptionStateCount) {
+        for (uint32_t i = 0; i < kExceptionStateCount; i++) mem.write<uint32_t>(state + i * 4, active->exception[i]);
+        mem.write<uint32_t>(countOut, kExceptionStateCount);
+    } else {
+        return false;
+    }
+    return true;
+}
+bool setState(GuestMemory &mem, uint32_t thread, int flavor, GuestAddr state, uint32_t count) {
+    if (!active || active->thread != thread) return false;
+    if (flavor == 1 && count >= kThreadStateCount)
+        for (uint32_t i = 0; i < kThreadStateCount; i++) active->regs[i] = mem.read<uint32_t>(state + i * 4);
+    return flavor >= 1 && flavor <= 3;
+}
+}  // namespace machexc
+
+// The exception goes where exc_server would take it: the program's own catch_exception_raise(exception_port, thread,
+// task, exception, code, codeCnt), called on the faulting thread on the exception stack (its handler builds frames
+// on the thread's own stack and moves the thread there with thread_set_state).
+bool X86Cpu::raiseMachException(int exception, uint32_t code0, uint32_t code1, uint32_t trapno) {
+    using namespace machexc;
+    GuestAddr demux = server;
+    if (!demux || active) return false;
+    uint32_t thread = mach_thread_self();
+    mach_port_deallocate(mach_task_self(), thread);  // the thread holds its own reference
+    uint32_t port = 0;
+    {
+        std::lock_guard guard(portsLock);
+        auto it = exceptionPorts.find(thread);
+        if (it == exceptionPorts.end() || !(it->second.first & (1u << exception))) return false;
+        port = it->second.second;
+    }
+    std::lock_guard handling(handlerLock);
+    if (!stackMapped) {
+        mem().map(layout::kExceptionStackBase, layout::kExceptionStackSize);
+        stackMapped = true;
+    }
+    Active a{thread, {reg(EAX), reg(EBX), reg(ECX), reg(EDX), reg(EDI), reg(ESI), reg(EBP), reg(ESP), 0x10, reg(EFLAGS),
+                      reg(EIP), 0x08, 0x10, 0x10, 0x10, 0x18},
+             {trapno, 0, code1}};
+    GuestAddr top = layout::kExceptionStackBase + layout::kExceptionStackSize;
+    GuestAddr code = top - 64;
+    mem().write<uint32_t>(code, code0);
+    mem().write<uint32_t>(code + 4, code1);
+    active = &a;
+    setReg(ESP, top - 128);
+    int32_t result = int32_t(call(demux, {port, thread, mach_task_self(), uint32_t(exception), code, 2}));
+    active = nullptr;
+    // B32_TRACE_MACH_EXC=1: every exception, the bytes at eip and where the thread goes on.
+    static const bool trace = getenv("B32_TRACE_MACH_EXC") != nullptr;
+    static std::atomic<int> logged{0};
+    if (trace || logged.fetch_add(1) < 4 || result != 0) {
+        uint32_t at = reg(EIP);
+        uint64_t bytes = mem().isMapped(at) && mem().isMapped(at + 7) ? mem().read<uint64_t>(at) : 0;
+        log("Mach exception %d (0x%x, 0x%08x) at eip 0x%08x (bytes %016llx) to port 0x%x: result %d; on at 0x%08x esp "
+            "0x%08x eax 0x%08x",
+            exception, code0, code1, at, (unsigned long long)bytes, port, result, a.regs[10], a.regs[7], a.regs[0]);
+    }
+    // The state to go on from: the one thread_set_state left, or the faulting one as it was.
+    static constexpr Reg kOrder[] = {EAX, EBX, ECX, EDX, EDI, ESI, EBP, ESP};
+    for (uint32_t i = 0; i < 8; i++) setReg(kOrder[i], a.regs[i]);
+    setReg(EFLAGS, a.regs[9]);
+    setReg(EIP, a.regs[10]);
+    return result == 0;
+}
+
 void X86Cpu::deliverFault(uint32_t addr, bool write) {
+    // KERN_PROTECTION_FAILURE (2) for a page that is there, KERN_INVALID_ADDRESS (1) for one that isn't; trap 14.
+    if (raiseMachException(1, mem().isMapped(addr) ? 2 : 1, addr, 14)) return;
     int sig = signalAction(SIGSEGV).handler > 1 ? SIGSEGV : SIGBUS;
     SignalAction action = signalAction(sig);
     std::string frames;

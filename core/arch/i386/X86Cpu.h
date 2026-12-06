@@ -56,6 +56,10 @@ public:
 protected:
     void deliverFault(uint32_t addr, bool write) override;
     bool deliverSignal(int sig) override;
+    // A Mach exception (EXC_BAD_ACCESS 1, EXC_BAD_INSTRUCTION 2) sent to the thread's exception port, if it has one
+    // for this exception and a server is running: true when the server handled it and the thread goes on from the
+    // state it left.
+    bool raiseMachException(int exception, uint32_t code0, uint32_t code1, uint32_t trapno);
 
     // Whether the x87 stack has a value on top (a function just returned one).
     virtual bool x87HasResult() = 0;
@@ -67,5 +71,15 @@ private:
 // x87 extended precision as the 10 bytes Unicorn reads and writes.
 void toFloat80(double value, uint8_t out[10]);
 double fromFloat80(const uint8_t in[10]);
+
+// Mach exception ports as SBCL uses them (xiotank, Thopter, sanctuary): thread_set_exception_ports records a
+// thread's port and mask, mach_msg_server the server's demux function; thread_get_state and thread_set_state on a
+// thread whose exception is being handled read and change the state it will go on from.
+namespace machexc {
+void setThreadPort(uint32_t thread, uint32_t mask, uint32_t port);
+void setServer(GuestAddr demux);
+bool getState(GuestMemory &mem, uint32_t thread, int flavor, GuestAddr state, GuestAddr countOut);
+bool setState(GuestMemory &mem, uint32_t thread, int flavor, GuestAddr state, uint32_t count);
+}  // namespace machexc
 
 }  // namespace b32

@@ -10,6 +10,15 @@ constexpr GuestAddr kLibraryBase = 0x10000000;  // guest libraries (libstdc++...
 constexpr uint32_t kLibraryAlignment = 0x00100000;  // each library's window is whole megabytes
 constexpr GuestAddr kHeapBase = 0x20000000;
 constexpr GuestAddr kHeapEnd = 0xC0000000;
+// The high layout, for a program that wants most of the low address space for itself: SBCL's dynamic space, 1.6 GB
+// fixed at 0x10000000 (xiotank, Thopter, sanctuary). Guest libraries from 0x78000000 and the heap from 0x80000000;
+// everything below 0x78000000 is the program's. Chosen with B32_HIGH_MEMORY=1 or B32HighMemory in the app's
+// Info.plist (Runtime.cpp), before the Runtime is made.
+constexpr GuestAddr kHighLibraryBase = 0x78000000;
+constexpr GuestAddr kHighHeapBase = 0x80000000;
+bool highMemory();
+inline GuestAddr libraryBase() { return highMemory() ? kHighLibraryBase : kLibraryBase; }
+inline GuestAddr heapBase() { return highMemory() ? kHighHeapBase : kHeapBase; }
 // Mac OS X 10.4's shared region, where split-segment libraries were linked: read-only segments in its
 // first 256 MB and writable ones in its second. It is inside the heap's range and taken from it when one loads.
 constexpr GuestAddr kSharedRegionBase = 0x90000000;
@@ -17,6 +26,9 @@ constexpr uint32_t kSharedRegionSize = 0x20000000;
 constexpr GuestAddr kStackBase = 0xD0000000;  // stacks grow down from the top of each slot
 constexpr uint32_t kStackSize = 1 << 20;
 constexpr uint32_t kMaxThreads = 64;
+// The stack a Mach exception server's handler runs on (X86Cpu::raiseMachException), one at a time.
+constexpr GuestAddr kExceptionStackBase = 0xE0000000;
+constexpr uint32_t kExceptionStackSize = 0x00040000;
 constexpr GuestAddr kStubBase = 0xF0000000;   // SVC thunk stubs, 8 bytes each
 constexpr uint32_t kStubRegionSize = 0x00800000;
 constexpr GuestAddr kSentinel = 0xF0800000;   // return address that stops a guest call

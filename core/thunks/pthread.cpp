@@ -702,12 +702,32 @@ B32_THUNK(_pthread_setcancelstate) {
 }
 B32_THUNK(_sched_get_priority_max) { c.ret(uint32_t(::sched_get_priority_max(c.args.i32()))); }
 B32_THUNK(_sched_get_priority_min) { c.ret(uint32_t(::sched_get_priority_min(c.args.i32()))); }
-// Guest signal handlers aren't installed, so there's nothing to mask.
-B32_THUNK(_sigprocmask) {
-    c.args.i32();
-    c.args.ptr();
-    if (GuestAddr old = c.args.ptr()) c.mem.write<uint32_t>(old, 0);
+// int sigprocmask(int how, const sigset_t *set, sigset_t *oset), and pthread_sigmask the same: each guest thread's
+// mask (a 32-bit sigset_t) is kept and given back, so a program that checks what it blocked finds it (SBCL's
+// "blockables unblocked" check: xiotank, Thopter, sanctuary). Nothing is held back by it: the only signals
+// delivered are faults and the ones a thread sends itself.
+thread_local uint32_t guestSignalMask = 0;
+static void changeSignalMask(Call &c) {
+    int how = c.args.i32();
+    GuestAddr set = c.args.ptr(), old = c.args.ptr();
+    uint32_t was = guestSignalMask;
+    if (set) {
+        uint32_t bits = c.mem.read<uint32_t>(set);
+        if (how == 1 /* SIG_BLOCK */) guestSignalMask |= bits;
+        else if (how == 2 /* SIG_UNBLOCK */) guestSignalMask &= ~bits;
+        else if (how == 3 /* SIG_SETMASK */) guestSignalMask = bits;
+        else return c.ret(uint32_t(EINVAL));
+    }
+    if (old) c.mem.write<uint32_t>(old, was);
     c.ret(0);
+}
+B32_THUNK(_sigprocmask) { changeSignalMask(c); }
+B32_THUNK(_pthread_sigmask) { changeSignalMask(c); }
+// int sigsetmask(int mask): the old mask.
+B32_THUNK(_sigsetmask) {
+    uint32_t was = guestSignalMask;
+    guestSignalMask = c.args.u32();
+    c.ret(was);
 }
 
 B32_THUNK(_sched_yield) {
@@ -789,7 +809,6 @@ B32_THUNK(_pthread_mutexattr_gettype) {
     c.mem.write<int32_t>(out, int32_t(mutexAttrTypes[attr]));
     c.ret(0);
 }
-B32_THUNK(_pthread_sigmask) { c.ret(0); }
 B32_THUNK(_pthread_kill) { c.ret(0); }
 
 // --- read-write locks ---------------------------------------------------------------------------

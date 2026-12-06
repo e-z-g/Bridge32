@@ -38,10 +38,24 @@ std::unique_ptr<b32::Cpu> makeCpu(b32::GuestMemory &mem, b32::Cpu::SvcHandler ha
 #endif
 }
 
+// A program with an SBCL core saved into it (its last four bytes are the core's magic, "LCBS": xiotank, Thopter,
+// sanctuary) maps its 1.5 GB dynamic space at 0x10000000: it gets the high layout (libraries from 0x78000000, the heap
+// from 0x80000000), unless B32_HIGH_MEMORY says otherwise.
+static void chooseLayoutFor(const char *executable) {
+    if (getenv("B32_HIGH_MEMORY")) return;
+    FILE *f = std::fopen(executable, "rb");
+    if (!f) return;
+    char tail[4] = {};
+    bool sbcl = std::fseek(f, -4, SEEK_END) == 0 && std::fread(tail, 1, 4, f) == 4 && std::memcmp(tail, "LCBS", 4) == 0;
+    std::fclose(f);
+    if (sbcl) setenv("B32_HIGH_MEMORY", "1", 0);
+}
+
 // Bridge32 --b32-exec <guest executable> <argv0> [args...]: another program the guest started (with
 // exec, fork and exec, or posix_spawn), a command-line tool more often than not. It runs as b32-run
 // would run it, with the wrapped app's frameworks to hand.
 int runStartedProgram(int argc, char **argv) {
+    chooseLayoutFor(argv[2]);
     static b32::Runtime &rt = *new b32::Runtime(makeCpu);
     if (const char *dirs = getenv("B32_GUEST_LIBS"))  // one folder, or several separated by colons
             for (NSString *dir in [@(dirs) componentsSeparatedByString:@":"]) if (dir.length) rt.addGuestLibraryDir(dir.fileSystemRepresentation);
@@ -129,6 +143,7 @@ int main(int argc, char **argv) {
 
         b32::appkit::startControllerMapping();
 
+        chooseLayoutFor(path.fileSystemRepresentation);
         // Never destroyed: quitting runs exit()'s static destructors while the
         // guest's threads are still running.
         static b32::Runtime &rt = *new b32::Runtime(makeCpu);

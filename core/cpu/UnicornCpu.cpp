@@ -506,6 +506,8 @@ uint32_t UnicornCpu::runUntilSvc() {
             continue;
         }
         case UC_ERR_INSN_INVALID: {
+            // EXC_BAD_INSTRUCTION, EXC_I386_INVOP, trap 6: SBCL's ud2 traps go to its exception server.
+            if (raiseMachException(2, 1, 0, 6)) continue;
             uint8_t bytes[8] = {};
             if (mem().isMapped(eip) && mem().isMapped(eip + 7)) std::memcpy(bytes, mem().ptr<uint8_t>(eip), 8);
             fatal("invalid guest instruction at 0x%08x: %02x %02x %02x %02x %02x %02x %02x %02x (esp=0x%08x)", eip,

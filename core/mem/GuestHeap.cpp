@@ -21,7 +21,7 @@ uint32_t roundUp(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
 }  // namespace
 
 GuestHeap::GuestHeap(GuestMemory &mem)
-    : mem_(mem), top_(layout::kHeapBase), committed_(layout::kHeapBase) {}
+    : mem_(mem), top_(layout::heapBase()), committed_(layout::heapBase()) {}
 
 GuestAddr GuestHeap::alloc(uint32_t size, uint32_t align) {
     std::lock_guard guard(lock_);
@@ -104,7 +104,7 @@ GuestAddr GuestHeap::allocAt(GuestAddr addr, uint32_t size) {
     std::lock_guard guard(lock_);
     size = roundUp(std::max(size, 1u), kGrain);
     uint64_t end = uint64_t(addr) + size;
-    if (addr % kGrain || addr < layout::kHeapBase || end > layout::kHeapEnd) return 0;
+    if (addr % kGrain || addr < layout::heapBase() || end > layout::kHeapEnd) return 0;
     // What is below top_ has to be one free block; what is above it is the heap's to grow into.
     if (addr < top_) {
         auto it = free_.upper_bound(addr);
