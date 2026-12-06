@@ -76,6 +76,11 @@ B32_THUNK(_CGDisplayModeCopyPixelEncoding) {
     c.ret(bridge(c).toGuest((id)copyPixelEncoding(nullptr)));
 }
 
+// CGError CGDisplayRegisterReconfigurationCallback(CGDisplayReconfigurationCallBack, void *userInfo),
+// CGDisplayRemoveReconfigurationCallback(the same): the guest's displays are fixed for the run (an emulated mode is
+// set by the guest itself), so the callback is kept by no one and never called (Adobe AIR 3.5).
+B32_THUNK(_CGDisplayRegisterReconfigurationCallback) { c.ret(0); }
+B32_THUNK(_CGDisplayRemoveReconfigurationCallback) { c.ret(0); }
 B32_THUNK(_CGDisplayBounds) {
     StructResult out(c, 16);
     CGRect r = CGDisplayBounds(c.args.u32());
@@ -1316,6 +1321,8 @@ B32_THUNK(_IOHIDManagerCopyDevices) {
 B32_NOTHING(_IOHIDManagerClose)
 B32_NOTHING(_IOHIDManagerOpen)
 B32_NOTHING(_IOHIDManagerRegisterDeviceMatchingCallback)
+// No device is ever matched, so none is removed either (Adobe AIR 3.2's game input).
+B32_NOTHING(_IOHIDManagerRegisterDeviceRemovalCallback)
 B32_NOTHING(_IOHIDManagerScheduleWithRunLoop)
 B32_NOTHING(_IOHIDManagerSetDeviceMatchingMultiple)
 B32_NOTHING(_IOHIDManagerUnscheduleFromRunLoop)

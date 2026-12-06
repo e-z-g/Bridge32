@@ -245,6 +245,9 @@ bool deviceProperty(Call &c, bool isInput, uint32_t property, std::vector<uint8_
 // --- the system object ---------------------------------------------------------------
 
 B32_THUNK(_AudioGetCurrentHostTime) { c.ret64(AudioGetCurrentHostTime()); }
+// UInt64 AudioConvertHostTimeToNanos(UInt64), AudioConvertNanosToHostTime(UInt64): the host's clock is the guest's.
+B32_THUNK(_AudioConvertHostTimeToNanos) { c.ret64(AudioConvertHostTimeToNanos(c.args.u64())); }
+B32_THUNK(_AudioConvertNanosToHostTime) { c.ret64(AudioConvertNanosToHostTime(c.args.u64())); }
 // OSStatus AudioHardwareUnload(void): the host's HAL stays loaded for the process.
 B32_THUNK(_AudioHardwareUnload) { c.ret(0); }
 B32_THUNK(_AudioGetHostClockFrequency) { c.retF64(AudioGetHostClockFrequency()); }

@@ -916,6 +916,10 @@ B32_THUNK(_NSApplicationLoad) {
 }
 
 B32_THUNK(_NSBeep) { NSBeep(); }
+// void NSDisableScreenUpdates(void), NSEnableScreenUpdates(void): window updates aren't held back here (AppKit has
+// done nothing with them since 10.11's deprecation); Adobe AIR 3.5 brackets its full-screen switch with them.
+B32_THUNK(_NSDisableScreenUpdates) {}
+B32_THUNK(_NSEnableScreenUpdates) {}
 
 // AppKit's private artwork of the Aqua theme, which this AppKit no longer has: a plain light strip
 // stands in for any of it, so the guest has an image of some size to draw with (Xcode's status bars,

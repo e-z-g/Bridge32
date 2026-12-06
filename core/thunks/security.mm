@@ -4,6 +4,7 @@
 // empty one that accepts writes: lookups find nothing, and adds, updates and
 // deletes succeed. SDKs keep install identifiers there and make new ones.
 
+#include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
 #include "core/thunks/CTable.h"
@@ -309,7 +310,9 @@ B32_THUNK(_SecCodeCheckValidity) {
     SecCodeRef code = (SecCodeRef)c.rt.bridge().toHost(c.args.ptr());
     SecCSFlags flags = c.args.u32();
     SecRequirementRef requirement = (SecRequirementRef)c.rt.bridge().toHost(c.args.ptr());
-    c.ret(uint32_t(code ? SecCodeCheckValidity(code, flags, requirement) : errSecCSInvalidObjectRef));
+    OSStatus status = code ? SecCodeCheckValidity(code, flags, requirement) : errSecCSInvalidObjectRef;
+    b32::log("SecCodeCheckValidity = %d", int(status));
+    c.ret(uint32_t(status));
 }
 // OSStatus SecStaticCodeCreateWithPath(CFURLRef path, SecCSFlags flags, SecStaticCodeRef *staticCode)
 B32_THUNK(_SecStaticCodeCreateWithPath) {
@@ -327,6 +330,19 @@ B32_THUNK(_SecStaticCodeCheckValidity) {
     SecCSFlags flags = c.args.u32();
     SecRequirementRef requirement = (SecRequirementRef)c.rt.bridge().toHost(c.args.ptr());
     c.ret(uint32_t(code ? SecStaticCodeCheckValidity(code, flags, requirement) : errSecCSInvalidObjectRef));
+}
+// OSStatus SecRequirementCreateWithString(CFStringRef text, SecCSFlags flags, SecRequirementRef *requirement)
+// (10.6): the host compiles the requirement; Adobe AIR 3.5 checks its own process against one at start-up.
+B32_THUNK(_SecRequirementCreateWithString) {
+    CFStringRef text = (CFStringRef)c.rt.bridge().toHost(c.args.ptr());
+    SecCSFlags flags = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    SecRequirementRef requirement = nullptr;
+    OSStatus status = text ? SecRequirementCreateWithString(text, flags, &requirement) : errSecCSInvalidObjectRef;
+    b32::log("SecRequirementCreateWithString(%s) = %d", text ? [(__bridge NSString *)text UTF8String] : "(null)",
+             int(status));
+    if (out) c.mem.write<uint32_t>(out, requirement ? c.rt.bridge().toGuest((id)requirement) : 0);
+    c.ret(uint32_t(status));
 }
 
 B32_THUNK(_SecKeychainAddCallback) { c.ret(errSecSuccess); }

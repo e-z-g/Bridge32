@@ -154,6 +154,8 @@ private:
     std::vector<std::vector<std::string>> rpathStack_;
     // Loads the guest library at `path` into the next window; its index in libraries_.
     size_t loadGuestLibrary(const std::string &path);
+    // A loaded library that `path` is a copy of (see Runtime.cpp), or -1.
+    long copyOfLoadedLibrary(const std::string &path) const;
     std::string findGuestLibrary(const std::string &installName, const std::string &loader = {}) const;
     // A CPU for a new guest thread, with its pthread slots (Cpu::tsd).
     std::unique_ptr<Cpu> newCpu();

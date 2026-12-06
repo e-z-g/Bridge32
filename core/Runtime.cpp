@@ -407,8 +407,42 @@ void Runtime::loadLinkedLibraries(const std::vector<std::string> &dylibs, const 
         librariesSeen_[d] = true;
         std::string path = findGuestLibrary(d, loader);
         if (path.empty() || librariesByPath_.count(path)) continue;
+        if (long copy = copyOfLoadedLibrary(path); copy >= 0) {
+            librariesByPath_[path] = size_t(copy);
+            continue;
+        }
         loadGuestLibrary(path);
     }
+}
+
+// A framework whose links were turned into copies of the files they point to (Choice Chamber's Adobe AIR, as Steam's
+// depot gives it: Adobe AIR.framework/Adobe AIR beside Versions/1.0/Adobe AIR) would have its code loaded twice,
+// two runtimes side by side, where the links made it one. A file of the same name and size as a loaded library,
+// with the same bytes, is taken for that library.
+long Runtime::copyOfLoadedLibrary(const std::string &path) const {
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) return -1;
+    std::string name = path.substr(path.rfind('/') + 1);
+    for (const auto &[loaded, index] : librariesByPath_) {
+        if (loaded.substr(loaded.rfind('/') + 1) != name) continue;
+        struct stat other;
+        if (stat(loaded.c_str(), &other) != 0 || other.st_size != st.st_size) continue;
+        FILE *a = fopen(path.c_str(), "rb"), *b = fopen(loaded.c_str(), "rb");
+        bool same = a && b;
+        static char bufA[1 << 16], bufB[1 << 16];
+        while (same) {
+            size_t n = fread(bufA, 1, sizeof bufA, a), m = fread(bufB, 1, sizeof bufB, b);
+            if (n != m || std::memcmp(bufA, bufB, n) != 0) same = false;
+            if (n == 0) break;
+        }
+        if (a) fclose(a);
+        if (b) fclose(b);
+        if (same) {
+            log("%s is a copy of %s; not loaded again", path.c_str(), loaded.c_str());
+            return long(index);
+        }
+    }
+    return -1;
 }
 
 size_t Runtime::loadGuestLibrary(const std::string &path) {
@@ -470,6 +504,10 @@ uint32_t Runtime::openLibrary(const std::string &requested, Cpu &cpu) {
     char resolved[PATH_MAX];
     if (realpath(path.c_str(), resolved)) path = resolved;
     if (auto it = librariesByPath_.find(path); it != librariesByPath_.end()) return uint32_t(it->second + 1);
+    if (long copy = copyOfLoadedLibrary(path); copy >= 0) {
+        librariesByPath_[path] = size_t(copy);
+        return uint32_t(copy + 1);
+    }
 
     size_t first = libraries_.size();
     size_t index = loadGuestLibrary(path);

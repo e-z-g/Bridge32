@@ -204,6 +204,23 @@ NSBundle *bundleForClass(id self, SEL _cmd, Class cls) {
     }
     return hostBundleForClass(self, _cmd, cls);
 }
+// A framework copied without its links (no Versions/Current, no Resources at its top: Geography Drive's Adobe AIR,
+// as it is on the drive) has no Info.plist NSBundle can find; the identifier is then read from the Info.plist of
+// its one version folder.
+NSString *versionedIdentifier(NSString *root) {
+    NSString *versions = [root stringByAppendingPathComponent:@"Versions"];
+    NSArray<NSString *> *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:versions error:nil];
+    NSString *found = nil;
+    for (NSString *name in names) {
+        if ([name hasPrefix:@"."] || [name isEqualToString:@"Current"]) continue;
+        NSString *plist = [versions stringByAppendingPathComponent:[name stringByAppendingPathComponent:@"Resources/Info.plist"]];
+        NSString *identifier = [NSDictionary dictionaryWithContentsOfFile:plist][@"CFBundleIdentifier"];
+        if (!identifier) continue;
+        if (found) return nil;  // more than one version: not guessed
+        found = identifier;
+    }
+    return found;
+}
 NSBundle *(*hostBundleWithIdentifier)(id, SEL, NSString *);
 NSBundle *bundleWithIdentifier(id self, SEL _cmd, NSString *identifier) {
     if (NSBundle *bundle = hostBundleWithIdentifier(self, _cmd, identifier)) return bundle;
@@ -211,6 +228,8 @@ NSBundle *bundleWithIdentifier(id self, SEL _cmd, NSString *identifier) {
         for (const std::string &path : bridge->guestBundlePaths()) {
             NSBundle *bundle = [NSBundle bundleWithPath:[NSString stringWithUTF8String:path.c_str()]];
             if ([bundle.bundleIdentifier isEqualToString:identifier]) return bundle;
+            if (bundle && !bundle.bundleIdentifier && [versionedIdentifier(bundle.bundlePath) isEqualToString:identifier])
+                return bundle;
         }
     return nil;
 }
