@@ -57,6 +57,9 @@ dispatch_source_type_t sourceType(Call &c, GuestAddr type) {
     if (isData(c, type, "__dispatch_source_type_write")) return DISPATCH_SOURCE_TYPE_WRITE;
     if (isData(c, type, "__dispatch_source_type_signal")) return DISPATCH_SOURCE_TYPE_SIGNAL;
     if (isData(c, type, "__dispatch_source_type_vnode")) return DISPATCH_SOURCE_TYPE_VNODE;
+    // 10.9's: the system's memory pressure, handle unused, the mask the levels to report (dispatch/source.h);
+    // the host's own (G5's Mystery of the Opera).
+    if (isData(c, type, "__dispatch_source_type_memorypressure")) return DISPATCH_SOURCE_TYPE_MEMORYPRESSURE;
     fatal("unsupported dispatch source type 0x%08x", type);
 }
 
@@ -75,6 +78,7 @@ B32_DATA(__dispatch_source_type_read, 16) {}
 B32_DATA(__dispatch_source_type_write, 16) {}
 B32_DATA(__dispatch_source_type_signal, 16) {}
 B32_DATA(__dispatch_source_type_vnode, 16) {}
+B32_DATA(__dispatch_source_type_memorypressure, 16) {}
 
 // --- queues ------------------------------------------------------------------------------------
 
