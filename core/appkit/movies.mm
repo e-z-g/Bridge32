@@ -1,20 +1,31 @@
-// QuickTime's Movie Toolbox for movies that are sound only (Nanosaur 2's songs, .m4a), on AVFoundation's
-// AVAudioPlayer. A movie with a picture still isn't opened: NewMovieFromFile says invalidMovie, as before,
-// and games skip it.
+// QuickTime's Movie Toolbox on AVFoundation. A movie's sound plays on an AVAudioPlayer (Nanosaur 2's songs,
+// .m4a). A movie with a picture opened through NewMovieFromDataRef (Unity 3's UnityQTPlayback plug-in: Frederic -
+// Resurrection of Music) has its frames decoded by an AVAssetReader as 32-bit BGRA, and MoviesTask writes the frame
+// due by the movie's clock into the movie's GWorld (SetMovieGWorld), in the movie box (its natural size at 0,0 unless
+// SetMovieBox moves it), in the GWorld's own pixel format. NewMovieFromFile still refuses a movie with a picture
+// (invalidMovie), as before, and games skip it: the window ports such movies are drawn into would need the frame
+// put on screen as well.
 //
 // A guest Movie is a small guest block standing for the player. Times are in QuickTime's default movie time
-// scale, 600 a second. MoviesTask has nothing to do: the player plays on its own.
+// scale, 600 a second.
 #include "Carbon.h"
+#include "QuickDraw.h"
 
 #include "core/Log.h"
 #include "core/Runtime.h"
+#include "core/objc/Bridge.h"
 #include "core/thunks/Thunks.h"
 
 #import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
 
+#include <algorithm>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 using namespace b32;
 
@@ -27,11 +38,159 @@ std::unordered_map<int16_t, std::string> movieFiles;  // OpenMovieFile's referen
 int16_t nextMovieFile = 1;
 std::unordered_map<GuestAddr, AVAudioPlayer *> movies;
 std::unordered_map<GuestAddr, bool> started;  // StartMovie called since the last StopMovie
+std::unordered_map<GuestAddr, std::string> dataRefs;  // QTNewDataReferenceFromFullPathCFString's handles -> path
+
+// A movie with a picture: its frames, its clock and where it draws.
+struct MoviePicture {
+    AVURLAsset *asset = nil;
+    AVAssetReader *reader = nil;
+    AVAssetReaderTrackOutput *output = nil;
+    CMSampleBufferRef pending = nullptr;  // the next frame, not yet due
+    double duration = 0;
+    int width = 0, height = 0;            // natural size
+    int16_t box[4] = {0, 0, 0, 0};        // top, left, bottom, right
+    GuestAddr port = 0;                   // SetMovieGWorld's
+    bool running = false;
+    double startedAt = 0, offset = 0;     // host uptime when started; movie time then (or when stopped)
+    double now() const { return running ? offset + (NSProcessInfo.processInfo.systemUptime - startedAt) : offset; }
+};
+std::unordered_map<GuestAddr, MoviePicture *> pictures;
 
 AVAudioPlayer *playerOf(GuestAddr movie) {
     std::lock_guard guard(moviesLock);
     auto it = movies.find(movie);
     return it == movies.end() ? nil : it->second;
+}
+MoviePicture *pictureOf(GuestAddr movie) {
+    std::lock_guard guard(moviesLock);
+    auto it = pictures.find(movie);
+    return it == pictures.end() ? nullptr : it->second;
+}
+// (Re)starts reading frames at the beginning.
+bool openReader(MoviePicture *p) {
+    if (p->pending) CFRelease(p->pending), p->pending = nullptr;
+    [p->reader cancelReading];
+    [p->reader release], p->reader = nil;
+    [p->output release], p->output = nil;
+    AVAssetTrack *track = [p->asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    NSError *error = nil;
+    AVAssetReader *reader = track ? [[AVAssetReader alloc] initWithAsset:p->asset error:&error] : nil;
+    if (!reader) return false;
+    auto *output = [[AVAssetReaderTrackOutput alloc]
+        initWithTrack:track outputSettings:@{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)}];
+    output.alwaysCopiesSampleData = NO;
+    [reader addOutput:output];
+    if (![reader startReading]) {
+        [output release];
+        [reader release];
+        return false;
+    }
+    p->reader = reader;
+    p->output = output;
+    return true;
+}
+// Writes a BGRA frame into the port's PixMap, scaled into the movie box and clipped to the PixMap's bounds.
+// PixMap: baseAddr 0, rowBytes 4, bounds 6, pixelSize 32, pixelFormat 38 (QTNewGWorldFromPtr's format).
+void drawFrame(Call &c, MoviePicture *p, CVPixelBufferRef image) {
+    if (!p->port) return;
+    GuestAddr handle = c.mem.read<uint32_t>(p->port + b32::appkit::kPortPixMap);
+    GuestAddr map = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (!map) return;
+    GuestAddr base = c.mem.read<uint32_t>(map);
+    uint32_t rowBytes = c.mem.read<uint16_t>(map + 4) & 0x3fff;
+    int16_t top = c.mem.read<int16_t>(map + 6), left = c.mem.read<int16_t>(map + 8);
+    int16_t bottom = c.mem.read<int16_t>(map + 10), right = c.mem.read<int16_t>(map + 12);
+    int16_t pixelSize = c.mem.read<int16_t>(map + 32);
+    uint32_t format = c.mem.read<uint32_t>(map + 38);
+    if (format == 0 || format <= 32) format = pixelSize == 32 ? 'ARGB' : pixelSize == 24 ? 24 : 0;
+    int bytes = format == 24 ? 3 : (format == 'ARGB' || format == 'BGRA' || format == 'RGBA' || format == 'ABGR') ? 4 : 0;
+    if (!base || !bytes) return;
+    int boxW = p->box[3] - p->box[1], boxH = p->box[2] - p->box[0];
+    if (boxW <= 0 || boxH <= 0) return;
+    CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+    const uint8_t *src = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(image));
+    size_t srcRow = CVPixelBufferGetBytesPerRow(image);
+    int srcW = int(CVPixelBufferGetWidth(image)), srcH = int(CVPixelBufferGetHeight(image));
+    int x0 = std::max<int>(p->box[1], left), x1 = std::min<int>(p->box[3], right);
+    int y0 = std::max<int>(p->box[0], top), y1 = std::min<int>(p->box[2], bottom);
+    for (int y = y0; y < y1 && src; y++) {
+        const uint8_t *line = src + size_t((y - p->box[0]) * srcH / boxH) * srcRow;
+        uint8_t *out = c.mem.ptr<uint8_t>(base + uint32_t(y - top) * rowBytes) + (x0 - left) * bytes;
+        for (int x = x0; x < x1; x++, out += bytes) {
+            const uint8_t *px = line + size_t((x - p->box[1]) * srcW / boxW) * 4;  // B, G, R, A
+            switch (format) {
+            case 24: out[0] = px[2], out[1] = px[1], out[2] = px[0]; break;
+            case 'ARGB': out[0] = 0xff, out[1] = px[2], out[2] = px[1], out[3] = px[0]; break;
+            case 'BGRA': out[0] = px[0], out[1] = px[1], out[2] = px[2], out[3] = 0xff; break;
+            case 'RGBA': out[0] = px[2], out[1] = px[1], out[2] = px[0], out[3] = 0xff; break;
+            case 'ABGR': out[0] = 0xff, out[1] = px[0], out[2] = px[1], out[3] = px[2]; break;
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+}
+// Takes the frames due by the movie's clock and draws the last of them.
+void task(Call &c, MoviePicture *p) {
+    if (!p->output) return;
+    double t = p->now();
+    CMSampleBufferRef due = nullptr;
+    for (;;) {
+        if (!p->pending) p->pending = [p->output copyNextSampleBuffer];
+        if (!p->pending) break;
+        if (CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(p->pending)) > t) break;
+        if (due) CFRelease(due);
+        due = p->pending;
+        p->pending = nullptr;
+    }
+    if (!due) return;
+    if (CVImageBufferRef image = CMSampleBufferGetImageBuffer(due)) drawFrame(c, p, image);
+    CFRelease(due);
+}
+// Opens a movie file for a new guest Movie: its sound, and its picture if `pictures` allows one.
+int32_t openMovie(Call &c, const std::string &path, bool allowPicture, GuestAddr *out, const char *caller) {
+    *out = 0;
+    NSURL *url = path.empty() ? nil : [NSURL fileURLWithPath:@(path.c_str())];
+    AVURLAsset *asset = url ? [AVURLAsset URLAssetWithURL:url options:nil] : nil;
+    AVAssetTrack *video = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    bool hasSound = [asset tracksWithMediaType:AVMediaTypeAudio].count > 0;
+    if (video && !allowPicture) {
+        log("%s(%s): has a picture, not played", caller, path.c_str());
+        return kInvalidMovie;
+    }
+    NSError *error = nil;
+    AVAudioPlayer *player = url && (hasSound || !video) ? [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&error] : nil;
+    MoviePicture *picture = nullptr;
+    if (video) {
+        picture = new MoviePicture;
+        picture->asset = [asset retain];
+        CGSize size = video.naturalSize;
+        picture->width = int(size.width), picture->height = int(size.height);
+        picture->box[2] = int16_t(picture->height), picture->box[3] = int16_t(picture->width);
+        picture->duration = CMTimeGetSeconds(asset.duration);
+        if (!openReader(picture)) {
+            [picture->asset release];
+            delete picture;
+            picture = nullptr;
+        }
+    }
+    if (!player && !picture) {
+        log("%s(%s): not playable", caller, path.c_str());
+        return kInvalidMovie;
+    }
+    [player prepareToPlay];
+    GuestAddr movie = c.heap.calloc(1, 16);
+    {
+        std::lock_guard guard(moviesLock);
+        if (player) movies[movie] = player;
+        if (picture) pictures[movie] = picture;
+    }
+    if (picture)
+        log("%s(%s): picture %dx%d, %.1f s%s", caller, path.c_str(), picture->width, picture->height, picture->duration,
+            player ? ", with sound" : "");
+    else
+        log("%s(%s): sound, %.1f s", caller, path.c_str(), player.duration);
+    *out = movie;
+    return 0;
 }
 }  // namespace
 
@@ -71,26 +230,47 @@ B32_THUNK(_NewMovieFromFile) {
         std::lock_guard guard(moviesLock);
         if (auto it = movieFiles.find(ref); it != movieFiles.end()) path = it->second;
     }
-    NSURL *url = path.empty() ? nil : [NSURL fileURLWithPath:@(path.c_str())];
-    AVURLAsset *asset = url ? [AVURLAsset URLAssetWithURL:url options:nil] : nil;
-    // Pictures aren't played here; a movie with one stays refused.
-    bool hasVideo = asset && [asset tracksWithMediaType:AVMediaTypeVideo].count > 0;
-    NSError *error = nil;
-    AVAudioPlayer *player = url && !hasVideo ? [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&error] : nil;
-    if (!player) {
-        log("NewMovieFromFile(%s): %s", path.c_str(), hasVideo ? "has a picture, not played" : "not playable");
-        if (out) c.mem.write<uint32_t>(out, 0);
-        return c.ret(uint32_t(kInvalidMovie));
-    }
-    [player prepareToPlay];
-    GuestAddr movie = c.heap.calloc(1, 16);
+    GuestAddr movie = 0;
+    int32_t status = openMovie(c, path, false, &movie, "NewMovieFromFile");
+    if (out) c.mem.write<uint32_t>(out, movie);
+    c.ret(uint32_t(status));
+}
+// OSErr QTNewDataReferenceFromFullPathCFString(CFStringRef path, QTPathStyle, UInt32 flags, Handle *dataRef,
+// OSType *dataRefType): a handle holding the path, of type 'alis', which NewMovieFromDataRef takes.
+B32_THUNK(_QTNewDataReferenceFromFullPathCFString) {
+    NSString *path = (NSString *)c.rt.bridge().toHost(c.args.ptr());
+    c.args.u32(), c.args.u32();
+    GuestAddr out = c.args.ptr(), type = c.args.ptr();
+    const char *utf8 = [path isKindOfClass:[NSString class]] ? path.fileSystemRepresentation : nullptr;
+    if (!utf8) return c.ret(uint32_t(int32_t(-50)));  // paramErr
+    uint32_t length = uint32_t(strlen(utf8));
+    GuestAddr handle = b32::appkit::newHandleOfSize(c, length + 1);
+    std::memcpy(c.mem.ptr<char>(c.mem.read<uint32_t>(handle)), utf8, length + 1);
     {
         std::lock_guard guard(moviesLock);
-        movies[movie] = player;
+        dataRefs[handle] = utf8;
     }
-    log("NewMovieFromFile(%s): sound, %.1f s", path.c_str(), player.duration);
-    if (out) c.mem.write<uint32_t>(out, movie);
+    if (out) c.mem.write<uint32_t>(out, handle);
+    if (type) c.mem.write<uint32_t>(type, 'alis');
     c.ret(0);
+}
+// OSErr NewMovieFromDataRef(Movie *, short flags, short *id, Handle dataRef, OSType dataRefType): a path's
+// data reference from the call above, picture and all.
+B32_THUNK(_NewMovieFromDataRef) {
+    GuestAddr out = c.args.ptr();
+    c.args.u32();
+    GuestAddr id = c.args.ptr();
+    GuestAddr handle = c.args.ptr();
+    std::string path;
+    {
+        std::lock_guard guard(moviesLock);
+        if (auto it = dataRefs.find(handle); it != dataRefs.end()) path = it->second;
+    }
+    if (id) c.mem.write<int16_t>(id, 0);
+    GuestAddr movie = 0;
+    int32_t status = path.empty() ? kFnfErr : openMovie(c, path, true, &movie, "NewMovieFromDataRef");
+    if (out) c.mem.write<uint32_t>(out, movie);
+    c.ret(uint32_t(status));
 }
 // Movie NewMovie(long flags): an empty movie, with no player (REALbasic's MoviePlayer starts with one).
 B32_THUNK(_NewMovie) {
@@ -101,6 +281,7 @@ B32_THUNK(_NewMovie) {
 B32_THUNK(_DisposeMovie) {
     GuestAddr movie = c.args.ptr();
     AVAudioPlayer *player = nil;
+    MoviePicture *picture = nullptr;
     {
         std::lock_guard guard(moviesLock);
         if (auto it = movies.find(movie); it != movies.end()) {
@@ -108,23 +289,40 @@ B32_THUNK(_DisposeMovie) {
             movies.erase(it);
             started.erase(movie);
         }
+        if (auto it = pictures.find(movie); it != pictures.end()) {
+            picture = it->second;
+            pictures.erase(it);
+        }
     }
     if (player) {
         [player stop];
         [player release];
-        c.heap.free(movie);
     }
+    if (picture) {
+        if (picture->pending) CFRelease(picture->pending);
+        [picture->reader cancelReading];
+        [picture->reader release];
+        [picture->output release];
+        [picture->asset release];
+        delete picture;
+    }
+    if (player || picture) c.heap.free(movie);
 }
 // TimeValue GetMovieDuration(Movie)
 B32_THUNK(_GetMovieDuration) {
-    AVAudioPlayer *player = playerOf(c.args.ptr());
+    GuestAddr movie = c.args.ptr();
+    if (MoviePicture *p = pictureOf(movie)) return c.ret(uint32_t(p->duration * kTimeScale));
+    AVAudioPlayer *player = playerOf(movie);
     c.ret(player ? uint32_t(player.duration * kTimeScale) : 0);
 }
 // TimeValue GetMovieTime(Movie, TimeRecord *currentTime): TimeRecord is value (64 bits), scale, base.
 B32_THUNK(_GetMovieTime) {
-    AVAudioPlayer *player = playerOf(c.args.ptr());
+    GuestAddr movie = c.args.ptr();
+    AVAudioPlayer *player = playerOf(movie);
+    MoviePicture *picture = pictureOf(movie);
     GuestAddr record = c.args.ptr();
-    uint32_t now = player ? uint32_t(player.currentTime * kTimeScale) : 0;
+    uint32_t now = picture ? uint32_t(std::min(picture->now(), picture->duration) * kTimeScale)
+                           : player ? uint32_t(player.currentTime * kTimeScale) : 0;
     if (record) {
         c.mem.write<uint64_t>(record, now);
         c.mem.write<uint32_t>(record + 8, uint32_t(kTimeScale));
@@ -136,7 +334,7 @@ B32_THUNK(_GetMovieTime) {
 B32_THUNK(_GetMovieIndTrack) {
     GuestAddr movie = c.args.ptr();
     int32_t index = c.args.i32();
-    c.ret(playerOf(movie) && index == 1 ? movie + 8 : 0);
+    c.ret((playerOf(movie) || pictureOf(movie)) && index == 1 ? movie + 8 : 0);
 }
 // Fixed GetMoviePreferredRate(Movie): normal speed.
 B32_THUNK(_GetMoviePreferredRate) {
@@ -144,11 +342,18 @@ B32_THUNK(_GetMoviePreferredRate) {
     c.ret(0x10000);
 }
 B32_THUNK(_GoToBeginningOfMovie) {
-    if (AVAudioPlayer *player = playerOf(c.args.ptr())) player.currentTime = 0;
+    GuestAddr movie = c.args.ptr();
+    if (AVAudioPlayer *player = playerOf(movie)) player.currentTime = 0;
+    if (MoviePicture *p = pictureOf(movie)) {
+        p->offset = 0;
+        p->startedAt = NSProcessInfo.processInfo.systemUptime;
+        openReader(p);
+    }
 }
 // Boolean IsMovieDone(Movie): started, and played to its end since (AVAudioPlayer stops by itself there).
 B32_THUNK(_IsMovieDone) {
     GuestAddr movie = c.args.ptr();
+    if (MoviePicture *p = pictureOf(movie)) return c.ret(p->now() >= p->duration ? 1 : 0);
     AVAudioPlayer *player = playerOf(movie);
     bool wasStarted;
     {
@@ -163,7 +368,17 @@ B32_THUNK(_LoadMovieIntoRam) { c.ret(0); }
 B32_THUNK(_PrerollMovie) { c.ret(0); }
 B32_THUNK(_PrePrerollMovie) { c.ret(0); }
 B32_THUNK(_SetMoviePlayHints) {}
-B32_THUNK(_MoviesTask) {}
+// void MoviesTask(Movie, long maxMilliSecs): a movie's picture drawn as its clock stands; 0 for every movie.
+B32_THUNK(_MoviesTask) {
+    GuestAddr movie = c.args.ptr();
+    std::vector<MoviePicture *> due;
+    {
+        std::lock_guard guard(moviesLock);
+        for (auto &[m, p] : pictures)
+            if (!movie || m == movie) due.push_back(p);
+    }
+    for (MoviePicture *p : due) task(c, p);
+}
 // void SetMovieVolume(Movie, short volume): 0x100 is full.
 B32_THUNK(_SetMovieVolume) {
     AVAudioPlayer *player = playerOf(c.args.ptr());
@@ -172,6 +387,10 @@ B32_THUNK(_SetMovieVolume) {
 }
 B32_THUNK(_StartMovie) {
     GuestAddr movie = c.args.ptr();
+    if (MoviePicture *p = pictureOf(movie); p && !p->running) {
+        p->startedAt = NSProcessInfo.processInfo.systemUptime;
+        p->running = true;
+    }
     if (AVAudioPlayer *player = playerOf(movie)) {
         [player play];
         std::lock_guard guard(moviesLock);
@@ -180,6 +399,10 @@ B32_THUNK(_StartMovie) {
 }
 B32_THUNK(_StopMovie) {
     GuestAddr movie = c.args.ptr();
+    if (MoviePicture *p = pictureOf(movie); p && p->running) {
+        p->offset = p->now();
+        p->running = false;
+    }
     if (AVAudioPlayer *player = playerOf(movie)) {
         [player pause];
         std::lock_guard guard(moviesLock);
@@ -223,8 +446,26 @@ B32_THUNK(_DisposeMovieController) {
     std::lock_guard guard(moviesLock);
     if (controllers.erase(controller)) c.heap.free(controller);
 }
-// void SetMovieGWorld(Movie, CGrafPtr, GDHandle): a sound has nothing to draw.
-B32_THUNK(_SetMovieGWorld) {}
+// void SetMovieGWorld(Movie, CGrafPtr, GDHandle): where a picture is drawn (a sound has nothing to draw).
+B32_THUNK(_SetMovieGWorld) {
+    GuestAddr movie = c.args.ptr();
+    GuestAddr port = c.args.ptr();
+    if (MoviePicture *p = pictureOf(movie)) p->port = port;
+}
+// void GetMovieBox(Movie, Rect *), SetMovieBox(Movie, const Rect *): a picture's box (top, left, bottom, right),
+// its natural size at 0,0 to begin with; a sound's is empty.
+B32_THUNK(_GetMovieBox) {
+    GuestAddr movie = c.args.ptr();
+    GuestAddr box = c.args.ptr();
+    MoviePicture *p = pictureOf(movie);
+    for (int i = 0; i < 4 && box; i++) c.mem.write<int16_t>(box + 2 * i, p ? p->box[i] : 0);
+}
+B32_THUNK(_SetMovieBox) {
+    GuestAddr movie = c.args.ptr();
+    GuestAddr box = c.args.ptr();
+    if (MoviePicture *p = pictureOf(movie); p && box)
+        for (int i = 0; i < 4; i++) p->box[i] = c.mem.read<int16_t>(box + 2 * i);
+}
 // ComponentResult MCSetActionFilterWithRefCon(MovieController, MCActionFilterWithRefConUPP, long refCon)
 B32_THUNK(_MCSetActionFilterWithRefCon) { c.ret(0); }
 // ComponentResult MCSetControllerBoundsRect(MovieController, const Rect *); MCGetControllerBoundsRect(..., Rect *):

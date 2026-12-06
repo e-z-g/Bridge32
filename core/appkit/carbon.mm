@@ -1591,16 +1591,6 @@ B32_THUNK(_CFUserNotificationDisplayAlert) {
     c.ret(0);
 }
 B32_THUNK(_CPSSetFrontProcess) { c.ret(0); }
-// The movie toolbox is in movies.mm; a movie has no box here.
-B32_THUNK(_GetMovieBox) {
-    c.args.ptr();
-    GuestAddr box = c.args.ptr();
-    for (int i = 0; i < 8; i++) c.mem.write<uint8_t>(box + i, 0);
-}
-B32_THUNK(_SetMovieBox) {
-    c.args.ptr();
-    c.args.ptr();
-}
 B32_THUNK(_ExitToShell) { c.rt.exit(0); }
 
 // What crt1 from before 10.5 looks at: the hooks it calls. Its __start checks only that each variable is there, then
