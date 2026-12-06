@@ -635,6 +635,12 @@ CWindow *registerWindow(Call &c, NSWindow *ns) {
         B32CarbonContent *content2 = [[B32CarbonContent alloc] initWithFrame:ns.contentView.bounds];
         ns.contentView = content2;
         window->content = content2;
+        // Carbon sends a window's handlers kEventMouseMoved as the pointer moves over it; AppKit sends mouseMoved:
+        // only if the window asks for it, and to its first responder (a control's view passes it on up to here).
+        // Flash Player 10's projector takes the button under the pointer from the moves alone, so a press with none
+        // before it hit nothing (Windosill, Spectre).
+        ns.acceptsMouseMovedEvents = YES;
+        [ns makeFirstResponder:content2];
         ns.delegate = responder();
         ns.releasedWhenClosed = NO;
     });
@@ -4135,6 +4141,11 @@ B32_THUNK(_GetEventParameter) {
             bytes.assign(reinterpret_cast<const uint8_t *>(words), reinterpret_cast<const uint8_t *>(words) + 8);
         }
     }
+    if (getenv("B32_TRACE_EVENT_PARAMS") && desired == kTypeQDPoint && bytes.size() == 4) {
+        int16_t point[2];
+        std::memcpy(point, bytes.data(), 4);
+        log("  QDPoint v %d h %d", GuestMemory::inGuestOrder(point[0]), GuestMemory::inGuestOrder(point[1]));
+    }
     if (actualType) c.mem.write<uint32_t>(actualType, desired);
     if (actualSize) c.mem.write<uint32_t>(actualSize, uint32_t(bytes.size()));
     if (data) c.mem.copyIn(data, bytes.data(), std::min(uint32_t(bytes.size()), size));
@@ -5039,11 +5050,16 @@ B32_THUNK(_LocalToGlobal) {
 // void GlobalToLocal(Point *): from the screen's coordinates to the current window's, LocalToGlobal undone.
 B32_THUNK(_GlobalToLocal) {
     GuestAddr point = c.args.ptr();
-    if (CWindow *w = windowOf(currentPort)) {
+    int16_t v = c.mem.read<int16_t>(point), h = c.mem.read<int16_t>(point + 2);
+    CWindow *w = windowOf(currentPort);
+    if (w) {
         NSRect bounds = globalBounds(w);
-        c.mem.write<int16_t>(point, int16_t(c.mem.read<int16_t>(point) - bounds.origin.y));
-        c.mem.write<int16_t>(point + 2, int16_t(c.mem.read<int16_t>(point + 2) - bounds.origin.x));
+        c.mem.write<int16_t>(point, int16_t(v - bounds.origin.y));
+        c.mem.write<int16_t>(point + 2, int16_t(h - bounds.origin.x));
     }
+    if (getenv("B32_TRACE_EVENT_PARAMS"))
+        log("GlobalToLocal: port 0x%08x (%s) v %d h %d -> v %d h %d", currentPort, w ? "a window's" : "no window", v, h,
+            c.mem.read<int16_t>(point), c.mem.read<int16_t>(point + 2));
 }
 // QuickDraw's current port, all games ask it to remember for them.
 B32_THUNK(_SetPort) { b32::appkit::setCurrentPort(c.rt, c.args.ptr()); }
