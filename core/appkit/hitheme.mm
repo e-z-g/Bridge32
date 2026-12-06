@@ -243,3 +243,20 @@ B32_THUNK(_GetThemeBrushAsColor) {
 }
 
 #pragma clang diagnostic pop
+
+// OSStatus HIViewDrawCGImage(CGContextRef, const HIRect *, CGImageRef): the picture upright in the rect of an HIView's
+// context, whose y runs down (CGContextDrawImage alone would draw it upside down there). Lazarus draws its glyphs
+// with it.
+B32_THUNK(_HIViewDrawCGImage) {
+    CGContextRef ctx = context(c, c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    CGImageRef image = (CGImageRef)c.rt.bridge().toHost(c.args.ptr());
+    if (!ctx || !rect || !image) return c.ret(uint32_t(-50));  // paramErr
+    CGRect r = guestRect(c, rect);
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx, 0, CGRectGetMaxY(r));
+    CGContextScaleCTM(ctx, 1, -1);
+    CGContextDrawImage(ctx, CGRectMake(r.origin.x, 0, r.size.width, r.size.height), image);
+    CGContextRestoreGState(ctx);
+    c.ret(0);
+}

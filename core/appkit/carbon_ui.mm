@@ -5771,3 +5771,213 @@ B32_THUNK(_HIViewRemoveFromSuperview) {
     runOnMainThread(^{ [view removeFromSuperview]; });
     c.ret(0);
 }
+
+// --- Lazarus's widgets: the text view, scroll view and bevel buttons of its forms (Game Maker 7's runner) ---------
+
+namespace {
+// The MLTE object of each HITextView (TXNObject handle -> its NSTextView), apart from the TextEdit-backed objects
+// TXNNewObject makes for classic windows (classicui.mm).
+std::unordered_map<GuestAddr, NSTextView *> hiTextObjects;
+std::unordered_map<GuestAddr, GuestAddr> hiTextObjectOfView;  // HIViewRef -> TXNObject
+// A view made with no window, placed by HIViewAddSubview.
+CControl *newLooseControl(Call &c, NSView *(^make)(void)) {
+    auto *control = new CControl{};
+    control->handle = newHandle(c);
+    control->target = makeTarget(c, 0);
+    control->kind = Kind::Pane;
+    __block NSView *view = nil;
+    runOnMainThread(^{ view = make(); });
+    control->view = view;
+    controlByView[view] = control;
+    controls[control->handle] = control;
+    return control;
+}
+NSRect readHIRect(Call &c, GuestAddr rect) {
+    if (!rect) return NSZeroRect;
+    return NSMakeRect(c.mem.read<float>(rect), c.mem.read<float>(rect + 4), c.mem.read<float>(rect + 8),
+                      c.mem.read<float>(rect + 12));
+}
+NSTextView *hiText(GuestAddr object) {
+    auto it = hiTextObjects.find(object);
+    return it == hiTextObjects.end() ? nil : it->second;
+}
+// An MLTE offset pair as a range of the text (kTXNStartOffset 0, kTXNEndOffset 0x7FFFFFFF, kTXNUseCurrentSelection
+// 0xFFFFFFFF).
+NSRange txnRange(NSTextView *view, uint32_t start, uint32_t end) {
+    NSUInteger length = view.string.length;
+    if (start == 0xFFFFFFFF) return view.selectedRange;
+    NSUInteger from = std::min<NSUInteger>(start, length), to = std::min<NSUInteger>(std::max(end, start), length);
+    return NSMakeRange(from, to - from);
+}
+constexpr int32_t kTXNInvalidTXNObjectErr = -22009;  // MacTextEditor.h
+}  // namespace
+
+// OSStatus HITextViewCreate(const HIRect *bounds, OptionBits, TXNFrameOptions, HIViewRef *out): an NSTextView, its
+// MLTE object HITextViewGetTXNObject's.
+B32_THUNK(_HITextViewCreate) {
+    NSRect bounds = readHIRect(c, c.args.ptr());
+    c.args.u32();
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    CControl *control = newLooseControl(c, ^NSView * {
+        NSTextView *text = [[NSTextView alloc] initWithFrame:bounds];
+        text.richText = NO;
+        return text;
+    });
+    GuestAddr object = newHandle(c);
+    hiTextObjects[object] = (NSTextView *)control->view;
+    hiTextObjectOfView[control->handle] = object;
+    if (out) c.mem.write<uint32_t>(out, control->handle);
+    c.ret(0);
+}
+// TXNObject HITextViewGetTXNObject(HIViewRef)
+B32_THUNK(_HITextViewGetTXNObject) {
+    auto it = hiTextObjectOfView.find(c.args.ptr());
+    c.ret(it == hiTextObjectOfView.end() ? 0 : it->second);
+}
+// OSStatus TXNSetData(TXNObject, TXNDataType, const void *data, ByteCount, TXNOffset start, TXNOffset end): the
+// range replaced by the text, UTF-16 ('utxt') or Mac Roman ('TEXT').
+B32_THUNK(_TXNSetData) {
+    NSTextView *view = hiText(c.args.ptr());
+    uint32_t type = c.args.u32();
+    GuestAddr data = c.args.ptr();
+    uint32_t size = c.args.u32(), start = c.args.u32(), end = c.args.u32();
+    if (!view) return c.ret(uint32_t(kTXNInvalidTXNObjectErr));
+    NSString *text = @"";
+    if (data && size) {
+        NSData *bytes = [NSData dataWithBytes:c.mem.ptr<void>(data) length:size];
+        if (type == 'utxt')
+            text = [[NSString alloc] initWithData:bytes encoding:NSUTF16LittleEndianStringEncoding] ?: @"";
+        else
+            text = [[NSString alloc] initWithData:bytes encoding:NSMacOSRomanStringEncoding] ?: @"";
+    }
+    runOnMainThread(^{
+        NSRange range = txnRange(view, start, end);
+        [view.textStorage replaceCharactersInRange:range withString:text];
+    });
+    c.ret(0);
+}
+// OSStatus TXNGetData(TXNObject, TXNOffset, TXNOffset, Handle *): the range as UTF-16 in a new handle.
+B32_THUNK(_TXNGetData) {
+    NSTextView *view = hiText(c.args.ptr());
+    uint32_t start = c.args.u32(), end = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (!view) return c.ret(uint32_t(kTXNInvalidTXNObjectErr));
+    __block NSString *part = nil;
+    runOnMainThread(^{ part = [view.string substringWithRange:txnRange(view, start, end)]; });
+    NSData *bytes = [part dataUsingEncoding:NSUTF16LittleEndianStringEncoding];
+    GuestAddr handle = b32::appkit::newHandleOfSize(c, uint32_t(bytes.length));
+    if (bytes.length) c.mem.copyIn(c.mem.read<uint32_t>(handle), bytes.bytes, bytes.length);
+    if (out) c.mem.write<uint32_t>(out, handle);
+    c.ret(0);
+}
+// ByteCount TXNDataSize(TXNObject): the text's size as UTF-16.
+B32_THUNK(_TXNDataSize) {
+    NSTextView *view = hiText(c.args.ptr());
+    __block NSUInteger length = 0;
+    if (view) runOnMainThread(^{ length = view.string.length; });
+    c.ret(uint32_t(length * 2));
+}
+// OSStatus TXNGetLineCount(TXNObject, ItemCount *): lines as the text's line breaks divide it.
+B32_THUNK(_TXNGetLineCount) {
+    NSTextView *view = hiText(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!view) return c.ret(uint32_t(kTXNInvalidTXNObjectErr));
+    __block uint32_t lines = 0;
+    runOnMainThread(^{
+        [view.string enumerateLinesUsingBlock:^(NSString *, BOOL *) { lines++; }];
+    });
+    if (out) c.mem.write<uint32_t>(out, std::max<uint32_t>(lines, 1));
+    c.ret(0);
+}
+// OSStatus TXNSetSelection(TXNObject, TXNOffset, TXNOffset); void TXNGetSelection(TXNObject, TXNOffset *, TXNOffset *)
+B32_THUNK(_TXNSetSelection) {
+    NSTextView *view = hiText(c.args.ptr());
+    uint32_t start = c.args.u32(), end = c.args.u32();
+    if (!view) return c.ret(uint32_t(kTXNInvalidTXNObjectErr));
+    runOnMainThread(^{ view.selectedRange = txnRange(view, start, end); });
+    c.ret(0);
+}
+B32_THUNK(_TXNGetSelection) {
+    NSTextView *view = hiText(c.args.ptr());
+    GuestAddr startOut = c.args.ptr(), endOut = c.args.ptr();
+    __block NSRange range = NSMakeRange(0, 0);
+    if (view) runOnMainThread(^{ range = view.selectedRange; });
+    if (startOut) c.mem.write<uint32_t>(startOut, uint32_t(range.location));
+    if (endOut) c.mem.write<uint32_t>(endOut, uint32_t(NSMaxRange(range)));
+}
+// OSStatus TXNEchoMode(TXNObject, UniChar, TextEncoding, Boolean): password echo isn't drawn; the text is kept.
+B32_THUNK(_TXNEchoMode) { c.ret(0); }
+// OSStatus HIScrollViewCreate(OptionBits, HIViewRef *out): a plain container (its content view scrolls itself).
+B32_THUNK(_HIScrollViewCreate) {
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    CControl *control = newLooseControl(c, ^NSView * { return [[B32HIObjectView alloc] initWithFrame:NSZeroRect]; });
+    if (out) c.mem.write<uint32_t>(out, control->handle);
+    c.ret(0);
+}
+// OSStatus HIScrollViewSetScrollBarAutoHide(HIViewRef, Boolean)
+B32_THUNK(_HIScrollViewSetScrollBarAutoHide) { c.ret(0); }
+// OSStatus CreateBevelButtonControl(WindowRef, const Rect *, CFStringRef title, ControlBevelThickness,
+//     ControlBevelButtonBehavior, ControlButtonContentInfoPtr, SInt16 menuID, ControlBevelButtonMenuBehavior,
+//     ControlBevelButtonMenuPlacement, ControlRef *out): a push button with the title (no picture, no menu).
+B32_THUNK(_CreateBevelButtonControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect bounds = rect ? readRect(c, rect) : NSZeroRect;
+    NSString *title = (NSString *)bridge(c).toHost(c.args.ptr());
+    for (int i = 0; i < 6; i++) c.args.u32();
+    GuestAddr out = c.args.ptr();
+    NSString *label = [title isKindOfClass:[NSString class]] ? title : @"";
+    auto *control = new CControl{};
+    control->handle = newHandle(c);
+    control->target = makeTarget(c, w ? w->target : 0);
+    control->window = w;
+    control->kind = Kind::Button;
+    __block NSButton *button = nil;
+    runOnMainThread(^{
+        button = [NSButton buttonWithTitle:label target:responder() action:@selector(fire:)];
+        button.bezelStyle = NSBezelStyleSmallSquare;
+        button.frame = bounds;
+        if (w) [w->content addSubview:button];
+    });
+    control->view = button;
+    controlByView[button] = control;
+    controls[control->handle] = control;
+    if (w) w->controls.push_back(control);
+    if (out) c.mem.write<uint32_t>(out, control->handle);
+    c.ret(0);
+}
+// OSStatus HIViewSetLayoutInfo(HIViewRef, const HILayoutInfo *), HIViewGetLayoutInfo(HIViewRef, HILayoutInfo *):
+// views here don't lay themselves out; the caller's structure is left as it gave it.
+B32_THUNK(_HIViewSetLayoutInfo) { c.ret(controlOf(c.args.ptr()) ? 0 : uint32_t(kControlNotFound)); }
+B32_THUNK(_HIViewGetLayoutInfo) { c.ret(controlOf(c.args.ptr()) ? 0 : uint32_t(kControlNotFound)); }
+// Boolean IsValidControlHandle(ControlRef)
+B32_THUNK(_IsValidControlHandle) { c.ret(controlOf(c.args.ptr()) ? 1 : 0); }
+// ControlRef FindControlUnderMouse(Point, WindowRef, ControlPartCode *): the frontmost control of the window under
+// the point (window-local), part 0 when none.
+B32_THUNK(_FindControlUnderMouse) {
+    uint32_t point = c.args.u32();
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr part = c.args.ptr();
+    if (part) c.mem.write<int16_t>(part, 0);
+    if (!w) return c.ret(0);
+    int16_t v, h;
+    b32::appkit::splitPoint(point, v, h);
+    NSPoint p = NSMakePoint(h, v);
+    for (auto it = w->controls.rbegin(); it != w->controls.rend(); ++it) {
+        NSView *view = (*it)->view;
+        __block bool inside = false, shown = false;
+        runOnMainThread(^{
+            shown = !view.hiddenOrHasHiddenAncestor && view.window;
+            inside = shown && NSPointInRect([w->content convertPoint:p toView:view.superview], view.frame);
+        });
+        if (inside) {
+            if (part) c.mem.write<int16_t>(part, 1);
+            return c.ret((*it)->handle);
+        }
+    }
+    c.ret(0);
+}
+// OSStatus PMSetOrientation(PMPageFormat, PMOrientation, Boolean lock): nothing is printed here.
+B32_THUNK(_PMSetOrientation) { c.ret(0); }

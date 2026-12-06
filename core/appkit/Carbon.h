@@ -59,6 +59,8 @@ void announceKeyWindowsOnce();
 // The WindowRef standing for a Cocoa window the guest made itself (-[NSWindow windowRef]), so the Carbon and AGL
 // calls it hands that to find the window and its own content view; the window's view and delegate are left alone.
 GuestAddr windowRefForCocoaWindow(Runtime &rt, NSWindow *window);
+// A new Memory Manager handle of `size` zeroed bytes (carbon_files.mm).
+GuestAddr newHandleOfSize(Call &c, uint32_t size);
 // A window filling the main display, for aglSetFullScreen.
 // The view a game's "full screen" picture goes in: a borderless window over the whole screen, or with
 // B32_WINDOWED=1 (or B32Windowed in the app's Info.plist) an ordinary window of the size the game asked for.

@@ -2426,6 +2426,7 @@ B32_THUNK(_PtrAndHand) {
     c.ret(0);
 }
 // Handle NewHandle(Size), NewHandleClear(Size): a master pointer to a zeroed block of that size on the guest heap.
+GuestAddr b32::appkit::newHandleOfSize(Call &c, uint32_t size) { return newGuestHandle(c, size); }
 B32_THUNK(_NewHandle) {
     uint32_t size = c.args.u32();
     c.ret(newGuestHandle(c, size));

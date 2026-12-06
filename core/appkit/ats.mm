@@ -1295,3 +1295,33 @@ B32_THUNK(_ATSUDrawText) {
     CFRelease(line);
     c.ret(kNoErr);
 }
+
+// OSStatus ATSUGetUnjustifiedBounds(ATSUTextLayout, UniCharArrayOffset lineStart, UniCharCount lineLength,
+//     ATSUTextMeasurement *before, *after, *ascent, *descent): the line's typographic extent before justification,
+// as Fixed: from 0 to its width, and the font's ascent and descent (Lazarus measures its labels with it).
+B32_THUNK(_ATSUGetUnjustifiedBounds) {
+    uint32_t handle = c.args.u32(), offset = c.args.u32(), length = c.args.u32();
+    GuestAddr before = c.args.ptr(), after = c.args.ptr(), ascentOut = c.args.ptr(), descentOut = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    CTLineRef line = copyLine(c, it->second, offset, length);
+    CGFloat ascent = 0, descent = 0, leading = 0;
+    double width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+    CFRelease(line);
+    auto toFixed = [](double v) { return uint32_t(int32_t(std::lround(v * 65536.0))); };
+    if (before) c.mem.write<uint32_t>(before, 0);
+    if (after) c.mem.write<uint32_t>(after, toFixed(width));
+    if (ascentOut) c.mem.write<uint32_t>(ascentOut, toFixed(ascent));
+    if (descentOut) c.mem.write<uint32_t>(descentOut, toFixed(descent));
+    c.ret(kNoErr);
+}
+// OSStatus ATSUCopyAttributes(ATSUStyle source, ATSUStyle destination): every attribute the source has set.
+B32_THUNK(_ATSUCopyAttributes) {
+    uint32_t from = c.args.u32(), to = c.args.u32();
+    std::lock_guard guard(atsuiLock);
+    auto source = styles.find(from), destination = styles.find(to);
+    if (source == styles.end() || destination == styles.end()) return c.ret(uint32_t(kInvalidStyleStatus));
+    destination->second = source->second;
+    c.ret(kNoErr);
+}
