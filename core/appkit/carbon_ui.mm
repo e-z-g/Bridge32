@@ -1171,7 +1171,7 @@ NSView *carbonFullScreenView(int &width, int &height) {
             return window.contentView;
         }
         // Full screen as it was before Lion gave it a space of its own: a borderless window over the whole
-        // display, above the menu bar, with the menu bar and the Dock put away. The screen the game believes
+        // display, with the menu bar and the Dock put away while the game is active. The screen the game believes
         // in is the mode it asked for (or else the one there is), and its picture is scaled to the display
         // at that shape, with black beside it where the display's shape differs.
         NSRect screen = NSScreen.mainScreen.frame;
@@ -1180,7 +1180,9 @@ NSView *carbonFullScreenView(int &width, int &height) {
             height = requestedHeight > 0 ? requestedHeight : int(screen.size.height);
         }
         window = [[B32GameWindow alloc] initWithContentRect:screen styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
-        window.level = NSMainMenuWindowLevel + 1;
+        // The normal level, with the menu bar and Dock hidden (only while the application is active): over the menu
+        // bar, a game that hung left nothing to click, and the Mac had to be restarted (appkit.mm, setLevel:).
+        window.level = NSNormalWindowLevel;
         window.backgroundColor = NSColor.blackColor;
         window.releasedWhenClosed = NO;
         window.acceptsMouseMovedEvents = YES;
@@ -1243,6 +1245,13 @@ bool emulatedDisplaySize(int &width, int &height) {
     if (!emulatedWidth) return false;
     width = emulatedWidth;
     height = emulatedHeight;
+    return true;
+}
+bool gameDisplaySize(int &width, int &height) {
+    if (emulatedDisplaySize(width, height)) return true;
+    if (!gameView || gameSize.width <= 0 || gameSize.height <= 0) return false;
+    width = int(gameSize.width);
+    height = int(gameSize.height);
     return true;
 }
 NSWindow *emulatedDisplayWindow() { return emulatedWidth ? emulatedWindow : nil; }

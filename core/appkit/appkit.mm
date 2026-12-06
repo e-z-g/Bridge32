@@ -827,12 +827,15 @@ B32_OVERRIDE_WHEN(isEventWithOwnDelta, "deltaX", "deltaY") {
     }
     o.c.retF32(float(delta));
 }
+// No guest window goes over the Dock and the menu bar. Fortress Under Siege makes a borderless window the size of the
+// screen at CGWindowLevelForKey(kCGMainMenuWindowLevelKey), over the menu bar and every other program; a test run
+// that hung with it there left nothing on the screen to click, and the Mac was restarted (6 December 2026). A level at
+// the Dock's or above is lowered to the normal level, and the menu bar and Dock are hidden instead, which macOS does
+// only while the application is active: switching away (or Force Quit) always finds the desktop. Levels below the
+// Dock's (floating palettes, modal panels) are kept.
 // B32_WINDOWED=1 (or B32Windowed in the app's Info.plist), as for Carbon and GLUT: a Cocoa game's own full screen stays
-// an ordinary window that other programs' windows can go over. Fortress Under Siege makes a borderless window the
-// size of the screen at CGWindowLevelForKey(kCGMainMenuWindowLevelKey), over the menu bar and every other program;
-// a test run that hung with it there left nothing on the screen to click (6 December 2026). Levels above
-// NSNormalWindowLevel are lowered to it, -[NSWindow toggleFullScreen:] does nothing and
-// -[NSView enterFullScreenMode:withOptions:] answers NO.
+// an ordinary window that other programs' windows can go over. Every level above NSNormalWindowLevel is lowered to it,
+// nothing is hidden, -[NSWindow toggleFullScreen:] does nothing and -[NSView enterFullScreenMode:withOptions:] answers NO.
 namespace {
 bool windowedRun() {
     static const bool windowed = getenv("B32_WINDOWED") || [[NSBundle.mainBundle objectForInfoDictionaryKey:@"B32Windowed"] boolValue];
@@ -865,18 +868,21 @@ void keepRaisedInFront() {
         [center addObserverForName:name object:nil queue:nil usingBlock:front];
 }
 }  // namespace
-B32_OVERRIDE_WHEN(isWindowWhenWindowed, "setLevel:") {
+B32_OVERRIDE_WHEN(isWindow, "setLevel:") {
     NSInteger level = o.args.i32();
     NSWindow *window = o.receiver;
-    if (level > NSNormalWindowLevel) {
+    bool windowed = windowedRun();
+    if (level >= NSDockWindowLevel || (windowed && level > NSNormalWindowLevel)) {
         static bool said = false;
-        if (!said) log("B32_WINDOWED: window level %ld lowered to the normal level", (long)level);
+        if (!said) log("window level %ld lowered to the normal level%s", (long)level, windowed ? " (B32_WINDOWED)" : "; menu bar and Dock hidden while active");
         said = true;
         level = NSNormalWindowLevel;
         [raisedWindows() addObject:window];
         keepRaisedInFront();
-    } else {
+        if (!windowed) NSApp.presentationOptions = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+    } else if ([raisedWindows() containsObject:window]) {
         [raisedWindows() removeObject:window];
+        if (!windowed && raisedWindows().allObjects.count == 0) NSApp.presentationOptions = NSApplicationPresentationDefault;
     }
     window.level = level;
 }
@@ -895,6 +901,23 @@ namespace {
 bool isScreen(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSScreen class]]; }
 }  // namespace
 B32_OVERRIDE_OVER_GUEST(isScreen, "setFrame:") {}
+// -[NSScreen frame] and -visibleFrame of the main screen while a game has a full-screen picture: the display it
+// believes it has, as a real display switched to the mode would report. Irrlicht's Mac device in full screen (Puzzle
+// Moppet, CGLSetFullScreen at 1024 x 768) turns +[NSEvent mouseLocation] into its own coordinates against the screen's
+// frame: with the real screen's 900 points every click landed 132 points below the pointer.
+namespace {
+bool isMainScreenOfGame(id receiver) {
+    int width, height;
+    return isScreen(receiver) && (receiver == NSScreen.mainScreen || receiver == NSScreen.screens.firstObject) &&
+           b32::appkit::gameDisplaySize(width, height);
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isMainScreenOfGame, "frame", "visibleFrame") {
+    int width = 0, height = 0;
+    b32::appkit::gameDisplaySize(width, height);
+    float rect[4] = {0, 0, float(width), float(height)};
+    for (int i = 0; i < 4; i++) o.c.mem.write<float>(o.retPtr + 4 * i, rect[i]);
+}
 
 // B32_DUMP_WINDOW=1: every 5 seconds the app's frontmost visible window is drawn into b32-window.png in the
 // temporary folder, so a Mac app can be checked without a screen (or a window the system won't capture), as UIKit

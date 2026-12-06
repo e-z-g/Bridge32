@@ -240,13 +240,14 @@ B32_THUNK(_glutCreateWindow) {
     reshapePending = redisplay = true;
     c.ret(1);
 }
-// void glutFullScreen(void): the window over the whole display, above the menu bar, with the Dock and menu bar put
-// away. B32_WINDOWED keeps it a window.
+// void glutFullScreen(void): the window over the whole display at the normal level, with the Dock and menu bar put
+// away while the application is active (never over the menu bar: see setLevel: in appkit.mm). B32_WINDOWED keeps it
+// a window.
 B32_THUNK(_glutFullScreen) {
     if (!window || getenv("B32_WINDOWED")) return;
     NSRect screen = (window.screen ?: NSScreen.mainScreen).frame;
     window.styleMask = NSWindowStyleMaskBorderless;
-    window.level = NSMainMenuWindowLevel + 1;
+    window.level = NSNormalWindowLevel;
     [window setFrame:screen display:YES];
     NSApp.presentationOptions = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
     [window makeKeyAndOrderFront:nil];

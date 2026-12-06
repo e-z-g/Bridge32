@@ -88,7 +88,9 @@ B32_THUNK(_CGDisplayBounds) {
     StructResult out(c, 16);
     CGRect r = CGDisplayBounds(c.args.u32());
     int width, height;
-    if (appkit::emulatedDisplaySize(width, height)) r = CGRectMake(0, 0, width, height);
+    // The display the game believes in: an emulated mode, or its full-screen picture's size (Irrlicht's Mac device
+    // takes its screen height from here after CGLSetFullScreen and measures the pointer against it: Puzzle Moppet).
+    if (appkit::gameDisplaySize(width, height)) r = CGRectMake(0, 0, width, height);
     c.mem.write<float>(out, float(r.origin.x));
     c.mem.write<float>(out + 4, float(r.origin.y));
     c.mem.write<float>(out + 8, float(r.size.width));
@@ -98,12 +100,12 @@ B32_THUNK(_CGDisplayBounds) {
 B32_THUNK(_CGDisplayPixelsWide) {
     CGDirectDisplayID display = c.args.u32();
     int width, height;
-    c.ret(uint32_t(appkit::emulatedDisplaySize(width, height) ? width : CGDisplayPixelsWide(display)));
+    c.ret(uint32_t(appkit::gameDisplaySize(width, height) ? width : CGDisplayPixelsWide(display)));
 }
 B32_THUNK(_CGDisplayPixelsHigh) {
     CGDirectDisplayID display = c.args.u32();
     int width, height;
-    c.ret(uint32_t(appkit::emulatedDisplaySize(width, height) ? height : CGDisplayPixelsHigh(display)));
+    c.ret(uint32_t(appkit::gameDisplaySize(width, height) ? height : CGDisplayPixelsHigh(display)));
 }
 B32_THUNK(_CGDisplayScreenSize) {
     StructResult out(c, 8);

@@ -80,6 +80,9 @@ void onMainThread(void (^work)(void));
 // mode's size and scaled to the window, and the pointer is scaled to match. 0 x 0: no mode change in force.
 void setEmulatedDisplayMode(int width, int height);
 bool emulatedDisplaySize(int &width, int &height);
+// The size of the display a game believes it has: an emulated mode's, or else that of its full-screen picture
+// (carbonFullScreenView: aglSetFullScreen, CGLSetFullScreen). False when the game has neither.
+bool gameDisplaySize(int &width, int &height);
 // The window standing for the emulated display (nil when there is none), set from -[NSWindow setContentSize:].
 NSWindow *emulatedDisplayWindow();
 void setEmulatedDisplayWindow(NSWindow *window);
