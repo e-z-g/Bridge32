@@ -25,7 +25,7 @@ void GuestMemory::map(GuestAddr addr, uint32_t size) {
     // iPhone OS 2-3 binaries have a 4 KiB __PAGEZERO and load __TEXT at
     // 0x1000, inside the first 16 KiB host page. Allow it, at the cost of
     // null reads in 0x0-0xfff no longer faulting.
-    if (addr < 0x1000) fatal("guest tried to map page zero (0x%08x)", addr);
+    if (addr < 0x1000 && !pageZero_) fatal("guest tried to map page zero (0x%08x)", addr);
     if (end > kSize) fatal("guest mapping 0x%08x+0x%x runs past 4 GiB", addr, size);
     if (mprotect(base_ + start, end - start, PROT_READ | PROT_WRITE) != 0)
         fatal("mprotect failed for guest 0x%08llx-0x%08llx", start, end);

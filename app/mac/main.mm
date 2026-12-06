@@ -61,6 +61,7 @@ static bool wantsLowMemory(FILE *f) {
     }
     if (word(base, false) != 0xfeedface) return false;
     uint32_t ncmds = word(base + 16, false);
+    bool executable = word(base + 12, false) == 2 /* MH_EXECUTE */, pageZero = false;
     long cmd = base + 28;
     for (uint32_t i = 0; i < ncmds && i < 256; i++) {
         uint32_t kind = word(cmd, false), size = word(cmd + 4, false);
@@ -68,6 +69,7 @@ static bool wantsLowMemory(FILE *f) {
             char name[17] = {};
             std::fseek(f, cmd + 8, SEEK_SET);
             if (std::fread(name, 1, 16, f) != 16) return false;
+            if (std::strcmp(name, "__PAGEZERO") == 0) pageZero = true;
             uint32_t vmaddr = word(cmd + 24, false), vmsize = word(cmd + 28, false), filesize = word(cmd + 36, false);
             if (vmsize && vmaddr >= 0x70000000 && vmaddr < 0xC0000000) return true;
             if (vmaddr == 0 && filesize == 0 && vmsize > 0x10000000 && std::strcmp(name, "__PAGEZERO") != 0) return true;
@@ -75,7 +77,9 @@ static bool wantsLowMemory(FILE *f) {
         if (size < 8) return false;
         cmd += size;
     }
-    return false;
+    // An executable without __PAGEZERO keeps the low addresses for itself (Virtual Programming's kernel32 reserves
+    // 0 to its text at 0x6a000000 in Spec Ops: The Line).
+    return executable && !pageZero;
 }
 static void chooseLayoutFor(const char *executable) {
     if (getenv("B32_HIGH_MEMORY")) return;

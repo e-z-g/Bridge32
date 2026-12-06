@@ -474,6 +474,13 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
         }
     }
 
+    // A main program without __PAGEZERO may map address 0 itself, as on a Mac (Spec Ops: The Line's kernel32).
+    if (header.filetype == MH_EXECUTE &&
+        std::none_of(segments.begin(), segments.end(), [](const segment_command &s) { return fixedName(s.segname, 16) == "__PAGEZERO"; })) {
+        log("no __PAGEZERO: the program may map page zero");
+        mem_.allowPageZero();
+    }
+
     auto targetOf = [&](const std::string &symbol) {
         auto own = defined.find(symbol);
         return own != defined.end() ? own->second : resolve_(symbol);

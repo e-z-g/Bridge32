@@ -395,8 +395,16 @@ B32_THUNK(_pthread_mutexattr_settype) {
     c.ret(0);
 }
 B32_THUNK(_pthread_mutexattr_destroy) { c.ret(0); }
-// Priority inheritance doesn't matter to the guest; host mutexes don't take it.
+// Priority inheritance and priority ceilings don't matter to the guest; host mutexes don't take them.
 B32_THUNK(_pthread_mutexattr_setprotocol) { c.ret(0); }
+B32_THUNK(_pthread_mutexattr_setprioceiling) { c.ret(0); }
+// int pthread_mutexattr_setpshared(pthread_mutexattr_t *, int): the 10.6 pthread.h says "We only support
+// PTHREAD_PROCESS_PRIVATE" (2); PTHREAD_PROCESS_SHARED (1) is refused.
+B32_THUNK(_pthread_mutexattr_setpshared) {
+    c.args.ptr();
+    int32_t pshared = c.args.i32();
+    c.ret(pshared == 2 ? 0 : EINVAL);
+}
 
 // --- condition variables -------------------------------------------------------------
 

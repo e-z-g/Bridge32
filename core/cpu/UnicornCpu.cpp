@@ -303,9 +303,10 @@ void UnicornCpu::mapPages(uint32_t first, uint32_t end) {
     uint64_t start = uint64_t(first) * GuestMemory::kPageSize, size = uint64_t(end - first) * GuestMemory::kPageSize;
     // The program's own page zero stays unmapped: a Mach-O's text starts at 0x1000, in the same host page as
     // address 0, and a null pointer (a read, a write, or a call through one) must fault rather than see zeros.
-    if (start < kPageZero) {
-        size -= kPageZero - start;
-        start = kPageZero;
+    const uint32_t pageZero = mem().pageZeroAllowed() ? 0 : kPageZero;
+    if (start < pageZero) {
+        size -= pageZero - start;
+        start = pageZero;
     }
     check(uc_mem_map_ptr(uc_, start, size, UC_PROT_ALL, mem().base() + start), "map");
     for (uint32_t p = first; p < end; p++) mapped_[p / 8] |= uint8_t(1u << (p % 8));
@@ -314,7 +315,7 @@ void UnicornCpu::mapPages(uint32_t first, uint32_t end) {
 bool UnicornCpu::mapAround(GuestAddr addr) {
     constexpr uint32_t kPages = GuestMemory::kSize / GuestMemory::kPageSize;
     uint32_t page = addr / GuestMemory::kPageSize;
-    if (addr < kPageZero || !mem().isMapped(addr)) {
+    if ((addr < kPageZero && !mem().pageZeroAllowed()) || !mem().isMapped(addr)) {
         fault_ = Fault{addr, false};
         return false;
     }

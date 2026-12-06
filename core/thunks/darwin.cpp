@@ -617,27 +617,19 @@ B32_THUNK(_vm_deallocate) {
     c.ret(KERN_SUCCESS);
 }
 B32_THUNK(_vm_protect) { c.ret(KERN_SUCCESS); }
-// kern_return_t mach_vm_region(vm_map_t task, mach_vm_address_t *address, mach_vm_size_t *size,
-//     vm_region_flavor_t flavor, vm_region_info_t info, mach_msg_type_number_t *count, mach_port_t *object_name)
-// The first run of mapped guest pages at or after *address, split where an image's __TEXT starts and ends
-// (read and execute there, read and write elsewhere). StarCraft 1.18 walks its address space with it.
-B32_THUNK(_mach_vm_region) {
-    c.args.u32();
-    GuestAddr addressInOut = c.args.ptr(), sizeOut = c.args.ptr();
-    int32_t flavor = c.args.i32();
-    GuestAddr info = c.args.ptr(), countInOut = c.args.ptr(), objectOut = c.args.ptr();
+namespace {
+// The first run of mapped guest pages at or after `address`, split where an image's __TEXT starts and ends (read
+// and execute there, read and write elsewhere), for mach_vm_region and vm_region. xnu's osfmk/man/vm_region.html:
+// "begins looking at address and continues until it finds an allocated region"; KERN_INVALID_ADDRESS if "there is
+// no region at or beyond the specified starting address".
+kern_return_t describeRegion(Call &c, uint64_t &address, uint64_t &size, int32_t flavor, GuestAddr info,
+                             GuestAddr countInOut, GuestAddr objectOut) {
     constexpr int32_t kBasicInfo64 = 9, kBasicInfo = 10;
-    if (flavor != kBasicInfo64 && flavor != kBasicInfo) {
-        c.ret(KERN_INVALID_ARGUMENT);
-        return;
-    }
+    if (flavor != kBasicInfo64 && flavor != kBasicInfo) return KERN_INVALID_ARGUMENT;
     constexpr uint64_t kPage = GuestMemory::kPageSize, kEnd = GuestMemory::kSize;
-    uint64_t start = c.mem.read<uint64_t>(addressInOut) & ~(kPage - 1);
+    uint64_t start = address & ~(kPage - 1);
     while (start < kEnd && !c.mem.isMapped(GuestAddr(start))) start += kPage;
-    if (start >= kEnd) {
-        c.ret(KERN_INVALID_ADDRESS);
-        return;
-    }
+    if (start >= kEnd) return KERN_INVALID_ADDRESS;
     // Where images' __TEXT runs are: from the header to the first section outside __TEXT.
     bool inText = false;
     uint64_t cut = kEnd;
@@ -652,8 +644,9 @@ B32_THUNK(_mach_vm_region) {
     }
     uint64_t end = start;
     while (end < cut && c.mem.isMapped(GuestAddr(end))) end += kPage;
-    c.mem.write<uint64_t>(addressInOut, start);
-    c.mem.write<uint64_t>(sizeOut, end - start);
+    address = start;
+    size = end - start;
+    // vm_region_basic_info is 32 bytes on i386 and vm_region_basic_info_64 36 (its offset is 64-bit).
     uint32_t words = flavor == kBasicInfo64 ? 9 : 8;
     for (uint32_t i = 0; i < words; i++) c.mem.write<uint32_t>(info + i * 4, 0);
     c.mem.write<int32_t>(info, inText ? 5 : 3);  // protection
@@ -661,7 +654,40 @@ B32_THUNK(_mach_vm_region) {
     c.mem.write<int32_t>(info + 8, 1);           // inheritance: VM_INHERIT_COPY
     if (countInOut) c.mem.write<uint32_t>(countInOut, words);
     if (objectOut) c.mem.write<uint32_t>(objectOut, 0);
-    c.ret(KERN_SUCCESS);
+    return KERN_SUCCESS;
+}
+}  // namespace
+// kern_return_t mach_vm_region(vm_map_t task, mach_vm_address_t *address, mach_vm_size_t *size,
+//     vm_region_flavor_t flavor, vm_region_info_t info, mach_msg_type_number_t *count, mach_port_t *object_name)
+// StarCraft 1.18 walks its address space with it.
+B32_THUNK(_mach_vm_region) {
+    c.args.u32();
+    GuestAddr addressInOut = c.args.ptr(), sizeOut = c.args.ptr();
+    int32_t flavor = c.args.i32();
+    GuestAddr info = c.args.ptr(), countInOut = c.args.ptr(), objectOut = c.args.ptr();
+    uint64_t address = c.mem.read<uint64_t>(addressInOut), size = 0;
+    kern_return_t result = describeRegion(c, address, size, flavor, info, countInOut, objectOut);
+    if (result == KERN_SUCCESS) {
+        c.mem.write<uint64_t>(addressInOut, address);
+        c.mem.write<uint64_t>(sizeOut, size);
+    }
+    c.ret(uint32_t(result));
+}
+// kern_return_t vm_region(vm_map_t, vm_address_t *, vm_size_t *, vm_region_flavor_t, vm_region_info_t,
+//     mach_msg_type_number_t *, mach_port_t *): the same with 32-bit addresses. Virtual Programming's kernel32
+// (Spec Ops: The Line) answers VirtualQuery with it for memory outside its own reservation.
+B32_THUNK(_vm_region) {
+    c.args.u32();
+    GuestAddr addressInOut = c.args.ptr(), sizeOut = c.args.ptr();
+    int32_t flavor = c.args.i32();
+    GuestAddr info = c.args.ptr(), countInOut = c.args.ptr(), objectOut = c.args.ptr();
+    uint64_t address = c.mem.read<uint32_t>(addressInOut), size = 0;
+    kern_return_t result = describeRegion(c, address, size, flavor, info, countInOut, objectOut);
+    if (result == KERN_SUCCESS) {
+        c.mem.write<uint32_t>(addressInOut, uint32_t(address));
+        c.mem.write<uint32_t>(sizeOut, uint32_t(size));
+    }
+    c.ret(uint32_t(result));
 }
 // kern_return_t mach_vm_remap(vm_map_t target, mach_vm_address_t *address, mach_vm_size_t size,
 //     mach_vm_offset_t mask, int flags, vm_map_t src_task, mach_vm_address_t src_address, boolean_t copy,
@@ -737,14 +763,14 @@ const Mapping *mappingHolding(GuestAddr addr, uint32_t length) {
 B32_THUNK(_mmap) {
     GuestAddr addr = c.args.ptr();  // a hint, unless MAP_FIXED
     uint32_t length = c.args.u32();
-    c.args.i32();  // protection: guest memory is always read/write/execute
+    int prot = c.args.i32();  // guest memory is always read/write/execute
     int flags = c.args.i32();
     int fd = c.args.i32();
     off_t offset = off_t(c.args.u64());
     // B32_TRACE_VM=1: each mmap and munmap.
     static const bool traceVm = getenv("B32_TRACE_VM") != nullptr;
     if (traceVm)
-        log("mmap(0x%08x, 0x%x, flags 0x%x, fd %d, offset 0x%llx)", addr, length, flags, fd, (long long)offset);
+        log("mmap(0x%08x, 0x%x, prot %d, flags 0x%x, fd %d, offset 0x%llx)", addr, length, prot, flags, fd, (long long)offset);
     if (flags & MAP_FIXED) {
         // Garbage collectors reserve a region with one mmap and commit pages
         // in it with MAP_FIXED. The region is already real guest memory, so
@@ -755,18 +781,31 @@ B32_THUNK(_mmap) {
         // Below the guest libraries, past the main program, the address space is otherwise unused: a fixed mapping
         // there gets fresh pages if none of them is in use (SBCL maps its spaces at 0x04000000 and up: xiotank).
         uint64_t end = uint64_t(addr) + length;
-        bool low = addr >= 0x1000 && end <= b32::layout::libraryBase();
+        // Address 0 too for a program without __PAGEZERO (GuestMemory::allowPageZero).
+        bool low = (addr >= 0x1000 || c.mem.pageZeroAllowed()) && end <= b32::layout::libraryBase();
         bool fresh = false;  // mapped just now, so already zero: SBCL's 1.5 GB dynamic space is not touched
         if (low && !mappingHolding(addr, length)) {
-            for (uint64_t a = addr; a < end; a += 4096)
-                if (c.mem.isMapped(GuestAddr(a))) {
-                    low = false;
-                    break;
+            // A page counts as in use if it is committed and no mapping of the program's own touches it: pages are
+            // the host's 16 KB, so a mapping from 0x1000 commits the page that holds address 0 (Spec Ops: The Line
+            // reserves 0x1000 up, then page zero, then commits 0 to 0x10000).
+            auto ownMappingTouches = [](uint64_t page) {
+                for (const auto &[start, m] : mappings)
+                    if (start < page + GuestMemory::kPageSize && uint64_t(start) + m.size > page) return true;
+                return false;
+            };
+            bool reused = false;
+            for (uint64_t page = addr & ~uint64_t(GuestMemory::kPageSize - 1); page < end; page += GuestMemory::kPageSize)
+                if (c.mem.isMapped(GuestAddr(page))) {
+                    if (!ownMappingTouches(page)) {
+                        low = false;
+                        break;
+                    }
+                    reused = true;
                 }
             if (low) {
                 c.mem.map(addr, length);
                 mappings[addr] = {addr, length};
-                fresh = true;
+                fresh = !reused;
             }
         }
         if (!mappingHolding(addr, length)) {

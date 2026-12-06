@@ -27,10 +27,15 @@ public:
 
     uint8_t *base() const { return base_; }
 
-    // Commits [addr, addr + size) read/write. Page 0 is never committable so
-    // null dereferences in the guest fault.
+    // Commits [addr, addr + size) read/write. Page 0 is not committable, so
+    // null dereferences in the guest fault, unless allowPageZero was called.
     void map(GuestAddr addr, uint32_t size);
     bool isMapped(GuestAddr addr) const;
+    // A main program without __PAGEZERO may map address 0 as a Mac lets it
+    // (Virtual Programming's kernel32 in Spec Ops: The Line commits 0 to
+    // 0x10000 for its Windows heap).
+    void allowPageZero() { pageZero_ = true; }
+    bool pageZeroAllowed() const { return pageZero_; }
 
     // A pointer into guest memory for host code to use in place. For a
     // big-endian guest (B32_GUEST_BIG_ENDIAN) only bytes and opaque data may
@@ -158,6 +163,8 @@ private:
     }
 
     uint8_t *base_ = nullptr;
+
+    bool pageZero_ = false;
     // One bit per page: committed or not.
     uint8_t *committed_ = nullptr;
 };

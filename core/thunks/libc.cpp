@@ -935,6 +935,8 @@ B32_THUNK(_strcat) {
 
 B32_THUNK(_srand) { std::srand(c.args.u32()); }
 B32_THUNK(_rand) { c.ret(uint32_t(std::rand())); }
+// void sranddev(void): rand's seed from the random device; rand is the host's, so is this (Spec Ops: The Line).
+B32_THUNK(_sranddev) { sranddev(); }
 B32_THUNK(_atan2f) {
     float y = c.args.f32();
     c.retF32(std::atan2(y, c.args.f32()));
