@@ -8,6 +8,7 @@
 #include "core/Log.h"
 #include "core/Runtime.h"
 
+#include <netdb.h>
 #include <glob.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
@@ -596,6 +597,8 @@ B32_THUNK(_inet_net_pton) {
     c.ret(uint32_t(::inet_net_pton(af == 30 ? AF_INET6 : af, c.mem.cstr(text), c.mem.ptr<void>(dst), size)));
 }
 B32_THUNK(_strerror) { c.ret(c.rt.internString(std::strerror(c.args.i32()))); }
+// const char *hstrerror(int) (netdb.h): the resolver error h_errno names.
+B32_THUNK(_hstrerror) { c.ret(c.rt.internString(::hstrerror(c.args.i32()))); }
 // char *basename(char *): the last part of a path, in a buffer of its own that the next call reuses.
 B32_THUNK(_basename) {
     GuestAddr path = c.args.ptr();

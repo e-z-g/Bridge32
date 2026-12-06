@@ -952,20 +952,25 @@ B32_THUNK(_mkstemps) {
     retErrno(c, mkstemps(path, c.args.i32()));
 }
 
-// time_t mktime(struct tm *): the guest's tm is nine ints, tm_gmtoff and tm_zone.
-B32_THUNK(_mktime) {
+// time_t mktime(struct tm *), timegm(struct tm *) (the same in UTC): the guest's tm is nine ints, tm_gmtoff and
+// tm_zone; both normalize its fields in place.
+namespace {
+void normalizeTm(Call &c, time_t (*convert)(struct tm *)) {
     GuestAddr p = c.args.ptr();
     struct tm t{};
     int32_t ints[9];
     c.mem.readWords(p, ints, sizeof ints);
     t.tm_sec = ints[0], t.tm_min = ints[1], t.tm_hour = ints[2], t.tm_mday = ints[3], t.tm_mon = ints[4];
     t.tm_year = ints[5], t.tm_wday = ints[6], t.tm_yday = ints[7], t.tm_isdst = ints[8];
-    time_t result = mktime(&t);
+    time_t result = convert(&t);
     const int32_t normalized[9] = {t.tm_sec, t.tm_min, t.tm_hour, t.tm_mday, t.tm_mon, t.tm_year, t.tm_wday, t.tm_yday, t.tm_isdst};
     c.mem.writeWords(p, normalized, sizeof normalized);
     c.mem.write<int32_t>(p + 36, int32_t(t.tm_gmtoff));
     c.ret(uint32_t(int32_t(result)));
 }
+}  // namespace
+B32_THUNK(_mktime) { normalizeTm(c, ::mktime); }
+B32_THUNK(_timegm) { normalizeTm(c, ::timegm); }
 
 // struct lconv *localeconv(void): the C locale's, built once.
 // char *nl_langinfo(nl_item): the host's answer (the items are numbered alike).
@@ -986,6 +991,15 @@ B32_THUNK(_localeconv) {
 
 // long long llroundl(long double)
 B32_THUNK(_llroundl) { c.ret64(uint64_t(std::llround(c.args.longDouble()))); }
+// long double floorl, ceill, log10l(long double), powl(long double, long double) (architecture/i386/math.h): in
+// double precision, the result in ST(0) as a long double's is (Twin Moons).
+B32_THUNK(_floorl) { c.retF64(std::floor(c.args.longDouble())); }
+B32_THUNK(_ceill) { c.retF64(std::ceil(c.args.longDouble())); }
+B32_THUNK(_log10l) { c.retF64(std::log10(c.args.longDouble())); }
+B32_THUNK(_powl) {
+    double x = c.args.longDouble();
+    c.retF64(std::pow(x, c.args.longDouble()));
+}
 
 // --- compiler helpers ----------------------------------------------------------------------------
 

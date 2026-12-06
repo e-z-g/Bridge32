@@ -69,40 +69,56 @@ constexpr Rule kRules[] = {
     {"Everyplay", "EveryplayFaceCam", nullptr},
 };
 
-// mov r0, #0; mov r1, #0; bx lr: nil, 0, NO, 0.0 (soft-float) and 64-bit 0 alike.
+// The routines are the guest's own code: ARM for iOS programs, x86 and PowerPC for the Mac's (the Facebook SDK in
+// G5's Mac games, Special Enquiry Detail, reached an ARM "bx lr" from i386 code).
+GuestAddr routine(Runtime &rt, std::initializer_list<uint32_t> armWords, std::initializer_list<uint8_t> x86Bytes,
+                  std::initializer_list<uint32_t> ppcWords) {
+#if defined(B32_GUEST_I386)
+    (void)armWords, (void)ppcWords;
+    GuestAddr addr = rt.heap().alloc(uint32_t(x86Bytes.size()));
+    uint32_t at = 0;
+    for (uint8_t b : x86Bytes) rt.mem().write<uint8_t>(addr + at++, b);
+#else
+#if defined(B32_GUEST_PPC)
+    const std::initializer_list<uint32_t> &words = ppcWords;
+    (void)armWords;
+#else
+    const std::initializer_list<uint32_t> &words = armWords;
+    (void)ppcWords;
+#endif
+    (void)x86Bytes;
+    GuestAddr addr = rt.heap().alloc(uint32_t(words.size() * 4));
+    uint32_t at = 0;
+    for (uint32_t w : words) rt.mem().write<uint32_t>(addr + 4 * at++, w);
+#endif
+    return addr;
+}
+
+// nil, 0, NO and 64-bit 0 alike. ARM: mov r0, #0; mov r1, #0; bx lr (0.0 too, soft-float). x86: xor eax, eax;
+// xor edx, edx; ret. PowerPC: li r3, 0; li r4, 0; blr.
 GuestAddr zeroRoutine(Runtime &rt) {
-    static GuestAddr routine = [&rt] {
-        const uint32_t code[] = {0xe3a00000, 0xe3a01000, 0xe12fff1e};
-        GuestAddr addr = rt.heap().alloc(sizeof code);
-        rt.mem().copyIn(addr, code, sizeof code);
-        return addr;
-    }();
-    return routine;
+    static GuestAddr routine_ = routine(rt, {0xe3a00000, 0xe3a01000, 0xe12fff1e}, {0x31, 0xc0, 0x31, 0xd2, 0xc3},
+                                        {0x38600000, 0x38800000, 0x4e800020});
+    return routine_;
 }
 
-// bx lr: returns self (r0) as it came.
+// Returns self as it came. ARM: bx lr (self in r0). x86: mov eax, [esp+4]; ret. PowerPC: blr (self in r3).
 GuestAddr selfRoutine(Runtime &rt) {
-    static GuestAddr routine = [&rt] {
-        const uint32_t code[] = {0xe12fff1e};
-        GuestAddr addr = rt.heap().alloc(sizeof code);
-        rt.mem().copyIn(addr, code, sizeof code);
-        return addr;
-    }();
-    return routine;
+    static GuestAddr routine_ = routine(rt, {0xe12fff1e}, {0x8b, 0x44, 0x24, 0x04, 0xc3}, {0x4e800020});
+    return routine_;
 }
 
-// ldr r0, [pc]; bx lr; .word string: an empty NSString, for stubbed getters
-// whose callers go straight on to -UTF8String (Flurry's
-// +getFlurryAgentVersion in Angry Birds Friends, fed to strlen).
+// An empty NSString, for stubbed getters whose callers go straight on to -UTF8String (Flurry's
+// +getFlurryAgentVersion in Angry Birds Friends, fed to strlen). ARM: ldr r0, [pc]; bx lr; .word string.
+// x86: mov eax, string; ret. PowerPC: lis r3, hi; ori r3, r3, lo; blr.
 GuestAddr emptyStringRoutine(Bridge &bridge, Runtime &rt) {
-    static GuestAddr routine = [&] {
+    static GuestAddr routine_ = [&] {
         GuestAddr empty = bridge.toGuest(@"");
-        const uint32_t code[] = {0xe59f0000, 0xe12fff1e, empty};
-        GuestAddr addr = rt.heap().alloc(sizeof code);
-        rt.mem().copyIn(addr, code, sizeof code);
-        return addr;
+        return routine(rt, {0xe59f0000, 0xe12fff1e, empty},
+                       {0xb8, uint8_t(empty), uint8_t(empty >> 8), uint8_t(empty >> 16), uint8_t(empty >> 24), 0xc3},
+                       {0x3c600000 | (empty >> 16), 0x60630000 | (empty & 0xffff), 0x4e800020});
     }();
-    return routine;
+    return routine_;
 }
 
 // An object getter whose name says it hands back text.

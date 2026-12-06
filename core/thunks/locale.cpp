@@ -565,3 +565,14 @@ void convertDigits(Call &c, char *(*convert)(double, int, int *, int *)) {
 }  // namespace
 B32_THUNK(_ecvt) { convertDigits(c, ::ecvt); }
 B32_THUNK(_fcvt) { convertDigits(c, ::fcvt); }
+// char *gcvt(double, int ndigit, char *buf) (stdlib.h, "LEGACY"): the digits written into the caller's buffer,
+// which is returned.
+B32_THUNK(_gcvt) {
+    double value = c.args.f64();
+    int digits = std::clamp(c.args.i32(), 1, 64);
+    GuestAddr buf = c.args.ptr();
+    char text[128];
+    ::gcvt(value, digits, text);
+    c.mem.copyIn(buf, text, std::strlen(text) + 1);
+    c.ret(buf);
+}

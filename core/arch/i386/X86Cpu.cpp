@@ -109,6 +109,22 @@ void X86Cpu::deliverFault(uint32_t addr, bool write) {
         log("  eax %08x ebx %08x ecx %08x edx %08x esi %08x edi %08x ebp %08x esp %08x", reg(EAX), reg(EBX), reg(ECX),
             reg(EDX), reg(ESI), reg(EDI), reg(EBP), reg(ESP));
     if (action.handler <= 1) {
+        log("  code %s; eax %08x ebx %08x ecx %08x edx %08x esi %08x edi %08x ebp %08x esp %08x", code.c_str(), reg(EAX),
+            reg(EBX), reg(ECX), reg(EDX), reg(ESI), reg(EDI), reg(EBP), reg(ESP));
+        // B32_FAULT_DUMP=<file>: the mapped memory from 64 KB before eip to 64 KB after, for code decrypted at run
+        // time (Steam's CEG); the file starts with the address of its first byte, a 32-bit little-endian word.
+        if (const char *path = getenv("B32_FAULT_DUMP")) {
+            if (FILE *out = std::fopen(path, "wb")) {
+                uint32_t from = (reg(EIP) & ~0xFFFu) - 0x10000, to = (reg(EIP) & ~0xFFFu) + 0x10000;
+                while (from < reg(EIP) && !mem().isMapped(from)) from += 0x1000;
+                std::fwrite(&from, 4, 1, out);
+                for (uint32_t a = from; a < to && mem().isMapped(a); a++) {
+                    uint8_t b = mem().read<uint8_t>(a);
+                    std::fwrite(&b, 1, 1, out);
+                }
+                std::fclose(out);
+            }
+        }
         fatal("guest %s of unmapped 0x%08x (eip=0x%08x esp=0x%08x, word there 0x%08x; frames%s)", write ? "write" : "read",
               addr, reg(EIP), reg(ESP), mem().isMapped(reg(ESP)) ? mem().read<uint32_t>(reg(ESP)) : 0, frames.c_str());
     }

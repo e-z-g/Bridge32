@@ -511,10 +511,16 @@ uint32_t UnicornCpu::runUntilSvc() {
             fatal("invalid guest instruction at 0x%08x: %02x %02x %02x %02x %02x %02x %02x %02x (esp=0x%08x)", eip,
                   bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], reg(ESP));
         }
-        default:
+        default: {
+            // The bytes from two before eip (an int instruction that trapped ends there) and the word at esp.
+            uint8_t bytes[10] = {};
+            if (mem().isMapped(eip - 2) && mem().isMapped(eip + 7)) std::memcpy(bytes, mem().ptr<uint8_t>(eip - 2), 10);
+            uint32_t top = mem().isMapped(reg(ESP)) ? mem().read<uint32_t>(reg(ESP)) : 0;
             fatal("unicorn stopped: %s at eip=0x%08x esp=0x%08x (a software interrupt, or a misaligned locked "
-                  "instruction)",
-                  uc_strerror(err), eip, reg(ESP));
+                  "instruction); bytes from eip-2: %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x; word at esp 0x%08x",
+                  uc_strerror(err), eip, reg(ESP), bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+                  bytes[7], bytes[8], bytes[9], top);
+        }
         }
     }
 }

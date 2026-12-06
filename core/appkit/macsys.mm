@@ -765,7 +765,6 @@ constexpr uint32_t kIOReturnFailure = 0xE00002BC;
 #define B32_NOTHING(symbol) B32_THUNK(symbol) { c.ret(0); }
 
 B32_DATA(_kIOMasterPortDefault, 4) {}
-B32_NOTHING(_IOServiceGetMatchingService)
 
 // The registry entries a guest sees for a disc: the IOCDMedia that is its whole media, and
 // the IOMedia of each volume mounted from it. A handle is minted far above the mach ports
@@ -1077,26 +1076,13 @@ B32_THUNK(_IOBSDNameMatching) {
     CFMutableDictionaryRef matching = name ? IOBSDNameMatching(kIOMasterPortDefault, options, c.mem.cstr(name)) : nullptr;
     c.ret(matching ? bridge(c).toGuest((id)CFBridgingRelease(matching)) : 0);
 }
-// kern_return_t IOServiceGetMatchingServices(masterPort, matching, io_iterator_t *): the call consumes the
-// dictionary, which the bridge still owns a reference to. The host's matches come first and the discs' after:
-// the host's iterator is drained on the spot, so both flow through one handle of ours.
-B32_THUNK(_IOServiceGetMatchingServices) {
-    c.args.u32();
-    GuestAddr matching = c.args.ptr(), out = c.args.ptr();
-    if (!matching) {
-        c.ret(kIOReturnFailure);
-        return;
-    }
-    CFDictionaryRef dictionary = (CFDictionaryRef)bridge(c).toHost(matching);
-    CFRetain(dictionary);
+// What a matching dictionary finds, as IOServiceGetMatchingServices and IOServiceGetMatchingService give it to a
+// guest: the host's matches first and the discs' after. The host's iterator is drained on the spot.
+std::vector<uint32_t> matchingEntries(CFDictionaryRef dictionary, kern_return_t &status) {
     io_iterator_t iterator = 0;
-    kern_return_t status = IOServiceGetMatchingServices(kIOMasterPortDefault, dictionary, &iterator);
-    if (status != KERN_SUCCESS) {
-        if (out) c.mem.write<uint32_t>(out, 0);
-        c.ret(uint32_t(status));
-        return;
-    }
+    status = IOServiceGetMatchingServices(kIOMasterPortDefault, dictionary, &iterator);
     std::vector<uint32_t> entries;
+    if (status != KERN_SUCCESS) return entries;
     CFStringRef provider = (CFStringRef)CFDictionaryGetValue(dictionary, CFSTR("IOProviderClass"));
     // HID devices are none: they are only good for their IOCFPlugIn device interfaces, which
     // IOCreatePlugInInterfaceForService can't give, and older code calls through those unchecked (Unity 2.x's
@@ -1122,8 +1108,44 @@ B32_THUNK(_IOServiceGetMatchingServices) {
             mintFake("IOMedia", volume.device.substr(5), disc);
             entries.push_back(disc);
         }
+    return entries;
+}
+
+// kern_return_t IOServiceGetMatchingServices(masterPort, matching, io_iterator_t *): the call consumes the
+// dictionary, which the bridge still owns a reference to.
+B32_THUNK(_IOServiceGetMatchingServices) {
+    c.args.u32();
+    GuestAddr matching = c.args.ptr(), out = c.args.ptr();
+    if (!matching) {
+        c.ret(kIOReturnFailure);
+        return;
+    }
+    CFDictionaryRef dictionary = (CFDictionaryRef)bridge(c).toHost(matching);
+    CFRetain(dictionary);
+    kern_return_t status;
+    std::vector<uint32_t> entries = matchingEntries(dictionary, status);
+    if (status != KERN_SUCCESS) {
+        if (out) c.mem.write<uint32_t>(out, 0);
+        c.ret(uint32_t(status));
+        return;
+    }
     if (out) c.mem.write<uint32_t>(out, mintFakeIterator(std::move(entries)));
     c.ret(kIOReturnSuccess);
+}
+// io_service_t IOServiceGetMatchingService(masterPort, CFDictionaryRef matching): "The first service matched is
+// returned on success. The service must be released by the caller", and one reference to the dictionary is
+// consumed (IOKitLib.h). Twin Moons reads IOPlatformExpertDevice's IOPlatformUUID through it.
+B32_THUNK(_IOServiceGetMatchingService) {
+    c.args.u32();
+    GuestAddr matching = c.args.ptr();
+    if (!matching) return c.ret(0);
+    CFDictionaryRef dictionary = (CFDictionaryRef)bridge(c).toHost(matching);
+    CFRetain(dictionary);
+    kern_return_t status;
+    std::vector<uint32_t> entries = matchingEntries(dictionary, status);
+    for (size_t i = 1; i < entries.size(); i++)
+        if (!isFakeHandle(entries[i])) IOObjectRelease(entries[i]);
+    c.ret(entries.empty() ? 0 : entries.front());
 }
 
 // io_object_t IOIteratorNext(io_iterator_t iterator)
