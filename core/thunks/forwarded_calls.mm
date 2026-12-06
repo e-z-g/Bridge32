@@ -28,15 +28,22 @@ constexpr b32::CFunction kCalls0[] = {
     {"CGCancelDisplayConfiguration", "i:h"},  // 1 programs
     {"CGCaptureAllDisplaysWithOptions", "i:Z"},  // 2 programs
     {"CGColorCreateCopy", "o:o"},  // 19 programs
+    {"CGColorCreateGenericCMYK", "o:FFFFF"},  // 15 programs
+    {"CGColorGetConstantColor", "o:o"},  // 31 programs
     {"CGColorGetTypeID", "z:"},  // 14 programs
+    {"CGColorSpaceCopyICCProfile", "o:o"},  // 22 programs
+    {"CGColorSpaceCopyName", "o:o"},  // 5 programs
     {"CGColorSpaceCreateDeviceCMYK", "o:"},  // 28 programs
     {"CGColorSpaceCreateIndexed", "o:oZp"},  // 5 programs
     {"CGColorSpaceCreatePattern", "o:o"},  // 135 programs
+    {"CGColorSpaceCreateWithICCProfile", "o:o"},  // 12 programs
     {"CGColorSpaceGetTypeID", "z:"},  // 9 programs
     {"CGCompleteDisplayConfiguration", "i:hZ"},  // 6 programs
     {"CGConfigureDisplayFadeEffect", "i:hfffff"},  // 3 programs
+    {"CGConfigureDisplayWithDisplayMode", "i:hZoo"},  // 3 programs
     {"CGContextAddCurveToPoint", "v:oFFFFFF"},  // 89 programs
     {"CGContextAddQuadCurveToPoint", "v:oFFFF"},  // 23 programs
+    {"CGContextCopyPath", "o:o"},  // 15 programs
     {"CGContextEndPage", "v:o"},  // 37 programs
     {"CGContextGetInterpolationQuality", "i:o"},  // 25 programs
     {"CGContextSetCMYKFillColor", "v:oFFFFF"},  // 24 programs
@@ -52,25 +59,20 @@ constexpr b32::CFunction kCalls0[] = {
     {"CGDataConsumerRetain", "o:o"},  // 7 programs
     {"CGDataProviderGetTypeID", "z:"},  // 7 programs
     {"CGDataProviderRetain", "o:o"},  // 16 programs
-    {"CGEventCreateCopy", "o:o"},  // 1 programs
-    {"CGEventCreateSourceFromEvent", "o:o"},  // 1 programs
-    {"CGEventGetDoubleValueField", "d:oZ"},  // 2 programs
-    {"CGEventGetFlags", "q:o"},  // 7 programs
-    {"CGEventGetIntegerValueField", "q:oZ"},  // 14 programs
-    {"CGEventGetType", "u:o"},  // 1 programs
+    {"CGDisplayCopyColorSpace", "o:Z"},  // 14 programs
+    {"CGDisplayCreateImage", "o:Z"},  // 9 programs
+    {"CGDisplayModeGetIODisplayModeID", "i:o"},  // 2 programs
+    {"CGDisplayRotation", "d:Z"},  // 1 programs
     {"CGEventGetTypeID", "z:"},  // 3 programs
-    {"CGEventPost", "v:Zo"},  // 24 programs
-    {"CGEventSetFlags", "v:oq"},  // 1 programs
-    {"CGEventSetIntegerValueField", "v:oZq"},  // 1 programs
-    {"CGEventSetTimestamp", "v:oq"},  // 3 programs
-    {"CGEventSetType", "v:oZ"},  // 2 programs
     {"CGEventSourceCounterForEventType", "u:ZZ"},  // 1 programs
-    {"CGEventSourceCreate", "o:Z"},  // 3 programs
     {"CGEventSourceGetTypeID", "z:"},  // 3 programs
     {"CGEventSourceSecondsSinceLastEventType", "d:ZZ"},  // 20 programs
-    {"CGEventSourceSetLocalEventsSuppressionInterval", "v:od"},  // 1 programs
     {"CGFontCopyPostScriptName", "o:o"},  // 7 programs
+    {"CGFontGetItalicAngle", "F:o"},  // 3 programs
+    {"CGFontGetStemV", "F:o"},  // 3 programs
     {"CGFontGetTypeID", "z:"},  // 7 programs
+    {"CGGradientGetTypeID", "z:"},  // 3 programs
+    {"CGGradientRetain", "o:o"},  // 5 programs
     {"CGImageCreateCopyWithColorSpace", "o:oo"},  // 26 programs
     {"CGImageDestinationAddImage", "v:ooo"},  // 169 programs
     {"CGImageDestinationAddImageFromSource", "v:ooZo"},  // 5 programs
@@ -94,6 +96,7 @@ constexpr b32::CFunction kCalls0[] = {
     {"CGLayerRetain", "o:o"},  // 6 programs
     {"CGPDFArrayGetCount", "z:o"},  // 11 programs
     {"CGPDFContextBeginPage", "v:oo"},  // 36 programs
+    {"CGPDFContextClose", "v:o"},  // 12 programs
     {"CGPDFContextEndPage", "v:o"},  // 36 programs
     {"CGPDFDictionaryGetCount", "z:o"},  // 10 programs
     {"CGPDFDocumentCreateWithURL", "o:o"},  // 33 programs
@@ -103,7 +106,6 @@ constexpr b32::CFunction kCalls0[] = {
     {"CGPDFDocumentGetNumberOfPages", "z:o"},  // 23 programs
     {"CGPDFDocumentGetRotationAngle", "i:oz"},  // 10 programs
     {"CGPDFDocumentGetVersion", "v:opp"},  // 10 programs
-    {"CGPDFObjectGetType", "i:o"},  // 11 programs
     {"CGPDFPageGetDictionary", "o:o"},  // 11 programs
     {"CGPDFPageGetDocument", "o:o"},  // 1 programs
     {"CGPDFPageGetPageNumber", "z:o"},  // 10 programs
@@ -123,6 +125,28 @@ constexpr b32::CFunction kCalls0[] = {
     {"CGSessionCopyCurrentDictionary", "o:"},  // 21 programs
     {"CGSetLocalEventsFilterDuringSuppressionState", "i:ZZ"},  // 2 programs
     {"CGShadingRetain", "o:o"},  // 5 programs
+    {"CGWindowListCopyWindowInfo", "o:ZZ"},  // 10 programs
+    {"CGWindowListCreate", "o:ZZ"},  // 1 programs
+    {"CGWindowListCreateDescriptionFromArray", "o:o"},  // 9 programs
+    {"CTFontCollectionCreateFromAvailableFonts", "o:o"},  // 19 programs
+    {"CTFontCollectionCreateMatchingFontDescriptors", "o:o"},  // 19 programs
+    {"CTFontCollectionGetTypeID", "z:"},  // 4 programs
+    {"CTFontManagerCopyAvailableFontFamilyNames", "o:"},  // 6 programs
+    {"CTFontManagerCopyAvailableFontURLs", "o:"},  // 1 programs
+    {"CTFontManagerCreateFontDescriptorsFromURL", "o:o"},  // 1 programs
+    {"CTGetCoreTextVersion", "u:"},  // 2 programs
+    {"CTGlyphInfoGetTypeID", "z:"},  // 4 programs
+    {"CWGetCMMSignature", "u:h"},  // 1 programs
+    {"ColorSyncCMMGetTypeID", "z:"},  // 4 programs
+    {"ColorSyncProfileCopyDescriptionString", "o:o"},  // 1 programs
+    {"ColorSyncProfileCopyTag", "o:oo"},  // 1 programs
+    {"ColorSyncProfileCreateMutableCopy", "h:o"},  // 1 programs
+    {"ColorSyncProfileCreateWithDisplayID", "o:Z"},  // 1 programs
+    {"ColorSyncProfileCreateWithName", "o:o"},  // 7 programs
+    {"ColorSyncProfileEstimateGamma", "f:oO"},  // 1 programs
+    {"ColorSyncProfileEstimateGammaWithDisplayID", "f:zO"},  // 1 programs
+    {"ColorSyncProfileGetTypeID", "z:"},  // 4 programs
+    {"ColorSyncTransformGetTypeID", "z:"},  // 4 programs
     {"CountVoices", "w:p"},  // 7 programs
     {"GetIndVoice", "w:wp"},  // 7 programs
     {"GetVoiceDescription", "w:ppz"},  // 49 programs
@@ -138,6 +162,19 @@ void *library1() {  // /System/Library/Frameworks/AudioToolbox.framework/AudioTo
 }
 constexpr b32::CFunction kCalls1[] = {
     {"AUListenerDispose", "i:h"},  // 6 programs
+    {"AudioFileStreamClose", "i:h"},  // 1 programs
+    {"AudioFileStreamGetProperty", "i:hZpp"},  // 1 programs
+    {"AudioFileStreamGetPropertyInfo", "i:hZpp"},  // 1 programs
+    {"AudioFileStreamParseBytes", "i:hZpZ"},  // 1 programs
+    {"AudioHardwareServiceGetPropertyData", "i:ZpZppp"},  // 8 programs
+    {"AudioHardwareServiceHasProperty", "C:Zp"},  // 7 programs
+    {"AudioHardwareServiceIsPropertySettable", "i:Zpp"},  // 7 programs
+    {"AudioHardwareServiceSetPropertyData", "i:ZpZpZp"},  // 8 programs
+    {"AudioServicesCreateSystemSoundID", "i:op"},  // 8 programs
+    {"AudioServicesDisposeSystemSoundID", "i:Z"},  // 7 programs
+    {"AudioServicesPlayAlertSound", "v:Z"},  // 10 programs
+    {"AudioServicesPlaySystemSound", "v:Z"},  // 8 programs
+    {"AudioServicesRemoveSystemSoundCompletion", "v:Z"},  // 1 programs
     {"CAShow", "v:p"},  // 3 programs
     {"DisposeMusicPlayer", "i:h"},  // 30 programs
     {"DisposeMusicSequence", "i:h"},  // 29 programs
@@ -146,6 +183,7 @@ constexpr b32::CFunction kCalls1[] = {
     {"MusicPlayerSetTime", "i:hd"},  // 9 programs
     {"MusicPlayerStart", "i:h"},  // 30 programs
     {"MusicPlayerStop", "i:h"},  // 27 programs
+    {"MusicSequenceFileLoadData", "i:hoZZ"},  // 8 programs
     {"MusicSequenceLoadSMFDataWithFlags", "i:hoZ"},  // 12 programs
     {"MusicSequenceLoadSMFWithFlags", "i:hpZ"},  // 4 programs
     {"MusicTrackGetProperty", "i:hZpp"},  // 24 programs
@@ -164,10 +202,13 @@ constexpr b32::CFunction kCalls2[] = {
     {"AHGotoPage", "i:ooo"},  // 43 programs
     {"AHLookupAnchor", "i:oo"},  // 27 programs
     {"AHRegisterHelpBook", "i:p"},  // 51 programs
+    {"AHRegisterHelpBookWithURL", "i:o"},  // 2 programs
     {"AHSearch", "i:oo"},  // 21 programs
     {"CFBitVectorGetTypeID", "z:"},  // 1 programs
+    {"CFBundleLoadExecutableAndReturnError", "C:oO"},  // 3 programs
     {"CFReadStreamGetTypeID", "z:"},  // 7 programs
     {"CFTimeZoneResetSystem", "v:"},  // 2 programs
+    {"CFURLResourceIsReachable", "C:oO"},  // 1 programs
     {"CFWriteStreamCreateWithBuffer", "o:opz"},  // 5 programs
     {"CFWriteStreamGetTypeID", "z:"},  // 6 programs
     {"CGColorGetPattern", "o:o"},  // 2 programs
@@ -180,6 +221,7 @@ constexpr b32::CFunction kCalls2[] = {
     {"FPIsFontPanelVisible", "C:"},  // 53 programs
     {"FPShowHideFontPanel", "i:"},  // 53 programs
     {"HIThemeBrushCreateCGColor", "i:wO"},  // 35 programs
+    {"HIThemeGetUIFontType", "u:W"},  // 13 programs
     {"HIThemeSetFill", "i:wpoZ"},  // 46 programs
     {"HIThemeSetStroke", "i:wpoZ"},  // 4 programs
     {"HIThemeSetTextFill", "i:wpoZ"},  // 38 programs
@@ -233,9 +275,11 @@ constexpr b32::CFunction kCalls3[] = {
     {"CFBundleGetVersionNumber", "u:o"},  // 58 programs
     {"CFBundleIsExecutableLoaded", "C:o"},  // 6 programs
     {"CFBundleOpenBundleResourceMap", "i:o"},  // 45 programs
+    {"CFBundlePreflightExecutable", "C:oO"},  // 6 programs
     {"CFCalendarCopyCurrent", "o:"},  // 14 programs
     {"CFCalendarCopyTimeZone", "o:o"},  // 1 programs
     {"CFCalendarGetIdentifier", "o:o"},  // 1 programs
+    {"CFCalendarGetTimeRangeOfUnit", "C:oZdpp"},  // 1 programs
     {"CFCharacterSetAddCharactersInString", "v:oo"},  // 23 programs
     {"CFCharacterSetCreateBitmapRepresentation", "o:oo"},  // 14 programs
     {"CFCharacterSetCreateCopy", "o:oo"},  // 3 programs
@@ -255,9 +299,16 @@ constexpr b32::CFunction kCalls3[] = {
     {"CFDateFormatterCreateStringWithDate", "o:ooo"},  // 54 programs
     {"CFDateGetAbsoluteTime", "d:o"},  // 64 programs
     {"CFDateGetTimeIntervalSinceDate", "d:oo"},  // 17 programs
+    {"CFErrorCopyFailureReason", "o:o"},  // 1 programs
+    {"CFErrorCopyRecoverySuggestion", "o:o"},  // 1 programs
+    {"CFErrorCreate", "o:oozo"},  // 1 programs
+    {"CFFileDescriptorCreateRunLoopSource", "o:ooz"},  // 5 programs
+    {"CFFileDescriptorEnableCallBacks", "v:oZ"},  // 5 programs
     {"CFGetAllocator", "o:o"},  // 18 programs
+    {"CFLocaleCopyCommonISOCurrencyCodes", "o:"},  // 1 programs
     {"CFLocaleCopyDisplayNameForPropertyValue", "o:ooo"},  // 15 programs
     {"CFLocaleCopyISOCurrencyCodes", "o:"},  // 1 programs
+    {"CFLocaleCopyPreferredLanguages", "o:"},  // 10 programs
     {"CFLocaleCreateCanonicalLanguageIdentifierFromString", "o:oo"},  // 12 programs
     {"CFLocaleCreateCanonicalLocaleIdentifierFromScriptManagerCodes", "o:oww"},  // 3 programs
     {"CFLocaleCreateComponentsFromLocaleIdentifier", "o:oo"},  // 5 programs
@@ -287,6 +338,7 @@ constexpr b32::CFunction kCalls3[] = {
     {"CFPreferencesCopyMultiple", "o:oooo"},  // 17 programs
     {"CFPreferencesRemoveSuitePreferencesFromApp", "v:oo"},  // 14 programs
     {"CFPreferencesSetMultiple", "v:ooooo"},  // 42 programs
+    {"CFPropertyListCreateData", "o:oozZO"},  // 6 programs
     {"CFRunLoopContainsObserver", "C:ooo"},  // 3 programs
     {"CFRunLoopCopyCurrentMode", "o:o"},  // 4 programs
     {"CFRunLoopTimerGetInterval", "d:o"},  // 3 programs
@@ -311,6 +363,7 @@ constexpr b32::CFunction kCalls3[] = {
     {"CFStringCapitalize", "v:oo"},  // 37 programs
     {"CFStringCreateWithPascalString", "o:opZ"},  // 175 programs
     {"CFStringCreateWithPascalStringNoCopy", "o:opZo"},  // 8 programs
+    {"CFStringFold", "v:oZo"},  // 1 programs
     {"CFStringGetMostCompatibleMacStringEncoding", "u:Z"},  // 3 programs
     {"CFStringGetNameOfEncoding", "o:Z"},  // 10 programs
     {"CFStringGetPascalStringPtr", "s:oZ"},  // 6 programs
@@ -320,8 +373,10 @@ constexpr b32::CFunction kCalls3[] = {
     {"CFTimeZoneCopyAbbreviation", "o:od"},  // 12 programs
     {"CFTimeZoneCopyAbbreviationDictionary", "o:"},  // 10 programs
     {"CFTimeZoneCopyKnownNames", "o:"},  // 12 programs
+    {"CFTimeZoneCopyLocalizedName", "o:ozo"},  // 1 programs
     {"CFTimeZoneCreate", "o:ooo"},  // 13 programs
     {"CFTimeZoneGetData", "o:o"},  // 12 programs
+    {"CFTimeZoneGetDaylightSavingTimeOffset", "d:od"},  // 1 programs
     {"CFTimeZoneGetName", "o:o"},  // 15 programs
     {"CFTimeZoneGetTypeID", "z:"},  // 19 programs
     {"CFTimeZoneSetAbbreviationDictionary", "v:o"},  // 10 programs
@@ -337,17 +392,28 @@ constexpr b32::CFunction kCalls3[] = {
     {"CFURLCopyParameterString", "o:oo"},  // 13 programs
     {"CFURLCopyPassword", "o:o"},  // 22 programs
     {"CFURLCopyPath", "o:o"},  // 46 programs
+    {"CFURLCopyResourcePropertiesForKeys", "o:ooO"},  // 4 programs
     {"CFURLCopyResourceSpecifier", "o:o"},  // 15 programs
     {"CFURLCopyStrictPath", "o:op"},  // 15 programs
     {"CFURLCopyUserName", "o:o"},  // 25 programs
+    {"CFURLCreateBookmarkData", "o:ooZooO"},  // 1 programs
+    {"CFURLCreateBookmarkDataFromAliasRecord", "o:oo"},  // 3 programs
+    {"CFURLCreateBookmarkDataFromFile", "o:ooO"},  // 6 programs
+    {"CFURLCreateByResolvingBookmarkData", "o:ooZoopO"},  // 6 programs
     {"CFURLCreateCopyAppendingPathExtension", "o:ooo"},  // 18 programs
     {"CFURLCreateCopyDeletingPathExtension", "o:oo"},  // 27 programs
     {"CFURLCreateData", "o:ooZC"},  // 118 programs
+    {"CFURLCreateResourcePropertiesForKeysFromBookmarkData", "o:ooo"},  // 1 programs
+    {"CFURLCreateResourcePropertyForKeyFromBookmarkData", "o:ooo"},  // 1 programs
     {"CFURLDestroyResource", "C:op"},  // 2 programs
+    {"CFURLEnumeratorCreateForMountedVolumes", "o:oZo"},  // 5 programs
+    {"CFURLEnumeratorGetNextURL", "z:oOO"},  // 5 programs
     {"CFURLGetBaseURL", "o:o"},  // 18 programs
     {"CFURLGetBytes", "z:opz"},  // 11 programs
     {"CFURLGetPortNumber", "i:o"},  // 25 programs
     {"CFURLHasDirectoryPath", "C:o"},  // 46 programs
+    {"CFURLSetResourcePropertyForKey", "C:oooO"},  // 4 programs
+    {"CFURLWriteBookmarkDataToFile", "C:ooZO"},  // 2 programs
     {"CFURLWriteDataAndPropertiesToResource", "C:ooop"},  // 46 programs
     {"CFUserNotificationCancel", "i:o"},  // 3 programs
     {"CFUserNotificationCreate", "o:odZpo"},  // 7 programs
@@ -401,12 +467,13 @@ constexpr b32::CFunction kCalls5[] = {
     {"AEStreamOptionalParam", "i:hZ"},  // 1 programs
     {"AEStreamSetRecordType", "i:hZ"},  // 1 programs
     {"AEStreamWriteKey", "i:hZ"},  // 1 programs
-    {"CFHTTPAuthenticationAppliesToRequest", "C:ho"},  // 1 programs
-    {"CFHTTPAuthenticationCopyMethod", "o:h"},  // 18 programs
-    {"CFHTTPAuthenticationCopyRealm", "o:h"},  // 18 programs
-    {"CFHTTPAuthenticationCreateFromResponse", "h:oo"},  // 24 programs
-    {"CFHTTPAuthenticationRequiresAccountDomain", "C:h"},  // 18 programs
-    {"CFHTTPAuthenticationRequiresUserNameAndPassword", "C:h"},  // 20 programs
+    {"AlertSoundPlay", "v:"},  // 27 programs
+    {"CFHTTPAuthenticationAppliesToRequest", "C:oo"},  // 1 programs
+    {"CFHTTPAuthenticationCopyMethod", "o:o"},  // 18 programs
+    {"CFHTTPAuthenticationCopyRealm", "o:o"},  // 18 programs
+    {"CFHTTPAuthenticationCreateFromResponse", "o:oo"},  // 24 programs
+    {"CFHTTPAuthenticationRequiresAccountDomain", "C:o"},  // 18 programs
+    {"CFHTTPAuthenticationRequiresUserNameAndPassword", "C:o"},  // 20 programs
     {"CFHTTPMessageAddAuthentication", "C:oooooC"},  // 34 programs
     {"CFHTTPMessageAppendBytes", "C:opz"},  // 8 programs
     {"CFHTTPMessageCopyBody", "o:o"},  // 8 programs
@@ -431,26 +498,54 @@ constexpr b32::CFunction kCalls5[] = {
     {"CFNetServiceGetAddressing", "o:o"},  // 13 programs
     {"CFNetServiceGetDomain", "o:o"},  // 3 programs
     {"CFNetServiceGetName", "o:o"},  // 8 programs
+    {"CFNetServiceGetProtocolSpecificInformation", "o:o"},  // 2 programs
     {"CFNetServiceGetTXTData", "o:o"},  // 2 programs
     {"CFNetServiceGetTargetHost", "o:o"},  // 3 programs
     {"CFNetServiceGetType", "o:o"},  // 5 programs
     {"CFNetServiceGetTypeID", "z:"},  // 1 programs
     {"CFNetServiceScheduleWithRunLoop", "v:ooo"},  // 15 programs
+    {"CFNetServiceSetProtocolSpecificInformation", "v:oo"},  // 1 programs
     {"CFNetServiceSetTXTData", "C:oo"},  // 2 programs
     {"CFNetServiceUnscheduleFromRunLoop", "v:ooo"},  // 15 programs
+    {"CFNetworkCopyProxiesForAutoConfigurationScript", "o:ooO"},  // 22 programs
     {"CFReadStreamCreateWithFTPURL", "o:oo"},  // 20 programs
     {"CFStreamCreatePairWithSocketToCFHost", "v:ooZOO"},  // 2 programs
     {"CFWriteStreamCreateWithFTPURL", "o:oo"},  // 2 programs
     {"CFXMLTreeCreateFromDataWithError", "o:oooZzO"},  // 2 programs
+    {"CSGetLocalIdentityAuthority", "o:"},  // 1 programs
+    {"CSIdentityGetFullName", "o:o"},  // 1 programs
+    {"CSIdentityGetPosixID", "u:o"},  // 1 programs
+    {"CSIdentityGetPosixName", "o:o"},  // 1 programs
+    {"CSIdentityQueryCopyResults", "o:o"},  // 1 programs
+    {"CSIdentityQueryCreateForName", "o:oozzo"},  // 1 programs
+    {"CSIdentityQueryExecute", "C:oZO"},  // 1 programs
     {"DebugAssert", "v:ZZppppzp"},  // 3 programs
     {"DebugStr", "v:p"},  // 139 programs
     {"Debugger", "v:"},  // 25 programs
+    {"FSEventStreamFlushAsync", "q:h"},  // 1 programs
+    {"FSEventStreamFlushSync", "v:h"},  // 5 programs
+    {"FSEventStreamGetLatestEventId", "q:h"},  // 10 programs
+    {"FSEventStreamInvalidate", "v:h"},  // 26 programs
+    {"FSEventStreamRelease", "v:h"},  // 25 programs
+    {"FSEventStreamScheduleWithRunLoop", "v:hoo"},  // 24 programs
+    {"FSEventStreamStart", "C:h"},  // 28 programs
+    {"FSEventStreamStop", "v:h"},  // 27 programs
+    {"FSEventStreamUnscheduleFromRunLoop", "v:hoo"},  // 1 programs
+    {"FSEventsGetCurrentEventId", "q:"},  // 5 programs
     {"GetMacOSStatusCommentString", "s:z"},  // 31 programs
     {"GetMacOSStatusErrorString", "s:z"},  // 39 programs
     {"KCCountKeychains", "W:"},  // 65 programs
     {"KCGetKeychainManagerVersion", "i:p"},  // 3 programs
     {"KCIsInteractionAllowed", "C:"},  // 2 programs
     {"KCSetInteractionAllowed", "i:C"},  // 2 programs
+    {"LSSharedFileListCopySnapshot", "o:op"},  // 15 programs
+    {"LSSharedFileListCreate", "o:ooo"},  // 16 programs
+    {"LSSharedFileListInsertItemURL", "o:ooohooo"},  // 14 programs
+    {"LSSharedFileListItemCopyDisplayName", "o:o"},  // 2 programs
+    {"LSSharedFileListItemCopyIconRef", "h:o"},  // 1 programs
+    {"LSSharedFileListItemCopyProperty", "o:oo"},  // 1 programs
+    {"LSSharedFileListItemRemove", "i:oo"},  // 15 programs
+    {"LSSharedFileListItemResolve", "i:oZOp"},  // 15 programs
     {"LocaleRefFromLangOrRegionCode", "i:wwH"},  // 5 programs
     {"LocaleRefFromLocaleString", "i:pH"},  // 7 programs
     {"LocaleRefGetPartString", "i:hZZp"},  // 10 programs
@@ -459,6 +554,7 @@ constexpr b32::CFunction kCalls5[] = {
     {"MDItemCopyAttributeNames", "o:o"},  // 2 programs
     {"MDItemCopyAttributes", "o:oo"},  // 3 programs
     {"MDItemCreate", "o:oo"},  // 19 programs
+    {"MDItemCreateWithURL", "o:oo"},  // 4 programs
     {"MDItemGetTypeID", "z:"},  // 1 programs
     {"MDQueryCopyQueryString", "o:o"},  // 1 programs
     {"MDQueryCopySortingAttributes", "o:o"},  // 1 programs
@@ -472,12 +568,14 @@ constexpr b32::CFunction kCalls5[] = {
     {"MDQueryGetCountOfResultsWithAttributeValue", "z:ooo"},  // 1 programs
     {"MDQueryGetResultCount", "z:o"},  // 7 programs
     {"MDQueryIsGatheringComplete", "C:o"},  // 4 programs
+    {"MDQuerySetMaxCount", "v:oz"},  // 1 programs
     {"MDQuerySetSearchScope", "v:ooZ"},  // 7 programs
     {"MDQueryStop", "v:o"},  // 5 programs
     {"MDSchemaCopyAllAttributes", "o:"},  // 1 programs
     {"MDSchemaCopyDisplayDescriptionForAttribute", "o:o"},  // 1 programs
     {"MDSchemaCopyDisplayNameForAttribute", "o:o"},  // 1 programs
     {"MDSchemaCopyMetaAttributesForAttribute", "o:o"},  // 1 programs
+    {"S64Compare", "i:qq"},  // 4 programs
     {"SKDocumentCopyURL", "o:h"},  // 3 programs
     {"SKDocumentCreateWithURL", "h:o"},  // 3 programs
     {"SKIndexAddDocumentWithText", "C:ohoC"},  // 3 programs
@@ -486,14 +584,17 @@ constexpr b32::CFunction kCalls5[] = {
     {"SKIndexFlush", "C:o"},  // 3 programs
     {"SKLoadDefaultExtractorPlugIns", "v:"},  // 1 programs
     {"SKSearchCreate", "o:ooZ"},  // 3 programs
+    {"SystemSoundGetActionID", "i:pp"},  // 1 programs
+    {"SystemSoundPlay", "v:Z"},  // 2 programs
+    {"SystemSoundRemoveActionID", "i:Z"},  // 1 programs
     {"U64Compare", "i:qq"},  // 9 programs
-    {"WSMethodInvocationCreate", "h:ooo"},  // 1 programs
-    {"WSMethodInvocationInvoke", "o:h"},  // 1 programs
-    {"WSMethodInvocationSetParameters", "v:hoo"},  // 1 programs
-    {"WSMethodInvocationSetProperty", "v:hoo"},  // 1 programs
-    {"WSProtocolHandlerCopyReplyDictionary", "o:hoo"},  // 2 programs
-    {"WSProtocolHandlerCopyRequestDocument", "o:hoooo"},  // 2 programs
-    {"WSProtocolHandlerCreate", "h:oo"},  // 2 programs
+    {"WSMethodInvocationCreate", "o:ooo"},  // 1 programs
+    {"WSMethodInvocationInvoke", "o:o"},  // 1 programs
+    {"WSMethodInvocationSetParameters", "v:ooo"},  // 1 programs
+    {"WSMethodInvocationSetProperty", "v:ooo"},  // 1 programs
+    {"WSProtocolHandlerCopyReplyDictionary", "o:ooo"},  // 2 programs
+    {"WSProtocolHandlerCopyRequestDocument", "o:ooooo"},  // 2 programs
+    {"WSProtocolHandlerCreate", "o:oo"},  // 2 programs
     {"remquo", "d:ddp"},  // 1 programs
 };
 
@@ -518,6 +619,7 @@ constexpr b32::CFunction kCalls6[] = {
     {"DRDeviceEjectMedia", "i:o"},  // 5 programs
     {"DRDeviceReleaseExclusiveAccess", "v:o"},  // 5 programs
     {"DRDeviceReleaseMediaReservation", "v:o"},  // 1 programs
+    {"DRDeviceXFactorForKPS", "f:pf"},  // 1 programs
     {"DREraseCopyStatus", "o:o"},  // 1 programs
     {"DREraseCreate", "o:o"},  // 1 programs
     {"DREraseSetProperties", "v:oo"},  // 1 programs
@@ -535,6 +637,7 @@ void *library7() {  // /System/Library/Frameworks/IOKit.framework/IOKit
     return handle;
 }
 constexpr b32::CFunction kCalls7[] = {
+    {"IOConnectCallScalarMethod", "i:ZZpZpp"},  // 4 programs
     {"IOConnectUnmapMemory", "i:ZZZZ"},  // 2 programs
     {"IOIteratorReset", "v:Z"},  // 7 programs
     {"IOKitWaitQuiet", "i:Zp"},  // 1 programs
@@ -590,18 +693,20 @@ constexpr b32::CFunction kCalls9[] = {
     {"CSSM_SignDataInit", "i:q"},  // 2 programs
     {"CSSM_Terminate", "i:"},  // 4 programs
     {"CSSM_VerifyDataInit", "i:q"},  // 2 programs
-    {"SSLClose", "i:h"},  // 26 programs
-    {"SSLDisposeContext", "i:h"},  // 24 programs
-    {"SSLHandshake", "i:h"},  // 27 programs
-    {"SSLSetAllowsAnyRoot", "i:hC"},  // 3 programs
-    {"SSLSetAllowsExpiredCerts", "i:hC"},  // 3 programs
-    {"SSLSetAllowsExpiredRoots", "i:hC"},  // 2 programs
-    {"SSLSetCertificate", "i:ho"},  // 9 programs
-    {"SSLSetConnection", "i:hp"},  // 27 programs
-    {"SSLSetDiffieHellmanParams", "i:hpZ"},  // 1 programs
-    {"SSLSetEnableCertVerify", "i:hC"},  // 20 programs
-    {"SSLSetPeerDomainName", "i:hpZ"},  // 24 programs
-    {"SSLSetPeerID", "i:hpZ"},  // 6 programs
+    {"SSLClose", "i:o"},  // 26 programs
+    {"SSLDisposeContext", "i:o"},  // 24 programs
+    {"SSLGetPeerCertificates", "i:oO"},  // 2 programs
+    {"SSLHandshake", "i:o"},  // 27 programs
+    {"SSLSetAllowsAnyRoot", "i:oC"},  // 3 programs
+    {"SSLSetAllowsExpiredCerts", "i:oC"},  // 3 programs
+    {"SSLSetAllowsExpiredRoots", "i:oC"},  // 2 programs
+    {"SSLSetCertificate", "i:oo"},  // 9 programs
+    {"SSLSetConnection", "i:op"},  // 27 programs
+    {"SSLSetDiffieHellmanParams", "i:opZ"},  // 1 programs
+    {"SSLSetEnableCertVerify", "i:oC"},  // 20 programs
+    {"SSLSetPeerDomainName", "i:opZ"},  // 24 programs
+    {"SSLSetPeerID", "i:opZ"},  // 6 programs
+    {"SecCopyErrorMessageString", "o:zp"},  // 30 programs
     {"cssmPerror", "v:pz"},  // 1 programs
 };
 
@@ -610,12 +715,6 @@ void *library10() {  // /System/Library/Frameworks/SystemConfiguration.framework
     return handle;
 }
 constexpr b32::CFunction kCalls10[] = {
-    {"SCDynamicStoreCopyComputerName", "o:op"},  // 8 programs
-    {"SCDynamicStoreCopyConsoleUser", "o:opp"},  // 17 programs
-    {"SCDynamicStoreCopyKeyList", "o:oo"},  // 2 programs
-    {"SCDynamicStoreCopyLocalHostName", "o:o"},  // 3 programs
-    {"SCDynamicStoreCopyLocation", "o:o"},  // 1 programs
-    {"SCDynamicStoreCopyMultiple", "o:ooo"},  // 29 programs
     {"SCDynamicStoreKeyCreateLocation", "o:o"},  // 1 programs
     {"SCDynamicStoreKeyCreateNetworkGlobalEntity", "o:ooo"},  // 21 programs
     {"SCDynamicStoreKeyCreateNetworkInterface", "o:oo"},  // 7 programs
@@ -627,7 +726,6 @@ constexpr b32::CFunction kCalls10[] = {
     {"SCNetworkInterfaceGetBSDName", "o:o"},  // 3 programs
     {"SCNetworkInterfaceGetHardwareAddressString", "o:o"},  // 3 programs
     {"SCNetworkInterfaceRefreshConfiguration", "C:o"},  // 1 programs
-    {"SCNetworkReachabilityCreateWithAddressPair", "o:opp"},  // 2 programs
     {"SCPreferencesAddValue", "C:ooo"},  // 1 programs
     {"SCPreferencesApplyChanges", "C:o"},  // 1 programs
     {"SCPreferencesCommitChanges", "C:o"},  // 1 programs
@@ -643,6 +741,8 @@ constexpr b32::CFunction kCalls10[] = {
     {"SCPreferencesPathSetLink", "C:ooo"},  // 1 programs
     {"SCPreferencesPathSetValue", "C:ooo"},  // 1 programs
     {"SCPreferencesRemoveValue", "C:oo"},  // 1 programs
+    {"SCPreferencesSetComputerName", "C:ooZ"},  // 1 programs
+    {"SCPreferencesSetLocalHostName", "C:oo"},  // 1 programs
     {"SCPreferencesSetValue", "C:ooo"},  // 1 programs
     {"SCPreferencesUnlock", "C:o"},  // 1 programs
 };
