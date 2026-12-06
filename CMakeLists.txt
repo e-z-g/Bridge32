@@ -140,6 +140,7 @@ add_library(b32core OBJECT
     core/thunks/sqlite.cpp
     core/thunks/icu.cpp
     core/thunks/systemconfiguration.mm
+    core/thunks/forwarded_calls.mm
     core/objc/arc.mm core/objc/Blocks.mm core/objc/Bridge.mm core/objc/sdkstubs.mm core/objc/reflection.mm
     core/objc/Dispatch.mm
     core/objc/Encoding.cpp
@@ -321,6 +322,9 @@ if(B32_HAVE_ENGINE AND B32_GUEST_ARCH STREQUAL "i386")
         # QuickDraw's regions, which the Mac shell's Carbon has from Graphite.
         add_test(NAME run-quickdraw COMMAND b32-run "${B32_GUEST_DIR}/quickdraw")
         set_tests_properties(run-quickdraw PROPERTIES PASS_REGULAR_EXPRESSION "quickdraw passed")
+        # A sample of the calls generated from the SDK headers (core/thunks/forwarded_calls.mm).
+        add_test(NAME run-forwarded COMMAND b32-run "${B32_GUEST_DIR}/forwarded")
+        set_tests_properties(run-forwarded PROPERTIES PASS_REGULAR_EXPRESSION "forwarded passed")
         # Opens a window for a moment, so it needs a logged-in session.
         add_test(NAME wrap-appkit COMMAND sh "${CMAKE_SOURCE_DIR}/tools/make-app.sh" "${B32_GUEST_DIR}/AppKitTest.app")
         set_tests_properties(wrap-appkit PROPERTIES FIXTURES_SETUP AppKitTestApp)

@@ -41,7 +41,14 @@ ffi_type *ffiFor(char code) {
     case 'd': return &ffi_type_double;
     case 'z': return &ffi_type_sint64;
     case 'B': return &ffi_type_uint8;
-    case 'p': case 'a': case 'e': case 'h': case 's': case 'S': case 'o': return &ffi_type_pointer;
+    case 'c': return &ffi_type_sint8;
+    case 'C': return &ffi_type_uint8;
+    case 'w': return &ffi_type_sint16;
+    case 'W': return &ffi_type_uint16;
+    case 'Z': return &ffi_type_uint64;
+    case 'F': return &ffi_type_double;
+    case 'q': return &ffi_type_sint64;
+    case 'p': case 'a': case 'e': case 'h': case 's': case 'S': case 'o': case 'O': case 'H': return &ffi_type_pointer;
     default: fatal("bad C signature code '%c'", code);
     }
 }
@@ -93,12 +100,19 @@ void cThunk(Call &c) {
         uint32_t u;
         float f;
         int64_t z;
+        uint64_t uz;
+        int8_t c8;
+        uint8_t u8;
+        int16_t s16;
+        uint16_t u16;
         double d;
         void *ptr;
     };
     Value values[16];
     void *slots[16];
     std::vector<const char *> strings;  // for 'S'
+    void *outs[16] = {};                 // for 'O' and 'H': the host's slot
+    GuestAddr outSlots[16] = {};
     uint32_t firstArg = c.cpu.arg(0);
     for (size_t k = 0; k < p.args.size(); k++) {
         Value &v = values[k];
@@ -114,6 +128,16 @@ void cThunk(Call &c) {
             slots[k] = &v;
             continue;
         }
+        if (p.args[k] == 'F') {
+            v.d = double(c.args.f32());
+            slots[k] = &v;
+            continue;
+        }
+        if (p.args[k] == 'q') {
+            v.z = int64_t(c.args.u64());
+            slots[k] = &v;
+            continue;
+        }
         uint32_t word = c.args.u32();
         // B32_TRACE_ARGS=name logs the integer arguments of the table's functions whose name contains it.
         static const char *traceArgs = getenv("B32_TRACE_ARGS");
@@ -122,6 +146,11 @@ void cThunk(Call &c) {
         case 'i': v.i = int32_t(word); break;
         case 'u': v.u = word; break;
         case 'z': v.z = int32_t(word); break;
+        case 'Z': v.uz = word; break;
+        case 'c': v.c8 = int8_t(word); break;
+        case 'C': v.u8 = uint8_t(word); break;
+        case 'w': v.s16 = int16_t(word); break;
+        case 'W': v.u16 = uint16_t(word); break;
         case 'p': v.ptr = word ? c.mem.ptr<void>(word) : nullptr; break;
         case 'a': case 'e': v.ptr = pointerOrOffset(c, word, p.args[k]); break;
         case 'h':
@@ -138,6 +167,17 @@ void cThunk(Call &c) {
             }
             break;
         case 'o': v.ptr = (void *)c.rt.bridge().toHost(word); break;
+        case 'O': case 'H': {
+            outSlots[k] = word;
+            if (word) {
+                uint32_t current = c.mem.read<uint32_t>(word);
+                outs[k] = !current ? nullptr
+                          : p.args[k] == 'O' ? (void *)c.rt.bridge().toHost(current)
+                          : isHostHandle(current) ? hostPointer(current) : nullptr;
+            }
+            v.ptr = word ? &outs[k] : nullptr;
+            break;
+        }
         case 'S': {
             uint32_t count = k ? values[k - 1].u : 0;
             strings.resize(count);
@@ -184,6 +224,12 @@ void cThunk(Call &c) {
     if (isGL && getError)
         if (uint32_t error = getError()) log("GL error 0x%04x from %s", error, c.name + 1);
 
+    for (size_t k = 0; k < p.args.size(); k++)
+        if ((p.args[k] == 'O' || p.args[k] == 'H') && outSlots[k])
+            c.mem.write<uint32_t>(outSlots[k], !outs[k]               ? 0
+                                               : p.args[k] == 'O' ? c.rt.bridge().toGuest((__bridge id)outs[k])
+                                                                  : hostHandle(outs[k]));
+
 
     switch (p.ret) {
     case 'v': break;
@@ -194,6 +240,13 @@ void cThunk(Call &c) {
     case 'o': c.ret(c.rt.bridge().toGuest(*reinterpret_cast<id *>(result))); break;
     case 'z': c.ret(uint32_t(*reinterpret_cast<int64_t *>(result))); break;
     case 'd': c.retF64(*reinterpret_cast<double *>(result)); break;
+    case 'F': c.retF32(float(*reinterpret_cast<double *>(result))); break;
+    case 'q': c.ret64(*reinterpret_cast<uint64_t *>(result)); break;
+    // libffi widens results narrower than a register to a whole ffi_arg.
+    case 'c': c.ret(uint32_t(int32_t(int8_t(*reinterpret_cast<ffi_arg *>(result))))); break;
+    case 'C': c.ret(uint32_t(uint8_t(*reinterpret_cast<ffi_arg *>(result)))); break;
+    case 'w': c.ret(uint32_t(int32_t(int16_t(*reinterpret_cast<ffi_arg *>(result))))); break;
+    case 'W': c.ret(uint32_t(uint16_t(*reinterpret_cast<ffi_arg *>(result)))); break;
     case 's': {
         static std::unordered_map<std::string, GuestAddr> strings;
         const char *s = *reinterpret_cast<const char **>(result);
@@ -213,11 +266,11 @@ void cThunk(Call &c) {
 
 }  // namespace
 
-void registerCFunctions(const CFunction *functions, size_t count, LibraryLoader library) {
+void registerCFunctions(const CFunction *functions, size_t count, LibraryLoader library, bool fallback) {
     for (size_t i = 0; i < count; i++) {
         std::string symbol = std::string("_") + functions[i].name;
         descriptions().emplace(symbol, Description{&functions[i], library});
-        ThunkRegistry::all().emplace(symbol, cThunk);
+        (fallback ? ThunkRegistry::fallback() : ThunkRegistry::all()).emplace(symbol, cThunk);
     }
 }
 

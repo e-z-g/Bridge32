@@ -151,6 +151,9 @@ using ThunkFn = void (*)(Call &);
 // Static registry filled by B32_THUNK definitions across the thunk files.
 struct ThunkRegistry {
     static std::unordered_map<std::string, ThunkFn> &all();
+    // Thunks found only when all() has none for the symbol: the calls generated from the SDK headers
+    // (core/thunks/forwarded_calls.mm), which a hand-written thunk of the same name always replaces.
+    static std::unordered_map<std::string, ThunkFn> &fallback();
     ThunkRegistry(const char *symbol, ThunkFn fn) { all().emplace(symbol, fn); }
     // The host implementation of `symbol`, or of its base name when the symbol
     // is a libSystem variant (see baseSymbol), or null.

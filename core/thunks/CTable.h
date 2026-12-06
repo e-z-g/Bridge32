@@ -17,6 +17,14 @@
 //      (glShaderSource)
 //   B  boolean (return only)
 //   s  C string (return only), copied into guest memory once per first argument
+//   c C  8-bit signed and unsigned, w W  16-bit signed and unsigned: argument words cut to their width (an i386
+//        caller leaves the rest of the word undefined), results widened
+//   Z  32-bit unsigned argument zero-extended to 64 bits (an unsigned long in the guest, which may be 64-bit on
+//      the host)
+//   F  float in the guest, double on the host (CGFloat)
+//   q  64-bit integer: two words in the guest, edx:eax as a result
+//   O H  where the call writes an object (O, converted by the bridge) or an opaque host pointer (H, a handle as
+//        'h') through a pointer: the guest's 4-byte slot is read before the call and written after
 #pragma once
 
 #include "Thunks.h"
@@ -34,7 +42,7 @@ using LibraryLoader = void *(*)();
 
 // Registers every function as the import "_<name>", resolved from the
 // library on first call.
-void registerCFunctions(const CFunction *functions, size_t count, LibraryLoader library);
+void registerCFunctions(const CFunction *functions, size_t count, LibraryLoader library, bool fallback = false);
 
 // Whether a buffer is bound for 'a' (array) or 'e' (element) pointers;
 // installed by the GL module.
@@ -60,6 +68,10 @@ void objcConstant(class Runtime &rt, GuestAddr addr, const char *name);
 #define B32_C_FUNCTIONS(table, loader)                                                     \
     static int B32_CTABLE_CONCAT(ctable_registration_, __LINE__) =                        \
         (::b32::registerCFunctions(table, sizeof(table) / sizeof(table[0]), loader), 0)
+// The same, registered as fallbacks (ThunkRegistry::fallback): generated tables.
+#define B32_C_FUNCTIONS_FALLBACK(table, loader)                                            \
+    static int B32_CTABLE_CONCAT(ctable_registration_, __LINE__) =                        \
+        (::b32::registerCFunctions(table, sizeof(table) / sizeof(table[0]), loader, true), 0)
 #define B32_CTABLE_CONCAT2(a, b) a##b
 #define B32_CTABLE_CONCAT(a, b) B32_CTABLE_CONCAT2(a, b)
 

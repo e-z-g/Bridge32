@@ -53,7 +53,16 @@ ThunkFn ThunkRegistry::find(const std::string &symbol) {
     auto it = registry.find(symbol);
     if (it == registry.end()) it = registry.find(withoutVariants(symbol, true));
     if (it == registry.end()) it = registry.find(baseSymbol(symbol));
-    return it == registry.end() ? nullptr : it->second;
+    if (it != registry.end()) return it->second;
+    auto &generated = fallback();
+    it = generated.find(symbol);
+    if (it == generated.end()) it = generated.find(baseSymbol(symbol));
+    return it == generated.end() ? nullptr : it->second;
+}
+
+std::unordered_map<std::string, ThunkFn> &ThunkRegistry::fallback() {
+    static std::unordered_map<std::string, ThunkFn> table;
+    return table;
 }
 
 StructResult::StructResult(Call &c, uint32_t size) : c_(c), inMemory_(arch::structReturnedInMemory(size)) {
