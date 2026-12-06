@@ -1855,6 +1855,10 @@ B32_THUNK(_GetAvailableWindowPositioningBounds) {
     CGFloat height = NSScreen.screens.firstObject.frame.size.height;
     NSRect visible = screen.visibleFrame;
     writeRect(c, out, NSMakeRect(visible.origin.x, height - NSMaxY(visible), visible.size.width, visible.size.height));
+    if (getenv("B32_TRACE_WINDOWS"))
+        log("GetAvailableWindowPositioningBounds: %g,%g %g x %g (screen height %g) -> top %d left %d bottom %d right %d",
+            visible.origin.x, visible.origin.y, visible.size.width, visible.size.height, height, c.mem.read<int16_t>(out),
+            c.mem.read<int16_t>(out + 2), c.mem.read<int16_t>(out + 4), c.mem.read<int16_t>(out + 6));
     c.ret(0);
 }
 // OSStatus GetWindowStructureWidths(WindowRef, Rect *out): the frame's width on each side, the title bar on top.
@@ -1865,6 +1869,7 @@ B32_THUNK(_GetWindowStructureWidths) {
     const int16_t widths[4] = {int16_t(NSMaxY(frame) - NSMaxY(content)), int16_t(content.origin.x - frame.origin.x),
                                int16_t(content.origin.y - frame.origin.y), int16_t(NSMaxX(frame) - NSMaxX(content))};
     c.mem.writeArray<int16_t>(out, widths, 4);
+    if (getenv("B32_TRACE_WINDOWS")) log("GetWindowStructureWidths: %d %d %d %d", widths[0], widths[1], widths[2], widths[3]);
     c.ret(0);
 }
 // GDHandle GetWindowGreatestAreaDevice(WindowRef, WindowRegionCode, GDHandle *out, Rect *outBounds): the main screen.
@@ -1973,6 +1978,13 @@ B32_THUNK(_SetWindowBounds) {
     CWindow *w = windowOf(c.args.ptr());
     c.args.u32();
     NSRect rect = readRect(c, c.args.ptr());
+    if (getenv("B32_TRACE_WINDOWS"))
+        log("SetWindowBounds(%s): %g,%g %g x %g", w ? "a window" : "no window", rect.origin.x, rect.origin.y, rect.size.width, rect.size.height);
+    // A rectangle with no width or height leaves the window as it is. Neither the header nor the 10.5 reference says
+    // what Carbon did with one; Gratuitous Space Battles' Direct3D layer passes one for every windowed device (D3D's
+    // width and height 0, "the window's size") and its window kept its size on a real Mac. Applied, the window was
+    // 0 x 0 and nothing showed.
+    if (rect.size.width <= 0 || rect.size.height <= 0) return c.ret(0);
     if (w) {
         CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
         NSRect cocoa = NSMakeRect(rect.origin.x, screen - NSMaxY(rect), rect.size.width, rect.size.height);

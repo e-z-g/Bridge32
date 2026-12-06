@@ -68,6 +68,7 @@ constexpr b32::CFunction kCalls0[] = {
     {"CGDisplayModeGetIODisplayModeID", "i:o"},  // 2 programs
     {"CGDisplayModeIsUsableForDesktopGUI", "C:o"},  // 1 programs
     {"CGDisplayRotation", "d:Z"},  // 1 programs
+    {"CGEnableEventStateCombining", "i:z"},  // 8 programs
     {"CGEventGetTypeID", "z:"},  // 3 programs
     {"CGEventSourceButtonState", "C:ZZ"},  // 8 programs
     {"CGEventSourceCounterForEventType", "u:ZZ"},  // 1 programs
@@ -243,6 +244,8 @@ constexpr b32::CFunction kCalls2[] = {
     {"AHRegisterHelpBook", "i:p"},  // 51 programs
     {"AHRegisterHelpBookWithURL", "i:o"},  // 2 programs
     {"AHSearch", "i:oo"},  // 21 programs
+    {"AXObserverGetRunLoopSource", "o:o"},  // 1 programs
+    {"AXObserverRemoveNotification", "i:ooo"},  // 1 programs
     {"CFBitVectorGetTypeID", "z:"},  // 1 programs
     {"CFBundleLoadExecutableAndReturnError", "C:oO"},  // 3 programs
     {"CFReadStreamGetTypeID", "z:"},  // 7 programs
@@ -578,6 +581,10 @@ constexpr b32::CFunction kCalls5[] = {
     {"DebugAssert", "v:ZZppppzp"},  // 3 programs
     {"DebugStr", "v:p"},  // 139 programs
     {"Debugger", "v:"},  // 25 programs
+    {"FSCompareFSRefs", "w:pp"},  // 155 programs
+    {"FSCopyObjectSync", "i:ppopZ"},  // 85 programs
+    {"FSCreateStringFromHFSUniStr", "o:op"},  // 10 programs
+    {"FSDeleteFork", "w:pZp"},  // 24 programs
     {"FSEventStreamFlushAsync", "q:h"},  // 1 programs
     {"FSEventStreamFlushSync", "v:h"},  // 5 programs
     {"FSEventStreamGetLatestEventId", "q:h"},  // 10 programs
@@ -588,6 +595,18 @@ constexpr b32::CFunction kCalls5[] = {
     {"FSEventStreamStop", "v:h"},  // 27 programs
     {"FSEventStreamUnscheduleFromRunLoop", "v:hoo"},  // 1 programs
     {"FSEventsGetCurrentEventId", "q:"},  // 5 programs
+    {"FSExchangeObjects", "w:pp"},  // 107 programs
+    {"FSGetHFSUniStrFromString", "i:op"},  // 32 programs
+    {"FSGetResourceForkName", "w:p"},  // 99 programs
+    {"FSGetTemporaryDirectoryForReplaceObject", "i:ppZ"},  // 1 programs
+    {"FSIsFSRefValid", "C:p"},  // 38 programs
+    {"FSMoveObject", "w:ppp"},  // 113 programs
+    {"FSMoveObjectSync", "i:ppopZ"},  // 77 programs
+    {"FSMoveObjectToTrashSync", "i:ppZ"},  // 16 programs
+    {"FSPathMakeRefWithOptions", "i:pZpp"},  // 44 programs
+    {"FSRenameUnicode", "w:pZpZp"},  // 168 programs
+    {"FSReplaceObject", "i:ppoopZp"},  // 1 programs
+    {"FSUnlinkObject", "w:p"},  // 5 programs
     {"GetMacOSStatusCommentString", "s:z"},  // 31 programs
     {"GetMacOSStatusErrorString", "s:z"},  // 39 programs
     {"GetUTCDateTime", "i:pZ"},  // 107 programs
@@ -674,6 +693,7 @@ constexpr b32::CFunction kCalls6[] = {
     {"DRDeviceCopyInfo", "o:o"},  // 5 programs
     {"DRDeviceCopyStatus", "o:o"},  // 8 programs
     {"DRDeviceEjectMedia", "i:o"},  // 5 programs
+    {"DRDeviceIsValid", "C:o"},  // 1 programs
     {"DRDeviceReleaseExclusiveAccess", "v:o"},  // 5 programs
     {"DRDeviceReleaseMediaReservation", "v:o"},  // 1 programs
     {"DRDeviceXFactorForKPS", "f:pf"},  // 1 programs

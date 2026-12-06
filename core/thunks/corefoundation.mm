@@ -51,7 +51,7 @@ constexpr CFunction kCoreFoundation[] = {
     {"CFArrayGetTypeID", "z:"}, {"CFDictionaryGetTypeID", "z:"}, {"CFDataGetTypeID", "z:"}, {"CFBooleanGetTypeID", "z:"}, {"CFErrorGetTypeID", "z:"},
     {"CFSetGetTypeID", "z:"}, {"CFDateGetTypeID", "z:"}, {"CFNullGetTypeID", "z:"}, {"CFURLGetTypeID", "z:"},
     {"CFBooleanGetValue", "B:o"}, {"CFNumberIsFloatType", "B:o"}, {"CFEqual", "B:oo"}, {"CFHash", "z:o"},
-    {"CFURLCreateWithFileSystemPath", "o:ooiu"}, {"CFBundleGetMainBundle", "o:"},
+    {"CFBundleGetMainBundle", "o:"},  // CFURLCreateWithFileSystemPath: by hand below (HFS paths)
     // CFURLRef CFURLCreateAbsoluteURLWithBytes(CFAllocatorRef, const UInt8 *, CFIndex, CFStringEncoding, CFURLRef base,
     // Boolean useCompatibilityMode): Adobe AIR makes its content's URL with it.
     {"CFURLCreateAbsoluteURLWithBytes", "o:opzuou"},
@@ -132,7 +132,7 @@ constexpr CFunction kCoreFoundation[] = {
     {"CFURLCreateFromFileSystemRepresentation", "o:opzu"}, {"CFURLGetFileSystemRepresentation", "B:oupz"},
     {"CFURLCreateFromFileSystemRepresentationRelativeToBase", "o:opzuo"},
     {"CFStringCreateByCombiningStrings", "o:ooo"},
-    {"CFURLCopyFileSystemPath", "o:oi"}, {"CFURLCopyPathExtension", "o:o"}, {"CFURLGetString", "o:o"},
+    {"CFURLCopyPathExtension", "o:o"}, {"CFURLGetString", "o:o"},
     {"CFAttributedStringSetAttribute", "v:ozzoo"}, {"CFAttributedStringRemoveAttribute", "v:ozzo"},
 };
 
@@ -174,6 +174,82 @@ GuestAddr guestValue(Call &c, bool raw, const void *value) {
 }  // namespace
 
 // CFArrayRef CFArrayCreate(CFAllocatorRef, const void **values, CFIndex count, const CFArrayCallBacks *)
+// HFS paths (kCFURLHFSPathStyle, 1): "Volume:folder:file", relative when it starts with ':', an empty part between
+// colons going up a folder, and '/' allowed in a name. Today's CoreFoundation no longer converts them (CFURL.h:
+// deprecated in 10.9) and took "Macintosh HD:Users:..." for one POSIX name: FMOD Ex (Gratuitous Space Battles) found
+// none of its sounds. The startup volume is "/", any other "/Volumes/<name>".
+namespace {
+NSString *startupVolumeName() {
+    static NSString *name = [] {
+        NSString *value = nil;
+        [[NSURL fileURLWithPath:@"/"] getResourceValue:&value forKey:NSURLVolumeNameKey error:nil];
+        return [value ?: @"Macintosh HD" copy];
+    }();
+    return name;
+}
+NSString *posixFromHFS(NSString *hfs) {
+    bool relative = [hfs hasPrefix:@":"];
+    NSArray<NSString *> *parts = [hfs componentsSeparatedByString:@":"];
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    NSUInteger first = relative ? 1 : 0;
+    if (!relative && parts.count) {
+        NSString *volume = parts[0];
+        first = 1;
+        if (![volume isEqualToString:startupVolumeName()]) [out addObjectsFromArray:@[@"Volumes", [volume stringByReplacingOccurrencesOfString:@"/" withString:@":"]]];
+    }
+    for (NSUInteger i = first; i < parts.count; i++) {
+        NSString *part = parts[i];
+        if (!part.length) {
+            if (i + 1 < parts.count) [out addObject:@".."];  // "a::b": up one; a trailing ':' only marks a folder
+            continue;
+        }
+        [out addObject:[part stringByReplacingOccurrencesOfString:@"/" withString:@":"]];
+    }
+    NSString *joined = [out componentsJoinedByString:@"/"];
+    return relative ? joined : [@"/" stringByAppendingString:joined];
+}
+NSString *hfsFromPOSIX(NSString *posix) {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *part in [posix componentsSeparatedByString:@"/"])
+        if (part.length) [parts addObject:[part stringByReplacingOccurrencesOfString:@":" withString:@"/"]];
+    if (![posix hasPrefix:@"/"]) return [@":" stringByAppendingString:[parts componentsJoinedByString:@":"]];
+    NSString *volume = startupVolumeName();
+    if (parts.count >= 2 && [parts[0] isEqualToString:@"Volumes"]) {
+        volume = parts[1];
+        [parts removeObjectsInRange:NSMakeRange(0, 2)];
+    }
+    return parts.count ? [NSString stringWithFormat:@"%@:%@", volume, [parts componentsJoinedByString:@":"]]
+                       : [volume stringByAppendingString:@":"];
+}
+}  // namespace
+// CFURLRef CFURLCreateWithFileSystemPath(CFAllocatorRef, CFStringRef, CFURLPathStyle, Boolean isDirectory)
+B32_THUNK(_CFURLCreateWithFileSystemPath) {
+    c.args.ptr();
+    NSString *path = (NSString *)bridge(c).toHost(c.args.ptr());
+    int32_t style = c.args.i32();
+    bool directory = c.args.u32() & 0xFF;
+    if (!path) return c.ret(0);
+    if (style == 1) {
+        path = posixFromHFS(path);
+        style = kCFURLPOSIXPathStyle;
+    }
+    CFURLRef url = CFURLCreateWithFileSystemPath(nullptr, (CFStringRef)path, CFURLPathStyle(style), directory);
+    c.ret(url ? bridge(c).toGuest((id)url) : 0);
+}
+// CFStringRef CFURLCopyFileSystemPath(CFURLRef, CFURLPathStyle)
+B32_THUNK(_CFURLCopyFileSystemPath) {
+    CFURLRef url = (CFURLRef)bridge(c).toHost(c.args.ptr());
+    int32_t style = c.args.i32();
+    if (!url) return c.ret(0);
+    CFStringRef path = CFURLCopyFileSystemPath(url, style == 1 ? kCFURLPOSIXPathStyle : CFURLPathStyle(style));
+    if (path && style == 1) {
+        NSString *hfs = hfsFromPOSIX((NSString *)path);
+        CFRelease(path);
+        path = (CFStringRef)[hfs copy];
+    }
+    c.ret(path ? bridge(c).toGuest((id)path) : 0);
+}
+
 B32_THUNK(_CFArrayCreate) {
     c.args.ptr();
     GuestAddr values = c.args.ptr();

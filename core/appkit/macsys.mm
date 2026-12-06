@@ -1572,6 +1572,17 @@ B32_THUNK(_Gestalt) {
     case 'cpnt': value = 0x00030000; break;  // the Component Manager, as QuickTime 3 brought it (Cythera asks
                                              // before it opens QuickTime Music's tune player)
     case 'cpu ': value = 0x108; break;       // a G3 (gestaltCPU750): no AltiVec, which a program told G4 may use
+    // gestaltNativeCPUtype and gestaltNativeCPUfamily (Gestalt.h): the selectors are 'cput' and 'cpuf' ('cpu ', above,
+    // is in no header; found 5 Dec 2026 checking Bridge32's codes against the 10.4u headers). A PowerPC guest is told
+    // the same G3; an i386 guest gestaltCPUX86 ('ixxx'), the header's x86 of no particular kind.
+    case 'cput':
+    case 'cpuf':
+#if defined(B32_GUEST_BIG_ENDIAN)
+        value = 0x108;
+#else
+        value = 'ixxx';
+#endif
+        break;
     case 'cfrg': value = 1; break;       // the Code Fragment Manager is present
     // The Display Manager (Gestalt.h: 'dplv' its version, 'dply' its attributes, bit 0 present): StarCraft (Carbon)
     // asks for 'dply' at start and otherwise says "requires Display Manager 2.0 or greater". The version is given as
