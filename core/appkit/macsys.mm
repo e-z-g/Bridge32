@@ -611,7 +611,9 @@ B32_THUNK(_TISCopyCurrentASCIICapableKeyboardLayoutInputSource) {
     TISInputSourceRef source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
     c.ret(source ? c.rt.bridge().toGuest((id)source) : 0);  // +1: the guest releases it
 }
-B32_THUNK(_KBGetLayoutType) { c.ret(0); }
+// PhysicalKeyboardLayoutType KBGetLayoutType(SInt16 keyboardType): kKeyboardANSI ('ANSI', Keyboards.h); 0 is none
+// of the three types it may answer.
+B32_THUNK(_KBGetLayoutType) { c.ret(uint32_t('ANSI')); }
 B32_THUNK(_LMGetKbdType) { c.ret(0); }
 // The Keyboard Layout Services of 10.2 to 10.4 hand out the current layout's 'uchr' data, which
 // here is a copy of the host's in guest memory; UCKeyTranslate reads it in place. (The data is

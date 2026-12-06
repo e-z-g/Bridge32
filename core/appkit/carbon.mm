@@ -1253,7 +1253,27 @@ B32_THUNK(_CFBundleGetPackageInfo) {
 
 // --- standard alerts: the one piece of Carbon UI games need to say what's wrong ------------
 
-B32_THUNK(_GetStandardAlertDefaultParams) { c.ret(0); }
+// OSStatus GetStandardAlertDefaultParams(AlertStdCFStringAlertParamPtr, UInt32 version): "Fills out an
+// AlertStdCFStringAlertParamRec with default values: not movable, no help button, default button with title
+// kAlertDefaultOKText, no cancel or other buttons" (Dialogs.h). It filled nothing before 5 Dec 2026. i386 layout
+// (packed to 2): version 0, movable 4, helpButton 5, defaultText 6, cancelText 10, otherText 14, defaultButton 18,
+// cancelButton 20, position 22, flags 24.
+B32_THUNK(_GetStandardAlertDefaultParams) {
+    GuestAddr param = c.args.ptr();
+    uint32_t version = c.args.u32();
+    if (!param) return c.ret(uint32_t(-50));  // paramErr
+    c.mem.write<uint32_t>(param, version);
+    c.mem.write<uint8_t>(param + 4, 0);
+    c.mem.write<uint8_t>(param + 5, 0);
+    c.mem.write<uint32_t>(param + 6, 0xFFFFFFFF);  // kAlertDefaultOKText (-1)
+    c.mem.write<uint32_t>(param + 10, 0);
+    c.mem.write<uint32_t>(param + 14, 0);
+    c.mem.write<uint16_t>(param + 18, 1);  // kAlertStdAlertOKButton
+    c.mem.write<uint16_t>(param + 20, 0);
+    c.mem.write<uint16_t>(param + 22, 0);  // kWindowDefaultPosition
+    c.mem.write<uint32_t>(param + 24, 0);
+    c.ret(0);
+}
 // OSStatus CreateStandardAlert(type, CFStringRef error, CFStringRef explanation, params, DialogRef *out)
 B32_THUNK(_CreateStandardAlert) {
     c.args.u32();
@@ -1448,7 +1468,17 @@ B32_THUNK(_SameProcess) {
     c.mem.write<uint8_t>(c.args.ptr(), 1);
     c.ret(0);
 }
-B32_THUNK(_GetFrontProcess) { c.ret(0); }
+// OSErr GetFrontProcess(ProcessSerialNumber *): the guest's own process (GetCurrentProcess's {0, 2}) while it is
+// active, else kNoProcess ({0, 0}); it wrote nothing before 5 Dec 2026.
+B32_THUNK(_GetFrontProcess) {
+    if (GuestAddr psn = c.args.ptr()) {
+        __block bool active = false;
+        b32::appkit::onMainThread(^{ active = NSApp.isActive; });
+        c.mem.write<uint32_t>(psn, 0);
+        c.mem.write<uint32_t>(psn + 4, active ? 2 : 0);
+    }
+    c.ret(0);
+}
 B32_THUNK(_SetFrontProcess) { c.ret(0); }
 // CoreGraphics Services' private process calls, which SDL 1.2's SDLMain uses
 // to bring an app started outside a bundle to the front. The shell is already

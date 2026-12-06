@@ -169,6 +169,15 @@ bool sysctlAnswer(Call &c, const std::string &name, GuestAddr out, GuestAddr len
         reply(value, uint32_t(std::strlen(value) + 1));
 #endif
 #endif
+    } else if (name == "hw.byteorder") {
+        // 1234 or 4321 (sys/sysctl.h HW_BYTEORDER). HGE's Mac port (Flychaser) sets GL_UNPACK_SWAP_BYTES unless it
+        // reads 1234: unanswered, every texture went up byte-reversed and transparent white texels came out
+        // opaque cyan.
+#if defined(B32_GUEST_BIG_ENDIAN)
+        replyInt(4321);
+#else
+        replyInt(1234);
+#endif
     } else if (name == "kern.boottime") {
         // struct timeval: two 32-bit words in the guest.
         int32_t tv[2] = {GuestMemory::inGuestOrder(int32_t(std::time(nullptr) - 3600)), 0};
@@ -201,7 +210,7 @@ B32_THUNK(_sysctl) {
     int32_t top = length > 0 ? c.mem.read<int32_t>(mib) : 0, second = length > 1 ? c.mem.read<int32_t>(mib + 4) : 0;
     static const std::unordered_map<int64_t, const char *> names = {
         {int64_t(CTL_HW) << 32 | HW_MACHINE, "hw.machine"}, {int64_t(CTL_HW) << 32 | HW_MODEL, "hw.model"},
-        {int64_t(CTL_HW) << 32 | HW_NCPU, "hw.ncpu"}, {int64_t(CTL_HW) << 32 | HW_PHYSMEM, "hw.physmem"},
+        {int64_t(CTL_HW) << 32 | HW_NCPU, "hw.ncpu"}, {int64_t(CTL_HW) << 32 | HW_BYTEORDER, "hw.byteorder"}, {int64_t(CTL_HW) << 32 | HW_PHYSMEM, "hw.physmem"},
         {int64_t(CTL_HW) << 32 | HW_USERMEM, "hw.usermem"}, {int64_t(CTL_HW) << 32 | HW_MEMSIZE, "hw.memsize"},
         {int64_t(CTL_HW) << 32 | HW_PAGESIZE, "hw.pagesize"}, {int64_t(CTL_HW) << 32 | HW_CPU_FREQ, "hw.cpufrequency"},
         {int64_t(CTL_KERN) << 32 | KERN_BOOTTIME, "kern.boottime"},

@@ -315,25 +315,35 @@ void writeMethodStub(GuestMemory &mem, GuestAddr stub, uint32_t context, GuestAd
 namespace {
 X86Cpu &x86(Call &c) { return static_cast<X86Cpu &>(c.cpu); }
 
+// Where each register goes in a jmp_buf. A Mac guest's is Darwin's (18 ints laid out as struct sigcontext,
+// i386/signal.h: onstack 0, mask 4, eax 8, ebx 12, ecx 16, edx 20, edi 24, esi 28, ebp 32, esp 36, ss 40,
+// eflags 44, eip 48), because programs write into it themselves: libpcl's coroutines (Flychaser) make a new one's
+// context by setting esp at 36 and eip at 48 after setjmp. Bridge32 kept its own order (ebx, esi, edi, ebp, esp,
+// eip from 0) until 6 Dec 2026, and Flychaser's first coroutine jumped to its stack.
+#if defined(B32_GUEST_MAC)
+constexpr uint32_t kJbEbx = 12, kJbEsi = 28, kJbEdi = 24, kJbEbp = 32, kJbEsp = 36, kJbEip = 48;
+#else
+constexpr uint32_t kJbEbx = 0, kJbEsi = 4, kJbEdi = 8, kJbEbp = 12, kJbEsp = 16, kJbEip = 20;
+#endif
 void saveContext(Call &c, GuestAddr buf) {
     X86Cpu &cpu = x86(c);
-    c.mem.write<uint32_t>(buf, cpu.reg(X86Cpu::EBX));
-    c.mem.write<uint32_t>(buf + 4, cpu.reg(X86Cpu::ESI));
-    c.mem.write<uint32_t>(buf + 8, cpu.reg(X86Cpu::EDI));
-    c.mem.write<uint32_t>(buf + 12, cpu.reg(X86Cpu::EBP));
-    c.mem.write<uint32_t>(buf + 16, cpu.reg(X86Cpu::ESP) + 4);
-    c.mem.write<uint32_t>(buf + 20, cpu.returnAddress());
+    c.mem.write<uint32_t>(buf + kJbEbx, cpu.reg(X86Cpu::EBX));
+    c.mem.write<uint32_t>(buf + kJbEsi, cpu.reg(X86Cpu::ESI));
+    c.mem.write<uint32_t>(buf + kJbEdi, cpu.reg(X86Cpu::EDI));
+    c.mem.write<uint32_t>(buf + kJbEbp, cpu.reg(X86Cpu::EBP));
+    c.mem.write<uint32_t>(buf + kJbEsp, cpu.reg(X86Cpu::ESP) + 4);
+    c.mem.write<uint32_t>(buf + kJbEip, cpu.returnAddress());
 }
 }  // namespace
 
 void X86Cpu::longjmpTo(GuestAddr buf, uint32_t value) {
-    setReg(EBX, mem().read<uint32_t>(buf));
-    setReg(ESI, mem().read<uint32_t>(buf + 4));
-    setReg(EDI, mem().read<uint32_t>(buf + 8));
-    setReg(EBP, mem().read<uint32_t>(buf + 12));
-    setReg(ESP, mem().read<uint32_t>(buf + 16));
+    setReg(EBX, mem().read<uint32_t>(buf + kJbEbx));
+    setReg(ESI, mem().read<uint32_t>(buf + kJbEsi));
+    setReg(EDI, mem().read<uint32_t>(buf + kJbEdi));
+    setReg(EBP, mem().read<uint32_t>(buf + kJbEbp));
+    setReg(ESP, mem().read<uint32_t>(buf + kJbEsp));
     setReg(EAX, value ? value : 1);
-    jump(mem().read<uint32_t>(buf + 20));
+    jump(mem().read<uint32_t>(buf + kJbEip));
 }
 
 // pid_t fork(void) and vfork(void): both as vfork (spawn.cpp). The child is this thread from here
