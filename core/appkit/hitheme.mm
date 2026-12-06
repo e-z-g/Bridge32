@@ -260,3 +260,45 @@ B32_THUNK(_HIViewDrawCGImage) {
     CGContextRestoreGState(ctx);
     c.ret(0);
 }
+
+// --- HIShape's calls that take a rect or point: floats on the guest, CGFloat on the host. The shapes are the host's
+// own CF objects; the family's other calls are forwarded from forwarded_calls.mm.
+
+// HIShapeRef HIShapeCreateWithRect(const HIRect *), HIMutableShapeRef HIShapeCreateMutableWithRect(const HIRect *)
+B32_THUNK(_HIShapeCreateWithRect) {
+    CGRect r = guestRect(c, c.args.ptr());
+    HIShapeRef shape = HIShapeCreateWithRect(&r);
+    c.ret(shape ? c.rt.bridge().toGuest((__bridge id)shape) : 0);
+}
+B32_THUNK(_HIShapeCreateMutableWithRect) {
+    CGRect r = guestRect(c, c.args.ptr());
+    HIMutableShapeRef shape = HIShapeCreateMutableWithRect(&r);
+    c.ret(shape ? c.rt.bridge().toGuest((__bridge id)shape) : 0);
+}
+// HIRect *HIShapeGetBounds(HIShapeRef, HIRect *out): the out pointer back.
+B32_THUNK(_HIShapeGetBounds) {
+    auto shape = (HIShapeRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    CGRect r = CGRectZero;
+    if (shape) HIShapeGetBounds(shape, &r);
+    putRect(c, out, r);
+    c.ret(out);
+}
+// Boolean HIShapeContainsPoint(HIShapeRef, const HIPoint *), HIShapeIntersectsRect(HIShapeRef, const HIRect *)
+B32_THUNK(_HIShapeContainsPoint) {
+    auto shape = (HIShapeRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr p = c.args.ptr();
+    CGPoint point = p ? CGPointMake(c.mem.read<float>(p), c.mem.read<float>(p + 4)) : CGPointZero;
+    c.ret(shape && p && HIShapeContainsPoint(shape, &point) ? 1 : 0);
+}
+B32_THUNK(_HIShapeIntersectsRect) {
+    auto shape = (HIShapeRef)c.rt.bridge().toHost(c.args.ptr());
+    CGRect r = guestRect(c, c.args.ptr());
+    c.ret(shape && HIShapeIntersectsRect(shape, &r) ? 1 : 0);
+}
+// OSStatus HIShapeUnionWithRect(HIMutableShapeRef, const HIRect *)
+B32_THUNK(_HIShapeUnionWithRect) {
+    auto shape = (HIMutableShapeRef)c.rt.bridge().toHost(c.args.ptr());
+    CGRect r = guestRect(c, c.args.ptr());
+    c.ret(shape ? uint32_t(HIShapeUnionWithRect(shape, &r)) : uint32_t(-50));
+}

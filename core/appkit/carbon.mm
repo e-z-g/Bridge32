@@ -194,6 +194,39 @@ B32_THUNK(_CFURLCreateCopyDeletingLastPathComponent) {
     c.args.ptr();
     c.ret(bridge(c).toGuest((__bridge id)CFURLCreateCopyDeletingLastPathComponent(nullptr, (CFURLRef)object(c))));
 }
+namespace {
+// The guest's kind of program: a thin i386 Mach-O, or a fat file with an i386 slice.
+bool guestKind(const char *file) {
+    FILE *f = std::fopen(file, "rb");
+    if (!f) return false;
+    uint32_t head[2] = {0, 0};
+    bool ok = std::fread(head, 4, 2, f) == 2;
+    bool found = false;
+    if (ok && head[0] == 0xfeedface && head[1] == 7) found = true;  // MH_MAGIC, CPU_TYPE_X86
+    if (ok && head[0] == 0xbebafeca) {  // FAT_MAGIC, read little-endian
+        uint32_t count = __builtin_bswap32(head[1]);
+        for (uint32_t i = 0; i < count && i < 8 && !found; i++) {
+            uint32_t arch[5];
+            if (std::fread(arch, 4, 5, f) != 5) break;
+            if (__builtin_bswap32(arch[0]) == 7) found = true;
+        }
+    }
+    std::fclose(f);
+    return found;
+}
+// The bundle's program as guest code, loaded once (openLibrary keeps it by path): its handle, or 0 when the bundle's
+// program isn't the guest's kind.
+uint32_t guestBundleLibrary(Call &c, CFBundleRef bundle) {
+    if (!bundle) return 0;
+    CFURLRef url = CFBundleCopyExecutableURL(bundle);
+    char path[PATH_MAX] = "";
+    bool have = url && CFURLGetFileSystemRepresentation(url, true, reinterpret_cast<UInt8 *>(path), sizeof path);
+    if (url) CFRelease(url);
+    if (!have || !guestKind(path)) return 0;
+    return c.rt.openLibrary(path, c.cpu);
+}
+}  // namespace
+
 // Boolean CFBundleLoadExecutable(CFBundleRef): a bundle whose program is the guest's kind (an i386 plug-in: Ogre's
 // RenderSystem_GL.bundle in Tiny Tumblers) is loaded as guest code, its exports then found by
 // CFBundleGetFunctionPointerForName; any other is the host's to load.
@@ -207,25 +240,6 @@ B32_THUNK(_CFBundleLoadExecutable) {
     char path[PATH_MAX] = "";
     bool have = url && CFURLGetFileSystemRepresentation(url, true, reinterpret_cast<UInt8 *>(path), sizeof path);
     if (url) CFRelease(url);
-    // The guest's kind: a thin i386 Mach-O, or a fat file with an i386 slice.
-    auto guestKind = [](const char *file) {
-        FILE *f = std::fopen(file, "rb");
-        if (!f) return false;
-        uint32_t head[2] = {0, 0};
-        bool ok = std::fread(head, 4, 2, f) == 2;
-        bool found = false;
-        if (ok && head[0] == 0xfeedface && head[1] == 7) found = true;  // MH_MAGIC, CPU_TYPE_X86
-        if (ok && head[0] == 0xbebafeca) {  // FAT_MAGIC, read little-endian
-            uint32_t count = __builtin_bswap32(head[1]);
-            for (uint32_t i = 0; i < count && i < 8 && !found; i++) {
-                uint32_t arch[5];
-                if (std::fread(arch, 4, 5, f) != 5) break;
-                if (__builtin_bswap32(arch[0]) == 7) found = true;
-            }
-        }
-        std::fclose(f);
-        return found;
-    };
     if (have && guestKind(path) && c.rt.openLibrary(path, c.cpu)) {
         log("CFBundleLoadExecutable: %s loaded as guest code", path);
         c.ret(1);
@@ -236,15 +250,19 @@ B32_THUNK(_CFBundleLoadExecutable) {
 // void *CFBundleGetFunctionPointerForName(CFBundleRef, CFStringRef name): how a program asks a framework
 // for a function it may not have (OpenGL's extensions, looked up one name at a time). A function with a
 // thunk is that thunk's stub, and the program's own is its export; anything else is "no such function".
+// A bundle of guest code is loaded first if it isn't yet, as CFBundle does, and the name is looked for in its own
+// exports (Zinc asks the Flash Player plug-in it unpacks for NP_GetEntryPoints with no CFBundleLoadExecutable: MooPuu).
 B32_THUNK(_CFBundleGetFunctionPointerForName) {
-    object(c);
+    CFBundleRef bundle = (__bridge CFBundleRef)object(c);
     NSString *name = object(c);
     if (![name isKindOfClass:[NSString class]] || !name.length) {
         c.ret(0);
         return;
     }
     std::string symbol = std::string("_") + name.UTF8String;
-    GuestAddr code = c.rt.lookUp(symbol, true);
+    GuestAddr code = 0;
+    if (uint32_t library = guestBundleLibrary(c, bundle)) code = c.rt.librarySymbol(library, symbol);
+    if (!code) code = c.rt.lookUp(symbol, true);
     if (!code) log("CFBundleGetFunctionPointerForName(%s): none here", name.UTF8String);
 #if defined(B32_GUEST_PPC)
     // A CFM caller calls what it gets through a transition vector, { code, TOC }, without wrapping it itself

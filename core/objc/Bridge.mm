@@ -1458,6 +1458,12 @@ bool Bridge::isAlias(GuestAddr guest) {
     return aliases_.count(guest) != 0;
 }
 
+bool Bridge::knowsObject(GuestAddr addr) {
+    if (!addr) return false;
+    std::lock_guard guard(lock_);
+    return aliases_.count(addr) || handleByGuest_.count(addr);
+}
+
 id Bridge::toHost(GuestAddr addr) {
     if (!addr) return nil;
     std::unique_lock guard(lock_);

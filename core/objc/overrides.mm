@@ -9,6 +9,9 @@
 
 #import <Foundation/Foundation.h>
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <vector>
 #include <objc/message.h>
 
 #include <algorithm>
@@ -241,15 +244,67 @@ B32_OVERRIDE_WHEN(isData, "enumerateByteRangesUsingBlock:") {
 }
 
 // --- method lookup ------------------------------------------------------------------------------
-// An IMP the guest can call: a guest class's own method, or else
-// objc_msgSend itself, which reaches the method (on the host) for any
-// receiver of the class.
+// An IMP the guest can call: a guest class's own method, or else a host class's method as that class has it.
+// The second is a stub of its own, "__b32imp$<n>", whose thunk sends the message as a super send starting at that
+// class: wxWidgets asks [NSView instanceMethodForSelector:@selector(drawRect:)] and calls it on its wxNSView, whose
+// own drawRect: is wx's. objc_msgSend, handed out before, sent it from the view's class again, to wx's method, which
+// called it again, until the stack ran out (MooPuu). A method returning a struct keeps objc_msgSend, as before:
+// whether the guest returns it in memory isn't known from the host's types.
 
 namespace {
+struct HostImp {
+    GuestAddr cls, sel;
+    bool fpret;
+};
+std::mutex hostImpsLock;
+std::vector<HostImp> hostImps;
+std::map<std::pair<GuestAddr, GuestAddr>, GuestAddr> hostImpStubs;
+
+void callHostImp(Call &c) {
+    HostImp imp;
+    {
+        std::lock_guard guard(hostImpsLock);
+        imp = hostImps.at(std::strtoul(std::strchr(c.name, '$') + 1, nullptr, 10));
+    }
+    Bridge &bridge = c.rt.bridge();
+    GuestAddr receiver = c.cpu.arg(0);
+    if (!receiver) {  // a message to nil
+        c.cpu.setResult64(0);
+        return;
+    }
+    GuestAddr super = c.heap.alloc(8);  // struct objc_super { receiver, class }
+    c.mem.write<uint32_t>(super, receiver);
+    c.mem.write<uint32_t>(super + 4, imp.cls);
+    c.cpu.setArg(0, super);
+    bridge.msgSend(c, false, Bridge::SuperKind::Super, imp.fpret);
+    c.heap.free(super);
+}
+ThunkPrefix hostImpThunks("__b32imp$", callHostImp);
+
+GuestAddr hostImp(Bridge &bridge, ClassInfo *cls, GuestAddr sel) {
+    GuestAddr send = bridge.runtime().thunks().stubFor("_objc_msgSend");
+    if (!cls || !cls->host) return send;
+    SEL hostSel = sel_registerName(bridge.selName(sel));
+    Method method = cls->isMeta ? class_getClassMethod(cls->instance ? cls->instance->host : nil, hostSel)
+                                : class_getInstanceMethod(cls->host, hostSel);
+    const char *types = method ? method_getTypeEncoding(method) : nullptr;
+    if (!types) return send;
+    while (*types && std::strchr("rnNoORV", *types)) types++;
+    if (*types == '{' || *types == '(') return send;
+    std::lock_guard guard(hostImpsLock);
+    auto key = std::make_pair(cls->addr, sel);
+    if (auto it = hostImpStubs.find(key); it != hostImpStubs.end()) return it->second;
+    hostImps.push_back({cls->addr, sel, *types == 'f' || *types == 'd'});
+    GuestAddr stub = bridge.runtime().thunks().stubFor("__b32imp$" + std::to_string(hostImps.size() - 1));
+    hostImpStubs[key] = stub;
+    return stub;
+}
+
 GuestAddr guestImp(Bridge &bridge, ClassInfo *cls, GuestAddr sel) {
-    for (ClassInfo *c = cls; c && c->isGuest; c = c->super)
+    ClassInfo *c = cls;
+    for (; c && c->isGuest; c = c->super)
         if (auto it = c->methods.find(sel); it != c->methods.end()) return it->second.imp;
-    return bridge.runtime().thunks().stubFor("_objc_msgSend");
+    return hostImp(bridge, c, sel);
 }
 }  // namespace
 

@@ -67,6 +67,22 @@ B32_THUNK(_CTFontCreateCopyWithAttributes) {
     auto descriptor = ref<CTFontDescriptorRef>(c);
     c.ret(guest(c, CTFontCreateCopyWithAttributes(font, size, has ? &t : nullptr, descriptor)));
 }
+// CTFontRef CTFontCreateUIFontForLanguage(CTFontUIFontType, CGFloat size, CFStringRef language)
+B32_THUNK(_CTFontCreateUIFontForLanguage) {
+    auto type = CTFontUIFontType(c.args.u32());
+    CGFloat size = cgf(c);
+    auto language = ref<CFStringRef>(c);
+    c.ret(guest(c, CTFontCreateUIFontForLanguage(type, size, language)));
+}
+// CTFontDescriptorRef CTFontCopyFontDescriptor(CTFontRef)
+B32_THUNK(_CTFontCopyFontDescriptor) { c.ret(guest(c, CTFontCopyFontDescriptor(ref<CTFontRef>(c)))); }
+// CFTypeRef CTFontDescriptorCopyAttribute(CTFontDescriptorRef, CFStringRef attribute): an attribute's value at +1.
+// One whose value is itself a CGFloat-bearing struct isn't among them: names, sizes (CFNumber), traits (a dictionary).
+B32_THUNK(_CTFontDescriptorCopyAttribute) {
+    auto descriptor = ref<CTFontDescriptorRef>(c);
+    auto attribute = ref<CFStringRef>(c);
+    c.ret(guest(c, descriptor && attribute ? CTFontDescriptorCopyAttribute(descriptor, attribute) : nullptr));
+}
 B32_THUNK(_CTFontCopyFullName) { c.ret(guest(c, CTFontCopyFullName(ref<CTFontRef>(c)))); }
 B32_THUNK(_CTFontGetSize) { c.retF32(float(CTFontGetSize(ref<CTFontRef>(c)))); }
 B32_THUNK(_CTFontGetAscent) { c.retF32(float(CTFontGetAscent(ref<CTFontRef>(c)))); }

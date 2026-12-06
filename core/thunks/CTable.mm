@@ -171,8 +171,10 @@ void cThunk(Call &c) {
             outSlots[k] = word;
             if (word) {
                 uint32_t current = c.mem.read<uint32_t>(word);
+                // Most such slots are out-only and hold whatever the stack had (wxWidgets' HIThemeBrushCreateCGColor
+                // in MooPuu): only an object the bridge handed out is passed in.
                 outs[k] = !current ? nullptr
-                          : p.args[k] == 'O' ? (void *)c.rt.bridge().toHost(current)
+                          : p.args[k] == 'O' ? (c.rt.bridge().knowsObject(current) ? (void *)c.rt.bridge().toHost(current) : nullptr)
                           : isHostHandle(current) ? hostPointer(current) : nullptr;
             }
             v.ptr = word ? &outs[k] : nullptr;

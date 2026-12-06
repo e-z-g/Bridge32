@@ -29,6 +29,7 @@ constexpr b32::CFunction kCalls0[] = {
     {"CGCaptureAllDisplaysWithOptions", "i:Z"},  // 2 programs
     {"CGColorCreateCopy", "o:o"},  // 19 programs
     {"CGColorCreateGenericCMYK", "o:FFFFF"},  // 15 programs
+    {"CGColorEqualToColor", "C:oo"},  // 25 programs
     {"CGColorGetConstantColor", "o:o"},  // 31 programs
     {"CGColorGetTypeID", "z:"},  // 14 programs
     {"CGColorSpaceCopyICCProfile", "o:o"},  // 22 programs
@@ -46,6 +47,9 @@ constexpr b32::CFunction kCalls0[] = {
     {"CGContextCopyPath", "o:o"},  // 15 programs
     {"CGContextEndPage", "v:o"},  // 37 programs
     {"CGContextGetInterpolationQuality", "i:o"},  // 25 programs
+    {"CGContextIsPathEmpty", "C:o"},  // 24 programs
+    {"CGContextSetAllowsFontSmoothing", "v:oC"},  // 6 programs
+    {"CGContextSetAllowsFontSubpixelQuantization", "v:oC"},  // 6 programs
     {"CGContextSetCMYKFillColor", "v:oFFFFF"},  // 24 programs
     {"CGContextSetCMYKStrokeColor", "v:oFFFFF"},  // 24 programs
     {"CGContextSetCharacterSpacing", "v:oF"},  // 35 programs
@@ -62,11 +66,14 @@ constexpr b32::CFunction kCalls0[] = {
     {"CGDisplayCopyColorSpace", "o:Z"},  // 14 programs
     {"CGDisplayCreateImage", "o:Z"},  // 9 programs
     {"CGDisplayModeGetIODisplayModeID", "i:o"},  // 2 programs
+    {"CGDisplayModeIsUsableForDesktopGUI", "C:o"},  // 1 programs
     {"CGDisplayRotation", "d:Z"},  // 1 programs
     {"CGEventGetTypeID", "z:"},  // 3 programs
+    {"CGEventSourceButtonState", "C:ZZ"},  // 8 programs
     {"CGEventSourceCounterForEventType", "u:ZZ"},  // 1 programs
     {"CGEventSourceGetTypeID", "z:"},  // 3 programs
     {"CGEventSourceSecondsSinceLastEventType", "d:ZZ"},  // 20 programs
+    {"CGEventTapEnable", "v:oC"},  // 11 programs
     {"CGFontCopyPostScriptName", "o:o"},  // 7 programs
     {"CGFontGetItalicAngle", "F:o"},  // 3 programs
     {"CGFontGetStemV", "F:o"},  // 3 programs
@@ -80,9 +87,12 @@ constexpr b32::CFunction kCalls0[] = {
     {"CGImageDestinationCreateWithData", "o:ooZo"},  // 115 programs
     {"CGImageDestinationCreateWithDataConsumer", "o:ooZo"},  // 40 programs
     {"CGImageDestinationCreateWithURL", "o:ooZo"},  // 60 programs
+    {"CGImageDestinationFinalize", "C:o"},  // 171 programs
     {"CGImageDestinationSetProperties", "v:oo"},  // 6 programs
     {"CGImageGetRenderingIntent", "i:o"},  // 34 programs
+    {"CGImageGetShouldInterpolate", "C:o"},  // 16 programs
     {"CGImageGetTypeID", "z:"},  // 13 programs
+    {"CGImageIsMask", "C:o"},  // 38 programs
     {"CGImageSourceCopyProperties", "o:oo"},  // 9 programs
     {"CGImageSourceCopyPropertiesAtIndex", "o:oZo"},  // 33 programs
     {"CGImageSourceCopyTypeIdentifiers", "o:"},  // 11 programs
@@ -90,34 +100,56 @@ constexpr b32::CFunction kCalls0[] = {
     {"CGImageSourceCreateThumbnailAtIndex", "o:oZo"},  // 17 programs
     {"CGImageSourceGetStatus", "i:o"},  // 16 programs
     {"CGImageSourceGetStatusAtIndex", "i:oZ"},  // 11 programs
+    {"CGImageSourceUpdateData", "v:ooC"},  // 9 programs
+    {"CGImageSourceUpdateDataProvider", "v:ooC"},  // 2 programs
     {"CGLayerGetContext", "o:o"},  // 58 programs
     {"CGLayerGetTypeID", "z:"},  // 8 programs
     {"CGLayerRelease", "v:o"},  // 53 programs
     {"CGLayerRetain", "o:o"},  // 6 programs
-    {"CGPDFArrayGetCount", "z:o"},  // 11 programs
+    {"CGPDFArrayGetArray", "C:hZH"},  // 10 programs
+    {"CGPDFArrayGetBoolean", "C:hZp"},  // 10 programs
+    {"CGPDFArrayGetCount", "z:h"},  // 11 programs
+    {"CGPDFArrayGetDictionary", "C:hZH"},  // 11 programs
+    {"CGPDFArrayGetNull", "C:hZ"},  // 10 programs
+    {"CGPDFArrayGetStream", "C:hZH"},  // 10 programs
+    {"CGPDFArrayGetString", "C:hZH"},  // 10 programs
     {"CGPDFContextBeginPage", "v:oo"},  // 36 programs
     {"CGPDFContextClose", "v:o"},  // 12 programs
     {"CGPDFContextEndPage", "v:o"},  // 36 programs
-    {"CGPDFDictionaryGetCount", "z:o"},  // 10 programs
+    {"CGPDFDictionaryGetArray", "C:hpH"},  // 11 programs
+    {"CGPDFDictionaryGetBoolean", "C:hpp"},  // 10 programs
+    {"CGPDFDictionaryGetCount", "z:h"},  // 10 programs
+    {"CGPDFDictionaryGetDictionary", "C:hpH"},  // 11 programs
+    {"CGPDFDictionaryGetStream", "C:hpH"},  // 10 programs
+    {"CGPDFDictionaryGetString", "C:hpH"},  // 11 programs
+    {"CGPDFDocumentAllowsCopying", "C:o"},  // 10 programs
+    {"CGPDFDocumentAllowsPrinting", "C:o"},  // 10 programs
     {"CGPDFDocumentCreateWithURL", "o:o"},  // 33 programs
-    {"CGPDFDocumentGetCatalog", "o:o"},  // 10 programs
-    {"CGPDFDocumentGetID", "o:o"},  // 9 programs
-    {"CGPDFDocumentGetInfo", "o:o"},  // 10 programs
+    {"CGPDFDocumentGetCatalog", "h:o"},  // 10 programs
+    {"CGPDFDocumentGetID", "h:o"},  // 9 programs
+    {"CGPDFDocumentGetInfo", "h:o"},  // 10 programs
     {"CGPDFDocumentGetNumberOfPages", "z:o"},  // 23 programs
     {"CGPDFDocumentGetRotationAngle", "i:oz"},  // 10 programs
     {"CGPDFDocumentGetVersion", "v:opp"},  // 10 programs
-    {"CGPDFPageGetDictionary", "o:o"},  // 11 programs
+    {"CGPDFDocumentIsEncrypted", "C:o"},  // 10 programs
+    {"CGPDFDocumentIsUnlocked", "C:o"},  // 10 programs
+    {"CGPDFDocumentUnlockWithPassword", "C:op"},  // 10 programs
+    {"CGPDFPageGetDictionary", "h:o"},  // 11 programs
     {"CGPDFPageGetDocument", "o:o"},  // 1 programs
     {"CGPDFPageGetPageNumber", "z:o"},  // 10 programs
     {"CGPDFPageGetRotationAngle", "i:o"},  // 15 programs
     {"CGPDFPageRelease", "v:o"},  // 11 programs
     {"CGPDFPageRetain", "o:o"},  // 11 programs
-    {"CGPDFStreamGetDictionary", "o:o"},  // 10 programs
-    {"CGPDFStringCopyTextString", "o:o"},  // 11 programs
-    {"CGPDFStringGetBytePtr", "s:o"},  // 11 programs
-    {"CGPDFStringGetLength", "z:o"},  // 10 programs
+    {"CGPDFStreamGetDictionary", "h:h"},  // 10 programs
+    {"CGPDFStringCopyTextString", "o:h"},  // 11 programs
+    {"CGPDFStringGetBytePtr", "s:h"},  // 11 programs
+    {"CGPDFStringGetLength", "z:h"},  // 10 programs
+    {"CGPSConverterAbort", "C:o"},  // 2 programs
+    {"CGPSConverterConvert", "C:oooo"},  // 12 programs
     {"CGPSConverterGetTypeID", "z:"},  // 4 programs
+    {"CGPSConverterIsConverting", "C:o"},  // 2 programs
     {"CGPathCreateMutableCopy", "o:o"},  // 40 programs
+    {"CGPathEqualToPath", "C:oo"},  // 17 programs
     {"CGPathGetTypeID", "z:"},  // 6 programs
     {"CGPatternRelease", "v:o"},  // 82 programs
     {"CGPostKeyboardEvent", "i:WWz"},  // 3 programs
@@ -140,16 +172,23 @@ constexpr b32::CFunction kCalls0[] = {
     {"ColorSyncCMMGetTypeID", "z:"},  // 4 programs
     {"ColorSyncProfileCopyDescriptionString", "o:o"},  // 1 programs
     {"ColorSyncProfileCopyTag", "o:oo"},  // 1 programs
-    {"ColorSyncProfileCreateMutableCopy", "h:o"},  // 1 programs
+    {"ColorSyncProfileCreateMutableCopy", "o:o"},  // 1 programs
     {"ColorSyncProfileCreateWithDisplayID", "o:Z"},  // 1 programs
     {"ColorSyncProfileCreateWithName", "o:o"},  // 7 programs
     {"ColorSyncProfileEstimateGamma", "f:oO"},  // 1 programs
     {"ColorSyncProfileEstimateGammaWithDisplayID", "f:zO"},  // 1 programs
     {"ColorSyncProfileGetTypeID", "z:"},  // 4 programs
+    {"ColorSyncProfileVerify", "C:oOO"},  // 1 programs
     {"ColorSyncTransformGetTypeID", "z:"},  // 4 programs
     {"CountVoices", "w:p"},  // 7 programs
     {"GetIndVoice", "w:wp"},  // 7 programs
     {"GetVoiceDescription", "w:ppz"},  // 49 programs
+    {"HIShapeCreateMutableCopy", "o:o"},  // 21 programs
+    {"HIShapeCreateXor", "o:oo"},  // 2 programs
+    {"HIShapeDifference", "i:ooo"},  // 8 programs
+    {"HIShapeInset", "i:oFF"},  // 3 programs
+    {"HIShapeIntersect", "i:ooo"},  // 7 programs
+    {"HIShapeOffset", "i:oFF"},  // 22 programs
     {"SpeakString", "w:p"},  // 4 programs
     {"SpeechBusy", "w:"},  // 4 programs
     {"SpeechBusySystemWide", "w:"},  // 4 programs
@@ -212,6 +251,7 @@ constexpr b32::CFunction kCalls2[] = {
     {"CFWriteStreamCreateWithBuffer", "o:opz"},  // 5 programs
     {"CFWriteStreamGetTypeID", "z:"},  // 6 programs
     {"CGColorGetPattern", "o:o"},  // 2 programs
+    {"CGEventTapIsEnabled", "C:o"},  // 2 programs
     {"CGFunctionGetTypeID", "z:"},  // 3 programs
     {"CGPDFDocumentGetTypeID", "z:"},  // 3 programs
     {"CGPDFPageGetTypeID", "z:"},  // 3 programs
@@ -223,6 +263,16 @@ constexpr b32::CFunction kCalls2[] = {
     {"FPShowHideFontPanel", "i:"},  // 53 programs
     {"GetLocalDateTime", "i:pZ"},  // 2 programs
     {"HIGetScaleFactor", "f:"},  // 18 programs
+    {"HIShapeCreateCopy", "o:o"},  // 37 programs
+    {"HIShapeCreateDifference", "o:oo"},  // 38 programs
+    {"HIShapeCreateIntersection", "o:oo"},  // 44 programs
+    {"HIShapeCreateMutable", "o:"},  // 69 programs
+    {"HIShapeCreateUnion", "o:oo"},  // 44 programs
+    {"HIShapeIsEmpty", "C:o"},  // 57 programs
+    {"HIShapeIsRectangular", "C:o"},  // 43 programs
+    {"HIShapeReplacePathInCGContext", "i:oo"},  // 77 programs
+    {"HIShapeSetEmpty", "i:o"},  // 37 programs
+    {"HIShapeUnion", "i:ooo"},  // 52 programs
     {"HIThemeBrushCreateCGColor", "i:wO"},  // 35 programs
     {"HIThemeGetUIFontType", "u:W"},  // 13 programs
     {"HIThemeSetFill", "i:wpoZ"},  // 46 programs
