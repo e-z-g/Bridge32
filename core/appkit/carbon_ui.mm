@@ -48,7 +48,7 @@ uint32_t fourCC(NSString *s) {
 constexpr uint32_t kClassCommand = fourCC("cmds"), kClassWindow = fourCC("wind"), kClassKeyboard = fourCC("keyb"),
                    kClassMouse = fourCC("mous"), kClassControl = fourCC("cntl"), kClassApplication = fourCC("appl");
 constexpr uint32_t kDirectObject = fourCC("----"), kKeyCodeParam = fourCC("kcod"), kModifiersParam = fourCC("kmod"),
-                   kMacCharParam = fourCC("kchr"), kMouseLocationParam = fourCC("mloc"), kMouseButtonParam = fourCC("mbtn");
+                   kMacCharParam = fourCC("kchr"), kKeyUnicodesParam = fourCC("kuni"), kMouseLocationParam = fourCC("mloc"), kMouseButtonParam = fourCC("mbtn");
 constexpr uint32_t kCommandProcess = 1, kWindowClose = 72, kWindowUpdate = 1, kWindowDrawContent = 2;
 constexpr uint32_t kKeyDown = 1, kKeyRepeat = 2, kKeyUp = 3, kModifiersChanged = 4;
 constexpr uint32_t kMouseDown = 1, kMouseUp = 2, kMouseMoved = 5, kMouseDragged = 6;
@@ -1063,6 +1063,14 @@ void deliverKey(NSView *view, NSEvent *event, uint32_t kind) {
     setParam<uint32_t>(carbon, kKeyCodeParam, event.keyCode);
     setParam<uint8_t>(carbon, kMacCharParam, chars.length ? uint8_t(carbonCharacter([chars characterAtIndex:0])) : 0);
     setParam<uint32_t>(carbon, kModifiersParam, carbonModifiers(event.modifierFlags));
+    // kEventParamKeyUnicodes: "identical to the TextInput event's kEventParamTextInputSendText" (CarbonEvents.h).
+    // OIS, the input library of Ogre games (Tiny Tumblers), reads each key's character from it.
+    if (NSString *typed = event.characters; typed.length) {
+        std::vector<unichar> units(typed.length);
+        [typed getCharacters:units.data() range:NSMakeRange(0, typed.length)];
+        for (unichar &unit : units) unit = GuestMemory::inGuestOrder(carbonCharacter(unit));
+        setParamBytes(carbon, kKeyUnicodesParam, units.data(), units.size() * sizeof(unichar));
+    }
     int32_t result = dispatchTo(carbon, target);
     if (getenv("B32_TRACE_EVENTS"))
         log("key event %u (key %u) in %s to target 0x%08x: %d", kind, event.keyCode, object_getClassName(view), target, result);
@@ -4054,6 +4062,18 @@ B32_THUNK(_GetEventKind) {
     auto it = events.find(c.args.ptr());
     c.ret(it != events.end() ? it->second->kind : 0);
 }
+// EventTime GetEventTime(EventRef): when the event happened, in seconds since startup (CarbonEventsCore.h); Tiny
+// Tumblers asks it of each key press. SetEventTime(EventRef, EventTime) sets it.
+B32_THUNK(_GetEventTime) {
+    auto it = events.find(c.args.ptr());
+    c.retF64(it != events.end() ? it->second->when : 0.0);
+}
+B32_THUNK(_SetEventTime) {
+    auto it = events.find(c.args.ptr());
+    double when = c.args.f64();
+    if (it != events.end()) it->second->when = when;
+    c.ret(it != events.end() ? 0 : uint32_t(-50));  // paramErr
+}
 // OSStatus GetEventParameter(event, name, desired, actualType *, size, actualSize *, void *data)
 // OSStatus SetEventParameter(EventRef, EventParamName, EventParamType, UInt32 size, const void *data): kept
 // as the guest wrote it, for GetEventParameter to give back.
@@ -4229,6 +4249,14 @@ B32_THUNK(_ReceiveNextEvent) {
         uint8_t character = event.message & 0xff;
         setParam(handle, kKeyCodeParam, code);
         setParam(handle, kMacCharParam, character);
+        // kEventParamKeyUnicodes, the same character in Unicode (Mac Roman above 0x7F).
+        unichar unit = character;
+        if (character >= 0x80) {
+            NSString *one = [[NSString alloc] initWithBytes:&character length:1 encoding:NSMacOSRomanStringEncoding];
+            if (one.length) unit = [one characterAtIndex:0];
+        }
+        unit = GuestMemory::inGuestOrder(unit);
+        setParamBytes(handle, kKeyUnicodesParam, &unit, sizeof unit);
     }
     uint32_t modifiers = event.modifiers;
     setParam(handle, kModifiersParam, modifiers);
