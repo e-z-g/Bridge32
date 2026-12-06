@@ -865,6 +865,11 @@ B32_THUNK(_CGEventCreate) {
     CGEventRef e = CGEventCreate(nullptr);
     c.ret(e ? c.rt.bridge().toGuest((id)e) : 0);  // +1: the guest releases it
 }
+// CFMachPortRef CGEventTapCreate(tap, place, options, mask, callback, refcon) and CGEventTapCreateForPSN: no tap.
+// The 10.5 reference: "or NULL if the event tap could not be created", as for a process not run as root that asks
+// for HID events. Bridge32 hands events to the program itself; SDL 2 (Reversion's) goes on without its tap.
+B32_THUNK(_CGEventTapCreate) { c.ret(0); }
+B32_THUNK(_CGEventTapCreateForPSN) { c.ret(0); }
 // TextEncoding CreateTextEncoding(base, variant, format): the base encoding, with the variant and format in
 // their bits as the Text Encoding Converter packs them.
 B32_THUNK(_CreateTextEncoding) {
