@@ -827,6 +827,37 @@ B32_OVERRIDE_WHEN(isEventWithOwnDelta, "deltaX", "deltaY") {
     }
     o.c.retF32(float(delta));
 }
+// B32_WINDOWED=1 (or B32Windowed in the app's Info.plist), as for Carbon and GLUT: a Cocoa game's own full screen stays
+// an ordinary window that other programs' windows can go over. Fortress Under Siege makes a borderless window the
+// size of the screen at CGWindowLevelForKey(kCGMainMenuWindowLevelKey), over the menu bar and every other program;
+// a test run that hung with it there left nothing on the screen to click (6 December 2026). Levels above
+// NSNormalWindowLevel are lowered to it, -[NSWindow toggleFullScreen:] does nothing and
+// -[NSView enterFullScreenMode:withOptions:] answers NO.
+namespace {
+bool windowedRun() {
+    static const bool windowed = getenv("B32_WINDOWED") || [[NSBundle.mainBundle objectForInfoDictionaryKey:@"B32Windowed"] boolValue];
+    return windowed;
+}
+bool isWindowWhenWindowed(id receiver) { return windowedRun() && isWindow(receiver); }
+bool isViewWhenWindowed(id receiver) {
+    return windowedRun() && !object_isClass(receiver) && [receiver isKindOfClass:[NSView class]];
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isWindowWhenWindowed, "setLevel:") {
+    NSInteger level = o.args.i32();
+    if (level > NSNormalWindowLevel) {
+        static bool said = false;
+        if (!said) log("B32_WINDOWED: window level %ld lowered to the normal level", (long)level);
+        said = true;
+        level = NSNormalWindowLevel;
+    }
+    [(NSWindow *)o.receiver setLevel:level];
+}
+B32_OVERRIDE_WHEN(isWindowWhenWindowed, "toggleFullScreen:") { log("B32_WINDOWED: -toggleFullScreen: left out"); }
+B32_OVERRIDE_WHEN(isViewWhenWindowed, "enterFullScreenMode:withOptions:") {
+    log("B32_WINDOWED: -enterFullScreenMode:withOptions: answered NO");
+    o.c.ret(0);
+}
 B32_OVERRIDE_WHEN(isWindow, "windowRef") { o.c.ret(b32::appkit::windowRefForCocoaWindow(o.c.rt, (NSWindow *)o.receiver)); }
 // -[NSScreen setFrame:]: SDL 1.2's own category, which stores a full-screen mode's size straight into NSScreen's
 // private _frame (4 bytes into the object) so that -frame reports the mode. Run on the guest's 16-byte proxy of the
@@ -1105,7 +1136,9 @@ void superSend(NSView *view, SEL sel) {
     reinterpret_cast<void (*)(struct objc_super *, SEL)>(objc_msgSendSuper)(&sup, sel);
 }
 }  // namespace
-B32_OVERRIDE_WHEN(isGuestView, "lockFocus") {
+// The guest's own -lockFocus calling [super lockFocus] (an NSView subclass that attaches its OpenGL context after it,
+// as Apple's samples do: Fortress Under Siege's MyOpenGLView) gets this too: for a guest view, this is NSView's.
+B32_OVERRIDE_WHEN_SUPER(isGuestView, "lockFocus") {
     NSView *view = o.receiver;
     std::vector<char> &held = locks[view];
     // In the view's own drawing: on in the context it draws in.
@@ -1135,7 +1168,7 @@ B32_OVERRIDE_WHEN(isGuestView, "lockFocus") {
     storeTransform(view, store);
     held.push_back('S');
 }
-B32_OVERRIDE_WHEN(isGuestView, "unlockFocus") {
+B32_OVERRIDE_WHEN_SUPER(isGuestView, "unlockFocus") {
     NSView *view = o.receiver;
     auto it = locks.find(view);
     if (it == locks.end() || it->second.empty()) return superSend(view, @selector(unlockFocus));
