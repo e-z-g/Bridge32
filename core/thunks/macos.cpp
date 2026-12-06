@@ -1690,10 +1690,8 @@ B32_THUNK(_RemoveTimeTask) {
     thunk__RmvTime(c);
     c.ret(0);
 }
-// void PrimeTime(QElemPtr, long count)
-B32_THUNK(_PrimeTime) {
-    GuestAddr task = c.args.ptr();
-    int32_t count = c.args.i32();
+namespace {
+void primeTime(Call &c, GuestAddr task, int32_t count) {
     int64_t nanos = count >= 0 ? int64_t(count) * 1000000 : -int64_t(count) * 1000;
     uint64_t generation;
     {
@@ -1710,4 +1708,19 @@ B32_THUNK(_PrimeTime) {
         mem->write<int32_t>(task + 10, 0);
         if (GuestAddr routine = mem->read<uint32_t>(task + 6)) Runtime::threadCpu().call(routine, {task});
     });
+}
+}  // namespace
+// void PrimeTime(QElemPtr, long count)
+B32_THUNK(_PrimeTime) {
+    GuestAddr task = c.args.ptr();
+    primeTime(c, task, c.args.i32());
+}
+// OSErr PrimeTimeTask(QElemPtr, long count): PrimeTime with a result; it also sets qType's high bit, the task is
+// active (Timer.h, 10.4u). The Flash Player 10 projector primes its tasks with it (Spectre).
+B32_THUNK(_PrimeTimeTask) {
+    GuestAddr task = c.args.ptr();
+    int32_t count = c.args.i32();
+    c.mem.write<uint16_t>(task + 4, uint16_t(c.mem.read<uint16_t>(task + 4) | 0x8000));
+    primeTime(c, task, count);
+    c.ret(0);
 }

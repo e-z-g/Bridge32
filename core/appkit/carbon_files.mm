@@ -2314,6 +2314,13 @@ B32_THUNK(_MaxMem) {
 // Size MaxBlock(void), FreeMem(void), TempMaxMem(Size *grow): the heap has room; 64 MB is said.
 B32_THUNK(_MaxBlock) { c.ret(64u << 20); }
 B32_THUNK(_FreeMem) { c.ret(64u << 20); }
+// void PurgeSpace(long *total, long *contig): on Mac OS X "always a large value for both" (MacMemory.h, 10.4u); the
+// 64 MB the calls above say.
+B32_THUNK(_PurgeSpace) {
+    GuestAddr total = c.args.ptr(), contig = c.args.ptr();
+    if (total) c.mem.write<uint32_t>(total, 64u << 20);
+    if (contig) c.mem.write<uint32_t>(contig, 64u << 20);
+}
 B32_THUNK(_TempMaxMem) {
     if (GuestAddr grow = c.args.ptr()) c.mem.write<uint32_t>(grow, 0);
     c.ret(64u << 20);

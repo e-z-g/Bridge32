@@ -54,7 +54,7 @@ constexpr uint32_t kKeyDown = 1, kKeyRepeat = 2, kKeyUp = 3, kModifiersChanged =
 constexpr uint32_t kMouseDown = 1, kMouseUp = 2, kMouseMoved = 5, kMouseDragged = 6;
 constexpr uint32_t kMouseWheelMoved = 10;
 constexpr uint32_t kClassTextInput = fourCC("text"), kTextInputUnicodeForKeyEvent = 2;
-constexpr uint32_t kTextInputTextParam = fourCC("tstx"), kTextInputKeyEventParam = fourCC("tsky");
+constexpr uint32_t kTextInputTextParam = fourCC("tstx"), kTextInputKeyEventParam = fourCC("tske");  // kEventParamTextInputSendKeyboardEvent (CarbonEvents.h); "tsky" until 5 Dec 2026
 constexpr uint32_t kMouseDeltaParam = fourCC("mdta"), kWindowMouseLocationParam = fourCC("wmou"), kClickCountParam = fourCC("ccnt"),
                    kMouseChordParam = fourCC("chor"), kWheelAxisParam = fourCC("mwax"), kWheelDeltaParam = fourCC("mwdl");
 constexpr uint32_t kTypeHIPoint = fourCC("hipt"), kTypeQDPoint = fourCC("QDpt");
@@ -1064,6 +1064,8 @@ void deliverKey(NSView *view, NSEvent *event, uint32_t kind) {
     setParam<uint8_t>(carbon, kMacCharParam, chars.length ? uint8_t(carbonCharacter([chars characterAtIndex:0])) : 0);
     setParam<uint32_t>(carbon, kModifiersParam, carbonModifiers(event.modifierFlags));
     int32_t result = dispatchTo(carbon, target);
+    if (getenv("B32_TRACE_EVENTS"))
+        log("key event %u (key %u) in %s to target 0x%08x: %d", kind, event.keyCode, object_getClassName(view), target, result);
     // A key press nobody took as a key becomes text: the characters typed, with the key event they came from.
     NSString *typed = event.characters;
     if (result == kEventNotHandled && kind != kKeyUp && typed.length && !(event.modifierFlags & NSEventModifierFlagCommand)) {
@@ -1073,7 +1075,8 @@ void deliverKey(NSView *view, NSEvent *event, uint32_t kind) {
         for (unichar &unit : units) unit = GuestMemory::inGuestOrder(carbonCharacter(unit));
         setParamBytes(text, kTextInputTextParam, units.data(), units.size() * sizeof(unichar));
         setParam<uint32_t>(text, kTextInputKeyEventParam, carbon);
-        dispatchTo(text, target);
+        int32_t textResult = dispatchTo(text, target);
+        if (getenv("B32_TRACE_EVENTS")) log("text input event for key %u: %d", event.keyCode, textResult);
         releaseEvent(rt, text);
     }
     releaseEvent(rt, carbon);
@@ -4067,10 +4070,16 @@ B32_THUNK(_GetEventParameter) {
     GuestAddr actualSize = c.args.ptr(), data = c.args.ptr();
     auto it = events.find(handle);
     if (it == events.end() || !it->second->params.count(name)) {
+        if (getenv("B32_TRACE_EVENTS"))
+            log("GetEventParameter: no '%c%c%c%c' (as '%c%c%c%c') in event 0x%08x", char(name >> 24), char(name >> 16),
+                char(name >> 8), char(name), char(desired >> 24), char(desired >> 16), char(desired >> 8), char(desired), handle);
         c.ret(uint32_t(kEventParamNotFound));
         return;
     }
     auto &stored = it->second->params[name];
+    if (getenv("B32_TRACE_EVENT_PARAMS"))
+        log("GetEventParameter: '%c%c%c%c' as '%c%c%c%c', %zu bytes, buffer %u", char(name >> 24), char(name >> 16), char(name >> 8),
+            char(name), char(desired >> 24), char(desired >> 16), char(desired >> 8), char(desired), stored.size(), size);
     // A point comes as the type asked for: an HIPoint's two floats or a QDPoint's two shorts, vertical first.
     std::vector<uint8_t> bytes = stored;
     if ((desired == kTypeQDPoint && stored.size() == 8) || (desired == kTypeHIPoint && stored.size() == 4)) {
@@ -4608,6 +4617,17 @@ B32_THUNK(_GetMenuBar) {
     c.mem.write<uint32_t>(handle, list);
     c.ret(handle);
 }
+// OSStatus DisposeMenuBar(MenuBarHandle): releases a handle GetMenuBar or GetNewMBar gave (Menus.h, 10.4u). The menus
+// stay, as the menu bar may still hold them; the small list is left too, as the two make it in different ways.
+B32_THUNK(_DisposeMenuBar) {
+    c.args.ptr();
+    c.ret(0);
+}
+// OSErr NavLoad(void), NavUnload(void): "Mac OS X: not available" (Navigation.h, 10.4u), CarbonLib's way to load
+// Navigation Services ahead; a program that finds them through a weak import is told they are loaded (the Flash
+// Player 10 projector: Spectre).
+B32_THUNK(_NavLoad) { c.ret(0); }
+B32_THUNK(_NavUnload) { c.ret(0); }
 B32_THUNK(_SetMenuBar) {
     GuestAddr handle = c.args.ptr();
     GuestAddr list = handle ? c.mem.read<uint32_t>(handle) : 0;
