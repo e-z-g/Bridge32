@@ -517,6 +517,53 @@ void countPresent() {
         start = now;
     }
 }
+// B32_GL_SNAPSHOT_FRAMEBUFFERS=1, with B32_GL_SNAPSHOT: each of the guest's framebuffer objects (ids 1 to 255) is saved
+// too, its first colour attachment as path-fbN.png with its size and format logged: a picture that comes out black
+// on the screen (Back to the Future 105) is followed back through the passes that made it.
+void snapshotFramebuffers(const char *path) {
+    GLint draw = 0, read = 0, texture = 0, alignment = 4;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    for (GLuint id = 1; id < 256; id++) {
+        if (!glIsFramebuffer(id)) continue;
+        glBindFramebuffer(GL_FRAMEBUFFER, id);
+        GLint type = 0, name = 0, w = 0, h = 0, format = 0;
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
+        if (type == GL_TEXTURE) {
+            glBindTexture(GL_TEXTURE_2D, GLuint(name));
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+        } else if (type == GL_RENDERBUFFER) {
+            glBindRenderbuffer(GL_RENDERBUFFER, GLuint(name));
+            glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &w);
+            glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &h);
+            glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_INTERNAL_FORMAT, &format);
+        }
+        GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        log("framebuffer %u: colour %s %d, %dx%d, format 0x%x, status 0x%x", id,
+            type == GL_TEXTURE ? "texture" : type == GL_RENDERBUFFER ? "renderbuffer" : "none", name, w, h, format, status);
+        if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || status != GL_FRAMEBUFFER_COMPLETE) continue;
+        std::vector<uint8_t> pixels(size_t(w) * h * 3);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:w pixelsHigh:h bitsPerSample:8
+            samplesPerPixel:3 hasAlpha:NO isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:w * 3 bitsPerPixel:24];
+        for (int y = 0; y < h; y++) std::memcpy(rep.bitmapData + y * w * 3, pixels.data() + (h - 1 - y) * size_t(w) * 3, size_t(w) * 3);
+        NSString *file = [[@(path) stringByDeletingPathExtension] stringByAppendingFormat:@"-fb%u.png", id];
+        [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:file atomically:YES];
+        [rep release];
+    }
+    glPixelStorei(GL_PACK_ALIGNMENT, alignment);
+    glBindTexture(GL_TEXTURE_2D, GLuint(texture));
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GLuint(draw));
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, GLuint(read));
+    glReadBuffer(draw ? GL_COLOR_ATTACHMENT0 : GL_BACK);
+}
 void snapshotIfAsked() {
     static const char *path = getenv("B32_GL_SNAPSHOT");
     // B32_GL_SNAPSHOT_EVERY=n (default 60): a game that presents in pairs (a picture drawn offscreen, then shown) has
@@ -561,6 +608,7 @@ void snapshotIfAsked() {
     for (int y = 0; y < h; y++) std::memcpy(rep.bitmapData + y * w * 3, flipped.data() + (h - 1 - y) * w * 3, size_t(w) * 3);
     [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(path) atomically:YES];
     [rep release];
+    if (getenv("B32_GL_SNAPSHOT_FRAMEBUFFERS")) snapshotFramebuffers(path);
 }
 bool isOpenGLContext(id receiver) { return [receiver isKindOfClass:[NSOpenGLContext class]]; }
 }  // namespace
@@ -852,3 +900,4 @@ static void thunkUnmapBuffer(Call &c) { unmapBuffer(c); }
 static int unmapRegistration = (ThunkRegistry::all()["_glUnmapBuffer"] = thunkUnmapBuffer,
                                 ThunkRegistry::all()["_glUnmapBufferARB"] = thunkUnmapBuffer,
                                 ThunkRegistry::all()["_glFlushMappedBufferRange"] = thunkFlushMappedBufferRange, 0);
+
