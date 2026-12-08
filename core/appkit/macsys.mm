@@ -1667,22 +1667,19 @@ B32_FF(_FFEffectStart)
 B32_FF(_FFEffectStop)
 B32_FF(_FFReleaseDevice)
 
-// Old Component Manager: on the big-endian guest, which has no AudioUnits yet, nothing is found (SDL's audio
-// fallback, unused when CoreAudio works). The little-endian guest's are AudioUnits (core/audio/audiounit.mm).
-#if defined(B32_GUEST_BIG_ENDIAN)
-B32_NOTHING(_FindNextComponent)
-B32_NOTHING(_OpenAComponent)
-B32_NOTHING(_CloseComponent)
-#endif
+// The old Component Manager's audio calls are AudioUnits for both guests (core/audio/audiounit.mm).
 
 // --- HAL converters: not reached by playback through AudioUnit (AudioObject properties are in hal.mm) ---
 
 constexpr uint32_t kAudioUnspecified = 'what';
 B32_THUNK(_AudioObjectAddPropertyListener) { c.ret(0); }
 B32_THUNK(_AudioObjectRemovePropertyListener) { c.ret(0); }
+// The PowerPC guest's converters are core/audio/audioqueue.mm's.
+#if !defined(B32_GUEST_BIG_ENDIAN)
 B32_THUNK(_AudioConverterNew) { c.ret(kAudioUnspecified); }
 B32_THUNK(_AudioConverterDispose) { c.ret(0); }
 B32_THUNK(_AudioConverterFillComplexBuffer) { c.ret(kAudioUnspecified); }
+#endif
 
 // --- image loading (SDL_image): a sequential provider's callbacks are guest code -------
 

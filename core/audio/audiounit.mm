@@ -8,12 +8,14 @@
 //   { mNumberBuffers, { mNumberChannels, mDataByteSize, mData }... }
 // with the sample data in guest memory, copied back to the host's buffers
 // after the guest has filled them. Other properties (stream formats, flags)
-// have the same layout in both ABIs and pass straight through.
+// have the same layout in both ABIs and pass through, their values' bytes
+// reversed for the big-endian (PowerPC) guest (guestaudio.h).
 
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
 #include "core/thunks/CTable.h"
+#include "core/audio/guestaudio.h"
 
 #include <AudioToolbox/AudioToolbox.h>
 
@@ -23,6 +25,7 @@
 #include <vector>
 
 using namespace b32;
+namespace ga = b32::audio;
 
 namespace {
 
@@ -79,7 +82,7 @@ OSStatus callGuest(void *data, AudioUnitRenderActionFlags *flags, const AudioTim
     }
     GuestAddr base = unit->scratch;
     mem.write<uint32_t>(base, flags ? *flags : 0);
-    if (timeStamp) mem.copyIn(base + kTimeStampOffset, timeStamp, sizeof *timeStamp);
+    if (timeStamp) ga::writeTimeStamp(mem, base + kTimeStampOffset, *timeStamp);
     GuestAddr list = base + kBufferListOffset;
     mem.write<uint32_t>(list, count);
     GuestAddr samples = list + listSize;
@@ -127,8 +130,9 @@ OSStatus callGuest(void *data, AudioUnitRenderActionFlags *flags, const AudioTim
 // AudioComponent AudioComponentFindNext(AudioComponent, const AudioComponentDescription *)
 B32_THUNK(_AudioComponentFindNext) {
     auto after = static_cast<AudioComponent>(hostPointer(c.args.u32()));
-    auto *desc = c.mem.ptr<AudioComponentDescription>(c.args.ptr());
-    AudioComponent found = AudioComponentFindNext(after, desc);
+    GuestAddr descAddr = c.args.ptr();
+    AudioComponentDescription desc = ga::readDescription(c.mem, descAddr);
+    AudioComponent found = AudioComponentFindNext(after, &desc);
     c.ret(found ? hostHandle(found) : 0);
 }
 
@@ -172,7 +176,7 @@ B32_THUNK(_AudioComponentInstanceDispose) {
 // OSErr OpenAComponent(Component, ComponentInstance *), OSErr CloseComponent(ComponentInstance).
 B32_THUNK(_FindNextComponent) {
     auto after = static_cast<AudioComponent>(hostPointer(c.cpu.arg(0)));
-    AudioComponentDescription desc = *c.mem.ptr<AudioComponentDescription>(c.cpu.arg(1));
+    AudioComponentDescription desc = ga::readDescription(c.mem, c.cpu.arg(1));
     // The Component Manager's 'sdev' (kSoundOutputDeviceType) and an old default output subtype are today's
     // output units; a mask of zero bits means "any".
     // AudioUnit version 1's description of the default output ('aunt', 'out ', 'def ': SDL 1.2's) is today's
@@ -196,6 +200,9 @@ B32_THUNK(_CallComponentVersion) {
     if (unit) AudioComponentGetVersion(AudioComponentInstanceGetComponent(unit->host), &version);
     c.ret(uint32_t(version));
 }
+// long GetComponentVersion(ComponentInstance): the same, under the Component Manager's other name (the OpenAL
+// framework Tumblebugs carries).
+B32_THUNK(_GetComponentVersion) { thunk__CallComponentVersion(c); }
 // ComponentInstance OpenComponent(Component): OpenAComponent's older form, the instance returned (0 on failure)
 // (OpenAL's Mac framework opens its default output this way).
 B32_THUNK(_OpenComponent) {
@@ -231,7 +238,7 @@ B32_THUNK(_GetComponentInfo) {
     GuestAddr out = c.args.ptr();
     AudioComponentDescription desc = {};
     OSStatus status = component ? AudioComponentGetDescription(component, &desc) : OSStatus(kAudio_ParamError);
-    if (out && status == noErr) c.mem.copyIn(out, &desc, sizeof desc);
+    if (out && status == noErr) ga::writeDescription(c.mem, out, desc);
     c.ret(uint32_t(status));
 }
 // Handle GetComponentInstanceStorage(ComponentInstance): what a component implementation keeps, which no
@@ -300,7 +307,20 @@ B32_THUNK(_AudioUnitSetProperty) {
         c.ret(0);
         return;
     }
-    c.ret(uint32_t(AudioUnitSetProperty(unit->host, property, scope, element, data ? c.mem.ptr<void>(data) : nullptr, size)));
+    std::vector<uint8_t> value = ga::copyIn(c.mem, data, data ? size : 0, ga::unitPropertyLayout(property));
+    OSStatus status = AudioUnitSetProperty(unit->host, property, scope, element, data ? value.data() : nullptr, size);
+    // A big-endian guest names its own byte order in the formats it sets (kAudioFormatFlagsNativeEndian), and
+    // today's units refuse big-endian samples on their output (the 3D mixer: kAudioUnitErr_FormatNotSupported). A
+    // unit's output goes to the next host unit, not through the guest, so it takes the host's order there.
+    if (ga::kGuestSwaps && status == kAudioUnitErr_FormatNotSupported && property == kAudioUnitProperty_StreamFormat &&
+        scope == kAudioUnitScope_Output && size >= sizeof(AudioStreamBasicDescription)) {
+        auto *format = reinterpret_cast<AudioStreamBasicDescription *>(value.data());
+        if (format->mFormatFlags & kAudioFormatFlagIsBigEndian) {
+            format->mFormatFlags &= ~kAudioFormatFlagIsBigEndian;
+            status = AudioUnitSetProperty(unit->host, property, scope, element, value.data(), size);
+        }
+    }
+    c.ret(uint32_t(status));
 }
 
 // OSStatus AudioUnitGetProperty(AudioUnit, AudioUnitPropertyID, AudioUnitScope,
@@ -345,8 +365,18 @@ B32_THUNK(_AudioUnitGetProperty) {
         c.ret(uint32_t(status));
         return;
     }
-    c.ret(uint32_t(AudioUnitGetProperty(unit->host, property, scope, element, data ? c.mem.ptr<void>(data) : nullptr,
-                                        size ? c.mem.ptr<UInt32>(size) : nullptr)));
+    UInt32 hostSize = size ? c.mem.read<uint32_t>(size) : 0;
+    // The copy is no larger than the property: a caller may pass a size it never set (Tumblebugs' OpenAL, for
+    // property 3010), which the host only compared with the property's.
+    UInt32 propertySize = 0;
+    if (AudioUnitGetPropertyInfo(unit->host, property, scope, element, &propertySize, nullptr) == noErr)
+        hostSize = std::min(hostSize, propertySize);
+    ga::Layout layout = ga::unitPropertyLayout(property);
+    std::vector<uint8_t> value = ga::copyIn(c.mem, data, data ? hostSize : 0, layout);
+    OSStatus status = AudioUnitGetProperty(unit->host, property, scope, element, data ? value.data() : nullptr, size ? &hostSize : nullptr);
+    if (data && status == noErr) ga::copyOut(c.mem, data, value, std::min<UInt32>(hostSize, UInt32(value.size())), layout);
+    if (size) c.mem.write<uint32_t>(size, hostSize);
+    c.ret(uint32_t(status));
 }
 
 // OSStatus AudioUnitAddRenderNotify(AudioUnit, AURenderCallback, void *refCon): a guest
@@ -429,8 +459,10 @@ B32_THUNK(_AudioUnitRender) {
         hostList->mBuffers[i] = {c.mem.read<uint32_t>(list + 4 + i * 12), c.mem.read<uint32_t>(list + 8 + i * 12),
                                  c.mem.ptr<void>(data)};
     }
-    OSStatus status = AudioUnitRender(unit->host, flags ? c.mem.ptr<AudioUnitRenderActionFlags>(flags) : nullptr,
-                                      c.mem.ptr<AudioTimeStamp>(timeStamp), bus, frames, hostList);
+    AudioUnitRenderActionFlags hostFlags = flags ? c.mem.read<uint32_t>(flags) : 0;
+    AudioTimeStamp hostTime = ga::readTimeStamp(c.mem, timeStamp);
+    OSStatus status = AudioUnitRender(unit->host, flags ? &hostFlags : nullptr, &hostTime, bus, frames, hostList);
+    if (flags) c.mem.write<uint32_t>(flags, hostFlags);
     for (uint32_t i = 0; i < count; i++) c.mem.write<uint32_t>(list + 8 + i * 12, hostList->mBuffers[i].mDataByteSize);
     c.ret(uint32_t(status));
 }
@@ -494,10 +526,10 @@ B32_THUNK(_AUGraphUpdate) { graphQuery<AUGraphUpdate>(c); }
 // OSStatus AUGraphAddNode(AUGraph, const AudioComponentDescription *, AUNode *out)
 B32_THUNK(_AUGraphAddNode) {
     AUGraph graph = graphFor(c.args.u32());
-    auto *desc = c.mem.ptr<AudioComponentDescription>(c.args.ptr());
+    AudioComponentDescription desc = ga::readDescription(c.mem, c.args.ptr());
     GuestAddr out = c.args.ptr();
     AUNode node = 0;
-    OSStatus status = AUGraphAddNode(graph, desc, &node);
+    OSStatus status = AUGraphAddNode(graph, &desc, &node);
     if (out) c.mem.write<int32_t>(out, node);
     c.ret(uint32_t(status));
 }
@@ -507,12 +539,12 @@ B32_THUNK(_AUGraphAddNode) {
 // a ComponentDescription is laid out as an AudioComponentDescription, and the class data was reserved (zero).
 B32_THUNK(_AUGraphNewNode) {
     AUGraph graph = graphFor(c.args.u32());
-    auto *desc = c.mem.ptr<AudioComponentDescription>(c.args.ptr());
+    AudioComponentDescription desc = ga::readDescription(c.mem, c.args.ptr());
     c.args.u32();  // inClassDataSize
     c.args.ptr();  // inClassData
     GuestAddr out = c.args.ptr();
     AUNode node = 0;
-    OSStatus status = AUGraphAddNode(graph, desc, &node);
+    OSStatus status = AUGraphAddNode(graph, &desc, &node);
     if (out) c.mem.write<int32_t>(out, node);
     c.ret(uint32_t(status));
 }
@@ -524,8 +556,9 @@ B32_THUNK(_AUGraphGetNodeInfo) {
     AUNode node = AUNode(c.args.u32());
     GuestAddr desc = c.args.ptr(), outSize = c.args.ptr(), outData = c.args.ptr(), outUnit = c.args.ptr();
     AudioUnit unit = nullptr;
-    OSStatus status = AUGraphNodeInfo(graph, node, desc ? c.mem.ptr<AudioComponentDescription>(desc) : nullptr,
-                                      outUnit ? &unit : nullptr);
+    AudioComponentDescription hostDesc = {};
+    OSStatus status = AUGraphNodeInfo(graph, node, desc ? &hostDesc : nullptr, outUnit ? &unit : nullptr);
+    if (desc && status == noErr) ga::writeDescription(c.mem, desc, hostDesc);
     if (outSize) c.mem.write<uint32_t>(outSize, 0);
     if (outData) c.mem.write<uint32_t>(outData, 0);
     if (outUnit) c.mem.write<uint32_t>(outUnit, status == noErr && unit ? unitHandle(unit) : 0);
@@ -564,8 +597,9 @@ B32_THUNK(_AUGraphNodeInfo) {
     AUNode node = AUNode(c.args.u32());
     GuestAddr desc = c.args.ptr(), outUnit = c.args.ptr();
     AudioUnit unit = nullptr;
-    OSStatus status = AUGraphNodeInfo(graph, node, desc ? c.mem.ptr<AudioComponentDescription>(desc) : nullptr,
-                                      outUnit ? &unit : nullptr);
+    AudioComponentDescription hostDesc = {};
+    OSStatus status = AUGraphNodeInfo(graph, node, desc ? &hostDesc : nullptr, outUnit ? &unit : nullptr);
+    if (desc && status == noErr) ga::writeDescription(c.mem, desc, hostDesc);
     if (outUnit) c.mem.write<uint32_t>(outUnit, status == noErr && unit ? unitHandle(unit) : 0);
     c.ret(uint32_t(status));
 }
@@ -612,7 +646,10 @@ B32_THUNK(_AudioFormatGetPropertyInfo) {
     UInt32 specifierSize = c.args.u32();
     GuestAddr specifier = c.args.ptr(), sizeOut = c.args.ptr();
     UInt32 size = 0;
-    OSStatus status = AudioFormatGetPropertyInfo(property, specifierSize, specifier ? c.mem.ptr<void>(specifier) : nullptr, &size);
+    std::vector<uint8_t> spec = ga::copyIn(c.mem, specifier, specifier ? specifierSize : 0, ga::formatSpecifierLayout(property, specifierSize));
+    if (specifier && (property == kAudioFormatProperty_FormatList || property == kAudioFormatProperty_FirstPlayableFormatFromList))
+        ga::toggleOrder(spec.data(), spec.size(), property == kAudioFormatProperty_FormatList ? ga::Layout::StreamFormats : ga::Layout::FormatListItems);
+    OSStatus status = AudioFormatGetPropertyInfo(property, specifierSize, specifier ? spec.data() : nullptr, &size);
     if (sizeOut) c.mem.write<uint32_t>(sizeOut, size);
     c.ret(uint32_t(status));
 }
@@ -622,6 +659,17 @@ B32_THUNK(_AudioFormatGetProperty) {
     AudioFormatPropertyID property = c.args.u32();
     UInt32 specifierSize = c.args.u32();
     GuestAddr specifier = c.args.ptr(), size = c.args.ptr(), data = c.args.ptr();
-    c.ret(uint32_t(AudioFormatGetProperty(property, specifierSize, specifier ? c.mem.ptr<void>(specifier) : nullptr,
-                                          size ? c.mem.ptr<UInt32>(size) : nullptr, data ? c.mem.ptr<void>(data) : nullptr)));
+    std::vector<uint8_t> spec = ga::copyIn(c.mem, specifier, specifier ? specifierSize : 0, ga::formatSpecifierLayout(property, specifierSize));
+    // FormatList's specifier is an AudioFormatInfo (an AudioStreamBasicDescription, then a cookie's pointer and size);
+    // FirstPlayableFormatFromList's is a list of AudioFormatListItems.
+    if (specifier && (property == kAudioFormatProperty_FormatList || property == kAudioFormatProperty_FirstPlayableFormatFromList))
+        ga::toggleOrder(spec.data(), spec.size(), property == kAudioFormatProperty_FormatList ? ga::Layout::StreamFormats : ga::Layout::FormatListItems);
+    UInt32 hostSize = size ? c.mem.read<uint32_t>(size) : 0;
+    ga::Layout layout = ga::formatDataLayout(property);
+    std::vector<uint8_t> value = ga::copyIn(c.mem, data, data ? hostSize : 0, layout);
+    OSStatus status = AudioFormatGetProperty(property, specifierSize, specifier ? spec.data() : nullptr, size ? &hostSize : nullptr,
+                                             data ? value.data() : nullptr);
+    if (data && status == noErr) ga::copyOut(c.mem, data, value, std::min<UInt32>(hostSize, UInt32(value.size())), layout);
+    if (size) c.mem.write<uint32_t>(size, hostSize);
+    c.ret(uint32_t(status));
 }

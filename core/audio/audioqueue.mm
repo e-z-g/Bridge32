@@ -7,12 +7,15 @@
 //     mPacketDescriptionCapacity, mPacketDescriptions, mPacketDescriptionCount }
 // with its data in guest memory, copied to the host buffer on enqueue.
 // AudioStreamBasicDescription, AudioTimeStamp and AudioStreamPacketDescription
-// have the same layout in both ABIs and pass straight through.
+// have the same layout in both ABIs; for the big-endian (PowerPC) guest their
+// values are read and written field by field (guestaudio.h).
 
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
 #include "core/thunks/CTable.h"
+#include "core/arch/Arch.h"
+#include "core/audio/guestaudio.h"
 
 #include <AudioToolbox/AudioToolbox.h>
 
@@ -22,6 +25,7 @@
 #include <unordered_map>
 
 using namespace b32;
+namespace ga = b32::audio;
 
 namespace {
 
@@ -74,7 +78,7 @@ void propertyCallback(void *data, AudioQueueRef, AudioQueuePropertyID property) 
 // OSStatus AudioQueueNewOutput(const AudioStreamBasicDescription *, AudioQueueOutputCallback,
 //     void *userData, CFRunLoopRef, CFStringRef runLoopMode, UInt32 flags, AudioQueueRef *out)
 B32_THUNK(_AudioQueueNewOutput) {
-    auto *format = c.mem.ptr<AudioStreamBasicDescription>(c.args.ptr());
+    AudioStreamBasicDescription format = ga::readStreamFormat(c.mem, c.args.ptr());
     auto *q = new Queue{};
     q->callback = c.args.ptr();
     q->userData = c.args.ptr();
@@ -82,7 +86,7 @@ B32_THUNK(_AudioQueueNewOutput) {
     CFStringRef mode = (CFStringRef)c.rt.bridge().toHost(c.args.ptr());
     UInt32 flags = c.args.u32();
     GuestAddr out = c.args.ptr();
-    OSStatus status = AudioQueueNewOutput(format, outputCallback, q, runLoop, mode, flags, &q->host);
+    OSStatus status = AudioQueueNewOutput(&format, outputCallback, q, runLoop, mode, flags, &q->host);
     if (status != noErr) {
         delete q;
         c.ret(uint32_t(status));
@@ -154,18 +158,24 @@ namespace {
 // Copies a guest buffer's audio (and its packet descriptions, when the caller
 // passes none and the buffer has its own) into the host buffer; returns the
 // descriptions to enqueue with.
+// HOLD keeps the caller's descriptions in the host's order while the buffer is enqueued.
 AudioStreamPacketDescription *prepareBuffer(Call &c, AudioQueueBufferRef buffer, GuestAddr mirror,
-                                            uint32_t &descriptionCount, GuestAddr descriptions) {
+                                            uint32_t &descriptionCount, GuestAddr descriptions,
+                                            std::vector<AudioStreamPacketDescription> &hold) {
     uint32_t bytes = std::min(c.mem.read<uint32_t>(mirror + 8), buffer->mAudioDataBytesCapacity);
     std::memcpy(buffer->mAudioData, c.mem.ptr<void>(c.mem.read<uint32_t>(mirror + 4)), bytes);
     buffer->mAudioDataByteSize = bytes;
     buffer->mUserData = nullptr;
-    if (descriptions) return c.mem.ptr<AudioStreamPacketDescription>(descriptions);
+    if (descriptions) {
+        hold = ga::readPacketDescriptions(c.mem, descriptions, descriptionCount);
+        return hold.data();
+    }
     uint32_t own = c.mem.read<uint32_t>(mirror + 24);
     GuestAddr ownDescriptions = c.mem.read<uint32_t>(mirror + 20);
     if (own && ownDescriptions && buffer->mPacketDescriptions) {
         own = std::min(own, buffer->mPacketDescriptionCapacity);
-        std::memcpy(buffer->mPacketDescriptions, c.mem.ptr<void>(ownDescriptions), own * sizeof(AudioStreamPacketDescription));
+        auto read = ga::readPacketDescriptions(c.mem, ownDescriptions, own);
+        std::copy(read.begin(), read.end(), buffer->mPacketDescriptions);
         buffer->mPacketDescriptionCount = own;
     }
     descriptionCount = 0;
@@ -183,7 +193,8 @@ B32_THUNK(_AudioQueueEnqueueBuffer) {
         std::lock_guard guard(lock);
         buffer = q->buffers.at(mirror);
     }
-    auto *packets = prepareBuffer(c, buffer, mirror, descriptionCount, descriptions);
+    std::vector<AudioStreamPacketDescription> hold;
+    auto *packets = prepareBuffer(c, buffer, mirror, descriptionCount, descriptions, hold);
     c.ret(uint32_t(AudioQueueEnqueueBuffer(q->host, buffer, descriptionCount, packets)));
 }
 
@@ -204,11 +215,16 @@ B32_THUNK(_AudioQueueEnqueueBufferWithParameters) {
         std::lock_guard guard(lock);
         buffer = q->buffers.at(mirror);
     }
-    auto *packets = prepareBuffer(c, buffer, mirror, descriptionCount, descriptions);
-    c.ret(uint32_t(AudioQueueEnqueueBufferWithParameters(
-        q->host, buffer, descriptionCount, packets, trimStart, trimEnd, paramCount,
-        params ? c.mem.ptr<AudioQueueParameterEvent>(params) : nullptr, start ? c.mem.ptr<AudioTimeStamp>(start) : nullptr,
-        actual ? c.mem.ptr<AudioTimeStamp>(actual) : nullptr)));
+    std::vector<AudioStreamPacketDescription> hold;
+    auto *packets = prepareBuffer(c, buffer, mirror, descriptionCount, descriptions, hold);
+    std::vector<AudioQueueParameterEvent> events(paramCount);
+    for (uint32_t i = 0; i < paramCount; i++) events[i] = {c.mem.read<uint32_t>(params + i * 8), c.mem.read<float>(params + i * 8 + 4)};
+    AudioTimeStamp startTime = start ? ga::readTimeStamp(c.mem, start) : AudioTimeStamp{}, actualTime = {};
+    OSStatus status = AudioQueueEnqueueBufferWithParameters(q->host, buffer, descriptionCount, packets, trimStart, trimEnd,
+                                                            paramCount, params ? events.data() : nullptr,
+                                                            start ? &startTime : nullptr, actual ? &actualTime : nullptr);
+    if (actual && status == noErr) ga::writeTimeStamp(c.mem, actual, actualTime);
+    c.ret(uint32_t(status));
 }
 
 B32_THUNK(_AudioQueueFreeBuffer) {
@@ -246,7 +262,8 @@ B32_THUNK(_AudioQueueDispose) {
 B32_THUNK(_AudioQueueStart) {
     Queue *q = queueFor(c.args.u32());
     GuestAddr time = c.args.ptr();
-    c.ret(uint32_t(AudioQueueStart(q->host, time ? c.mem.ptr<AudioTimeStamp>(time) : nullptr)));
+    AudioTimeStamp start = time ? ga::readTimeStamp(c.mem, time) : AudioTimeStamp{};
+    c.ret(uint32_t(AudioQueueStart(q->host, time ? &start : nullptr)));
 }
 
 B32_THUNK(_AudioQueueStop) {
@@ -262,7 +279,10 @@ B32_THUNK(_AudioQueuePrime) {
     Queue *q = queueFor(c.args.u32());
     UInt32 frames = c.args.u32();
     GuestAddr out = c.args.ptr();
-    c.ret(uint32_t(AudioQueuePrime(q->host, frames, out ? c.mem.ptr<UInt32>(out) : nullptr)));
+    UInt32 prepared = 0;
+    OSStatus status = AudioQueuePrime(q->host, frames, out ? &prepared : nullptr);
+    if (out) c.mem.write<uint32_t>(out, prepared);
+    c.ret(uint32_t(status));
 }
 
 // OSStatus AudioQueueSetParameter(AudioQueueRef, AudioQueueParameterID, AudioQueueParameterValue)
@@ -275,7 +295,11 @@ B32_THUNK(_AudioQueueSetParameter) {
 B32_THUNK(_AudioQueueGetParameter) {
     Queue *q = queueFor(c.args.u32());
     AudioQueueParameterID parameter = c.args.u32();
-    c.ret(uint32_t(AudioQueueGetParameter(q->host, parameter, c.mem.ptr<AudioQueueParameterValue>(c.args.ptr()))));
+    GuestAddr out = c.args.ptr();
+    AudioQueueParameterValue value = 0;
+    OSStatus status = AudioQueueGetParameter(q->host, parameter, &value);
+    if (out) c.mem.write<float>(out, value);
+    c.ret(uint32_t(status));
 }
 
 // Queue properties are plain values (UInt32s, an ASBD, magic cookie bytes).
@@ -283,7 +307,9 @@ B32_THUNK(_AudioQueueSetProperty) {
     Queue *q = queueFor(c.args.u32());
     AudioQueuePropertyID property = c.args.u32();
     GuestAddr data = c.args.ptr();
-    c.ret(uint32_t(AudioQueueSetProperty(q->host, property, c.mem.ptr<void>(data), c.args.u32())));
+    UInt32 size = c.args.u32();
+    std::vector<uint8_t> value = ga::copyIn(c.mem, data, data ? size : 0, ga::queuePropertyLayout(property));
+    c.ret(uint32_t(AudioQueueSetProperty(q->host, property, data ? value.data() : nullptr, size)));
 }
 
 B32_THUNK(_AudioQueueGetProperty) {
@@ -291,7 +317,13 @@ B32_THUNK(_AudioQueueGetProperty) {
     AudioQueuePropertyID property = c.args.u32();
     GuestAddr data = c.args.ptr();
     GuestAddr size = c.args.ptr();
-    c.ret(uint32_t(AudioQueueGetProperty(q->host, property, c.mem.ptr<void>(data), c.mem.ptr<UInt32>(size))));
+    UInt32 hostSize = size ? c.mem.read<uint32_t>(size) : 0;
+    ga::Layout layout = ga::queuePropertyLayout(property);
+    std::vector<uint8_t> value = ga::copyIn(c.mem, data, data ? hostSize : 0, layout);
+    OSStatus status = AudioQueueGetProperty(q->host, property, data ? value.data() : nullptr, &hostSize);
+    if (data && status == noErr) ga::copyOut(c.mem, data, value, std::min<UInt32>(hostSize, UInt32(value.size())), layout);
+    if (size) c.mem.write<uint32_t>(size, hostSize);
+    c.ret(uint32_t(status));
 }
 
 // OSStatus AudioQueueGetCurrentTime(AudioQueueRef, AudioQueueTimelineRef, AudioTimeStamp *, Boolean *)
@@ -300,8 +332,12 @@ B32_THUNK(_AudioQueueGetCurrentTime) {
     c.args.u32();  // timelines aren't bridged
     GuestAddr time = c.args.ptr();
     GuestAddr discontinuity = c.args.ptr();
-    c.ret(uint32_t(AudioQueueGetCurrentTime(q->host, nullptr, time ? c.mem.ptr<AudioTimeStamp>(time) : nullptr,
-                                            discontinuity ? c.mem.ptr<Boolean>(discontinuity) : nullptr)));
+    AudioTimeStamp now = {};
+    Boolean jumped = false;
+    OSStatus status = AudioQueueGetCurrentTime(q->host, nullptr, time ? &now : nullptr, discontinuity ? &jumped : nullptr);
+    if (time && status == noErr) ga::writeTimeStamp(c.mem, time, now);
+    if (discontinuity) c.mem.write<uint8_t>(discontinuity, jumped);
+    c.ret(uint32_t(status));
 }
 
 // OSStatus AudioQueueAddPropertyListener(AudioQueueRef, AudioQueuePropertyID, AudioQueuePropertyListenerProc, void *)
@@ -334,7 +370,8 @@ OSStatus readProc(void *data, SInt64 position, UInt32 count, void *buffer, UInt3
     GuestAddr guestActual = heap.calloc(1, 4);
     // OSStatus (*)(void *, SInt64 position, UInt32 count, void *buffer, UInt32 *actual)
     auto status = OSStatus(Runtime::threadCpu().call(
-        f->read, {f->clientData, uint32_t(position), uint32_t(uint64_t(position) >> 32), count, guestBuffer, guestActual}));
+        f->read, {f->clientData, arch::kHighWordFirst ? uint32_t(uint64_t(position) >> 32) : uint32_t(position),
+                  arch::kHighWordFirst ? uint32_t(position) : uint32_t(uint64_t(position) >> 32), count, guestBuffer, guestActual}));
     *actual = mem.read<uint32_t>(guestActual);
     std::memcpy(buffer, mem.ptr<void>(guestBuffer), *actual);
     heap.free(guestBuffer);
@@ -367,7 +404,7 @@ B32_THUNK(_AudioFileOpen) {
     AudioFilePermissions permissions = AudioFilePermissions(c.args.u32());
     AudioFileTypeID hint = c.args.u32();
     GuestAddr out = c.args.ptr();
-    CFURLRef url = ref ? CFURLCreateFromFSRef(nullptr, static_cast<const FSRef *>(c.mem.ptr<void>(ref))) : nullptr;
+    CFURLRef url = ref ? CFURLCreateFromFSRef(nullptr, reinterpret_cast<const FSRef *>(c.mem.ptr<uint8_t>(ref))) : nullptr;
     if (!url) {
         c.ret(uint32_t(fnfErr));
         return;
@@ -405,7 +442,13 @@ B32_THUNK(_AudioFileGetProperty) {
     AudioFilePropertyID property = c.args.u32();
     GuestAddr size = c.args.ptr();
     GuestAddr data = c.args.ptr();
-    c.ret(uint32_t(AudioFileGetProperty(file, property, c.mem.ptr<UInt32>(size), c.mem.ptr<void>(data))));
+    UInt32 hostSize = size ? c.mem.read<uint32_t>(size) : 0;
+    ga::Layout layout = ga::filePropertyLayout(property);
+    std::vector<uint8_t> value = ga::copyIn(c.mem, data, data ? hostSize : 0, layout);
+    OSStatus status = AudioFileGetProperty(file, property, &hostSize, data ? value.data() : nullptr);
+    if (data && status == noErr) ga::copyOut(c.mem, data, value, std::min<UInt32>(hostSize, UInt32(value.size())), layout);
+    if (size) c.mem.write<uint32_t>(size, hostSize);
+    c.ret(uint32_t(status));
 }
 
 B32_THUNK(_AudioFileGetPropertyInfo) {
@@ -413,8 +456,11 @@ B32_THUNK(_AudioFileGetPropertyInfo) {
     AudioFilePropertyID property = c.args.u32();
     GuestAddr size = c.args.ptr();
     GuestAddr writable = c.args.ptr();
-    c.ret(uint32_t(AudioFileGetPropertyInfo(file, property, size ? c.mem.ptr<UInt32>(size) : nullptr,
-                                            writable ? c.mem.ptr<UInt32>(writable) : nullptr)));
+    UInt32 hostSize = 0, hostWritable = 0;
+    OSStatus status = AudioFileGetPropertyInfo(file, property, size ? &hostSize : nullptr, writable ? &hostWritable : nullptr);
+    if (size) c.mem.write<uint32_t>(size, hostSize);
+    if (writable) c.mem.write<uint32_t>(writable, hostWritable);
+    c.ret(uint32_t(status));
 }
 
 // OSStatus AudioFileReadPackets(AudioFileID, Boolean useCache, UInt32 *outNumBytes,
@@ -422,7 +468,10 @@ B32_THUNK(_AudioFileGetPropertyInfo) {
 // OSStatus AudioFileReadPacketData(AudioFileID, Boolean useCache, UInt32 *ioNumBytes,
 //     AudioStreamPacketDescription *, SInt64 startingPacket, UInt32 *ioNumPackets, void *outBuffer):
 // AudioFileReadPackets with the buffer's size given.
-B32_THUNK(_AudioFileReadPacketData) {
+namespace {
+// AudioFileReadPackets and AudioFileReadPacketData: the counts and descriptions through host copies, the audio
+// straight into the guest's buffer.
+template <typename Read> void readPackets(Call &c, Read read) {
     AudioFileID file = audioFile(c.args.u32());
     Boolean useCache = Boolean(c.args.u32());
     GuestAddr bytes = c.args.ptr();
@@ -430,24 +479,24 @@ B32_THUNK(_AudioFileReadPacketData) {
     SInt64 start = SInt64(c.args.u64());
     GuestAddr packets = c.args.ptr();
     GuestAddr buffer = c.args.ptr();
-    c.ret(uint32_t(AudioFileReadPacketData(file, useCache, c.mem.ptr<UInt32>(bytes),
-                                           descriptions ? c.mem.ptr<AudioStreamPacketDescription>(descriptions) : nullptr,
-                                           start, c.mem.ptr<UInt32>(packets), c.mem.ptr<void>(buffer))));
+    UInt32 hostBytes = bytes ? c.mem.read<uint32_t>(bytes) : 0, hostPackets = c.mem.read<uint32_t>(packets);
+    std::vector<AudioStreamPacketDescription> hostDescriptions(descriptions ? hostPackets : 0);
+    OSStatus status = read(file, useCache, bytes ? &hostBytes : nullptr, descriptions ? hostDescriptions.data() : nullptr,
+                           start, &hostPackets, buffer ? c.mem.ptr<void>(buffer) : nullptr);
+    if (bytes) c.mem.write<uint32_t>(bytes, hostBytes);
+    c.mem.write<uint32_t>(packets, hostPackets);
+    if (descriptions)
+        ga::writePacketDescriptions(c.mem, descriptions, hostDescriptions.data(), std::min<UInt32>(hostPackets, UInt32(hostDescriptions.size())));
+    c.ret(uint32_t(status));
 }
+}  // namespace
+
+B32_THUNK(_AudioFileReadPacketData) { readPackets(c, AudioFileReadPacketData); }
 
 B32_THUNK(_AudioFileReadPackets) {
-    AudioFileID file = audioFile(c.args.u32());
-    Boolean useCache = Boolean(c.args.u32());
-    GuestAddr bytes = c.args.ptr();
-    GuestAddr descriptions = c.args.ptr();
-    SInt64 start = SInt64(c.args.u64());
-    GuestAddr packets = c.args.ptr();
-    GuestAddr buffer = c.args.ptr();
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    c.ret(uint32_t(AudioFileReadPackets(file, useCache, c.mem.ptr<UInt32>(bytes),
-                                        descriptions ? c.mem.ptr<AudioStreamPacketDescription>(descriptions) : nullptr,
-                                        start, c.mem.ptr<UInt32>(packets), c.mem.ptr<void>(buffer))));
+    readPackets(c, AudioFileReadPackets);
 #pragma clang diagnostic pop
 }
 
@@ -458,7 +507,10 @@ B32_THUNK(_AudioFileReadBytes) {
     SInt64 start = SInt64(c.args.u64());
     GuestAddr count = c.args.ptr();
     GuestAddr buffer = c.args.ptr();
-    c.ret(uint32_t(AudioFileReadBytes(file, useCache, start, c.mem.ptr<UInt32>(count), c.mem.ptr<void>(buffer))));
+    UInt32 hostCount = c.mem.read<uint32_t>(count);
+    OSStatus status = AudioFileReadBytes(file, useCache, start, &hostCount, c.mem.ptr<void>(buffer));
+    c.mem.write<uint32_t>(count, hostCount);
+    c.ret(uint32_t(status));
 }
 
 // --- run loops: audio callbacks may be delivered on a guest thread's run loop ------------------
@@ -490,7 +542,7 @@ B32_THUNK(_ExtAudioFileOpenURL) {
 B32_THUNK(_ExtAudioFileOpen) {
     GuestAddr ref = c.args.ptr();
     GuestAddr out = c.args.ptr();
-    CFURLRef url = ref ? CFURLCreateFromFSRef(nullptr, c.mem.ptr<FSRef>(ref)) : nullptr;
+    CFURLRef url = ref ? CFURLCreateFromFSRef(nullptr, reinterpret_cast<const FSRef *>(c.mem.ptr<uint8_t>(ref))) : nullptr;
     ExtAudioFileRef file = nullptr;
     OSStatus status = url ? ExtAudioFileOpenURL(url, &file) : OSStatus(-43);
     if (url) CFRelease(url);
@@ -510,8 +562,13 @@ B32_THUNK(_ExtAudioFileGetProperty) {
     ExtAudioFileRef file = extAudioFile(c.args.u32());
     ExtAudioFilePropertyID property = c.args.u32();
     GuestAddr size = c.args.ptr(), data = c.args.ptr();
-    c.ret(uint32_t(ExtAudioFileGetProperty(file, property, size ? c.mem.ptr<UInt32>(size) : nullptr,
-                                           data ? c.mem.ptr<void>(data) : nullptr)));
+    UInt32 hostSize = size ? c.mem.read<uint32_t>(size) : 0;
+    ga::Layout layout = ga::extFilePropertyLayout(property);
+    std::vector<uint8_t> value = ga::copyIn(c.mem, data, data ? hostSize : 0, layout);
+    OSStatus status = ExtAudioFileGetProperty(file, property, size ? &hostSize : nullptr, data ? value.data() : nullptr);
+    if (data && status == noErr) ga::copyOut(c.mem, data, value, std::min<UInt32>(hostSize, UInt32(value.size())), layout);
+    if (size) c.mem.write<uint32_t>(size, hostSize);
+    c.ret(uint32_t(status));
 }
 
 // OSStatus ExtAudioFileGetPropertyInfo(ExtAudioFileRef, ExtAudioFilePropertyID, UInt32 *size, Boolean *writable)
@@ -533,7 +590,8 @@ B32_THUNK(_ExtAudioFileSetProperty) {
     ExtAudioFilePropertyID property = c.args.u32();
     UInt32 size = c.args.u32();
     GuestAddr data = c.args.ptr();
-    c.ret(uint32_t(ExtAudioFileSetProperty(file, property, size, data ? c.mem.ptr<void>(data) : nullptr)));
+    std::vector<uint8_t> value = ga::copyIn(c.mem, data, data ? size : 0, ga::extFilePropertyLayout(property));
+    c.ret(uint32_t(ExtAudioFileSetProperty(file, property, size, data ? value.data() : nullptr)));
 }
 
 // OSStatus ExtAudioFileRead(ExtAudioFileRef, UInt32 *ioNumberFrames, AudioBufferList *)
@@ -551,7 +609,9 @@ B32_THUNK(_ExtAudioFileRead) {
         host->mBuffers[i] = {c.mem.read<uint32_t>(b), c.mem.read<uint32_t>(b + 4),
                              samples ? c.mem.ptr<void>(samples) : nullptr};
     }
-    OSStatus status = ExtAudioFileRead(file, c.mem.ptr<UInt32>(frames), host);
+    UInt32 hostFrames = c.mem.read<uint32_t>(frames);
+    OSStatus status = ExtAudioFileRead(file, &hostFrames, host);
+    c.mem.write<uint32_t>(frames, hostFrames);
     for (uint32_t i = 0; i < count; i++) c.mem.write<uint32_t>(list + 4 + i * 12 + 4, host->mBuffers[i].mDataByteSize);
     c.ret(uint32_t(status));
 }
@@ -585,6 +645,7 @@ struct Converter {
     GuestAddr proc = 0, userData = 0;
     GuestAddr scratch = 0;  // the callback's guest arguments
     uint32_t scratchSize = 0;
+    std::vector<AudioStreamPacketDescription> inputDescriptions;  // the callback's, in the host's order
 };
 std::mutex convertersLock;
 std::unordered_map<uint32_t, Converter *> converters;
@@ -629,7 +690,12 @@ OSStatus converterInput(AudioConverterRef, UInt32 *packets, AudioBufferList *ioD
     }
     if (descriptions) {
         GuestAddr d = mem.read<uint32_t>(guestDescriptions);
-        *descriptions = d ? mem.ptr<AudioStreamPacketDescription>(d) : nullptr;
+        if (!ga::kGuestSwaps) {
+            *descriptions = d ? reinterpret_cast<AudioStreamPacketDescription *>(mem.ptr<uint8_t>(d)) : nullptr;
+        } else {
+            conv->inputDescriptions = d ? ga::readPacketDescriptions(mem, d, *packets) : std::vector<AudioStreamPacketDescription>();
+            *descriptions = d ? conv->inputDescriptions.data() : nullptr;
+        }
     }
     return status;
 }
@@ -638,11 +704,11 @@ OSStatus converterInput(AudioConverterRef, UInt32 *packets, AudioBufferList *ioD
 // OSStatus AudioConverterNew(const AudioStreamBasicDescription *, const AudioStreamBasicDescription *,
 //     AudioConverterRef *)
 B32_THUNK(_AudioConverterNew) {
-    auto *from = c.mem.ptr<AudioStreamBasicDescription>(c.args.ptr());
-    auto *to = c.mem.ptr<AudioStreamBasicDescription>(c.args.ptr());
+    AudioStreamBasicDescription from = ga::readStreamFormat(c.mem, c.args.ptr());
+    AudioStreamBasicDescription to = ga::readStreamFormat(c.mem, c.args.ptr());
     GuestAddr out = c.args.ptr();
     AudioConverterRef host = nullptr;
-    OSStatus status = AudioConverterNew(from, to, &host);
+    OSStatus status = AudioConverterNew(&from, &to, &host);
     if (status == noErr) {
         auto *conv = new Converter{host, hostHandle(host)};
         {
@@ -676,8 +742,11 @@ B32_THUNK(_AudioConverterConvertBuffer) {
     Converter *conv = converterFor(c.args.u32());
     UInt32 inSize = c.args.u32();
     GuestAddr in = c.args.ptr(), ioOutSize = c.args.ptr(), out = c.args.ptr();
-    c.ret(uint32_t(AudioConverterConvertBuffer(conv->host, inSize, in ? c.mem.ptr<void>(in) : nullptr,
-                                               c.mem.ptr<UInt32>(ioOutSize), out ? c.mem.ptr<void>(out) : nullptr)));
+    UInt32 outSize = c.mem.read<uint32_t>(ioOutSize);
+    OSStatus status = AudioConverterConvertBuffer(conv->host, inSize, in ? c.mem.ptr<void>(in) : nullptr, &outSize,
+                                                  out ? c.mem.ptr<void>(out) : nullptr);
+    c.mem.write<uint32_t>(ioOutSize, outSize);
+    c.ret(uint32_t(status));
 }
 
 // OSStatus AudioConverterSetProperty(AudioConverterRef, AudioConverterPropertyID, UInt32 size, const void *)
@@ -687,7 +756,8 @@ B32_THUNK(_AudioConverterSetProperty) {
     AudioConverterPropertyID property = c.args.u32();
     UInt32 size = c.args.u32();
     GuestAddr data = c.args.ptr();
-    c.ret(uint32_t(AudioConverterSetProperty(conv->host, property, size, data ? c.mem.ptr<void>(data) : nullptr)));
+    std::vector<uint8_t> value = ga::copyIn(c.mem, data, data ? size : 0, ga::converterPropertyLayout(property));
+    c.ret(uint32_t(AudioConverterSetProperty(conv->host, property, size, data ? value.data() : nullptr)));
 }
 
 // OSStatus AudioConverterFillComplexBuffer(AudioConverterRef, AudioConverterComplexInputDataProc,
@@ -706,9 +776,12 @@ B32_THUNK(_AudioConverterFillComplexBuffer) {
         GuestAddr b = list + 4 + i * 12, samples = c.mem.read<uint32_t>(b + 8);
         host->mBuffers[i] = {c.mem.read<uint32_t>(b), c.mem.read<uint32_t>(b + 4), samples ? c.mem.ptr<void>(samples) : nullptr};
     }
-    OSStatus status = AudioConverterFillComplexBuffer(
-        conv->host, converterInput, conv, c.mem.ptr<UInt32>(packets), host,
-        descriptions ? c.mem.ptr<AudioStreamPacketDescription>(descriptions) : nullptr);
+    UInt32 hostPackets = c.mem.read<uint32_t>(packets);
+    std::vector<AudioStreamPacketDescription> out(descriptions ? hostPackets : 0);
+    OSStatus status = AudioConverterFillComplexBuffer(conv->host, converterInput, conv, &hostPackets, host,
+                                                      descriptions ? out.data() : nullptr);
+    c.mem.write<uint32_t>(packets, hostPackets);
+    if (descriptions) ga::writePacketDescriptions(c.mem, descriptions, out.data(), std::min<UInt32>(hostPackets, UInt32(out.size())));
     for (uint32_t i = 0; i < count; i++) c.mem.write<uint32_t>(list + 4 + i * 12 + 4, host->mBuffers[i].mDataByteSize);
     c.ret(uint32_t(status));
 }
