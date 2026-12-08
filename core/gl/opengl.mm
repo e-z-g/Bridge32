@@ -494,12 +494,19 @@ NSOpenGLView *findOpenGLView(NSView *view) {
 void ensureCurrentContext() {
     if (CGLGetCurrentContext()) return;
     if (!NSApp) return;
-    for (NSWindow *window in NSApp.windows)
-        if (NSOpenGLView *view = findOpenGLView(window.contentView)) {
+    // From the frame view: cocos2d-x for Mac takes its view out of the content view and puts it in the frame view
+    // when it changes size, and its director asks glGetString(GL_VENDOR) meanwhile, sometimes while the window has no
+    // content view (Video Games Quizzer). The frame view is then reached from the close button.
+    for (NSWindow *window in NSApp.windows) {
+        NSView *top = window.contentView.superview ?: window.contentView;
+        if (!top)
+            for (top = [window standardWindowButton:NSWindowCloseButton]; top.superview; top = top.superview) {}
+        if (NSOpenGLView *view = findOpenGLView(top)) {
             [view.openGLContext makeCurrentContext];
             log("no context was current: made %s's current", object_getClassName(view));
             return;
         }
+    }
 }
 // Every table GL call checks too: cocos2d for Mac sets its GL defaults (blending among them) before its view's
 // context is current, and they were lost, leaving clear parts of sprites black.
