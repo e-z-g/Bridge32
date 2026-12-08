@@ -33,6 +33,7 @@ struct Thread {
     std::thread host;
     uint32_t result = 0;
     bool detached = false;
+    std::atomic<bool> finished{false};  // its guest code has returned (pthread_join on the main thread waits for it)
 };
 
 std::mutex threadsLock;
@@ -199,6 +200,7 @@ void createThread(Call &c, bool suspended) {
         std::lock_guard guard(threadsLock);
         slotsUsed[thread->slot] = false;
         ports.erase(handle);
+        thread->finished = true;
     });
     // Recorded before the creator can ask for it with pthread_mach_thread_np.
     uint32_t port = pthread_mach_thread_np(thread->host.native_handle());
@@ -268,6 +270,13 @@ B32_THUNK(_pthread_join) {
         thread = it->second;
         threads.erase(it);
     }
+    // On the main thread, what other threads wait for it to do (postMainThreadWork) is done meanwhile, as in a
+    // mutex's lock: Worms Reloaded's main() starts its game thread and joins it for the whole game, and the game
+    // thread makes its Carbon window, which today's AppKit makes on the main thread.
+    if (pthread_main_np())
+        while (!thread->finished) {
+            if (!runMainThreadWork()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
     thread->host.join();
     if (value) c.mem.write<uint32_t>(value, thread->result);
     delete thread;

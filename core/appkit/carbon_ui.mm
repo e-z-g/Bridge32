@@ -1939,6 +1939,10 @@ B32_THUNK(_SizeWindow) {
     });
     b32::appkit::syncWindowPort(c.rt, handle);
 }
+// long GrowWindow(WindowRef, Point start, const Rect *sizeConstraints): answers 0, the window not resized, which the
+// Window Manager answers when the pointer comes back where it started (Worms Reloaded calls it for a click its
+// FindWindow never gets, inGrow).
+B32_THUNK(_GrowWindow) { c.ret(0); }
 namespace { uint32_t pressedButtons(); NSPoint globalMouse(); }
 // void DragWindow(WindowRef, Point start, const Rect *bounds): the window follows the pointer while the button is
 // held, kept with its top left inside the bounds; brought to the front first.
@@ -4317,6 +4321,35 @@ namespace {
 // time given; false for a null event.
 // Events the program posted itself (PostEvent), handed out before the host's.
 std::deque<PumpedEvent> postedEvents;
+// A key or mouse event the program pulls with WaitNextEvent goes first, as a raw keyboard Carbon event, to the handlers of the
+// focused window and on up to the application's, as Carbon's event dispatcher does; one a handler takes isn't
+// handed out as an EventRecord. Worms Reloaded reads its keys and pointer only from handlers on the application target
+// and pulls its events with WaitNextEvent, which handed every key out as a record its loop drops.
+GuestAddr focusTarget(Call &c) {
+    CWindow *focus = windowOf(b32_frontWindow(c));
+    return focus && focus->target ? focus->target : appTarget(c);
+}
+bool keyTakenByHandler(Call &c, const PumpedEvent &event) {
+    uint32_t kind = event.what == 3 ? kKeyDown : event.what == 4 ? kKeyUp : kKeyRepeat;
+    GuestAddr target = focusTarget(c);
+    GuestAddr carbon = makeEvent(c.rt, kClassKeyboard, kind);
+    uint8_t character = event.message & 0xff;
+    setParam<uint32_t>(carbon, kKeyCodeParam, (event.message >> 8) & 0xff);
+    setParam<uint8_t>(carbon, kMacCharParam, character);
+    setParam<uint32_t>(carbon, kModifiersParam, event.modifiers);
+    unichar unit = character;
+    if (character >= 0x80) {
+        NSString *one = [[NSString alloc] initWithBytes:&character length:1 encoding:NSMacOSRomanStringEncoding];
+        if (one.length) unit = [one characterAtIndex:0];
+        [one release];
+    }
+    unit = GuestMemory::inGuestOrder(unit);
+    setParamBytes(carbon, kKeyUnicodesParam, &unit, sizeof unit);
+    int32_t result = dispatchTo(carbon, target);
+    releaseEvent(c.rt, carbon);
+    if (getenv("B32_TRACE_EVENTS")) log("WaitNextEvent key %u (key %u) to target 0x%08x: %d", kind, (event.message >> 8) & 0xff, target, result);
+    return result != kEventNotHandled;
+}
 bool fillEvent(Call &c, GuestAddr record, double seconds, bool highLevel = true) {
     if (highLevel && takeLaunchEvent(c, record)) return true;
     PumpedEvent event;
@@ -4325,6 +4358,16 @@ bool fillEvent(Call &c, GuestAddr record, double seconds, bool highLevel = true)
         postedEvents.pop_front();
     } else {
         event = pumpClassic(c, seconds);
+        if (event.valid && event.what >= 3 && event.what <= 5 && keyTakenByHandler(c, event)) event = PumpedEvent();
+        // A mouse event (moves too) goes to the handlers the same way.
+        int32_t mouseResult = event.mouse ? dispatchTo(event.mouse, focusTarget(c)) : kEventNotHandled;
+        if (event.mouse && getenv("B32_TRACE_EVENTS") && events.count(event.mouse))
+            log("WaitNextEvent mouse kind %u (record %d) to target 0x%08x: %d", events[event.mouse]->kind, event.valid ? event.what : 0,
+                focusTarget(c), mouseResult);
+        if (mouseResult != kEventNotHandled && event.valid && (event.what == 1 || event.what == 2)) {
+            releaseEvent(c.rt, event.mouse);
+            event = PumpedEvent();
+        }
     }
     if (event.mouse) releaseEvent(c.rt, event.mouse);
     NSPoint where = event.valid ? event.where : globalMouse();
