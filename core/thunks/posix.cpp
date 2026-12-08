@@ -934,8 +934,11 @@ int b32::scanGuest(Call &c, Args &args, const char *input, const char *format, s
             continue;
         }
         if (!*f) {
+            // Literal text after the last conversion is consumed too: fscanf leaves the file after it (Sudoku Adept's
+            // ":ps=%d:$:", after which its compressed puzzles begin; they were read three bytes early).
             int used = -1;
             std::sscanf(pos, (piece + "%n").c_str(), &used);
+            if (used >= 0) pos += used;
             break;
         }
 
