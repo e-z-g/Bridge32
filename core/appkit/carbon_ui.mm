@@ -1770,6 +1770,14 @@ B32_THUNK(_SetWindowTitleWithCFString) {
     if (w) w->window.title = title ?: @"";
     c.ret(0);
 }
+// OSStatus CopyWindowTitleAsCFString(WindowRef, CFStringRef *out): the window's title, a new string the caller releases
+// (Subway Scramble's DRM wrapper reads it).
+B32_THUNK(_CopyWindowTitleAsCFString) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, bridge(c).toGuest([(w ? w->window.title : @"") copy]));
+    c.ret(w ? 0 : uint32_t(-5600));  // errInvalidWindowRef
+}
 // OSStatus GetWindowRegion(WindowRef, WindowRegionCode, Rect *out): the content,
 // which is the part a game draws into.
 B32_THUNK(_GetWindowRegion) {

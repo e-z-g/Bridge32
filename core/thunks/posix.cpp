@@ -69,6 +69,17 @@ B32_THUNK(_open) {
     retErrno(c, fd);
 }
 
+// int creat(const char *path, mode_t mode): open(path, O_CREAT | O_TRUNC | O_WRONLY, mode) (Chuzzle's demo).
+B32_THUNK(_creat) {
+    const char *path = c.mem.cstr(c.args.ptr());
+    int mode = c.args.i32();
+    int fd = ::open(path, O_CREAT | O_TRUNC | O_WRONLY, mode);
+    int error = errno;
+    B32_FILE_LOG("creat(%s, 0%o) = %d", path, mode, fd);
+    errno = error;
+    retErrno(c, fd);
+}
+
 // off_t lseek(int fd, off_t offset, int whence): off_t is 64-bit.
 B32_THUNK(_lseek) {
     int fd = c.args.i32();

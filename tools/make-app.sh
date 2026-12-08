@@ -49,7 +49,12 @@ input=$1
 
 if [ -d "$input/Contents" ]; then
     guest=${input%/}
-    executable=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$guest/Contents/Info.plist")
+    # With no CFBundleExecutable (Rocky The Monkey 1.0's Info.plist has none), macOS runs the file in Contents/MacOS
+    # named as the bundle, and failing that the only file there.
+    executable=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$guest/Contents/Info.plist" 2>/dev/null) || {
+        executable=$(basename "$guest" .app)
+        [ -f "$guest/Contents/MacOS/$executable" ] || executable=$(ls "$guest/Contents/MacOS" | head -1)
+    }
     # The guest's architectures: an i386 slice wins over a PowerPC one in a
     # universal binary, since the Intel guest is the better tested.
     guest_archs() { python3 -I "$here/macho-archs.py" "$1" 2>/dev/null; }

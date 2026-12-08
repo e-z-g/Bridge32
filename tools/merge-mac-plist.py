@@ -8,6 +8,7 @@ usage: merge-mac-plist.py GUEST_INFO_PLIST SHELL_INFO_PLIST OUT_INFO_PLIST [GUES
 GUEST_EXECUTABLE overrides the guest's CFBundleExecutable, for launcher scripts.
 """
 import plistlib
+import subprocess
 import sys
 
 # Keys about the original binary or the systems it ran on.
@@ -22,10 +23,20 @@ DROP = {
 FROM_SHELL = {"CFBundleExecutable", "NSRequiresAquaSystemAppearance"}
 
 
+def load_lenient(path):
+    """A plist as macOS reads it: plistlib first, else through plutil, whose reader takes what plistlib refuses
+    (Rocky The Monkey 1.0's Info.plist has <key>APPL</key> where a <string> belongs)."""
+    try:
+        with open(path, "rb") as f:
+            return plistlib.load(f)
+    except Exception:
+        xml = subprocess.run(["plutil", "-convert", "xml1", "-o", "-", path], check=True, capture_output=True).stdout
+        return plistlib.loads(xml)
+
+
 def main():
     guest_path, shell_path, out_path = sys.argv[1:4]
-    with open(guest_path, "rb") as f:
-        guest = plistlib.load(f)
+    guest = load_lenient(guest_path)
     with open(shell_path, "rb") as f:
         shell = plistlib.load(f)
     merged = {k: v for k, v in guest.items() if k not in DROP}
