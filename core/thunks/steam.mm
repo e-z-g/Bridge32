@@ -62,8 +62,16 @@ namespace sdk116 {
 namespace sdk121 {
 #include "steam_vtables_121.inc"
 }
+namespace sdk135 {
+#include "steam_vtables_135.inc"
+}
 
 const SteamInterface *findInterface(const std::string &version) {
+    // SDK 1.35 (2015) first: where an interface version is in an older SDK too, its table there is the same or a
+    // shorter start of it (SteamUtils007, STEAMHTTP_INTERFACE_VERSION002 had methods added at the end). SteamClient017
+    // and its fellows, which Super Time Force Ultra's libsteam_api asks for.
+    for (const auto &i : sdk135::k_steamInterfaces_135)
+        if (version == i.version) return &i;
     for (const auto &i : sdk131::k_steamInterfaces_131)
         if (version == i.version) return &i;
     for (const auto &i : sdk130x::k_steamInterfaces_130x)

@@ -1530,6 +1530,16 @@ B32_NOTHING(_IOPSCopyPowerSourcesInfo)
 B32_NOTHING(_IOPSCopyPowerSourcesList)
 B32_NOTHING(_IOPSGetPowerSourceDescription)
 B32_NOTHING(_IOPMAssertionCreateWithDescription)
+// IOReturn IOPMAssertionCreateWithName(CFStringRef type, IOPMAssertionLevel, CFStringRef name, IOPMAssertionID *out):
+// a program keeping the display awake (Spec Ops: The Line). Not asserted: the success and an ID to release.
+B32_THUNK(_IOPMAssertionCreateWithName) {
+    c.args.ptr();
+    c.args.u32();
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 1);
+    c.ret(0);
+}
 B32_NOTHING(_IOPMAssertionRelease)
 
 // An IOHIDManager that opens and never reports a device.
