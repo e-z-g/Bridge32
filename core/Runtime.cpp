@@ -21,7 +21,10 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <mach/mach_time.h>
 #include <chrono>
 #include <thread>
@@ -90,6 +93,25 @@ struct ExitRequest {
 
 thread_local Cpu *currentCpuForThread = nullptr;
 Runtime *instance = nullptr;
+
+// A guest that calls exit() from code a host callback started (SDL's main runs from AppKit's
+// applicationDidFinishLaunching: Chuzzle's demo after its "No Thanks!") throws ExitRequest where no handler
+// can catch it, and the C++ runtime calls std::terminate: an abort, a crash report, and a Dock icon left behind.
+// Terminating on an ExitRequest exits with the guest's status instead.
+std::terminate_handler previousTerminate = nullptr;
+[[noreturn]] void terminateOnExitRequest() {
+    if (std::exception_ptr pending = std::current_exception()) {
+        try {
+            std::rethrow_exception(pending);
+        } catch (const ExitRequest &request) {
+            std::fflush(nullptr);
+            std::_Exit(request.status);
+        } catch (...) {
+        }
+    }
+    if (previousTerminate) previousTerminate();
+    std::abort();
+}
 
 // An attached host thread's CPU, handed back when the thread exits. GCD
 // retires its worker threads and starts new ones all the time, and each
@@ -176,6 +198,7 @@ Runtime::Runtime(CpuFactory makeCpu)
       makeCpu_(std::move(makeCpu)),
       nextLibraryBase_(layout::libraryBase()) {
     instance = this;
+    if (!previousTerminate) previousTerminate = std::set_terminate(terminateOnExitRequest);
     bridge_ = std::make_unique<objc::Bridge>(*this);
     cpu_ = newCpu();
 }
