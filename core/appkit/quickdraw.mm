@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -179,6 +180,10 @@ GuestAddr qdDevice(Runtime &rt) { return currentDevice ?: screenDeviceHandle(rt)
 std::mutex portsLock;
 std::unordered_set<GuestAddr> worldPorts;
 std::unordered_map<GuestAddr, b32::appkit::PortState> portStates;
+// Each offscreen port's own GDevice, as a GWorld has (GetGWorldDevice): its gdPMap the port's PixMap, its gdRect the
+// bounds. A program may put another PixMap into it (Director's IMLLib swaps its own into the GWorld's device while it
+// draws, and back after); with the screen's device handed out in its place, that PixMap became every window's.
+std::unordered_map<GuestAddr, GuestAddr> worldDevices;
 
 // A rect region's handle (rgnSize 10, rgnBBox).
 GuestAddr newRectRegion(Runtime &rt, int16_t top, int16_t left, int16_t bottom, int16_t right) {
@@ -199,7 +204,18 @@ GuestAddr newWorldPort(Runtime &rt, GuestAddr pixmapHandle, GuestAddr bounds) {
     rt.mem().write<uint32_t>(port + kPortVisRgn, newRectRegion(rt, rt.mem().read<int16_t>(bounds), rt.mem().read<int16_t>(bounds + 2),
                                                                rt.mem().read<int16_t>(bounds + 4), rt.mem().read<int16_t>(bounds + 6)));
     rt.mem().write<uint32_t>(port + kPortClipRgn, newRectRegion(rt, -32767, -32767, 32767, 32767));
+    // GDevice (Quickdraw.h): gdType 4 (clutType 0 for an indexed PixMap, directType 2), gdFlags 20 (gdDevType, colour,
+    // and noDriver, 14: an offscreen device), gdPMap 22, gdRect 34; 64 bytes behind a handle.
+    GuestAddr map = pixmapHandle ? rt.mem().read<uint32_t>(pixmapHandle) : 0;
+    int16_t depth = map ? rt.mem().read<int16_t>(map + 32) : 32;
+    GuestAddr device = rt.heap().calloc(1, 64), deviceHandle = rt.heap().alloc(4);
+    rt.mem().write<uint32_t>(deviceHandle, device);
+    rt.mem().write<int16_t>(device + 4, depth > 8 ? 2 : 0);
+    rt.mem().write<int16_t>(device + 20, int16_t(1 << 14 | 1));
+    rt.mem().write<uint32_t>(device + 22, pixmapHandle);
+    copyRect(rt, device + 34, bounds);
     std::lock_guard guard(portsLock);
+    worldDevices[port] = deviceHandle;
     worldPorts.insert(port);
     portStates[port] = {};
     return port;
@@ -459,6 +475,48 @@ B32_THUNK(_GetPortPixMap) {
     c.ret(c.mem.read<uint32_t>(port + b32::appkit::kPortPixMap));
 }
 
+// PixMapHandle NewPixMap(void): a PixMap with no pixels and empty bounds at the screen's depth, as NewGWorld makes
+// them (Director's Font Xtra keeps one in its text records).
+B32_THUNK(_NewPixMap) {
+    GuestAddr screen = c.mem.read<uint32_t>(b32::appkit::screenPixMap(c.rt));
+    int16_t depth = c.mem.read<int16_t>(screen + 32);
+    GuestAddr bounds = c.heap.calloc(1, 8);
+    c.ret(newPixMapHandle(c.rt, 0, 0, bounds, depth ? depth : 32));
+}
+// void DisposePixMap(PixMapHandle): left allocated.
+B32_THUNK(_DisposePixMap) { c.args.ptr(); }
+// void SetPortPix(PixMapHandle): the current port's PixMap replaced.
+B32_THUNK(_SetPortPix) {
+    GuestAddr pixmap = c.args.ptr();
+    if (GuestAddr port = b32::appkit::currentQuickDrawPort()) c.mem.write<uint32_t>(port + b32::appkit::kPortPixMap, pixmap);
+}
+// void SetPortVisibleRegion(CGrafPtr, RgnHandle): a port's visible region is its whole rect (GetPortVisibleRegion).
+B32_THUNK(_SetPortVisibleRegion) {
+    c.args.ptr();
+    c.args.ptr();
+}
+// void DisposeCTable(CTabHandle): left allocated (a PixMap's own table may still be pointed to).
+B32_THUNK(_DisposeCTable) { c.args.ptr(); }
+// long GetCTSeed(void): a new colour-table seed each call, above QuickDraw's own (1023, Quickdraw.h's minSeed).
+B32_THUNK(_GetCTSeed) {
+    static std::atomic<uint32_t> seed{4096};
+    c.ret(seed++);
+}
+// void MakeITable(CTabHandle, ITabHandle, short res): colours are matched without inverse tables.
+B32_THUNK(_MakeITable) {
+    c.args.ptr();
+    c.args.ptr();
+    c.args.i32();
+}
+// void GetPen(Point *): the current port's pen location, { v, h }.
+B32_THUNK(_GetPen) {
+    GuestAddr out = c.args.ptr();
+    b32::appkit::PortState st = b32::appkit::portState(b32::appkit::currentQuickDrawPort());
+    if (out) {
+        c.mem.write<int16_t>(out, st.penV);
+        c.mem.write<int16_t>(out + 2, st.penH);
+    }
+}
 // QDErr NewGWorld(GWorldPtr *out, short depth, Rect *bounds, CTabHandle, GDHandle, GWorldFlags)
 B32_THUNK(_NewGWorld) {
     GuestAddr out = c.args.ptr();
@@ -503,6 +561,9 @@ B32_THUNK(_UpdateGWorld) {
         GuestAddr table = c.mem.read<uint32_t>(map + 42);
         GuestAddr fresh = newPixMapHandle(c.rt, buffer, bytes, bounds, depth, ctab ? ctab : (depth <= 8 ? table : 0));
         c.mem.write<uint32_t>(port + b32::appkit::kPortPixMap, fresh);
+        std::lock_guard guard(portsLock);
+        auto it = worldDevices.find(port);
+        if (it != worldDevices.end()) c.mem.write<uint32_t>(c.mem.read<uint32_t>(it->second) + 22, fresh);
         result |= 1u << 20;  // reallocPix
     } else {
         copyRect(c.rt, map + 6, bounds);
@@ -510,6 +571,11 @@ B32_THUNK(_UpdateGWorld) {
             if (GuestAddr own = copyColorTable(c.rt, ctab)) c.mem.write<uint32_t>(map + 42, own);
     }
     copyRect(c.rt, port + b32::appkit::kPortRect, bounds);
+    {
+        std::lock_guard guard(portsLock);
+        auto it = worldDevices.find(port);
+        if (it != worldDevices.end()) copyRect(c.rt, c.mem.read<uint32_t>(it->second) + 34, bounds);
+    }
     c.ret(result);
 }
 // GWorldFlags GetPixelsState(PixMapHandle), void SetPixelsState(PixMapHandle, GWorldFlags): never purged or moved.
@@ -776,6 +842,21 @@ B32_THUNK(_GetForeColor) {
     const uint16_t rgb[3] = {color.red, color.green, color.blue};
     c.mem.writeArray<uint16_t>(c.args.ptr(), rgb, 3);
 }
+// RGBColor *GetPortForeColor(CGrafPtr, RGBColor *), GetPortBackColor(CGrafPtr, RGBColor *): a port's colours.
+B32_THUNK(_GetPortForeColor) {
+    GuestAddr port = c.args.ptr(), out = c.args.ptr();
+    b32::appkit::QDColor color = b32::appkit::portState(port).fore;
+    const uint16_t rgb[3] = {color.red, color.green, color.blue};
+    if (out) c.mem.writeArray<uint16_t>(out, rgb, 3);
+    c.ret(out);
+}
+B32_THUNK(_GetPortBackColor) {
+    GuestAddr port = c.args.ptr(), out = c.args.ptr();
+    b32::appkit::QDColor color = b32::appkit::portState(port).back;
+    const uint16_t rgb[3] = {color.red, color.green, color.blue};
+    if (out) c.mem.writeArray<uint16_t>(out, rgb, 3);
+    c.ret(out);
+}
 B32_THUNK(_GetBackColor) {
     b32::appkit::QDColor color = b32::appkit::portState(currentPort).back;
     const uint16_t rgb[3] = {color.red, color.green, color.blue};
@@ -860,6 +941,69 @@ B32_THUNK(_FMSwapFont) {
     CFRelease(font);
     c.ret(out);
 }
+// void FontMetrics(FMetricRecPtr): the port's font's ascent, descent, leading and widest character in 16.16
+// (FMetricRec, Fonts.h), and a handle to a width table whose tabData[256] holds each Mac Roman character's advance
+// (WidthTable, Fonts.h; only tabData, fID and fSize are filled). The table is one block, rewritten each call.
+B32_THUNK(_FontMetrics) {
+    GuestAddr out = c.args.ptr();
+    static GuestAddr table = 0;
+    if (!table) {
+        table = c.heap.alloc(4);
+        c.mem.write<uint32_t>(table, c.heap.calloc(1, 1100));
+    }
+    b32::appkit::PortState state = b32::appkit::portState(currentPort);
+    CTFontRef font = portFont();
+    auto fixed = [](double v) { return uint32_t(int32_t(std::lround(v * 65536))); };
+    GuestAddr widths = c.mem.read<uint32_t>(table);
+    for (int b = 0; b < 256; b++) {
+        uint8_t byte = uint8_t(b);
+        CFStringRef s = CFStringCreateWithBytes(nullptr, &byte, 1, kCFStringEncodingMacRoman, false);
+        UniChar ch = s && CFStringGetLength(s) == 1 ? CFStringGetCharacterAtIndex(s, 0) : 0;
+        if (s) CFRelease(s);
+        CGGlyph glyph = 0;
+        double advance = 0;
+        if (ch >= 32 && CTFontGetGlyphsForCharacters(font, &ch, &glyph, 1))
+            advance = CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &glyph, nullptr, 1);
+        c.mem.write<uint32_t>(widths + uint32_t(b) * 4, fixed(advance));
+    }
+    c.mem.write<int16_t>(widths + 1036, state.textFont);
+    c.mem.write<int16_t>(widths + 1038, state.textSize);
+    if (out) {
+        c.mem.write<uint32_t>(out, fixed(CTFontGetAscent(font)));
+        c.mem.write<uint32_t>(out + 4, fixed(CTFontGetDescent(font)));
+        c.mem.write<uint32_t>(out + 8, fixed(CTFontGetLeading(font)));
+        c.mem.write<uint32_t>(out + 12, fixed(CGRectGetWidth(CTFontGetBoundingBox(font))));
+        c.mem.write<uint32_t>(out + 16, table);
+    }
+    CFRelease(font);
+}
+// void MeasureJustified(Ptr text, long length, Fixed slop, Ptr charLocs, JustStyleCode, Point numer, Point denom):
+// each character boundary's offset from the start in the port's font, length + 1 shorts. The slop (extra width
+// spread over the spaces) and the scaling are left out.
+B32_THUNK(_MeasureJustified) {
+    GuestAddr text = c.args.ptr();
+    int32_t length = int32_t(c.args.u32());
+    c.args.u32();
+    GuestAddr locs = c.args.ptr();
+    if (!text || !locs || length < 0) return;
+    NSString *string = [[NSString alloc] initWithBytes:c.mem.ptr<char>(text) length:NSUInteger(length) encoding:NSMacOSRomanStringEncoding];
+    CTFontRef font = portFont();
+    NSAttributedString *attributed = [[NSAttributedString alloc] initWithString:string ?: @"" attributes:@{(id)kCTFontAttributeName : (__bridge id)font}];
+    CTLineRef line = CTLineCreateWithAttributedString((CFAttributedStringRef)attributed);
+    for (int32_t i = 0; i <= length; i++)
+        c.mem.write<int16_t>(locs + uint32_t(i) * 2, int16_t(std::lround(CTLineGetOffsetForStringIndex(line, i, nullptr))));
+    CFRelease(line);
+    CFRelease(font);
+    [attributed release];
+    [string release];
+}
+// OSStatus FMGetFontContainer(FMFont, FSSpec *): fonts here are the host's, in no file a program could open as a
+// font suitcase (kFMInvalidFontErr). Director's Font Xtra then goes without the font's FOND.
+B32_THUNK(_FMGetFontContainer) {
+    c.args.u32();
+    c.args.ptr();
+    c.ret(uint32_t(-982));
+}
 // short TextWidth(const void *text, short firstByte, short byteCount): the Mac Roman text's width in the port's font.
 B32_THUNK(_TextWidth) {
     GuestAddr text = c.args.ptr();
@@ -918,8 +1062,14 @@ B32_THUNK(_RealFont) {
     c.ret(b32::appkit::quickDrawFamilyName(family).empty() ? 0 : 1);
 }
 // GDHandle GetGWorldDevice(GWorldPtr): the screen's, which every GWorld here is made for.
+// GDHandle GetGWorldDevice(GWorldPtr): an offscreen port's own device, a window's the screen's.
 B32_THUNK(_GetGWorldDevice) {
-    c.args.ptr();
+    GuestAddr port = c.args.ptr();
+    {
+        std::lock_guard guard(portsLock);
+        auto it = worldDevices.find(port);
+        if (it != worldDevices.end()) return c.ret(it->second);
+    }
     c.ret(screenDeviceHandle(c.rt));
 }
 
@@ -1244,6 +1394,28 @@ B32_THUNK(_NewPalette) {
     GuestAddr handle = c.heap.calloc(1, 4);
     c.mem.write<uint32_t>(handle, c.heap.calloc(1, 4));
     c.ret(handle);
+}
+// void GetEntryUsage(PaletteHandle, short entry, short *usage, short *tolerance): palettes hold no entries here.
+B32_THUNK(_GetEntryUsage) {
+    c.args.ptr();
+    c.args.i32();
+    GuestAddr usage = c.args.ptr(), tolerance = c.args.ptr();
+    if (usage) c.mem.write<int16_t>(usage, 0);
+    if (tolerance) c.mem.write<int16_t>(tolerance, 0);
+}
+// void AnimatePalette(WindowRef, CTabHandle, short srcIndex, short dstEntry, short count): there is no colour
+// lookup table to animate (every port is direct colour).
+B32_THUNK(_AnimatePalette) {
+    c.args.ptr();
+    c.args.ptr();
+    c.args.i32();
+    c.args.i32();
+    c.args.i32();
+}
+// void Palette2CTab(PaletteHandle, CTabHandle): the palette holds no colours, so the table is left as it is.
+B32_THUNK(_Palette2CTab) {
+    c.args.ptr();
+    c.args.ptr();
 }
 // void DisposePalette(PaletteHandle)
 B32_THUNK(_DisposePalette) { c.args.ptr(); }

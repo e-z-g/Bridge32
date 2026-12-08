@@ -1659,6 +1659,39 @@ B32_THUNK(_FixDiv) {
     if (b == 0) return c.ret(a < 0 ? 0x80000000u : 0x7FFFFFFFu);
     c.ret(uint32_t(int32_t(std::clamp<int64_t>((a << 16) / b, INT32_MIN, INT32_MAX))));
 }
+// Fixed FixRatio(short numer, short denom): numer / denom in 16.16, the largest value of numer's sign for 0.
+B32_THUNK(_FixRatio) {
+    int64_t a = int16_t(c.args.i32()), b = int16_t(c.args.i32());
+    if (b == 0) return c.ret(a < 0 ? 0x80000000u : 0x7FFFFFFFu);
+    c.ret(uint32_t(int32_t(std::clamp<int64_t>((a << 16) / b, INT32_MIN, INT32_MAX))));
+}
+// void Enqueue(QElemPtr, QHdrPtr): the element put at the queue's tail (OSUtils.h, 68k-aligned: QHdr qFlags 0,
+// qHead 2, qTail 6; an element's qLink at 0).
+B32_THUNK(_Enqueue) {
+    GuestAddr element = c.args.ptr(), header = c.args.ptr();
+    static std::mutex lock;
+    std::lock_guard guard(lock);
+    c.mem.write<uint32_t>(element, 0);
+    if (GuestAddr tail = c.mem.read<uint32_t>(header + 6)) c.mem.write<uint32_t>(tail, element);
+    else c.mem.write<uint32_t>(header + 2, element);
+    c.mem.write<uint32_t>(header + 6, element);
+}
+// OSErr NMInstall(NMRecPtr): a request for the user's attention, logged and not shown.
+B32_THUNK(_NMInstall) {
+    c.args.ptr();
+    log("NMInstall: a notification, not shown");
+    c.ret(0);
+}
+// void SleepQInstall(SleepQRecPtr): there are no sleep requests to pass on.
+B32_THUNK(_SleepQInstall) { c.args.ptr(); }
+// Boolean OTAtomicSetBit(UInt8 *, OTByteCount bit): the bit set (bit 0 the mask 0x01, OpenTransport.h), its old
+// value returned.
+B32_THUNK(_OTAtomicSetBit) {
+    GuestAddr byte = c.args.ptr();
+    uint32_t bit = c.args.u32() & 7;
+    uint8_t old = __atomic_fetch_or(c.mem.ptr<uint8_t>(byte), uint8_t(1u << bit), __ATOMIC_SEQ_CST);
+    c.ret((old >> bit) & 1);
+}
 // long BitAnd(long, long)
 B32_THUNK(_BitAnd) {
     uint32_t a = c.args.u32(), b = c.args.u32();

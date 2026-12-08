@@ -1727,6 +1727,12 @@ B32_THUNK(_GetFrontProcess) {
     c.ret(0);
 }
 B32_THUNK(_SetFrontProcess) { c.ret(0); }
+// OSErr ShowHideProcess(const ProcessSerialNumber *, Boolean visible): the program's windows stay as they are.
+B32_THUNK(_ShowHideProcess) {
+    c.args.ptr();
+    c.args.u32();
+    c.ret(0);
+}
 // CoreGraphics Services' private process calls, which SDL 1.2's SDLMain uses
 // to bring an app started outside a bundle to the front. The shell is already
 // a foreground app, so each succeeds without doing anything.

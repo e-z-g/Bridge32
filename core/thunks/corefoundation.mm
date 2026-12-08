@@ -42,7 +42,7 @@ constexpr CFunction kCoreFoundation[] = {
     {"CFRunLoopWakeUp", "v:o"}, {"CFRunLoopRun", "v:"},
     {"CFRunLoopAddTimer", "v:ooo"}, {"CFRunLoopTimerInvalidate", "v:o"},
     {"CFStringAppendCString", "v:opu"},
-    {"CFStringCreateWithCString", "o:opu"}, {"CFStringGetCString", "B:opzu"},
+    {"CFStringCreateWithPascalString", "o:opu"}, {"CFStringCreateWithCString", "o:opu"}, {"CFStringGetCString", "B:opzu"},
     {"CFStringGetLength", "z:o"}, {"CFStringCreateMutable", "o:oz"}, {"CFStringCreateCopy", "o:oo"},
     {"CFStringGetFileSystemRepresentation", "B:opz"}, {"CFStringGetMaximumSizeOfFileSystemRepresentation", "z:o"},
     {"CFStringCompare", "z:ooz"}, {"CFStringGetIntValue", "i:o"}, {"CFStringGetDoubleValue", "d:o"},

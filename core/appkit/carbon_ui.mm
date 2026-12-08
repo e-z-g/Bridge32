@@ -1596,6 +1596,36 @@ void disposeWindow(Call &c, GuestAddr handle);
 }
 B32_THUNK(_DisposeWindow) { disposeWindow(c, c.args.ptr()); }
 // OSStatus ReleaseWindow(WindowRef): the window is let go of once, which no one else holds here: disposed.
+// OSStatus GetWindowProxyIcon(WindowRef, IconRef *): no window has a proxy icon here (errWindowDoesNotHaveProxy).
+B32_THUNK(_GetWindowProxyIcon) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(-5602));
+}
+// OSStatus ValidWindowRect(WindowRef, const Rect *): a window is drawn whole each time, so nothing is invalid.
+B32_THUNK(_ValidWindowRect) {
+    c.args.ptr();
+    c.args.ptr();
+    c.ret(0);
+}
+// OSStatus CreateStandardFontMenu(MenuRef, MenuItemIndex after, MenuID firstHierMenuID, OptionBits, ItemCount *):
+// no fonts are listed (a program's own font menu stays empty).
+B32_THUNK(_CreateStandardFontMenu) {
+    c.args.ptr();
+    c.args.u32();
+    c.args.u32();
+    c.args.u32();
+    GuestAddr count = c.args.ptr();
+    if (count) c.mem.write<uint32_t>(count, 0);
+    c.ret(0);
+}
+// OSErr UnregisterIconRef(OSType creator, OSType iconType): no icons are registered.
+B32_THUNK(_UnregisterIconRef) {
+    c.args.u32();
+    c.args.u32();
+    c.ret(0);
+}
 B32_THUNK(_ReleaseWindow) {
     disposeWindow(c, c.args.ptr());
     c.ret(0);
