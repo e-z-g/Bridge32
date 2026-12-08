@@ -504,7 +504,13 @@ B32_THUNK(_UCConvertCFAbsoluteTimeToSeconds) {
     c.mem.write<uint32_t>(out, seconds);
     c.ret(uint32_t(status));
 }
-B32_THUNK(_HideMenuBar) { [NSMenu setMenuBarVisible:NO]; }
+// HideMenuBar: the menu bar put away while the program is active, but not with B32_WINDOWED (or B32Windowed in the
+// app's Info.plist), where the program is in a window: there the bar was a black band over the desktop while it was
+// active (Subway Scramble's Director projector in ClarusCrate, 8 December 2026).
+B32_THUNK(_HideMenuBar) {
+    static const bool windowed = getenv("B32_WINDOWED") || [[NSBundle.mainBundle objectForInfoDictionaryKey:@"B32Windowed"] boolValue];
+    if (!windowed) [NSMenu setMenuBarVisible:NO];
+}
 B32_THUNK(_ShowMenuBar) { [NSMenu setMenuBarVisible:YES]; }
 B32_THUNK(_UpdateSystemActivity) { c.ret(0); }
 
