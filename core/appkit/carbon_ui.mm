@@ -1240,7 +1240,12 @@ GuestAddr windowRefForCocoaWindow(Runtime &rt, NSWindow *ns) {
     auto *window = new CWindow{};
     // A port like registerWindow's, without taking over the content view or the delegate.
     window->handle = newWindowRecord(rt);
-    window->window = ns;
+    // Kept alive while its record is: a program closes its own window, which AppKit then frees, and the picture
+    // queued for the record still asks for its frame. A Unity 3 player closes its first window and opens another
+    // (its windowRef taken for both): TouchFly, Ballistic and Bouncy Toys ended with a segfault in
+    // showWindowPixels, with no crash report kept, 4 to 6 s in (8 December 2026). A window at a freed one's
+    // address would also have been taken for it.
+    window->window = [ns retain];
     window->content = ns.contentView;
     windows[window->handle] = window;
     b32::appkit::syncWindowPort(rt, window->handle);
