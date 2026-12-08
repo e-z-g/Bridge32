@@ -102,7 +102,14 @@ struct CWindow {
     // among sliders and text, which the black screen behind it hid).
     bool panesOnly = false;
     uint32_t windowClass = 6;  // CreateNewWindow's WindowClass (MacWindows.h; 6 kDocumentWindowClass), for GetWindowClass
+    NSRect hostFrame = NSZeroRect;  // the frame when last seen to move (windowDidMove:)
+    bool userMoved = false;         // dragged by its title bar since the picture was last shown
 };
+// The program's desk in a window (B32_WINDOWED): below, before makeNSWindow.
+NSPoint guestToCocoa(double h, double v);
+NSPoint quartzToGuest(NSPoint quartz);
+CGFloat screenTop();
+void noteWindowMoved(NSWindow *ns);
 struct CEvent {
     uint32_t cls, kind;
     double when;
@@ -284,6 +291,7 @@ extern double lastClassicPull;
             return;
         }
 }
+- (void)windowDidMove:(NSNotification *)note { noteWindowMoved(note.object); }
 - (void)windowDidBecomeKey:(NSNotification *)note { [self sendActivation:note kind:5]; }
 - (void)windowDidResignKey:(NSNotification *)note { [self sendActivation:note kind:6]; }
 @end
@@ -653,6 +661,7 @@ CWindow *registerWindow(Call &c, NSWindow *ns) {
         ns.acceptsMouseMovedEvents = YES;
         [ns makeFirstResponder:content2];
         ns.delegate = responder();
+        window->hostFrame = ns.frame;
         ns.releasedWhenClosed = NO;
     });
     windows[window->handle] = window;
@@ -731,14 +740,17 @@ void showWindowPixels(Runtime &rt, CWindow *w) {
         // showed black until the program drew again (Subway Scramble's projector, 8 December 2026).
         static std::unordered_map<CWindow *, NSRect> shownAt;
         auto at = shownAt.find(w);
-        if (at != shownAt.end() && w->window.visible && !w->panesOnly && last.size() == rowLength * height &&
+        if (at != shownAt.end() && w->userMoved && w->window.visible && !w->panesOnly && last.size() == rowLength * height &&
             NSEqualSizes(at->second.size, g.size) && !NSEqualPoints(at->second.origin, g.origin)) {
             for (size_t y = 0; y < height; y++)
                 std::memcpy(mem->ptr<uint8_t>(base + uint32_t(t - top + int(y)) * rowBytes + uint32_t(l - left) * 4),
                             last.data() + y * rowLength, rowLength);
             b32::appkit::syncWindowPort(*runtime, w->handle);
+            if (getenv("B32_TRACE_WINDOWS"))
+                log("window 0x%08x moved from %g,%g to %g,%g: its pixels copied", w->handle, at->second.origin.x, at->second.origin.y, g.origin.x, g.origin.y);
         }
         shownAt[w] = g;
+        w->userMoved = false;
         bool same = last.size() == rowLength * height && (w->panesOnly || view.layer.contents);
         for (size_t y = 0; same && y < height; y++)
             same = std::memcmp(last.data() + y * rowLength, mem->ptr<uint8_t>(base + uint32_t(t - top + int(y)) * rowBytes + uint32_t(l - left) * 4),
@@ -797,12 +809,13 @@ namespace b32::appkit {
 void windowsAbove(GuestAddr port, std::vector<std::array<int, 4>> &out) {
     CWindow *w = windowOf(port);
     if (!w) return;
-    CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
+    CGFloat screen = screenTop();
     for (NSWindow *ns in NSApp.orderedWindows) {
         if (ns == w->window) return;
         if (!ns.visible) continue;
         NSRect f = ns.frame;
-        out.push_back({int(screen - NSMaxY(f)), int(f.origin.x), int(screen - f.origin.y), int(NSMaxX(f))});
+        NSPoint corner = quartzToGuest(NSMakePoint(f.origin.x, screen - NSMaxY(f)));
+        out.push_back({int(corner.y), int(corner.x), int(corner.y + f.size.height), int(corner.x + f.size.width)});
     }
 }
 bool syncWindowPort(Runtime &rt, GuestAddr port) {
@@ -871,13 +884,57 @@ void runOnMainThread(void (^work)(void)) {
     }
 }
 
+// With B32_WINDOWED (or B32Windowed in the app's Info.plist) the program's windows are a desk of their own on the
+// screen: its global coordinates are the screen's less deskOffset. The offset puts the first large window the program
+// makes in the middle of the screen, where a full-screen program put its picture in the top left corner (Subway
+// Scramble's Director projector), and a window dragged by its title bar takes the desk with it: the offset changes,
+// the program's other windows move as much, and the program sees no window move. Without B32_WINDOWED the offset is
+// nothing.
+bool windowedMode() {
+    static const bool windowed = getenv("B32_WINDOWED") || [[NSBundle.mainBundle objectForInfoDictionaryKey:@"B32Windowed"] boolValue];
+    return windowed;
+}
+NSPoint deskOffset = NSZeroPoint;
+bool deskPlaced = false;
+bool movingDesk = false;     // moving the program's windows along with a dragged one
+bool guestDragging = false;  // DragWindow's own loop is moving a window
+CGFloat screenTop() { return NSScreen.screens.firstObject.frame.size.height; }
+// A global point of the program's as AppKit's screen point (bottom left origin), and back.
+NSPoint guestToCocoa(double h, double v) { return NSMakePoint(h + deskOffset.x, screenTop() - (v + deskOffset.y)); }
+NSPoint quartzToGuest(NSPoint quartz) { return NSMakePoint(quartz.x - deskOffset.x, quartz.y - deskOffset.y); }
+// Whether a borderless window is the program's picture, to have a title bar in a window: big, and small enough that
+// the bar fits on the screen with it.
+bool isPictureWindow(NSSize size) {
+    NSRect visible = NSScreen.mainScreen.visibleFrame;
+    return size.width >= 400 && size.height >= 300 && size.width <= visible.size.width && size.height + 28 <= visible.size.height;
+}
+void moveAllWindowsBy(CGFloat dx, CGFloat dy, NSWindow *except);
 NSWindow *makeNSWindow(NSRect contentRect, NSWindowStyleMask style) {
+    if (windowedMode() && !deskPlaced && isPictureWindow(contentRect.size)) {
+        // The desk so that this window's content is in the middle of the screen's room for windows, its title bar
+        // included.
+        NSRect visible = NSScreen.mainScreen.visibleFrame;
+        CGFloat left = std::floor(NSMidX(visible) - contentRect.size.width / 2);
+        CGFloat top = std::floor(screenTop() - NSMaxY(visible) + (visible.size.height - contentRect.size.height + 28) / 2);
+        NSPoint before = deskOffset;
+        deskOffset = NSMakePoint(left - contentRect.origin.x, top - contentRect.origin.y);
+        deskPlaced = true;
+        // Windows made before it keep their places on the program's desk.
+        CGFloat dx = deskOffset.x - before.x, dy = deskOffset.y - before.y;
+        runOnMainThread(^{ moveAllWindowsBy(dx, -dy, nil); });
+        log("B32_WINDOWED: the program's desk %g,%g from the screen's top left, its %gx%g window in the middle", deskOffset.x,
+            deskOffset.y, contentRect.size.width, contentRect.size.height);
+    }
+    // A frameless picture gets a title bar to move it by, named for the application.
+    bool titled = windowedMode() && style == NSWindowStyleMaskBorderless && isPictureWindow(contentRect.size);
+    if (titled) style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
     // Carbon's rectangles are global with the origin at the top left of the main display.
-    CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
-    NSRect cocoa = NSMakeRect(contentRect.origin.x, screen - NSMaxY(contentRect), contentRect.size.width, contentRect.size.height);
+    NSPoint corner = guestToCocoa(contentRect.origin.x, NSMaxY(contentRect));
+    NSRect cocoa = NSMakeRect(corner.x, corner.y, contentRect.size.width, contentRect.size.height);
     __block NSWindow *made = nil;
     runOnMainThread(^{
         made = [[NSWindow alloc] initWithContentRect:cocoa styleMask:style backing:NSBackingStoreBuffered defer:NO];
+        if (titled) made.title = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: @"";
     });
     return made;
 }
@@ -894,8 +951,39 @@ NSRect readRect(Call &c, GuestAddr in) {
 }
 NSRect globalBounds(CWindow *w) {
     NSRect content = [w->window contentRectForFrameRect:w->window.frame];
-    CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
-    return NSMakeRect(content.origin.x, screen - NSMaxY(content), content.size.width, content.size.height);
+    NSPoint corner = quartzToGuest(NSMakePoint(content.origin.x, screenTop() - NSMaxY(content)));
+    return NSMakeRect(corner.x, corner.y, content.size.width, content.size.height);
+}
+// A window that moved: by the person, dragging its title bar (the button held, and neither the program's DragWindow
+// nor the desk moving it), it takes the desk and the program's other windows with it in a window (B32_WINDOWED), and
+// otherwise is marked for its picture to follow it (showWindowPixels).
+void noteWindowMoved(NSWindow *ns) {
+    for (auto &[handle, w] : windows) {
+        if (w->window != ns) continue;
+        NSRect was = w->hostFrame;
+        w->hostFrame = ns.frame;
+        if (movingDesk || guestDragging || NSIsEmptyRect(was) || !(NSEvent.pressedMouseButtons & 1)) return;
+        CGFloat dx = ns.frame.origin.x - was.origin.x, dy = ns.frame.origin.y - was.origin.y;
+        if (windowedMode()) {
+            deskOffset.x += dx;
+            deskOffset.y -= dy;
+            moveAllWindowsBy(dx, dy, ns);
+        } else {
+            w->userMoved = true;
+        }
+        return;
+    }
+}
+void moveAllWindowsBy(CGFloat dx, CGFloat dy, NSWindow *except) {
+    if (!dx && !dy) return;
+    movingDesk = true;
+    for (auto &[handle, w] : windows) {
+        if (w->window == except) continue;
+        NSRect frame = w->window.frame;
+        [w->window setFrameOrigin:NSMakePoint(frame.origin.x + dx, frame.origin.y + dy)];
+        w->hostFrame = w->window.frame;
+    }
+    movingDesk = false;
 }
 
 // --- pumping -----------------------------------------------------------------------------
@@ -937,9 +1025,9 @@ uint16_t carbonModifiers(NSEventModifierFlags flags) {
 NSPoint globalMouse() {
     double sx, sy;
     bool down;
-    if (b32::appkit::scriptedPointer(sx, sy, down)) return NSMakePoint(sx, sy);
+    if (b32::appkit::scriptedPointer(sx, sy, down)) return quartzToGuest(NSMakePoint(sx, sy));
     NSPoint p = NSEvent.mouseLocation;
-    return NSMakePoint(p.x, NSScreen.screens.firstObject.frame.size.height - p.y);
+    return quartzToGuest(NSMakePoint(p.x, screenTop() - p.y));
 }
 
 // When the guest last pulled an event itself.
@@ -1984,9 +2072,9 @@ B32_THUNK(_MoveWindow) {
     CWindow *w = windowOf(handle);
     if (!w) return;
     runOnMainThread(^{
-        CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
         NSRect content = [w->window contentRectForFrameRect:w->window.frame];
-        content.origin = NSMakePoint(h, screen - v - content.size.height);
+        NSPoint corner = guestToCocoa(h, v + content.size.height);
+        content.origin = corner;
         [w->window setFrame:[w->window frameRectForContentRect:content] display:YES];
         if (front) [w->window makeKeyAndOrderFront:nil];
     });
@@ -2025,20 +2113,21 @@ B32_THUNK(_DragWindow) {
     runOnMainThread(^{ [w->window makeKeyAndOrderFront:nil]; });
     NSRect start = globalBounds(w);
     NSPoint from = globalMouse();
+    guestDragging = true;
     for (int guard = 0; guard < 100000 && (pressedButtons() & 1); guard++) {
         if (pthread_main_np()) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
         else usleep(10000);
         NSPoint now = globalMouse();
         int h = int(start.origin.x + now.x - from.x), v = int(std::max(22.0, start.origin.y + now.y - from.y));
         runOnMainThread(^{
-            CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
             NSRect frame = w->window.frame;
-            frame.origin = NSMakePoint(h, screen - v - frame.size.height);
+            frame.origin = guestToCocoa(h, v + frame.size.height);
             NSRect content = [w->window contentRectForFrameRect:frame];
             frame.origin.x += frame.origin.x - content.origin.x;
             [w->window setFrameOrigin:frame.origin];
         });
     }
+    guestDragging = false;
     b32::appkit::syncWindowPort(c.rt, handle);
 }
 // void SendBehind(WindowRef, WindowRef behind): behind that window, or to the back (0).
@@ -2084,8 +2173,8 @@ B32_THUNK(_SetWindowBounds) {
     // 0 x 0 and nothing showed.
     if (rect.size.width <= 0 || rect.size.height <= 0) return c.ret(0);
     if (w) {
-        CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
-        NSRect cocoa = NSMakeRect(rect.origin.x, screen - NSMaxY(rect), rect.size.width, rect.size.height);
+        NSPoint corner = guestToCocoa(rect.origin.x, NSMaxY(rect));
+        NSRect cocoa = NSMakeRect(corner.x, corner.y, rect.size.width, rect.size.height);
         [w->window setFrame:[w->window frameRectForContentRect:cocoa] display:YES];
         b32::appkit::syncWindowPort(c.rt, w->handle);  // the port follows
     }
@@ -4402,7 +4491,7 @@ bool postGoAwayClick(NSWindow *window) {
     NSRect box = [window convertRectToScreen:[close convertRect:close.bounds toView:nil]];
     PumpedEvent event;
     event.valid = true;
-    event.where = NSMakePoint(NSMidX(box), NSScreen.screens.firstObject.frame.size.height - NSMidY(box));
+    event.where = quartzToGuest(NSMakePoint(NSMidX(box), screenTop() - NSMidY(box)));
     event.modifiers = carbonModifiers(NSEvent.modifierFlags);
     event.what = 1;
     postedEvents.push_back(event);
@@ -5050,8 +5139,7 @@ B32_THUNK(_FindWindow) {
     b32::appkit::splitPoint(packed, v, h);
     if (out) c.mem.write<uint32_t>(out, 0);
     NSArray<NSWindow *> *ordered = NSApp.orderedWindows;
-    CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
-    NSPoint cocoa = NSMakePoint(h, screen - v);
+    NSPoint cocoa = guestToCocoa(h, v);
     for (NSWindow *ns in ordered) {
         if (!ns.visible || !NSPointInRect(cocoa, ns.frame)) continue;
         for (auto &[handle, w] : windows) {
@@ -5089,8 +5177,7 @@ B32_THUNK(_FindWindowOfClass) {
     __block GuestAddr found = 0;
     __block int16_t code = 0;
     runOnMainThread(^{
-        CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
-        NSPoint cocoa = NSMakePoint(h, screen - v);
+        NSPoint cocoa = guestToCocoa(h, v);
         for (NSWindow *ns in NSApp.orderedWindows) {
             if (!ns.visible || !NSPointInRect(cocoa, ns.frame)) continue;
             for (auto &[handle, w] : windows)
@@ -5131,10 +5218,7 @@ B32_THUNK(_MoveWindowStructure) {
     CWindow *w = windowOf(handle);
     if (!w) return c.ret(uint32_t(int32_t(-5600)));
     runOnMainThread(^{
-        CGFloat screen = NSScreen.screens.firstObject.frame.size.height;
-        NSRect frame = w->window.frame;
-        [w->window setFrameTopLeftPoint:NSMakePoint(h, screen - v)];
-        (void)frame;
+        [w->window setFrameTopLeftPoint:guestToCocoa(h, v)];
     });
     b32::appkit::syncWindowPort(c.rt, handle);
     c.ret(0);
@@ -6207,3 +6291,46 @@ B32_THUNK(_FindControlUnderMouse) {
 }
 // OSStatus PMSetOrientation(PMPageFormat, PMOrientation, Boolean lock): nothing is printed here.
 B32_THUNK(_PMSetOrientation) { c.ret(0); }
+
+namespace {
+// A process's ProcessSerialNumber as the events carry it: {0, its pid}.
+void setProcessParam(GuestAddr event, pid_t pid) {
+    const uint32_t psn[2] = {GuestMemory::inGuestOrder(uint32_t(0)), GuestMemory::inGuestOrder(uint32_t(pid))};
+    setParamBytes(event, 'psn ', psn, sizeof psn);  // kEventParamProcessID, typeProcessSerialNumber
+}
+}  // namespace
+
+namespace b32::appkit {
+// An application the program opened (LSOpenFromRefSpec), followed as Carbon followed it for the program:
+// kEventAppLaunchNotification (class 'appl', kind 4) once it has started and kEventAppTerminated (6) when it quits,
+// each with its process in kEventParamProcessID, to the application's handlers. While it runs this process has no
+// Dock icon of its own (a launcher left to wait shows one icon, the game's), and gets it back when it quits. Subway
+// Scramble's DRM wrapper handles both events, and with neither it stayed open, a second Dock icon, after the game
+// had quit (8 December 2026).
+void followOpenedApplication(pid_t pid) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        Runtime &rt = runtime();
+        GuestAddr launched = makeEvent(rt, 'appl', 4);
+        setProcessParam(launched, pid);
+        setParam<int32_t>(launched, 'err ', 0);    // kEventParamLaunchErr
+        setParam<uint32_t>(launched, 'lref', 0);   // kEventParamLaunchRefCon
+        if (applicationTarget) dispatchTo(launched, applicationTarget);
+        releaseEvent(rt, launched);
+        NSApp.activationPolicy = NSApplicationActivationPolicyAccessory;
+        dispatch_source_t exit = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, uintptr_t(pid), DISPATCH_PROC_EXIT,
+                                                        dispatch_get_main_queue());
+        dispatch_source_set_event_handler(exit, ^{
+            dispatch_source_cancel(exit);
+            dispatch_release(exit);
+            NSApp.activationPolicy = NSApplicationActivationPolicyRegular;
+            Runtime &rt = runtime();
+            GuestAddr ended = makeEvent(rt, 'appl', 6);
+            setProcessParam(ended, pid);
+            if (applicationTarget) dispatchTo(ended, applicationTarget);
+            releaseEvent(rt, ended);
+            log("the application this one opened (pid %d) has quit: kEventAppTerminated sent", int(pid));
+        });
+        dispatch_resume(exit);
+    });
+}
+}  // namespace b32::appkit

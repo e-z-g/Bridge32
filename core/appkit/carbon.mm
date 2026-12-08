@@ -2042,6 +2042,7 @@ B32_THUNK(_LSOpenFromRefSpec) {
     log("LSOpenFromRefSpec %s: pid %d", reinterpret_cast<const char *>(path), int(pid));
     if (pid < 0) return c.ret(uint32_t(int32_t(kLSLaunchInProgressErr)));
     if (launched) c.mem.copyIn(launched, fsRef(c, target), sizeof(FSRef));
+    b32::appkit::followOpenedApplication(pid);
     c.ret(0);
 }
 

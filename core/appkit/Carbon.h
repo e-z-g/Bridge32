@@ -32,6 +32,9 @@ bool showCarbonWindowPort(Runtime &rt, GuestAddr port);
 // A resource as a guest handle, in the guest's byte order (carbon_files.mm); 0 if there is none.
 GuestAddr guestResource(Call &c, uint32_t type, int16_t id);
 void showCarbonWindows(Runtime &rt);
+// Sends the program kEventAppLaunchNotification for an application it opened (pid), and kEventAppTerminated when that
+// quits; the program has no Dock icon meanwhile (carbon_ui.mm).
+void followOpenedApplication(pid_t pid);
 // The handle of the GDevice standing for the main screen (GetMainDevice's).
 GuestAddr mainDeviceHandle(Runtime &rt);
 // Makes the guest a running Mac application the first time Carbon UI is used.
