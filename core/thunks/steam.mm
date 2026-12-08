@@ -65,6 +65,12 @@ namespace sdk121 {
 namespace sdk135 {
 #include "steam_vtables_135.inc"
 }
+namespace sdk112 {
+#include "steam_vtables_112.inc"
+}
+namespace sdk111 {
+#include "steam_vtables_111.inc"
+}
 
 const SteamInterface *findInterface(const std::string &version) {
     // SDK 1.35 (2015) first: where an interface version is in an older SDK too, its table there is the same or a
@@ -84,6 +90,13 @@ const SteamInterface *findInterface(const std::string &version) {
         if (version == i.version) return &i;
     // SDK 1.16 (2011): SteamClient011 and its fellows, which The Walking Dead's libsteam_api asks for.
     for (const auto &i : sdk116::k_steamInterfaces_116)
+        if (version == i.version) return &i;
+    // SDK 1.12 (2010): SteamClient010, which the later CEG bundle asks for (Poker Night, Back to the Future).
+    for (const auto &i : sdk112::k_steamInterfaces_112)
+        if (version == i.version) return &i;
+    // SDK 1.11 (2010) last: its interfaces in later SDKs are the same or longer there. SteamClient009 and
+    // SteamUser014, which the DRM bundle of Steam's CEG asks for (Telltale's Steam episodes).
+    for (const auto &i : sdk111::k_steamInterfaces_111)
         if (version == i.version) return &i;
     return nullptr;
 }

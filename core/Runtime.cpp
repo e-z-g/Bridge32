@@ -638,6 +638,54 @@ void Runtime::load(const std::string &path) {
         mem_->write<uint32_t>(image_.dyldSection + 4, thunks_->stubFor("__dyld_func_lookup"));
     }
     bridge_->setupImage(image_);
+#if defined(B32_GUEST_I386)
+    // Steam's executable protection (CEG): a stub in the program's own __LINKEDIT, mapped executable there (an
+    // ordinary __LINKEDIT is read-only), which reads dyld's Mach-O header where 10.4 to 10.6 loaded it, 0x8fe00000, walks its load commands to
+    // the symbol table and takes _dyld_func_lookup from it (Telltale's Steam episodes). A page there stands in for
+    // dyld: a header, __TEXT and __LINKEDIT, and a symbol table whose _dyld_func_lookup is Bridge32's.
+    if (image_.executableLinkedit) {
+        constexpr GuestAddr kDyld = 0x8fe00000;
+        mem_->map(kDyld, GuestMemory::kPageSize);
+        GuestAddr at = kDyld;
+        auto put = [&](uint32_t v) { mem_->write<uint32_t>(at, v); at += 4; };
+        auto name16 = [&](const char *n) {
+            char buf[16] = {};
+            std::strncpy(buf, n, 16);
+            std::memcpy(mem_->ptr<char>(at), buf, 16);
+            at += 16;
+        };
+        const char *names[] = {"__dyld_func_lookup", "_dyld_func_lookup"};
+        constexpr uint32_t kLinkedit = 0x1000, nsyms = 2;
+        uint32_t strsize = 1;
+        for (const char *n : names) strsize += uint32_t(std::strlen(n)) + 1;
+        put(0xfeedface); put(7); put(3); put(7);  // MH_MAGIC, CPU_TYPE_I386, CPU_SUBTYPE_I386_ALL, MH_DYLINKER
+        put(3); put(56 + 56 + 24); put(0);        // three load commands
+        put(1); put(56); name16("__TEXT"); put(kDyld); put(kLinkedit); put(0); put(kLinkedit); put(5); put(5); put(0); put(0);
+        put(1); put(56); name16("__LINKEDIT"); put(kDyld + kLinkedit); put(0x1000); put(kLinkedit); put(0x1000);
+        put(1); put(1); put(0); put(0);
+        put(2); put(24); put(kLinkedit); put(nsyms); put(kLinkedit + nsyms * 12); put(strsize);  // LC_SYMTAB
+        GuestAddr sym = kDyld + kLinkedit, str = sym + nsyms * 12;
+        uint32_t strx = 1;
+        GuestAddr lookup = thunks_->stubFor("__dyld_func_lookup");
+        for (const char *n : names) {
+            mem_->write<uint32_t>(sym, strx);
+            mem_->write<uint8_t>(sym + 4, 0x0f);  // N_SECT | N_EXT
+            mem_->write<uint8_t>(sym + 5, 1);
+            mem_->write<uint16_t>(sym + 6, 0);
+            mem_->write<uint32_t>(sym + 8, lookup);
+            std::memcpy(mem_->ptr<char>(str + strx), n, std::strlen(n) + 1);
+            strx += uint32_t(std::strlen(n)) + 1;
+            sym += 12;
+        }
+        log("__LINKEDIT is executable (Steam's CEG): a stand-in dyld at 0x%08x", kDyld);
+        for (const auto &[segment, name] : {std::pair{"__DATA", "__la_symbol_ptr"}, {"__DATA", "__nl_symbol_ptr"},
+                                            {"__DATA", "__dyld"}, {"__IMPORT", "__pointers"}, {"__IMPORT", "__jump_table"}})
+            if (const Section *kept = image_.section(segment, name); kept && kept->size) {
+                const uint8_t *from = mem_->ptr<uint8_t>(kept->addr);
+                cegKept_.push_back({kept->addr, std::vector<uint8_t>(from, from + kept->size)});
+            }
+    }
+#endif
     // A Mach-O program in a bundle had Resources/<program>.rsrc opened for it at launch too (Key Caps' pictures).
     openProgramResources(*this, path);
 #if defined(B32_GUEST_PPC)

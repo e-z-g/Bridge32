@@ -23,6 +23,7 @@
 #include <map>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -118,6 +119,107 @@ B32_THUNK(__dyld_get_image_header) {
     uint32_t i = c.args.u32();
     c.ret(i < c.rt.imageCount() ? c.rt.imageAt(i).base : 0);
 }
+// NSObjectFileImage and NSModule: a bundle loaded by the old calls, from a file or from memory (Steam's CEG stub
+// decrypts its DRM bundle into vm_allocate memory and links it with these). Bridge32's loader reads files, so bytes
+// from memory are written to ~/Library/Application Support/Bridge32/From memory/<checksum>.bundle first. An object
+// file image is a number standing for its file; a module is the loader's library handle.
+namespace {
+std::mutex objectImagesLock;
+std::map<uint32_t, std::string> objectImages;
+uint32_t nextObjectImage = 1;
+uint32_t lastLinkedModule = 0;
+GuestAddr cegSteam = 0;
+uint32_t newObjectImage(const std::string &path) {
+    std::lock_guard guard(objectImagesLock);
+    objectImages[nextObjectImage] = path;
+    return nextObjectImage++;
+}
+}  // namespace
+// NSObjectFileImageReturnCode NSCreateObjectFileImageFromMemory(const void *address, size_t size, NSObjectFileImage *)
+B32_THUNK(_NSCreateObjectFileImageFromMemory) {
+    GuestAddr address = c.args.ptr();
+    uint32_t size = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (size < 4 || c.mem.read<uint32_t>(address) != 0xfeedface) return c.ret(2);  // NSObjectFileImageInappropriateFile
+    const uint8_t *bytes = c.mem.ptr<uint8_t>(address);
+    uint64_t sum = 1469598103934665603ull;  // FNV-1a
+    for (uint32_t i = 0; i < size; i++) sum = (sum ^ bytes[i]) * 1099511628211ull;
+    const char *home = getenv("HOME");
+    std::string folder = std::string(home ? home : "") + "/Library/Application Support/Bridge32/From memory";
+    for (size_t at = 0; (at = folder.find('/', at + 1)) != std::string::npos;) mkdir(folder.substr(0, at).c_str(), 0755);
+    mkdir(folder.c_str(), 0755);
+    char name[40];
+    snprintf(name, sizeof name, "/%016llx.bundle", (unsigned long long)sum);
+    std::string path = folder + name;
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0 || st.st_size != off_t(size)) {
+        FILE *f = fopen(path.c_str(), "wb");
+        if (!f || fwrite(bytes, 1, size, f) != size) {
+            if (f) fclose(f);
+            log("NSCreateObjectFileImageFromMemory: could not write %s", path.c_str());
+            return c.ret(4);  // NSObjectFileImageAccess
+        }
+        fclose(f);
+    }
+    log("NSCreateObjectFileImageFromMemory(0x%08x, %u bytes): written to %s", address, size, path.c_str());
+    if (out) c.mem.write<uint32_t>(out, newObjectImage(path));
+    c.ret(1);  // NSObjectFileImageSuccess
+}
+// NSObjectFileImageReturnCode NSCreateObjectFileImageFromFile(const char *path, NSObjectFileImage *)
+B32_THUNK(_NSCreateObjectFileImageFromFile) {
+    std::string path = c.mem.cstr(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (access(path.c_str(), R_OK) != 0) return c.ret(4);
+    if (out) c.mem.write<uint32_t>(out, newObjectImage(path));
+    c.ret(1);
+}
+// bool NSDestroyObjectFileImage(NSObjectFileImage)
+B32_THUNK(_NSDestroyObjectFileImage) {
+    std::lock_guard guard(objectImagesLock);
+    objectImages.erase(c.args.u32());
+    c.ret(1);
+}
+// NSModule NSLinkModule(NSObjectFileImage, const char *moduleName, uint32_t options)
+B32_THUNK(_NSLinkModule) {
+    uint32_t image = c.args.u32();
+    GuestAddr moduleName = c.args.ptr();
+    std::string path;
+    {
+        std::lock_guard guard(objectImagesLock);
+        if (auto it = objectImages.find(image); it != objectImages.end()) path = it->second;
+    }
+    uint32_t handle = path.empty() ? 0 : c.rt.openLibrary(path, c.cpu);
+    if (handle) lastLinkedModule = handle;
+    log("NSLinkModule(%s as \"%s\") -> %u", path.c_str(), moduleName ? c.mem.cstr(moduleName) : "", handle);
+    c.ret(handle);
+}
+// NSSymbol NSLookupSymbolInModule(NSModule, const char *name): the symbol is its address.
+B32_THUNK(_NSLookupSymbolInModule) {
+    uint32_t module = c.args.u32();
+    std::string name = c.mem.cstr(c.args.ptr());
+    GuestAddr found = c.rt.librarySymbol(module, name);
+    // Steam's CEG stub passes 0 for the module it has just linked: the module linked last is searched then.
+    if (!found && lastLinkedModule && module != lastLinkedModule) found = c.rt.librarySymbol(lastLinkedModule, name);
+    if (!found) log("NSLookupSymbolInModule(%u, %s): not found", module, name.c_str());
+    // The DRM bundle's entry, for a program whose symbol pointers Bridge32 kept (Runtime::restoreAfterCeg): called
+    // through a stand-in that puts them back after it.
+    if (found && name == "_steam" && c.rt.cegKept()) {
+        cegSteam = found;
+        found = c.rt.thunks().stubFor("__b32_ceg_steam");
+    }
+    c.ret(found);
+}
+// int _steam(const GlobalsAndStrings *) of Steam's CEG bundle, which decrypts the program's text and data in place:
+// run, then the program's symbol pointers written back as Bridge32 bound them.
+B32_THUNK(__b32_ceg_steam) {
+    GuestAddr globals = c.args.ptr();
+    uint32_t result = uint32_t(c.cpu.call(cegSteam, {globals}));
+    c.rt.restoreAfterCeg();
+    log("Steam's CEG bundle returned %d; the program's symbol pointers written back", int32_t(result));
+    c.ret(result);
+}
+// bool NSUnLinkModule(NSModule, uint32_t options): the library stays loaded.
+B32_THUNK(_NSUnLinkModule) { c.ret(1); }
 // const struct mach_header *NSAddImage(const char *path, uint32_t options): the old way of loading a library
 // (py2app's start-up, gw0rp's). A system library is the host's, standing as a small header of its own; any other
 // goes through dlopen's loader and is answered with its image's header.

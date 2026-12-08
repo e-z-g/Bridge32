@@ -486,6 +486,17 @@ B32_THUNK(__dyld_func_lookup) {
     c.ret(1);
 }
 
+// void _dyld_lookup_and_bind(const char *symbol, void **address, NSModule *module): what the symbol binds to, as
+// NSLookupAndBindSymbol (Steam's CEG stub gets getpid, ptrace, vm_allocate and NSLinkModule this way).
+B32_THUNK(__dyld_lookup_and_bind) {
+    std::string name = c.mem.cstr(c.args.ptr());
+    GuestAddr address = c.args.ptr(), module = c.args.ptr();
+    GuestAddr found = c.rt.lookUp(name, true);
+    if (!found) log("_dyld_lookup_and_bind(%s): not found", name.c_str());
+    if (address) c.mem.write<uint32_t>(address, found);
+    if (module) c.mem.write<uint32_t>(module, 0);
+}
+
 B32_THUNK(__dyld_lazy_symbol_binding_entry_point) {
     fatal("lazy binding requested, but every symbol pointer is bound at load time");
 }
@@ -498,6 +509,10 @@ constexpr GuestAddr kDlHandle = 0xD1000000;  // any non-null value; never derefe
 // its table of registered symbols when the handle is exactly that.
 constexpr GuestAddr kRtldDefault = 0xFFFFFFFE;
 constexpr GuestAddr kSteamHandle = 0xD1000010;  // the host's steamclient.dylib (steam.mm)
+// steamclient.dylib's path as the guest opened it, and the stand-ins dlsym gave for its functions: dladdr names
+// that file for them, as Steam's later CEG bundle asks (it checks Valve's signature in the file dladdr names).
+std::string steamClientPath;
+std::map<GuestAddr, std::string> steamClientStubs;
 }  // namespace
 bool b32SteamOpen(const std::string &path, const std::string &programDir);
 
@@ -525,6 +540,7 @@ B32_THUNK(_dlopen) {
     if (name.size() >= 17 && name.compare(name.size() - 17, 17, "steamclient.dylib") == 0) {
         std::string program = c.rt.imageCount() ? c.rt.imageAt(0).path : "";
         bool opened = b32SteamOpen(name, program.substr(0, program.rfind('/')));
+        if (opened) steamClientPath = name;
         if (!opened) dlErrorMessage = c.rt.internString("dlopen(" + name + "): image not found");
         c.ret(opened ? kSteamHandle : 0);
         return;
@@ -561,6 +577,7 @@ B32_THUNK(_dlsym) {
         // never stand in for a guest library's own CreateInterface (Source games have one).
         GuestAddr stub = ThunkRegistry::find("_b32steam" + name) ? c.rt.thunks().stubFor("_b32steam" + name) : 0;
         log("dlsym(steamclient, %s) -> 0x%08x", name.c_str(), stub);
+        if (stub) steamClientStubs[stub] = name;
         if (!stub) dlErrorMessage = c.rt.internString("dlsym: symbol not found: " + name);
         c.ret(stub);
         return;
@@ -584,6 +601,15 @@ B32_THUNK(_objc_unsafeClaimAutoreleasedReturnValue) { c.ret(c.args.ptr()); }
 // libraries. Guest Dl_info is { dli_fname, dli_fbase, dli_sname, dli_saddr }.
 B32_THUNK(_dladdr) {
     GuestAddr addr = c.args.ptr(), info = c.args.ptr();
+    if (auto it = steamClientStubs.find(addr); info && it != steamClientStubs.end()) {
+        c.mem.write<uint32_t>(info, c.rt.internString(steamClientPath));
+        c.mem.write<uint32_t>(info + 4, addr & ~0xfffu);
+        c.mem.write<uint32_t>(info + 8, c.rt.internString(it->second.substr(1)));
+        c.mem.write<uint32_t>(info + 12, addr);
+        log("dladdr(0x%08x): %s in the host's %s", addr, it->second.c_str(), steamClientPath.c_str());
+        c.ret(1);
+        return;
+    }
     for (size_t i = 0; info && i < c.rt.imageCount(); i++) {
         const Image &image = c.rt.imageAt(i);
         if (addr < image.base || addr >= image.end) continue;

@@ -1,6 +1,7 @@
 // A guest process: memory, heap, thunks, the loaded executable and its main
 // thread's CPU.
 #pragma once
+#include <cstring>
 
 #include "core/cpu/Cpu.h"
 #include "core/loader/MachO.h"
@@ -64,6 +65,13 @@ public:
     const Image &image() const { return image_; }
     // dyld's image list: the app (0), then the guest libraries in load order.
     size_t imageCount() const { return 1 + libraries_.size(); }
+    // Steam's CEG decrypts the program's data sections in place, symbol pointers included, which Bridge32 bound at
+    // load where dyld leaves lazy ones to be bound later: the bound pointers are kept at load and written back once
+    // the decryption is done (darwin.cpp's stand-in for the DRM bundle's _steam).
+    bool cegKept() const { return !cegKept_.empty(); }
+    void restoreAfterCeg() {
+        for (auto &[addr, bytes] : cegKept_) std::memcpy(mem_->ptr<uint8_t>(addr), bytes.data(), bytes.size());
+    }
     const Image &imageAt(size_t i) const { return i == 0 ? image_ : libraries_[i - 1]; }
     Cpu &mainCpu() { return *cpu_; }
     objc::Bridge &bridge() { return *bridge_; }
@@ -171,6 +179,7 @@ private:
     std::thread commClock_;
     std::atomic<bool> commClockStop_{false};
     std::unique_ptr<GuestHeap> heap_;
+    std::vector<std::pair<GuestAddr, std::vector<uint8_t>>> cegKept_;
     std::unique_ptr<ThunkTable> thunks_;
     CpuFactory makeCpu_;
     std::mutex attachLock_;

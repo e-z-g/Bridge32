@@ -212,8 +212,15 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
         char *end = nullptr;
         step.lo = std::strtoull(range, &end, 0);
         step.hi = end && *end == '-' ? std::strtoull(end + 1, nullptr, 0) : step.lo + 1;
-        step.left = getenv("B32_STEP_MAX") ? std::strtoull(getenv("B32_STEP_MAX"), nullptr, 0) : 200000;
-        step.out = std::fopen(getenv("B32_STEP_FILE") ? getenv("B32_STEP_FILE") : "b32step.bin", "wb");
+        // Opened once, by the first thread's CPU: each thread's CPU comes here, and opening it again emptied it.
+        // Unbuffered: a guest that leaves through _exit (Steam's CEG bundle) would take the last records with it.
+        static bool opened = false;
+        if (!opened) {
+            opened = true;
+            step.left = getenv("B32_STEP_MAX") ? std::strtoull(getenv("B32_STEP_MAX"), nullptr, 0) : 200000;
+            step.out = std::fopen(getenv("B32_STEP_FILE") ? getenv("B32_STEP_FILE") : "b32step.bin", "wb");
+            if (step.out) std::setvbuf(step.out, nullptr, _IONBF, 0);
+        }
         step.cpu = this;
         static auto memAccess = +[](uc_engine *uc, uc_mem_type type, uint64_t address, int size, int64_t value, void *) {
             if (!step.out) return;

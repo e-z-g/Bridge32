@@ -283,6 +283,7 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
             segments.push_back(seg);
             image.end = std::max(image.end, seg.vmaddr + seg.vmsize);
             if (fixedName(seg.segname, 16) == "__TEXT") image.base = seg.vmaddr;
+            if (fixedName(seg.segname, 16) == "__LINKEDIT" && (seg.initprot & VM_PROT_EXECUTE)) image.executableLinkedit = true;
             // A zero-filled segment from address 0 other than __PAGEZERO is a reservation: Cider's WINE (0 to
             // 0x70000000), which Wine maps into later with fixed mmaps. It is left unmapped for those to take.
             bool reservation = seg.vmaddr == 0 && seg.filesize == 0 && fixedName(seg.segname, 16) != "__PAGEZERO";

@@ -39,6 +39,8 @@ struct Image {
     bool hasMain = false;
     GuestAddr entry = 0;
     GuestAddr dyldSection = 0;  // __DATA,__dyld if present
+    // __LINKEDIT mapped executable: Steam's executable protection (CEG) keeps its stub there (Runtime::load).
+    bool executableLinkedit = false;
     std::vector<GuestAddr> initializers;  // __mod_init_func contents
     uint32_t bindCount = 0;
     // External definitions (slid), which other images bind to.

@@ -443,6 +443,9 @@ static const SteamMethod k_SteamGameServerStats001[] = {
     {"ClearUserAchievement", "b:qp"},  // 8
     {"StoreUserStats", "q:q"},  // 9
 };
+static const SteamMethod k_STEAMAPPTICKET_INTERFACE_VERSION001[] = {
+    {"GetAppOwnershipTicketData", "i:ipipppp"},  // 0
+};
 
 static const SteamInterface k_steamInterfaces_125[] = {
     {"SteamClient012", "ISteamClient", k_SteamClient012, 25},
@@ -460,4 +463,5 @@ static const SteamInterface k_steamInterfaces_125[] = {
     {"STEAMUNIFIEDMESSAGES_INTERFACE_VERSION001", "ISteamUnifiedMessages", k_STEAMUNIFIEDMESSAGES_INTERFACE_VERSION001, 5},
     {"SteamGameServer011", "ISteamGameServer", k_SteamGameServer011, 44},
     {"SteamGameServerStats001", "ISteamGameServerStats", k_SteamGameServerStats001, 10},
+    {"STEAMAPPTICKET_INTERFACE_VERSION001", "ISteamAppTicket", k_STEAMAPPTICKET_INTERFACE_VERSION001, 1},
 };
