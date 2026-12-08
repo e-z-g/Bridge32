@@ -251,6 +251,22 @@ B32_THUNK(_getsectbyname) {
     const char *segment = c.mem.cstr(c.args.ptr());
     c.ret(findSection(c, c.rt.imageAt(0).base, segment, c.mem.cstr(c.args.ptr())));
 }
+// const struct segment_command *getsegbyname(const char *seg): the main program's LC_SEGMENT of that name among its
+// load commands (segname at 8), or 0 (BlitzMax's collector reads __DATA's range from it: Invaders Corruption).
+B32_THUNK(_getsegbyname) {
+    const char *segment = c.mem.cstr(c.args.ptr());
+    GuestAddr header = c.rt.imageAt(0).base;
+    if (!header || c.mem.read<uint32_t>(header) != 0xfeedface) return c.ret(0);
+    uint32_t count = c.mem.read<uint32_t>(header + 16);
+    GuestAddr command = header + 28;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t cmd = c.mem.read<uint32_t>(command), size = c.mem.read<uint32_t>(command + 4);
+        if (cmd == 1 /* LC_SEGMENT */ && std::strncmp(c.mem.ptr<char>(command + 8), segment, 16) == 0) return c.ret(command);
+        if (!size) break;
+        command += size;
+    }
+    c.ret(0);
+}
 // char *getsectdata(const char *seg, const char *sect, unsigned long *size): the main program's section's
 // address, as linked, and its size
 B32_THUNK(_getsectdata) {

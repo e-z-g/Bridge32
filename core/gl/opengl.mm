@@ -1102,3 +1102,158 @@ static int unmapRegistration = (ThunkRegistry::all()["_glUnmapBuffer"] = thunkUn
                                 ThunkRegistry::all()["_glUnmapBufferARB"] = thunkUnmapBuffer,
                                 ThunkRegistry::all()["_glFlushMappedBufferRange"] = thunkFlushMappedBufferRange, 0);
 
+
+// --- GLU's tessellator --------------------------------------------------------
+// The host's tessellator does the work; what it hands back goes to the guest's callbacks (gluTessCallback), called on
+// the guest's thread from inside gluTessEndPolygon. A vertex's data is the guest's pointer, passed through as it is.
+// The coordinates given to gluTessVertex are copied, as the host reads them only at gluTessEndPolygon. A combine
+// callback is given guest copies of the new point, the four neighbours' data and their weights, and the vertex data it
+// makes is passed on (Sea Defender draws its shapes so).
+#include <OpenGL/glu.h>
+#include <deque>
+namespace {
+struct GuestTess {
+    GLUtesselator *host = nullptr;
+    std::map<GLenum, GuestAddr> callbacks;
+    std::deque<std::array<GLdouble, 3>> points;  // gluTessVertex's coordinates, kept until the polygon ends
+    GuestAddr polygonData = 0;
+    Call *call = nullptr;  // the gluTessEndPolygon running the callbacks
+    GuestAddr scratch = 0;  // the combine callback's arguments: coords[3] (24), data[4] (16), weight[4] (16), out (4)
+};
+std::mutex tessLock;
+std::unordered_map<uint32_t, GuestTess *> tessellators;
+uint32_t nextTess = 1;
+
+GuestTess *tessOf(uint32_t id) {
+    std::lock_guard guard(tessLock);
+    auto it = tessellators.find(id);
+    return it == tessellators.end() ? nullptr : it->second;
+}
+// The guest's callback for `which`, or for its _DATA form (which takes the polygon's data as its last argument).
+void callGuest(GuestTess *t, GLenum which, GLenum withData, std::vector<uint32_t> args) {
+    auto it = t->callbacks.find(withData);
+    if (it != t->callbacks.end() && it->second) {
+        args.push_back(t->polygonData);
+        t->call->cpu.call(it->second, args);
+        return;
+    }
+    it = t->callbacks.find(which);
+    if (it != t->callbacks.end() && it->second) t->call->cpu.call(it->second, args);
+}
+void tessBegin(GLenum type, void *p) { callGuest(static_cast<GuestTess *>(p), GLU_TESS_BEGIN, GLU_TESS_BEGIN_DATA, {type}); }
+void tessVertex(void *data, void *p) {
+    callGuest(static_cast<GuestTess *>(p), GLU_TESS_VERTEX, GLU_TESS_VERTEX_DATA, {uint32_t(uintptr_t(data))});
+}
+void tessEnd(void *p) { callGuest(static_cast<GuestTess *>(p), GLU_TESS_END, GLU_TESS_END_DATA, {}); }
+void tessError(GLenum error, void *p) { callGuest(static_cast<GuestTess *>(p), GLU_TESS_ERROR, GLU_TESS_ERROR_DATA, {error}); }
+void tessEdgeFlag(GLboolean flag, void *p) {
+    callGuest(static_cast<GuestTess *>(p), GLU_TESS_EDGE_FLAG, GLU_TESS_EDGE_FLAG_DATA, {uint32_t(flag)});
+}
+void tessCombine(GLdouble coords[3], void *data[4], GLfloat weight[4], void **out, void *p) {
+    auto *t = static_cast<GuestTess *>(p);
+    *out = nullptr;
+    auto plain = t->callbacks.find(GLU_TESS_COMBINE), withData = t->callbacks.find(GLU_TESS_COMBINE_DATA);
+    bool hasData = withData != t->callbacks.end() && withData->second;
+    if (!hasData && (plain == t->callbacks.end() || !plain->second)) return;
+    GuestMemory &mem = t->call->mem;
+    if (!t->scratch) t->scratch = t->call->heap.calloc(1, 64);
+    GuestAddr s = t->scratch;
+    for (int i = 0; i < 3; i++) mem.write<double>(s + uint32_t(i) * 8, coords[i]);
+    for (int i = 0; i < 4; i++) mem.write<uint32_t>(s + 24 + uint32_t(i) * 4, uint32_t(uintptr_t(data[i])));
+    for (int i = 0; i < 4; i++) mem.write<float>(s + 40 + uint32_t(i) * 4, weight[i]);
+    mem.write<uint32_t>(s + 56, 0);
+    std::vector<uint32_t> args = {s, s + 24, s + 40, s + 56};
+    if (hasData) {
+        args.push_back(t->polygonData);
+        t->call->cpu.call(withData->second, args);
+    } else {
+        t->call->cpu.call(plain->second, args);
+    }
+    *out = reinterpret_cast<void *>(uintptr_t(mem.read<uint32_t>(s + 56)));
+}
+}  // namespace
+
+// GLUtesselator *gluNewTess(void): an id standing for the host's tessellator.
+B32_THUNK(_gluNewTess) {
+    auto *t = new GuestTess;
+    t->host = gluNewTess();
+    gluTessCallback(t->host, GLU_TESS_BEGIN_DATA, (GLvoid(*)())tessBegin);
+    gluTessCallback(t->host, GLU_TESS_VERTEX_DATA, (GLvoid(*)())tessVertex);
+    gluTessCallback(t->host, GLU_TESS_END_DATA, (GLvoid(*)())tessEnd);
+    gluTessCallback(t->host, GLU_TESS_ERROR_DATA, (GLvoid(*)())tessError);
+    gluTessCallback(t->host, GLU_TESS_COMBINE_DATA, (GLvoid(*)())tessCombine);
+    std::lock_guard guard(tessLock);
+    uint32_t id = nextTess++;
+    tessellators[id] = t;
+    c.ret(id);
+}
+B32_THUNK(_gluDeleteTess) {
+    uint32_t id = c.args.u32();
+    GuestTess *t;
+    {
+        std::lock_guard guard(tessLock);
+        auto it = tessellators.find(id);
+        if (it == tessellators.end()) return;
+        t = it->second;
+        tessellators.erase(it);
+    }
+    gluDeleteTess(t->host);
+    delete t;
+}
+// void gluTessCallback(GLUtesselator *, GLenum which, void (*)()): the guest's function kept; an edge-flag callback
+// also makes the host report edge flags (which turns off its fans and strips), as GLU does.
+B32_THUNK(_gluTessCallback) {
+    GuestTess *t = tessOf(c.args.u32());
+    GLenum which = c.args.u32();
+    GuestAddr fn = c.args.ptr();
+    if (!t) return;
+    t->callbacks[which] = fn;
+    if (which == GLU_TESS_EDGE_FLAG || which == GLU_TESS_EDGE_FLAG_DATA) {
+        bool any = (t->callbacks.count(GLU_TESS_EDGE_FLAG) && t->callbacks[GLU_TESS_EDGE_FLAG]) ||
+                   (t->callbacks.count(GLU_TESS_EDGE_FLAG_DATA) && t->callbacks[GLU_TESS_EDGE_FLAG_DATA]);
+        gluTessCallback(t->host, GLU_TESS_EDGE_FLAG_DATA, any ? (GLvoid(*)())tessEdgeFlag : nullptr);
+    }
+}
+// void gluTessProperty(GLUtesselator *, GLenum, GLdouble), gluTessNormal(GLUtesselator *, GLdouble x, y, z)
+B32_THUNK(_gluTessProperty) {
+    GuestTess *t = tessOf(c.args.u32());
+    GLenum which = c.args.u32();
+    double value = c.args.f64();
+    if (t) gluTessProperty(t->host, which, value);
+}
+B32_THUNK(_gluTessNormal) {
+    GuestTess *t = tessOf(c.args.u32());
+    double x = c.args.f64(), y = c.args.f64(), z = c.args.f64();
+    if (t) gluTessNormal(t->host, x, y, z);
+}
+// void gluTessBeginPolygon(GLUtesselator *, void *data), gluTessBeginContour, gluTessEndContour
+B32_THUNK(_gluTessBeginPolygon) {
+    GuestTess *t = tessOf(c.args.u32());
+    GuestAddr data = c.args.ptr();
+    if (!t) return;
+    t->polygonData = data;
+    t->points.clear();
+    gluTessBeginPolygon(t->host, t);
+}
+B32_THUNK(_gluTessBeginContour) {
+    if (GuestTess *t = tessOf(c.args.u32())) gluTessBeginContour(t->host);
+}
+B32_THUNK(_gluTessEndContour) {
+    if (GuestTess *t = tessOf(c.args.u32())) gluTessEndContour(t->host);
+}
+// void gluTessVertex(GLUtesselator *, GLdouble coords[3], void *data)
+B32_THUNK(_gluTessVertex) {
+    GuestTess *t = tessOf(c.args.u32());
+    GuestAddr coords = c.args.ptr(), data = c.args.ptr();
+    if (!t) return;
+    t->points.push_back({c.mem.read<double>(coords), c.mem.read<double>(coords + 8), c.mem.read<double>(coords + 16)});
+    gluTessVertex(t->host, t->points.back().data(), reinterpret_cast<void *>(uintptr_t(data)));
+}
+B32_THUNK(_gluTessEndPolygon) {
+    GuestTess *t = tessOf(c.args.u32());
+    if (!t) return;
+    t->call = &c;
+    gluTessEndPolygon(t->host);
+    t->call = nullptr;
+    t->points.clear();
+}

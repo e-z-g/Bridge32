@@ -27,6 +27,7 @@ using namespace b32;
 namespace {
 // Not 1: that's kAudioObjectSystemObject to a guest using the AudioObject calls.
 constexpr uint32_t kDevice = 2;
+constexpr uint32_t kStream = 3;  // the device's one output stream (kAudioDevicePropertyStreams)
 constexpr uint32_t kChannels = 2, kFrameBytes = kChannels * sizeof(Float32);
 constexpr uint32_t kMinFrames = 64, kMaxFrames = 4096;
 constexpr OSStatus kUnknownProperty = 'who?', kBadDevice = '!dev', kNotRunning = 'stop';
@@ -232,6 +233,18 @@ bool deviceProperty(Call &c, bool isInput, uint32_t property, std::vector<uint8_
             words({1, kChannels, device.frames * kFrameBytes, 0});
         return true;
     }
+    case kAudioDevicePropertyStreams:  // 'stm#': one output stream, no input (RtAudio's probe asks it)
+        if (!isInput) words({kStream});
+        return true;
+    case kAudioStreamPropertyPhysicalFormat:  // a stream's formats, physical and virtual ('sfmt', the device's), alike
+        return deviceProperty(c, isInput, kAudioDevicePropertyStreamFormat, out);
+    case kAudioStreamPropertyStartingChannel:
+        if (isInput) return false;
+        scalar(uint32_t(1));
+        return true;
+    case kAudioStreamPropertyDirection:  // 0 for output
+        scalar(uint32_t(isInput ? 1 : 0));
+        return true;
     case kAudioDevicePropertyPreferredChannelLayout: {
         if (isInput) return false;
         words({kAudioChannelLayoutTag_Stereo, 0, 0});
@@ -283,6 +296,17 @@ B32_THUNK(_AudioHardwareGetProperty) {
     c.mem.write<uint32_t>(out, value);
     c.mem.write<uint32_t>(size, 4);
     c.ret(0);
+}
+// OSStatus AudioHardwareSetProperty(AudioHardwarePropertyID, UInt32 size, const void *data): the system's settings
+// are the host's own and stay as they are; a setting this process may make is taken (hog mode allowed, 'hogr', and
+// the HAL's run loop, 'rnlp': BlitzMax's FreeAudio sets both at start, Invaders Corruption), anything else refused.
+B32_THUNK(_AudioHardwareSetProperty) {
+    uint32_t property = c.args.u32();
+    c.args.u32();
+    c.args.ptr();
+    if (property == 'hogr' || property == 'rnlp') return c.ret(0);
+    logUnknown(property);
+    c.ret(uint32_t(kUnknownProperty));
 }
 // --- AudioObject properties (10.5 and later), for the system object and the device --------------
 // OSStatus AudioObjectGetPropertyData(AudioObjectID, const AudioObjectPropertyAddress *, UInt32 qualifierSize,
@@ -415,6 +439,59 @@ B32_THUNK(_AudioDeviceGetProperty) {
     if (out) c.mem.copyIn(out, value.data(), n);
     c.mem.write<uint32_t>(size, n);
     c.ret(0);
+}
+// OSStatus AudioStreamGetPropertyInfo(stream, channel, id, UInt32 *size, Boolean *writable), AudioStreamGetProperty(
+// stream, channel, id, UInt32 *ioSize, void *out), AudioStreamSetProperty(stream, when, channel, id, size, data): the
+// output stream's properties are the device's output ones.
+B32_THUNK(_AudioStreamGetPropertyInfo) {
+    uint32_t id = c.args.u32();
+    c.args.u32();
+    uint32_t property = c.args.u32();
+    GuestAddr size = c.args.ptr(), writable = c.args.ptr();
+    std::vector<uint8_t> value;
+    if (id != kStream) return c.ret(uint32_t(kBadDevice));
+    std::lock_guard guard(device.lock);
+    if (!deviceProperty(c, false, property, value)) {
+        logUnknown(property);
+        return c.ret(uint32_t(kUnknownProperty));
+    }
+    if (size) c.mem.write<uint32_t>(size, uint32_t(value.size()));
+    if (writable) c.mem.write<uint8_t>(writable, 0);
+    c.ret(0);
+}
+B32_THUNK(_AudioStreamGetProperty) {
+    uint32_t id = c.args.u32();
+    c.args.u32();
+    uint32_t property = c.args.u32();
+    GuestAddr size = c.args.ptr(), out = c.args.ptr();
+    std::vector<uint8_t> value;
+    if (id != kStream) return c.ret(uint32_t(kBadDevice));
+    std::lock_guard guard(device.lock);
+    if (!deviceProperty(c, false, property, value)) {
+        logUnknown(property);
+        return c.ret(uint32_t(kUnknownProperty));
+    }
+    uint32_t n = std::min(c.mem.read<uint32_t>(size), uint32_t(value.size()));
+    if (out) c.mem.copyIn(out, value.data(), n);
+    c.mem.write<uint32_t>(size, n);
+    c.ret(0);
+}
+// Setting a stream's format: the rate is taken, as for the device; the samples stay 32-bit float stereo.
+B32_THUNK(_AudioStreamSetProperty) {
+    uint32_t id = c.args.u32();
+    c.args.ptr();
+    c.args.u32();
+    uint32_t property = c.args.u32();
+    c.args.u32();
+    GuestAddr data = c.args.ptr();
+    if (id != kStream) return c.ret(uint32_t(kBadDevice));
+    std::lock_guard guard(device.lock);
+    if (property == kAudioDevicePropertyStreamFormat || property == kAudioStreamPropertyPhysicalFormat) {
+        device.rate = c.mem.read<Float64>(data);
+        return c.ret(0);
+    }
+    logUnknown(property);
+    c.ret(uint32_t(kUnknownProperty));
 }
 // OSStatus AudioDeviceSetProperty(device, when, channel, isInput, id, size, const void *data)
 B32_THUNK(_AudioDeviceSetProperty) {
