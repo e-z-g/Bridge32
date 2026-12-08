@@ -153,7 +153,7 @@ B32_THUNK(_glGetProgramivARB) {
 // guest's floats, doubles and ints behind a pointer are in its byte order. These are the fixed-function
 // calls that carry such values, converted on the way in or out; being registered before the table, they
 // are the ones called. Pixel data is left to GL itself (see glPixelStorei below). Client vertex arrays
-// aren't converted yet.
+// are copied in the host's order at each draw (below).
 #if defined(B32_GUEST_BIG_ENDIAN)
 namespace {
 // How many values a parameter of glFog, glLight, glMaterial, glLightModel, glTexEnv or glTexParameter has.
@@ -277,6 +277,207 @@ B32_THUNK(_glPixelStorei) {
     GLint value = c.args.i32();
     if (name == GL_UNPACK_SWAP_BYTES || name == GL_PACK_SWAP_BYTES) value = !value;
     glPixelStorei(name, value);
+}
+
+// --- client vertex arrays ---
+// A guest's arrays hold its values in its own byte order, which GL can't be told to swap. Each pointer call is
+// recorded; at each draw, the enabled arrays' vertices the draw uses are copied in the host's order and handed
+// to GL in place of the guest's, as are glDrawElements' indices. An array in a buffer object (GL_ARRAY_BUFFER
+// bound when its pointer was set) is passed as it is: its data came through glBufferData, unconverted.
+namespace {
+struct ClientArray {
+    GLint size = 4;
+    GLenum type = GL_FLOAT;
+    GLsizei stride = 0;
+    GuestAddr pointer = 0;
+    bool inBuffer = false;  // the pointer is an offset into a buffer object
+    bool enabled = false;
+    std::vector<uint8_t> host;
+};
+constexpr int kTextureUnits = 8;
+struct ClientArrays {
+    ClientArray vertex, normal{3}, color, texCoord[kTextureUnits];
+    int clientUnit = 0;
+};
+ClientArrays &arrays() {
+    static thread_local ClientArrays state;  // GL client state is per context, a context per thread here
+    return state;
+}
+
+size_t componentSize(GLenum type) {
+    switch (type) {
+    case GL_BYTE: case GL_UNSIGNED_BYTE: return 1;
+    case GL_SHORT: case GL_UNSIGNED_SHORT: case GL_HALF_FLOAT: return 2;
+    case GL_DOUBLE: return 8;
+    default: return 4;  // GL_FLOAT, GL_INT, GL_UNSIGNED_INT
+    }
+}
+
+ClientArray *arrayFor(GLenum which) {
+    ClientArrays &a = arrays();
+    switch (which) {
+    case GL_VERTEX_ARRAY: return &a.vertex;
+    case GL_NORMAL_ARRAY: return &a.normal;
+    case GL_COLOR_ARRAY: return &a.color;
+    case GL_TEXTURE_COORD_ARRAY: return &a.texCoord[a.clientUnit];
+    default: return nullptr;
+    }
+}
+
+void record(ClientArray &array, GLint size, GLenum type, GLsizei stride, GuestAddr pointer) {
+    GLint buffer = 0;
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buffer);
+    array.size = size;
+    array.type = type;
+    array.stride = stride;
+    array.pointer = pointer;
+    array.inBuffer = buffer != 0;
+}
+
+// The host-order copy of vertices [first, end) of an array, laid out tightly from vertex 0; nullptr for an
+// array GL reads as it is.
+const void *hostCopy(GuestMemory &mem, ClientArray &array, GLint first, GLint end) {
+    size_t component = componentSize(array.type);
+    size_t vertexBytes = size_t(array.size) * component;
+    size_t step = array.stride ? size_t(array.stride) : vertexBytes;
+    array.host.resize(size_t(end) * vertexBytes);
+    const uint8_t *from = mem.ptr<uint8_t>(array.pointer);
+    for (GLint v = first; v < end; v++) {
+        const uint8_t *src = from + size_t(v) * step;
+        uint8_t *dst = array.host.data() + size_t(v) * vertexBytes;
+        if (component == 1) {
+            std::memcpy(dst, src, vertexBytes);
+            continue;
+        }
+        for (size_t at = 0; at < vertexBytes; at += component)
+            for (size_t b = 0; b < component; b++) dst[at + b] = src[at + component - 1 - b];
+    }
+    return array.host.data();
+}
+
+// Points GL at host copies of every enabled array for vertices [first, end).
+void prepareArrays(GuestMemory &mem, GLint first, GLint end) {
+    if (end <= first) return;
+    ClientArrays &a = arrays();
+    if (a.vertex.enabled && a.vertex.pointer && !a.vertex.inBuffer)
+        glVertexPointer(a.vertex.size, a.vertex.type, 0, hostCopy(mem, a.vertex, first, end));
+    if (a.normal.enabled && a.normal.pointer && !a.normal.inBuffer)
+        glNormalPointer(a.normal.type, 0, hostCopy(mem, a.normal, first, end));
+    if (a.color.enabled && a.color.pointer && !a.color.inBuffer)
+        glColorPointer(a.color.size, a.color.type, 0, hostCopy(mem, a.color, first, end));
+    bool switched = false;
+    for (int unit = 0; unit < kTextureUnits; unit++) {
+        ClientArray &t = a.texCoord[unit];
+        if (!t.enabled || !t.pointer || t.inBuffer) continue;
+        glClientActiveTexture(GL_TEXTURE0 + unit);
+        switched = true;
+        glTexCoordPointer(t.size, t.type, 0, hostCopy(mem, t, first, end));
+    }
+    if (switched) glClientActiveTexture(GL_TEXTURE0 + a.clientUnit);
+}
+
+// The guest's indices in the host's order, and the highest.
+std::vector<uint8_t> hostIndices(GuestMemory &mem, GLsizei count, GLenum type, GuestAddr indices, GLint &highest) {
+    size_t size = componentSize(type);
+    std::vector<uint8_t> out(size_t(count) * size);
+    highest = -1;
+    for (GLsizei i = 0; i < count; i++) {
+        uint32_t value = size == 1 ? mem.read<uint8_t>(indices + i)
+                         : size == 2 ? mem.read<uint16_t>(indices + i * 2)
+                                     : mem.read<uint32_t>(indices + i * 4);
+        std::memcpy(out.data() + i * size, &value, size);  // little-endian host: the low bytes
+        highest = std::max(highest, GLint(value));
+    }
+    return out;
+}
+
+bool elementBufferBound() {
+    GLint buffer = 0;
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &buffer);
+    return buffer != 0;
+}
+}  // namespace
+
+// void glVertexPointer(size, type, stride, pointer), glColorPointer, glTexCoordPointer; glNormalPointer(type,
+// stride, pointer). An array in a buffer object is set at once; a guest array waits for the draw.
+#define B32_GL_POINTER(function, member)                                                                    \
+    B32_THUNK(_##function) {                                                                                \
+        GLint size = c.args.i32();                                                                          \
+        GLenum type = c.args.u32();                                                                         \
+        GLsizei stride = c.args.i32();                                                                      \
+        GuestAddr pointer = c.args.ptr();                                                                   \
+        ClientArray &array = member;                                                                        \
+        record(array, size, type, stride, pointer);                                                         \
+        if (array.inBuffer) function(size, type, stride, reinterpret_cast<const void *>(uintptr_t(pointer))); \
+    }
+B32_GL_POINTER(glVertexPointer, arrays().vertex)
+B32_GL_POINTER(glColorPointer, arrays().color)
+B32_GL_POINTER(glTexCoordPointer, arrays().texCoord[arrays().clientUnit])
+B32_THUNK(_glNormalPointer) {
+    GLenum type = c.args.u32();
+    GLsizei stride = c.args.i32();
+    GuestAddr pointer = c.args.ptr();
+    ClientArray &array = arrays().normal;
+    record(array, 3, type, stride, pointer);
+    if (array.inBuffer) glNormalPointer(type, stride, reinterpret_cast<const void *>(uintptr_t(pointer)));
+}
+B32_THUNK(_glEnableClientState) {
+    GLenum which = c.args.u32();
+    if (ClientArray *array = arrayFor(which)) array->enabled = true;
+    glEnableClientState(which);
+}
+B32_THUNK(_glDisableClientState) {
+    GLenum which = c.args.u32();
+    if (ClientArray *array = arrayFor(which)) array->enabled = false;
+    glDisableClientState(which);
+}
+B32_THUNK(_glClientActiveTexture) {
+    GLenum unit = c.args.u32();
+    arrays().clientUnit = std::clamp(int(unit - GL_TEXTURE0), 0, kTextureUnits - 1);
+    glClientActiveTexture(unit);
+}
+B32_THUNK(_glClientActiveTextureARB) { thunk__glClientActiveTexture(c); }
+
+// void glDrawArrays(mode, first, count)
+B32_THUNK(_glDrawArrays) {
+    GLenum mode = c.args.u32();
+    GLint first = c.args.i32();
+    GLsizei count = c.args.i32();
+    if (count <= 0) return;
+    prepareArrays(c.mem, first, first + count);
+    glDrawArrays(mode, first, count);
+}
+// void glDrawElements(mode, count, type, indices), glDrawRangeElements(mode, start, end, count, type, indices)
+namespace {
+void drawElements(Call &c, GLenum mode, GLsizei count, GLenum type, GuestAddr indices) {
+    if (count <= 0) return;
+    if (elementBufferBound()) {
+        // Indices in a buffer object: the range used isn't known here, so guest arrays aren't converted.
+        static bool told = false;
+        if (!told) log("glDrawElements from an element buffer: the guest's client arrays are not converted");
+        told = true;
+        glDrawElements(mode, count, type, reinterpret_cast<const void *>(uintptr_t(indices)));
+        return;
+    }
+    GLint highest = -1;
+    std::vector<uint8_t> host = hostIndices(c.mem, count, type, indices, highest);
+    prepareArrays(c.mem, 0, highest + 1);
+    glDrawElements(mode, count, type, host.data());
+}
+}  // namespace
+B32_THUNK(_glDrawElements) {
+    GLenum mode = c.args.u32();
+    GLsizei count = c.args.i32();
+    GLenum type = c.args.u32();
+    drawElements(c, mode, count, type, c.args.ptr());
+}
+B32_THUNK(_glDrawRangeElements) {
+    GLenum mode = c.args.u32();
+    c.args.u32();  // start
+    c.args.u32();  // end
+    GLsizei count = c.args.i32();
+    GLenum type = c.args.u32();
+    drawElements(c, mode, count, type, c.args.ptr());
 }
 #endif
 
