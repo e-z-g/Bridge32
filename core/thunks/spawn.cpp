@@ -77,6 +77,11 @@ bool runsAsGuest(const std::string &path) {
     }
     if (le32(0) == 0xfeedface) return le32(4) == kGuestCpuType;  // little-endian: i386
     if (be32(0) == 0xfeedface) return be32(4) == kGuestCpuType;  // big-endian: PowerPC
+#if defined(B32_GUEST_PPC)
+    // A CFM program: a PEF container ("Joy!peff") for PowerPC ("pwpc") (the Director projector Subway Scramble's
+    // DRM wrapper writes and opens).
+    if (be32(0) == 0x4a6f7921 && be32(4) == 0x70656666 && be32(8) == 0x70777063) return true;
+#endif
     return false;
 }
 
@@ -236,8 +241,9 @@ pid_t start(const std::string &path, const std::vector<std::string> &argv, const
             if (!std::strncmp(*e, "B32_", 4)) env.emplace_back(*e);
     }
     // An app the guest opened gets this run's environment, and as its scripted input B32_CHILD_CLICKS, not this
-    // run's B32_CLICKS (a launcher's clicks), as -[NSWorkspace launchApplication:] gives it (core/appkit/appkit.mm).
-    if (wrapped) {
+    // run's B32_CLICKS (a launcher's clicks), as -[NSWorkspace launchApplication:] gives it (core/appkit/appkit.mm);
+    // so does a guest program run in a copy of the launcher (Subway Scramble's projector, opened by its DRM wrapper).
+    if (wrapped || program == launcher()) {
         if (!envp)
             for (char **e = environ; *e; e++) env.emplace_back(*e);
         std::vector<std::string> kept;
@@ -363,6 +369,12 @@ std::string shellQuoted(const std::string &s) {
 }
 
 }  // namespace
+
+// Opens an application as `open` would: one this guest's CPU runs in a copy of the launcher (or by itself, when
+// wrapped), any other by the host. The pid, or -errno.
+pid_t b32::openApplication(const std::string &bundle) {
+    return start("/usr/bin/open", {"/usr/bin/open", bundle}, nullptr, nullptr);
+}
 
 std::string b32::hostShellCommand(const std::string &command) {
     // The first word, unquoted as the shell would: plain, or in single or double quotes.

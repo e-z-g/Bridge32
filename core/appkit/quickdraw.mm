@@ -835,6 +835,31 @@ B32_THUNK(_GetFontInfo) {
     CFRelease(font);
     if (out) c.mem.writeArray<int16_t>(out, info, 4);
 }
+// FMOutPtr FMSwapFont(const FMInput *): the Font Manager's record of the font asked for (FMInput: family 0, size 2,
+// face 4, needBits 5, device 6, numer 8, denom 12), one block it keeps and rewrites each call (FMOutput, 68k-aligned:
+// errNum 0, fontHandle 2, boldPixels 6, italicPixels 7, ulOffset 8, ulShadow 9, ulThick 10, shadowPixels 11, extra
+// 12, ascent 13, descent 14, widMax 15, leading 16, curStyle 17, numer 18, denom 22). The metrics are CoreText's for
+// the font, as GetFontInfo gives them; there is no font resource (fontHandle 0); bold and shadow are a pixel each,
+// the underline a pixel below the baseline (Director's Text Xtra).
+B32_THUNK(_FMSwapFont) {
+    GuestAddr in = c.args.ptr();
+    static GuestAddr out = 0;
+    if (!out) out = c.heap.calloc(1, 26);
+    int16_t family = in ? c.mem.read<int16_t>(in) : 0, size = in ? c.mem.read<int16_t>(in + 2) : 12;
+    uint8_t face = in ? c.mem.read<uint8_t>(in + 4) : 0;
+    CTFontRef font = b32::appkit::copyQuickDrawFont(family, size ? size : 12, face);
+    auto clamp = [](double v) { return uint8_t(std::clamp<long>(std::lround(v), 0, 255)); };
+    uint8_t bold = (face & 1) ? 1 : 0, shadow = (face & 16) ? 1 : 0;
+    c.mem.write<int16_t>(out, 0);
+    c.mem.write<uint32_t>(out + 2, 0);
+    const uint8_t bytes[12] = {bold, 0, 1, 1, 1, shadow, uint8_t(bold + shadow), clamp(CTFontGetAscent(font)),
+                               clamp(CTFontGetDescent(font)), clamp(CGRectGetWidth(CTFontGetBoundingBox(font))),
+                               clamp(CTFontGetLeading(font)), face};
+    c.mem.writeArray<uint8_t>(out + 6, bytes, 12);
+    for (GuestAddr p : {out + 18, out + 20, out + 22, out + 24}) c.mem.write<int16_t>(p, 1);
+    CFRelease(font);
+    c.ret(out);
+}
 // short TextWidth(const void *text, short firstByte, short byteCount): the Mac Roman text's width in the port's font.
 B32_THUNK(_TextWidth) {
     GuestAddr text = c.args.ptr();

@@ -1029,6 +1029,8 @@ B32_THUNK(_HGetState) {
     c.args.ptr();
     c.ret(0);
 }
+// void HSetState(Handle, SInt8): handles here are never purged or moved, so there is no state to set.
+B32_THUNK(_HSetState) {}
 // void DrawDialog(DialogRef), UpdateDialog(DialogRef, RgnHandle)
 B32_THUNK(_DrawDialog) { drawDialog(c, c.args.ptr()); }
 B32_THUNK(_UpdateDialog) { drawDialog(c, c.args.ptr()); }

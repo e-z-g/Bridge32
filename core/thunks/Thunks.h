@@ -244,6 +244,8 @@ extern thread_local ForkChild *forkChild;
 // A shell command for the host's shell: as given, unless its first word names a program for the
 // guest's CPU, which then runs in a copy of the launcher (spawn.cpp, Mac guests).
 std::string hostShellCommand(const std::string &command);
+// Opens an application bundle as `open` would, a guest's one in a copy of the launcher (spawn.cpp, Mac guests).
+pid_t openApplication(const std::string &bundle);
 // Makes the calling thread a fork child; `resumeParent` returns from fork in the parent (spawn.cpp).
 void beginForkChild(Call &c, std::function<void(Call &, uint32_t pid)> resumeParent);
 

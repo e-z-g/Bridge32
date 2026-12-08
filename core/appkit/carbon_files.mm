@@ -142,6 +142,7 @@ std::string programFolder() {
     return [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents/B32Guest/MacOS"].fileSystemRepresentation;
 }
 std::string forkPath(const std::string &path);
+std::string forkOwner(const std::string &path);
 // A file's 32 bytes of Finder info (type, creator, flags...): its own, else, for a file of the wrapped program, the
 // copy make-app.sh kept in B32Guest/FinderInfo before it stripped the bundle's extended attributes for signing
 // (CrossCards found no scenario files: every file of its folder had type 0). False if there is none.
@@ -688,6 +689,25 @@ B32_THUNK(_FSpOpenDF) {
     c.mem.write<int16_t>(out, int16_t(fd));
     c.ret(0);
 }
+// OSErr FSpOpenRF(spec, permission, short *ref): the resource fork as a file of bytes, the plain-file copy
+// make-app.sh kept in B32Guest/Forks for a wrapped program's own files (Director's projector reads its Xtras'
+// forks so).
+B32_THUNK(_FSpOpenRF) {
+    std::string path = specPath(c, c.args.ptr());
+    int permission = c.args.u32() & 0xff;
+    GuestAddr out = c.args.ptr();
+    std::string fork = forkPath(path);
+    if (fork.empty()) fork = path + "/..namedfork/rsrc";
+    // A file with no resource fork has an empty one, which writing makes (O_CREAT on the named fork).
+    int flags = permission == 1 ? O_RDONLY : permission == 2 ? O_WRONLY : O_RDWR;
+    int fd = exists(path) ? ::open(fork.c_str(), flags | (flags == O_RDONLY ? 0 : O_CREAT), 0644) : -1;
+    if (fd < 0 && (flags & O_RDWR) && exists(path)) fd = ::open(fork.c_str(), O_RDONLY);
+    static const bool trace = getenv("B32_TRACE_FILES") != nullptr;
+    if (trace) log("FSpOpenRF(%s): %s = %d", path.c_str(), fork.c_str(), fd);
+    if (fd < 0) return c.ret(uint32_t(errnoStatus()));
+    c.mem.write<int16_t>(out, int16_t(fd));
+    c.ret(0);
+}
 namespace {
 // Opens a file's data fork as the File Manager's reference number (the host descriptor), read-write falling back
 // to read-only; a negative OSErr on failure.
@@ -820,6 +840,26 @@ B32_THUNK(_PBHOpenDFSync) {
     c.ret(uint32_t(int32_t(result)));
 }
 B32_THUNK(_PBHOpenSync) { thunk__PBHOpenDFSync(c); }
+// OSErr PBMakeFSSpecSync(HParmBlkPtr): FSMakeFSSpec in a parameter block: ioNamePtr 18, ioVRefNum 22 and ioDirID 48
+// in, the spec written to where ioMisc 28 points (Director's IMLLib, which asks with a full path).
+B32_THUNK(_PBMakeFSSpecSync) {
+    GuestAddr pb = c.args.ptr();
+    int32_t dir = directoryOn(c.mem.read<int16_t>(pb + 22), c.mem.read<int32_t>(pb + 48));
+    std::string path = resolve(dir, pascalString(c, c.mem.read<uint32_t>(pb + 18)));
+    if (GuestAddr out = c.mem.read<uint32_t>(pb + 28)) writeSpec(c, out, path);
+    int16_t result = int16_t(exists(path) ? kNoErr : exists(parentOf(path)) ? kFnfErr : kDirNFErr);
+    c.mem.write<int16_t>(pb + 16, result);
+    c.ret(uint32_t(int32_t(result)));
+}
+// OSErr PBHDeleteSync(HParmBlkPtr): the file or empty folder named by ioNamePtr 18, ioVRefNum 22 and ioDirID 48.
+B32_THUNK(_PBHDeleteSync) {
+    GuestAddr pb = c.args.ptr();
+    int32_t dir = directoryOn(c.mem.read<int16_t>(pb + 22), c.mem.read<int32_t>(pb + 48));
+    std::string path = resolve(dir, pascalString(c, c.mem.read<uint32_t>(pb + 18)));
+    int16_t result = int16_t((isDirectory(path) ? ::rmdir(path.c_str()) : ::unlink(path.c_str())) == 0 ? kNoErr : errnoStatus());
+    c.mem.write<int16_t>(pb + 16, result);
+    c.ret(uint32_t(int32_t(result)));
+}
 // OSErr PBSetCatInfoSync(CInfoPBPtr): Finder information and dates aren't kept; the item has only to exist.
 B32_THUNK(_PBSetCatInfoSync) {
     GuestAddr pb = c.args.ptr();
@@ -873,7 +913,30 @@ B32_THUNK(_FSpDelete) {
     std::string path = specPath(c, c.args.ptr());
     c.ret(uint32_t((isDirectory(path) ? ::rmdir(path.c_str()) : ::unlink(path.c_str())) == 0 ? kNoErr : errnoStatus()));
 }
-B32_THUNK(_FSpSetFInfo) { c.ret(0); }
+// OSErr FSpSetFInfo(spec, const FInfo *): type, creator, flags, location and folder written to the file's Finder info
+// (Director's projector types the Xtras it copies to a temporary folder 'Xtra', and loads only files so typed).
+B32_THUNK(_FSpSetFInfo) {
+    std::string path = specPath(c, c.args.ptr());
+    GuestAddr in = c.args.ptr();
+    struct stat st{};
+    if (path.empty() || ::stat(path.c_str(), &st) != 0) return c.ret(uint32_t(kFnfErr));
+    uint8_t finder[32] = {};
+    finderInfoOf(path, finder);
+    if (in) {
+        auto put32 = [&](int at, uint32_t v) {
+            for (int i = 0; i < 4; i++) finder[at + i] = uint8_t(v >> (24 - 8 * i));
+        };
+        auto put16 = [&](int at, uint16_t v) {
+            finder[at] = uint8_t(v >> 8);
+            finder[at + 1] = uint8_t(v);
+        };
+        put32(0, c.mem.read<uint32_t>(in));       // fdType
+        put32(4, c.mem.read<uint32_t>(in + 4));   // fdCreator
+        for (int at = 8; at < 16; at += 2) put16(at, c.mem.read<uint16_t>(in + uint32_t(at)));  // flags, location, folder
+    }
+    int rc = setxattr(path.c_str(), "com.apple.FinderInfo", finder, sizeof finder, 0, 0);
+    c.ret(rc == 0 ? 0 : uint32_t(errnoStatus()));
+}
 // OSErr FSpMakeFSRef(spec, FSRef *)
 B32_THUNK(_FSpMakeFSRef) {
     std::string path = specPath(c, c.args.ptr());
@@ -1011,6 +1074,8 @@ B32_THUNK(_PBGetFCBInfoSync) {
     struct stat st;
     if (c.mem.read<int16_t>(pb + 28) != 0 || ::fcntl(fd, F_GETPATH, path) != 0 || ::fstat(fd, &st) != 0)
         return void(finishParamBlock(c, pb, int16_t(-51)));  // rfNumErr
+    std::string owner = forkOwner(path);
+    std::strncpy(path, owner.c_str(), sizeof path - 1);
     if (GuestAddr name = c.mem.read<uint32_t>(pb + 18)) writePascal(c, name, leafOf(path), 63);
     c.mem.write<int16_t>(pb + 22, kVolume);
     c.mem.write<int32_t>(pb + 32, idForPath(path));
@@ -1521,6 +1586,22 @@ void syncToHost(Call &c, Handle host, GuestAddr guest) {
     if (MemError() == noErr && size) std::memcpy(*host, c.mem.ptr<uint8_t>(block), size);
 }
 
+// The file a plain-file copy of a resource fork (B32Guest/Forks/...) belongs to: the guest's own file under B32Guest
+// (Forks/MacOS/X: B32Guest/MacOS/X), else the one under Contents (Forks/Resources/X: Resources/X); `path` itself when
+// it is no such copy. An open resource file read from the copy is described as its owner, so a program that finds
+// its folder from its resource file's (Director's projector, Subway Scramble) finds its own.
+std::string forkOwner(const std::string &path) {
+    NSString *contents = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents"];
+    NSString *forks = [contents stringByAppendingPathComponent:@"B32Guest/Forks/"];
+    NSString *full = @(path.c_str());
+    if (![full hasPrefix:forks]) return path;
+    NSString *relative = [full substringFromIndex:forks.length];
+    NSString *guest = [[contents stringByAppendingPathComponent:@"B32Guest"] stringByAppendingPathComponent:relative];
+    if ([NSFileManager.defaultManager fileExistsAtPath:guest]) return guest.fileSystemRepresentation;
+    NSString *own = [contents stringByAppendingPathComponent:relative];
+    return [NSFileManager.defaultManager fileExistsAtPath:own] ? own.fileSystemRepresentation : path;
+}
+
 std::string forkPath(const std::string &path) {
     NSString *contents = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents"];
     NSString *full = @(path.c_str());
@@ -1607,9 +1688,33 @@ bool rawResource(Handle host, std::vector<uint8_t> &out) {
     return ok;
 }
 #endif
+// The guest's copy of a loaded resource's bytes, put under `master`.
+void fillGuestHandle(Call &c, Handle host, GuestAddr master) {
+    Size size = GetHandleSize(host);
+    const void *from = *host;
+#if defined(B32_GUEST_BIG_ENDIAN)
+    std::vector<uint8_t> raw;
+    if (rawResource(host, raw) && Size(raw.size()) == size) from = raw.data();
+#endif
+    GuestAddr bytes = c.heap.alloc(uint32_t(std::max<Size>(size, 1)));
+    c.mem.copyIn(bytes, from, size_t(size));
+    c.mem.write<uint32_t>(master, bytes);
+    setBlockSize(bytes, uint32_t(size));
+}
+// A resource the host hasn't loaded (SetResLoad(false)) is an empty handle, its master pointer NIL, as the Resource
+// Manager gave it, until LoadResource or a later GetResource loads it (Director's IMLLib tests each Xtra's 'MXcf' so,
+// and reads an empty one as no code for this machine).
 GuestAddr toGuestHandle(Call &c, Handle host) {
     if (!host) return 0;
-    if (auto it = guestHandles.find(host); it != guestHandles.end()) return it->second;
+    if (auto it = guestHandles.find(host); it != guestHandles.end()) {
+        if (*host && !c.mem.read<uint32_t>(it->second)) fillGuestHandle(c, host, it->second);
+        return it->second;
+    }
+    if (!*host) {
+        GuestAddr master = c.heap.calloc(1, 4);
+        guestHandles[host] = master;
+        return master;
+    }
     Size size = GetHandleSize(host);
     const void *from = *host;
 #if defined(B32_GUEST_BIG_ENDIAN)
@@ -1912,6 +2017,12 @@ B32_THUNK(_Get1NamedResource) {
 // short UniqueID(ResType), Unique1ID(ResType)
 B32_THUNK(_UniqueID) { c.ret(uint32_t(int32_t(UniqueID(ResType(c.args.u32()))))); }
 B32_THUNK(_Unique1ID) { c.ret(uint32_t(int32_t(Unique1ID(ResType(c.args.u32()))))); }
+// OSErr InsertResourceFile(SInt16 refNum, RsrcChainLocation): the host's, whose files these are.
+B32_THUNK(_InsertResourceFile) {
+    int16_t number = int16_t(c.args.u32());
+    RsrcChainLocation where = RsrcChainLocation(int16_t(c.args.u32()));
+    c.ret(uint32_t(int32_t(InsertResourceFile(number, where))));
+}
 B32_THUNK(_SetResLoad) { SetResLoad(Boolean(c.args.u32() & 0xff)); }
 // void AddResource(Handle, ResType, ResID, ConstStr255Param name): a host handle made from the guest's bytes is
 // added to the current file, and the guest's handle stands for it from then on.
@@ -2000,7 +2111,15 @@ B32_THUNK(_HOpenResFile) {
     c.ret(uint32_t(int32_t(number)));
 }
 B32_THUNK(_HPurge) {}
-B32_THUNK(_LoadResource) {}
+// void LoadResource(Handle): an empty resource handle (one got with SetResLoad(false)) filled from its file.
+B32_THUNK(_LoadResource) {
+    GuestAddr guest = c.args.ptr();
+    if (!guest || c.mem.read<uint32_t>(guest)) return;
+    Handle host = hostHandleOf(guest);
+    if (!host) return;
+    LoadResource(host);
+    if (*host) fillGuestHandle(c, host, guest);
+}
 B32_THUNK(_ReleaseResource) {}
 bool b32::appkit::resourceBytes(uint32_t type, int16_t id, std::vector<uint8_t> &out) {
     Handle h = GetResource(type, id);
@@ -2133,6 +2252,14 @@ B32_THUNK(_GetMemFragment) {
 #endif
 // void GetResInfo(Handle, ResID *id, ResType *type, Str255 name): asked of the host's resource the guest's handle is a
 // copy of (CrossCards reads its scenario files' resources so); a handle that is no resource sets resNotFound.
+// long GetMaxResourceSize(Handle) and GetResourceSizeOnDisk(Handle): the resource's size, its bytes being read in
+// whole when the handle is made (Director's IMLLib); -1 for a handle that is no resource.
+B32_THUNK(_GetMaxResourceSize) {
+    GuestAddr guest = c.args.ptr();
+    if (!guest || !hostHandleOf(guest)) return c.ret(uint32_t(-1));
+    c.ret(blockSize(c, c.mem.read<uint32_t>(guest)));
+}
+B32_THUNK(_GetResourceSizeOnDisk) { thunk__GetMaxResourceSize(c); }
 B32_THUNK(_GetResInfo) {
     GuestAddr guest = c.args.ptr(), idOut = c.args.ptr(), typeOut = c.args.ptr(), nameOut = c.args.ptr();
     Handle host = hostHandleOf(guest);

@@ -38,6 +38,13 @@ constexpr uint8_t kStdSH = 0x00, kExtSH = 0xFF, kCmpSH = 0xFE;
 constexpr uint32_t kChannelSize = 1060;  // SndChannel with its standard 128-command queue
 constexpr uint32_t kCallBackOffset = 8;
 constexpr uint32_t kLead = 3;  // buffers that may be queued ahead of a callback still to come
+// The SndChannel's own command queue (Sound.h): qLength 30, qHead 32, qTail 34, queue[128] of 8-byte SndCommands at
+// 36. A program may put commands into it itself, as classic programs could: Director 8's IMLLib double-buffers on
+// Carbon by having its callback put the next bufferCmd and callBackCmd at the queue's head (qHead moved back one
+// entry each, -1 standing for empty, qTail where an empty queue starts). Bridge32 keeps the queue empty, qHead -1
+// and qTail at its middle, and carries out what a callback put there once it returns (takeGuestQueue).
+constexpr uint32_t kQLengthOffset = 30, kQHeadOffset = 32, kQTailOffset = 34, kQueueOffset = 36;
+constexpr int16_t kQueueMiddle = 64;
 constexpr int32_t kBadChannel = -205, kBadFormat = -206;
 
 GuestMemory &memory() { return objc::Bridge::shared()->runtime().mem(); }
@@ -69,6 +76,7 @@ struct Channel {
         uint32_t param2;
     };
     std::deque<Pending> callbacks;
+    bool firing = false;  // a callback is running or about to, on `calls`: the next is chosen after it returns
     float volume = 1, pan = 0, rate = 1;
     dispatch_queue_t calls = dispatch_queue_create("b32.soundmanager", DISPATCH_QUEUE_SERIAL);
     GuestAddr scratch = 0;  // the SndCommand a callback gets
@@ -118,23 +126,45 @@ void bufferDone(void *data, AudioQueueRef queue, AudioQueueBufferRef buffer) {
     if (current) fireDue(ch);
 }
 
-// Calls the callbacks whose buffers are nearly played, in order, on the channel's own thread.
-void fireDue(Channel *ch) {
-    std::vector<Channel::Pending> due;
+OSErr doCommand(Channel *ch, GuestAddr command, bool immediate);
+
+// Carries out the commands the guest put into the channel's own queue (in order, from qHead to qTail) and empties it.
+// They come before the callbacks still pending, which wait for the buffers they queue.
+void takeGuestQueue(Channel *ch) {
+    GuestMemory &mem = memory();
+    int16_t head = mem.read<int16_t>(ch->guest + kQHeadOffset), tail = mem.read<int16_t>(ch->guest + kQTailOffset);
+    int16_t length = mem.read<int16_t>(ch->guest + kQLengthOffset);
+    if (head < 0 || length <= 0 || head >= length || head == tail) return;
+    std::deque<Channel::Pending> waiting;
     {
         std::lock_guard guard(ch->lock);
-        while (!ch->callbacks.empty() && ch->callbacks.front().after < ch->completed + kLead) {
-            due.push_back(ch->callbacks.front());
-            ch->callbacks.pop_front();
-        }
+        waiting.swap(ch->callbacks);
     }
-    // Each by value: the block runs later, after `due` is gone (a reference into it read freed memory).
-    for (const Channel::Pending pending : due) {
-        Channel::Pending p = pending;
-        dispatch_async(ch->calls, ^{
-            GuestMemory &mem = memory();
-            GuestAddr proc = mem.read<uint32_t>(ch->guest + kCallBackOffset);
-            if (!proc) return;
+    for (int16_t i = head, n = 0; i != tail && n < length; i = int16_t((i + 1) % length), n++)
+        doCommand(ch, ch->guest + kQueueOffset + 8 * uint32_t(i), false);
+    mem.write<int16_t>(ch->guest + kQHeadOffset, -1);
+    mem.write<int16_t>(ch->guest + kQTailOffset, kQueueMiddle);
+    std::lock_guard guard(ch->lock);
+    for (Channel::Pending w : waiting) {
+        w.after = std::max(w.after, ch->enqueued);
+        ch->callbacks.push_back(w);
+    }
+}
+
+// Calls the callbacks whose buffers are nearly played, in order, one at a time on the channel's own thread: each
+// may put commands into the channel's queue, which go before the rest.
+void fireDue(Channel *ch) {
+    Channel::Pending p;
+    {
+        std::lock_guard guard(ch->lock);
+        if (ch->firing || ch->callbacks.empty() || ch->callbacks.front().after >= ch->completed + kLead) return;
+        p = ch->callbacks.front();
+        ch->callbacks.pop_front();
+        ch->firing = true;
+    }
+    dispatch_async(ch->calls, ^{
+        GuestMemory &mem = memory();
+        if (GuestAddr proc = mem.read<uint32_t>(ch->guest + kCallBackOffset)) {
             mem.write<uint16_t>(ch->scratch, p.cmd);
             mem.write<int16_t>(ch->scratch + 2, p.param1);
             mem.write<uint32_t>(ch->scratch + 4, p.param2);
@@ -142,8 +172,14 @@ void fireDue(Channel *ch) {
             if (trace) log("Sound Manager: callback 0x%08x(0x%08x, 0x%08x { %u, %d, 0x%08x })", proc, ch->guest, ch->scratch,
                            p.cmd, p.param1, mem.read<uint32_t>(ch->scratch + 4));
             Runtime::threadCpu().call(proc, {ch->guest, ch->scratch});
-        });
-    }
+            takeGuestQueue(ch);
+        }
+        {
+            std::lock_guard guard(ch->lock);
+            ch->firing = false;
+        }
+        fireDue(ch);
+    });
 }
 
 // Makes the channel's queue play `format`, starting it afresh if it played another. With `queueLock` held and
@@ -315,6 +351,7 @@ void refillDouble(Channel *ch, int index, uint32_t generation) {
 // What hasn't played is dropped; callbacks still to come don't come. The queue is reset with `lock` free: the reset
 // waits for the queue's callbacks, which take it.
 void silence(Channel *ch) {
+    memory().write<int16_t>(ch->guest + kQHeadOffset, -1);  // the guest's own queue is emptied too
     std::lock_guard queueGuard(ch->queueLock);
     {
         std::lock_guard guard(ch->lock);
@@ -408,7 +445,9 @@ B32_THUNK(_SndNewChannel) {
         c.mem.write<uint32_t>(out, ch->guest);
     }
     c.mem.write<uint32_t>(ch->guest + kCallBackOffset, routine);
-    c.mem.write<int16_t>(ch->guest + 30, 128);  // qLength
+    c.mem.write<int16_t>(ch->guest + kQLengthOffset, 128);
+    c.mem.write<int16_t>(ch->guest + kQHeadOffset, -1);
+    c.mem.write<int16_t>(ch->guest + kQTailOffset, kQueueMiddle);
     ch->scratch = c.heap.calloc(1, 8);
     std::lock_guard guard(channelsLock);
     channels[ch->guest] = ch;

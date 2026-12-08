@@ -735,12 +735,13 @@ const PefFragment *Runtime::pefLibrary(const std::string &name) {
     return nullptr;
 }
 
-uint32_t Runtime::cfmConnect(const std::string &name) {
+uint32_t Runtime::cfmConnect(Cpu &cpu, const std::string &name) {
     // System libraries a program may ask for by name, which Bridge32's own functions stand in for.
     static const char *const kSystem[] = {"CarbonLib", "InterfaceLib", "SoundLib", "QuickTimeLib", "MathLib", "StdCLib",
                                           "ObjectSupportLib", "AppearanceLib", "DriverServicesLib", "NameRegistryLib",
                                           "ControlStripLib", "Apple;Carbon;Multimedia", "Apple;Carbon;Core", "QuickTimeMusicLib"};
     bool known = pefLibrary(name) != nullptr;
+    runPendingPefInits(cpu);
     for (const char *system : kSystem) known = known || name == system;
     if (!known) return 0;
     std::lock_guard guard(openLock_);
@@ -748,6 +749,18 @@ uint32_t Runtime::cfmConnect(const std::string &name) {
         if (cfmConnections_[i] == name) return uint32_t(i + 1);
     cfmConnections_.push_back(name);
     return uint32_t(cfmConnections_.size());
+}
+
+void Runtime::runPendingPefInits(Cpu &cpu) {
+    for (;;) {
+        std::pair<GuestAddr, std::string> next;
+        {
+            std::lock_guard guard(openLock_);
+            if (pefInitsRun_ >= pefInits_.size()) return;
+            next = pefInits_[pefInitsRun_++];
+        }
+        runPefInit(cpu, next.first, next.second);
+    }
 }
 
 int32_t Runtime::runPefInit(Cpu &cpu, GuestAddr init, const std::string &file, GuestAddr address, uint32_t length) {
@@ -792,6 +805,7 @@ uint32_t Runtime::cfmLoadFile(Cpu &cpu, const std::string &path, uint32_t offset
             fragment = &(pefLibraries_[key] = std::move(loaded));
         }
     }
+    runPendingPefInits(cpu);
     if (init) runPefInit(cpu, init, path);
     if (main) *main = fragment->main;
     std::lock_guard guard(openLock_);
@@ -821,6 +835,7 @@ uint32_t Runtime::cfmLoadMemory(Cpu &cpu, GuestAddr address, uint32_t length, co
             fragment = &(pefLibraries_[key] = std::move(loaded));
         }
     }
+    runPendingPefInits(cpu);
     if (init) runPefInit(cpu, init, name, address, length);
     if (main) *main = fragment->main;
     std::lock_guard guard(openLock_);
@@ -991,7 +1006,7 @@ int Runtime::run(const std::vector<std::string> &argv, const std::vector<std::st
         // connectionID, then the locator { where (1, the data fork), FSSpec *, offset, length } (16 bytes), then
         // libName (a Pascal string) and a reserved word (Miles Carbon Library reads its FSSpec at +16).
         if (pef_) {
-            for (const auto &[init, file] : pefInits_) runPefInit(*cpu_, init, file);
+            runPendingPefInits(*cpu_);
             return int32_t(cpu_->call(image_.entry, {}));
         }
 #endif

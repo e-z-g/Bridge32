@@ -114,6 +114,7 @@ std::unordered_map<GuestAddr, Target *> targets;
 std::unordered_map<GuestAddr, CWindow *> windows;
 std::unordered_map<GuestAddr, CControl *> controls;
 std::unordered_map<GuestAddr, CMenu *> menus;
+std::map<int16_t, GuestAddr> menusById;  // GetMenu's, GetNewMBar's, InsertMenu's and a nib's menus by MenuID
 std::unordered_map<GuestAddr, CEvent *> events;
 std::unordered_map<GuestAddr, NSXMLDocument *> nibs;
 std::unordered_map<GuestAddr, NSTimer *> timers;
@@ -365,6 +366,9 @@ CMenu *buildMenu(Call &c, NSXMLDocument *doc, NSXMLElement *e) {
     menu->menu = [[NSMenu alloc] initWithTitle:childText(e, @"title") ?: @""];
     menu->menu.autoenablesItems = NO;
     menus[menu->handle] = menu;
+    // A nib's menu with a menuID is found by GetMenuHandle as InsertMenu's is (Subway Scramble's DRM wrapper reads
+    // its Apple menu, 15, for the About item's text).
+    if (NSString *menuID = childText(e, @"menuID")) menusById[int16_t(menuID.intValue)] = menu->handle;
     for (NSXMLElement *raw in child(e, @"items").children) {
         NSXMLElement *itemElement = resolve(doc, raw);
         if ([[childText(itemElement, @"separator") uppercaseString] isEqualToString:@"TRUE"]) {
@@ -1591,6 +1595,11 @@ namespace {
 void disposeWindow(Call &c, GuestAddr handle);
 }
 B32_THUNK(_DisposeWindow) { disposeWindow(c, c.args.ptr()); }
+// OSStatus ReleaseWindow(WindowRef): the window is let go of once, which no one else holds here: disposed.
+B32_THUNK(_ReleaseWindow) {
+    disposeWindow(c, c.args.ptr());
+    c.ret(0);
+}
 namespace {
 void disposeWindow(Call &c, GuestAddr handle) {
     if (CWindow *w = windowOf(handle)) {
@@ -3255,7 +3264,6 @@ CMenu *menuOf(GuestAddr handle) {
     auto it = menus.find(handle);
     return it == menus.end() ? nullptr : it->second;
 }
-std::map<int16_t, GuestAddr> menusById;  // GetMenu's, GetNewMBar's and InsertMenu's menus by MenuID
 // A menu of the model under a handle to a MenuInfo record (menuID 0, ..., enableFlags 10, the title at 14), known by
 // its id: GetMenu's, NewMenu's.
 GuestAddr registerMenu(Call &c, CMenu *menu, int16_t id, const uint8_t *infoBytes, size_t infoLength) {

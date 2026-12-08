@@ -95,7 +95,7 @@ public:
     // The Code Fragment Manager's calls (core/thunks/cfm.cpp): a connection to a fragment by name, one the program
     // loaded or a system library Bridge32 stands in for, and a symbol through it (its class: 2 a transition vector,
     // 1 data). 0 for none.
-    uint32_t cfmConnect(const std::string &name);
+    uint32_t cfmConnect(Cpu &cpu, const std::string &name);
     GuestAddr cfmSymbol(uint32_t connection, const std::string &symbol, int *symbolClass);
     // GetDiskFragment: the PEF container at offset (length 0: to the end) of the file's data fork, loaded once and
     // its init routine run on the calling thread; a connection for cfmSymbol, 0 if it isn't one. *main gets its main.
@@ -106,6 +106,9 @@ public:
     // A fragment's init routine, given a CFragSystem7InitBlock that locates it in the file (or, with `address`, in
     // memory: kMemoryCFragLocator); its result.
     int32_t runPefInit(Cpu &cpu, GuestAddr init, const std::string &file, GuestAddr address = 0, uint32_t length = 0);
+    // The init routines of fragments loaded since the last call (a library's imports, loaded with it after start:
+    // GetDiskFragment's DPLib, which opens its own resource file there), each once, dependencies first.
+    void runPendingPefInits(Cpu &cpu);
 #endif
     // A function the app or a guest library loaded so far exports under this name, or 0: for an import that
     // found nothing when its image was bound.
@@ -202,6 +205,7 @@ private:
     bool pef_ = false;
     std::map<std::string, PefFragment> pefLibraries_;  // by the name the program imports them by
     std::vector<std::pair<GuestAddr, std::string>> pefInits_;  // the fragments' init routines and files, dependencies first
+    size_t pefInitsRun_ = 0;  // how many of them have run
     std::unordered_map<std::string, GuestAddr> thunkVectors_;  // a thunk's transition vector, by symbol
     void loadPef(const std::string &path);
     GuestAddr thunkVector(const std::string &symbol);

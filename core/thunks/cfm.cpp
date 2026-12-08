@@ -28,7 +28,7 @@ B32_THUNK(_GetSharedLibrary) {
     c.args.u32();
     c.args.u32();
     GuestAddr connectionOut = c.args.ptr(), mainOut = c.args.ptr(), message = c.args.ptr();
-    uint32_t connection = c.rt.cfmConnect(name);
+    uint32_t connection = c.rt.cfmConnect(c.cpu, name);
     log("GetSharedLibrary(%s): %s", name.c_str(), connection ? "found" : "none");
     if (mainOut) c.mem.write<uint32_t>(mainOut, 0);
     if (message) c.mem.write<uint8_t>(message, 0);

@@ -327,6 +327,16 @@ B32_THUNK(_FSGetDataForkName) {
     c.mem.writeArray<UniChar>(out + 2, name.unicode, name.length);
     c.ret(uint32_t(int32_t(error)));
 }
+// OSErr FSGetResourceForkName(HFSUniStr255 *): the same for the resource fork, "RESOURCE_FORK" (Subway Scramble's
+// DRM wrapper writes its game's resource fork under it).
+B32_THUNK(_FSGetResourceForkName) {
+    GuestAddr out = c.args.ptr();
+    HFSUniStr255 name;
+    OSErr error = FSGetResourceForkName(&name);
+    c.mem.write<uint16_t>(out, name.length);
+    c.mem.writeArray<UniChar>(out + 2, name.unicode, name.length);
+    c.ret(uint32_t(int32_t(error)));
+}
 // OSErr FSCreateFileUnicode(parent, UniCharCount, name, whichInfo, const FSCatalogInfo *, FSRef *, FSSpec *):
 #endif
 
@@ -1430,6 +1440,167 @@ B32_THUNK(_GetApplicationTextEncoding) { c.ret(0); }
 B32_THUNK(_FontScript) { c.ret(0); }
 // Boolean CheckEventQueueForUserCancel(void): no Command-period waiting.
 B32_THUNK(_CheckEventQueueForUserCancel) { c.ret(0); }
+// Still exported by the host's CarbonCore, no longer declared by its SDK (signatures from the 10.4u SDK's TextUtils.h
+// and Script.h).
+extern "C" short IdenticalText(const void *aPtr, const void *bPtr, short aLen, short bLen, Handle itl2Handle);
+extern "C" short GetSysDirection(void);
+// short IdenticalText(const void *a, const void *b, short aLen, short bLen, Handle itl2): the host's, on copies of
+// the bytes (0 the same, 1 not), the 'itl2' left out (Director's Xtras compare names so).
+B32_THUNK(_IdenticalText) {
+    GuestAddr a = c.args.ptr(), b = c.args.ptr();
+    int16_t aLen = int16_t(c.args.u32()), bLen = int16_t(c.args.u32());
+    std::vector<uint8_t> ab = c.mem.readArray<uint8_t>(a, uint32_t(std::max<int16_t>(aLen, 0)));
+    std::vector<uint8_t> bb = c.mem.readArray<uint8_t>(b, uint32_t(std::max<int16_t>(bLen, 0)));
+    c.ret(uint32_t(int32_t(IdenticalText(ab.data(), bb.data(), aLen, bLen, nullptr))));
+}
+// short GetSysDirection(void): the host's text direction (0 left to right).
+B32_THUNK(_GetSysDirection) { c.ret(uint32_t(int32_t(GetSysDirection()))); }
+// long WideDivide(const wide *dividend, long divisor, long *remainder): the 64-bit dividend ({hi, lo} on PowerPC,
+// {lo, hi} on Intel) divided, toward zero.
+B32_THUNK(_WideDivide) {
+    GuestAddr dividend = c.args.ptr();
+    int32_t divisor = c.args.i32();
+    GuestAddr remainder = c.args.ptr();
+#if defined(B32_GUEST_BIG_ENDIAN)
+    int64_t value = int64_t(uint64_t(c.mem.read<uint32_t>(dividend)) << 32 | c.mem.read<uint32_t>(dividend + 4));
+#else
+    int64_t value = int64_t(uint64_t(c.mem.read<uint32_t>(dividend + 4)) << 32 | c.mem.read<uint32_t>(dividend));
+#endif
+    if (divisor == 0) {
+        if (remainder) c.mem.write<int32_t>(remainder, 0);
+        return c.ret(uint32_t(value < 0 ? 0x80000000u : 0x7fffffffu));
+    }
+    if (remainder) c.mem.write<int32_t>(remainder, int32_t(value % divisor));
+    c.ret(uint32_t(int32_t(value / divisor)));
+}
+// long StackSpace(void): room left on the stack; a megabyte, which no program here is near.
+B32_THUNK(_StackSpace) { c.ret(1u << 20); }
+// void SpaceExtra(Fixed): extra width for spaces in drawn text, which Bridge32's text drawing leaves out.
+B32_THUNK(_SpaceExtra) { c.args.u32(); }
+// Boolean IsValidPort(CGrafPtr): any port but none.
+B32_THUNK(_IsValidPort) { c.ret(c.args.ptr() ? 1 : 0); }
+// SleepQUPP NewSleepQUPP(SleepQProcPtr): the routine itself, as on PowerPC.
+B32_THUNK(_NewSleepQUPP) { c.ret(c.args.ptr()); }
+
+// OSErr SetScriptManagerVariable(short selector, long param): nothing kept (Director's projector sets one at start).
+B32_THUNK(_SetScriptManagerVariable) { c.ret(0); }
+
+// --- International resources --------------------------------------------------------------------
+// Handle GetIntlResource(short theID) and void GetIntlResourceTable(ScriptCode, short tableCode, Handle *, long *offset,
+// long *length): the U.S. 'itl0', 'itl1' and 'itl4' records of IntlResources.h, made field by field with the values
+// of Mac OS 8.6's System file (its 'itl0' 0, 'itl1' 0 "U.S." and 'itl4' 0). 'itl2' is a zeroed handle: its sorting
+// routines are 68k code, which no PowerPC program calls. Director 8's projector (Subway Scramble) copies the number
+// parts table out of the 'itl4' it is given.
+namespace {
+GuestAddr intlHandle(Call &c, const std::vector<uint8_t> &bytes) {
+    GuestAddr handle = b32::appkit::newHandleOfSize(c, uint32_t(bytes.size()));
+    c.mem.copyIn(c.mem.read<uint32_t>(handle), bytes.data(), bytes.size());
+    return handle;
+}
+void putBE16(std::vector<uint8_t> &out, size_t at, uint32_t value) {
+    out[at] = uint8_t(value >> 8);
+    out[at + 1] = uint8_t(value);
+}
+void putBE32(std::vector<uint8_t> &out, size_t at, uint32_t value) {
+    putBE16(out, at, value >> 16);
+    putBE16(out, at + 2, value);
+}
+std::vector<uint8_t> intl0() {
+    std::vector<uint8_t> r(32, 0);
+    r[0] = '.';    // decimalPt
+    r[1] = ',';    // thousSep
+    r[2] = ';';    // listSep
+    r[3] = '$';    // currSym1
+    r[6] = 0xd0;   // currFmt
+    r[7] = 0;      // dateOrder
+    r[8] = 0;      // shrtDateFmt
+    r[9] = '/';    // dateSep
+    r[10] = 0xff;  // timeCycle
+    r[11] = 0x60;  // timeFmt
+    std::memcpy(&r[12], " AM", 3);
+    std::memcpy(&r[16], " PM", 3);
+    r[20] = ':';   // timeSep
+    r[29] = 0;     // metricSys
+    putBE16(r, 30, 1);  // intl0Vers: region 0 (U.S.), version 1
+    return r;
+}
+std::vector<uint8_t> intl1() {
+    static const char *const names[19] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+                                          "Saturday", "January", "February", "March", "April", "May", "June",
+                                          "July", "August", "September", "October", "November", "December"};
+    std::vector<uint8_t> r(332, 0);  // the Intl1Rec without the extension (localRtn 0)
+    for (int i = 0; i < 19; i++) {
+        size_t n = std::strlen(names[i]);
+        r[16 * i] = uint8_t(n);
+        std::memcpy(&r[16 * i + 1], names[i], n);
+    }
+    r[304] = 0;     // suppressDay
+    r[305] = 0xff;  // lngDateFmt
+    r[306] = 0;     // dayLeading0
+    r[307] = 3;     // abbrLen
+    // st0 to st4, the long date's separators: "", ", ", " ", ", ", "".
+    std::memcpy(&r[312], ", ", 2);
+    std::memcpy(&r[316], " ", 1);
+    std::memcpy(&r[320], ", ", 2);
+    putBE16(r, 328, 1);  // intl1Vers: region 0, version 1
+    return r;
+}
+// The 'itl4': an NItl4Rec (68 bytes) whose defPartsOffset and whtSpListOffset lead to the tables after it.
+constexpr uint32_t kItl4NumberParts = 68, kItl4NumberPartsLength = 172, kItl4WhiteSpace = 240, kItl4WhiteSpaceLength = 12;
+std::vector<uint8_t> itl4() {
+    std::vector<uint8_t> r(kItl4WhiteSpace + kItl4WhiteSpaceLength, 0);
+    putBE32(r, 2, 'itl4');
+    putBE16(r, 10, 1);        // format
+    putBE16(r, 18, 8);   // numTables
+    putBE32(r, 36, kItl4NumberParts);         // defPartsOffset
+    putBE32(r, 40, kItl4WhiteSpace);          // whtSpListOffset
+    putBE16(r, 60, kItl4NumberPartsLength);   // defPartsLength
+    putBE16(r, 62, kItl4WhiteSpaceLength);    // whtSpListLength
+    // NumberParts: version 1; data[], indexed from tokLeftQuote; pePlus "E+", peMinus "E-", peMinusPlus "E";
+    // altNumTable "0" to "9".
+    size_t p = kItl4NumberParts;
+    putBE16(r, p, 1);
+    static const uint8_t data[] = {'\'', '\'', '^', 0xca, '#', '0', '%', '+', '-', ',', 0, ';', '\\', '.', '(', ')'};
+    for (size_t i = 0; i < sizeof data; i++) putBE16(r, p + 2 + 2 * i, data[i]);
+    auto wide = [&](size_t at, int16_t size, const char *chars) {
+        putBE16(r, at, uint16_t(size));
+        for (size_t i = 0; chars[i]; i++) putBE16(r, at + 2 + 2 * i, uint8_t(chars[i]));
+    };
+    wide(p + 64, 1, "E+");
+    wide(p + 86, 1, "E-");
+    wide(p + 108, 0, "E");
+    wide(p + 130, 9, "0123456789");
+    // The white space list: its length, two strings, their offsets, then " " and tab as Pascal strings.
+    static const uint8_t white[] = {0x00, 0x0c, 0x00, 0x02, 0x00, 0x08, 0x00, 0x0a, 0x01, ' ', 0x01, '\t'};
+    std::memcpy(&r[kItl4WhiteSpace], white, sizeof white);
+    return r;
+}
+GuestAddr intlResource(Call &c, int16_t id) {
+    static std::map<int16_t, GuestAddr> made;
+    if (auto it = made.find(id); it != made.end()) return it->second;
+    GuestAddr handle = 0;
+    if (id == 0) handle = intlHandle(c, intl0());
+    else if (id == 1) handle = intlHandle(c, intl1());
+    else if (id == 2) handle = b32::appkit::newHandleOfSize(c, 64);
+    else if (id == 4) handle = intlHandle(c, itl4());
+    return made[id] = handle;
+}
+}  // namespace
+B32_THUNK(_GetIntlResource) { c.ret(intlResource(c, int16_t(c.args.u32()))); }
+B32_THUNK(_GetIntlResourceTable) {
+    c.args.u32();
+    int16_t table = int16_t(c.args.u32());
+    GuestAddr handleOut = c.args.ptr(), offsetOut = c.args.ptr(), lengthOut = c.args.ptr();
+    constexpr int16_t kNumberParts = 2, kWhiteSpace = 4;
+    GuestAddr handle = 0;
+    uint32_t offset = 0, length = 0;
+    if (table == kNumberParts) handle = intlResource(c, 4), offset = kItl4NumberParts, length = kItl4NumberPartsLength;
+    else if (table == kWhiteSpace) handle = intlResource(c, 4), offset = kItl4WhiteSpace, length = kItl4WhiteSpaceLength;
+    if (handleOut) c.mem.write<uint32_t>(handleOut, handle);
+    if (offsetOut) c.mem.write<uint32_t>(offsetOut, offset);
+    if (lengthOut) c.mem.write<uint32_t>(lengthOut, length);
+    c.ret(0);
+}
 B32_THUNK(_GetScriptManagerVariable) {
     constexpr int16_t kKCHRCache = 38;
     c.ret(int16_t(c.args.u32()) == kKCHRCache ? keyboardLayoutToken(c) : 0);
@@ -1846,3 +2017,36 @@ B32_THUNK(_str2dec) {
     if (any && ixp) c.mem.write<int16_t>(ixp, int16_t(i));
     if (vp) c.mem.write<int16_t>(vp, int16_t(i >= text.size() ? 1 : 0));
 }
+
+// --- Launch Services: opening an application ----------------------------------------------------
+// OSStatus LSOpenFromRefSpec(const LSLaunchFSRefSpec *, FSRef *outLaunchedRef), the spec { const FSRef *appRef,
+// ItemCount numDocs, const FSRef *itemRefs, const AEDesc *passThruParams, LSLaunchFlags, void *asyncRefCon }:
+// the application opened as `open` would (b32::openApplication), so one for the guest's CPU runs under Bridge32
+// (Subway Scramble's DRM wrapper opens the game it has just written). With no application, the first document
+// is opened by the host.
+B32_THUNK(_LSOpenFromRefSpec) {
+    GuestAddr spec = c.args.ptr(), launched = c.args.ptr();
+    GuestAddr app = spec ? c.mem.read<uint32_t>(spec) : 0;
+    uint32_t docs = spec ? c.mem.read<uint32_t>(spec + 4) : 0;
+    GuestAddr items = spec ? c.mem.read<uint32_t>(spec + 8) : 0;
+    GuestAddr target = app ? app : docs && items ? items : 0;
+    UInt8 path[PATH_MAX];
+    if (!target || FSRefMakePath(fsRef(c, target), path, sizeof path) != noErr) return c.ret(uint32_t(int32_t(kLSApplicationNotFoundErr)));
+    pid_t pid = b32::openApplication(reinterpret_cast<const char *>(path));
+    log("LSOpenFromRefSpec %s: pid %d", reinterpret_cast<const char *>(path), int(pid));
+    if (pid < 0) return c.ret(uint32_t(int32_t(kLSLaunchInProgressErr)));
+    if (launched) c.mem.copyIn(launched, fsRef(c, target), sizeof(FSRef));
+    c.ret(0);
+}
+
+// OSErr GetIconRef(SInt16 vRefNum, OSType creator, OSType iconType, IconRef *): no icons are served (a dialog's icon is
+// left out); ReleaseIconRef(IconRef) has nothing to release.
+B32_THUNK(_GetIconRef) {
+    c.args.u32();
+    c.args.u32();
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(int32_t(-2582)));  // noSuchIconErr
+}
+B32_THUNK(_ReleaseIconRef) { c.ret(0); }
