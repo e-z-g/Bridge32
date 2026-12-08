@@ -1591,6 +1591,12 @@ void syncToHost(Call &c, Handle host, GuestAddr guest) {
 // it is no such copy. An open resource file read from the copy is described as its owner, so a program that finds
 // its folder from its resource file's (Director's projector, Subway Scramble) finds its own.
 std::string forkOwner(const std::string &path) {
+    // A resource fork read in place (a program run from where it is, with B32_LINK_GUEST: ClarusCrate's wrappers):
+    // the file is the path without its "/..namedfork/rsrc". Its folder had been "IMLLib/..namedfork", and Subway
+    // Scramble's projector, looking for its Xtras from there, read past its stack.
+    static const std::string named = "/..namedfork/rsrc";
+    if (path.size() > named.size() && path.compare(path.size() - named.size(), named.size(), named) == 0)
+        return path.substr(0, path.size() - named.size());
     NSString *contents = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents"];
     NSString *forks = [contents stringByAppendingPathComponent:@"B32Guest/Forks/"];
     NSString *full = @(path.c_str());
