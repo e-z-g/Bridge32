@@ -59,6 +59,9 @@ namespace sdk125 {
 namespace sdk116 {
 #include "steam_vtables_116.inc"
 }
+namespace sdk121 {
+#include "steam_vtables_121.inc"
+}
 
 const SteamInterface *findInterface(const std::string &version) {
     for (const auto &i : sdk131::k_steamInterfaces_131)
@@ -67,6 +70,9 @@ const SteamInterface *findInterface(const std::string &version) {
         if (version == i.version) return &i;
     // SDK 1.25 (2012): SteamClient012, SteamUser017 and their fellows, which Superfrog HD's libsteam_api asks for.
     for (const auto &i : sdk125::k_steamInterfaces_125)
+        if (version == i.version) return &i;
+    // SDK 1.21 (2012): remote storage 008, which Mark of the Ninja's libsteam_api asks for with SteamUser016.
+    for (const auto &i : sdk121::k_steamInterfaces_121)
         if (version == i.version) return &i;
     // SDK 1.16 (2011): SteamClient011 and its fellows, which The Walking Dead's libsteam_api asks for.
     for (const auto &i : sdk116::k_steamInterfaces_116)
@@ -200,6 +206,10 @@ void callMethod(Call &c) {
     void **vtable = *static_cast<void ***>(proxy.host);
     uint64_t result = 0;
     ffi_call(&cif, FFI_FN(vtable[index]), &result, slots.data());
+    if (trace) {
+        if (lastString) log("steam:   \"%s\" -> 0x%llx", c.mem.cstr(lastString), (unsigned long long)result);
+        else log("steam:   -> 0x%llx", (unsigned long long)result);
+    }
 
     switch (ret) {
     case 'v': break;

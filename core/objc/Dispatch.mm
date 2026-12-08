@@ -17,6 +17,7 @@
 #if defined(B32_GUEST_PPC) || defined(B32_GUEST_MAC)
 #include "core/appkit/Carbon.h"
 #include <pthread.h>
+#include <cstring>
 // The AppKit shell's onMainThread (carbon_ui.mm) replaces this; a build without the shell runs the work here.
 __attribute__((weak)) void b32::appkit::onMainThread(void (^work)(void)) { work(); }
 namespace {
@@ -24,7 +25,14 @@ namespace {
 // insists on and Mac OS X 10.4's didn't: Allegro 4 makes, sizes and shows its window from its game thread while the
 // main thread waits for that thread's mutex (Pyjamarama). The main thread does the work there (postMainThreadWork,
 // run while it waits for a guest mutex or semaphore). PowerPC guests always; i386 ones when asked (below). Classes looked up by name, as the build without the AppKit shell doesn't link AppKit.
-bool hostCallOnMainThread(id recv) {
+bool hostCallOnMainThread(id recv, const char *name) {
+    // NSApplication's event queue, which today's AppKit serves only on the main thread ("nextEventMatchingMask should
+    // only be called from the Main Thread!"): Mark of the Ninja reads its events from its game thread, and got none.
+    static Class applicationClass = objc_getClass("NSApplication");
+    if (!pthread_main_np() && applicationClass && !object_isClass(recv) && [recv isKindOfClass:applicationClass] &&
+        (!strcmp(name, "nextEventMatchingMask:untilDate:inMode:dequeue:") || !strcmp(name, "sendEvent:") ||
+         !strcmp(name, "discardEventsMatchingMask:beforeEvent:") || !strcmp(name, "postEvent:atStart:")))
+        return true;
 #if !defined(B32_GUEST_PPC)
     // An i386 program only with B32_MAIN_THREAD_WINDOWS=1 (Penny Arcade Adventures sizes its window from another
     // thread, which today's AppKit stops with an exception), until the i386 games that run are checked with it on.
@@ -500,7 +508,7 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
             fatal("super send of overridden selector %s is not supported yet", name);
         OverrideCall oc{c, *this, recv, receiver, hsel, name, args, retPtr, superInfo ? superInfo->host : nil};
 #if defined(B32_GUEST_PPC) || defined(B32_GUEST_MAC)
-        if (hostCallOnMainThread(recv)) {
+        if (hostCallOnMainThread(recv, name)) {
             OverrideFn fn = it->second.fn;
             OverrideCall *call = &oc;
             onMainThreadRethrowing(^{ fn(*call); });
@@ -613,7 +621,7 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
     // which tries segues that may not exist, carries on.
     @try {
 #if defined(B32_GUEST_PPC) || defined(B32_GUEST_MAC)
-        if (hostCallOnMainThread(recv)) {
+        if (hostCallOnMainThread(recv, name)) {
             ffi_cif *cif = &hc.cif;
             void (*fn)(void) = direct ? FFI_FN(direct) : superInfo ? FFI_FN(objc_msgSendSuper) : FFI_FN(objc_msgSend);
             void **argv = values.data();

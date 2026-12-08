@@ -229,6 +229,7 @@ B32_THUNK(_CFURLCreateWithFileSystemPath) {
     int32_t style = c.args.i32();
     bool directory = c.args.u32() & 0xFF;
     if (!path) return c.ret(0);
+    if (getenv("B32_TRACE_PATHS")) log("CFURLCreateWithFileSystemPath(\"%s\", style %d)", path.UTF8String, style);
     if (style == 1) {
         path = posixFromHFS(path);
         style = kCFURLPOSIXPathStyle;
