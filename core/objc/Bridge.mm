@@ -141,6 +141,38 @@ void shadowSetValueForUndefinedKey(id self, SEL _cmd, id value, NSString *key) {
     mem.write<uint32_t>(slot, fresh);
     if (old) [bridge.toHost(old) release];
 }
+
+// Its reading side: -valueForKey: on a guest ivar no host method or ivar answers (Latrunculi reads its board's
+// buttons, outlets btn101 and on, by name). An object is given as itself, a number or BOOL boxed, as KVC does.
+id shadowValueForUndefinedKey(id self, SEL _cmd, NSString *key) {
+    Bridge &bridge = *Bridge::shared();
+    GuestAddr guestSelf = bridge.toGuest(self);
+    ClassInfo *cls = bridge.classOf(guestSelf);
+    const GuestIvar *ivar = bridge.ivarForKey(cls, [key UTF8String]);
+    if (!ivar || ivar->type.empty()) {
+        Class super = object_getClass(self);
+        while (bridge.isShadowClass(super)) super = class_getSuperclass(super);
+        struct objc_super sup{self, super};
+        return reinterpret_cast<id (*)(struct objc_super *, SEL, NSString *)>(objc_msgSendSuper)(&sup, _cmd, key);
+    }
+    GuestMemory &mem = bridge.runtime().mem();
+    GuestAddr slot = guestSelf + mem.read<uint32_t>(ivar->offsetVar);
+    switch (ivar->type[0]) {
+    case '@': case '#': return bridge.toHost(mem.read<uint32_t>(slot));
+    case 'c': return @(mem.read<int8_t>(slot));
+    case 'C': case 'B': return @(mem.read<uint8_t>(slot));
+    case 's': return @(mem.read<int16_t>(slot));
+    case 'S': return @(mem.read<uint16_t>(slot));
+    case 'i': case 'l': return @(mem.read<int32_t>(slot));
+    case 'I': case 'L': return @(mem.read<uint32_t>(slot));
+    case 'q': return @(mem.read<int64_t>(slot));
+    case 'Q': return @(mem.read<uint64_t>(slot));
+    case 'f': return @(mem.read<float>(slot));
+    case 'd': return @(mem.read<double>(slot));
+    }
+    log("-valueForKey:%s: guest ivar of type %s not given", [key UTF8String], ivar->type.c_str());
+    return nil;
+}
 }  // namespace
 
 Bridge *Bridge::shared() { return sharedBridge; }
@@ -330,10 +362,16 @@ namespace {
 void shadowOutletSetter(id self, SEL _cmd, id value) {
     Bridge &bridge = *Bridge::shared();
     std::string name = sel_getName(_cmd);  // "setWindow:"
-    std::string key = name.substr(3, name.size() - 4);
+    std::string asWritten = name.substr(3, name.size() - 4), key = asWritten;
     key[0] = char(std::tolower(key[0]));
     GuestAddr guestSelf = bridge.toGuest(self);
-    if (const GuestIvar *ivar = bridge.ivarForKey(bridge.classOf(guestSelf), key)) {
+    ClassInfo *cls = bridge.classOf(guestSelf);
+    // An ivar whose name starts with a capital (Game Maker's OGLView) is set by its name as written: lowered, the
+    // key (oGLView) names nothing.
+    const GuestIvar *ivar = bridge.ivarForKey(cls, asWritten);
+    if (!ivar || ivar->name.empty() || std::tolower(ivar->name[ivar->name[0] == '_']) == ivar->name[ivar->name[0] == '_'])
+        if (const GuestIvar *lowered = bridge.ivarForKey(cls, key)) ivar = lowered;
+    if (ivar) {
         GuestMemory &mem = bridge.runtime().mem();
         mem.write<uint32_t>(guestSelf + mem.read<uint32_t>(ivar->offsetVar), bridge.toGuest(value));
     }
@@ -952,6 +990,8 @@ void Bridge::createShadowClass(ClassInfo *cls, GuestAddr ro) {
     if ((!super || !super->isGuest) && !cls->methods.count(guestSel("setValue:forUndefinedKey:")))
         class_addMethod(shadow, @selector(setValue:forUndefinedKey:), reinterpret_cast<IMP>(shadowSetValueForUndefinedKey),
                         "v@:@@");
+    if ((!super || !super->isGuest) && !cls->methods.count(guestSel("valueForUndefinedKey:")))
+        class_addMethod(shadow, @selector(valueForUndefinedKey:), reinterpret_cast<IMP>(shadowValueForUndefinedKey), "@@:@");
 }
 
 namespace {
