@@ -359,6 +359,19 @@ std::string Runtime::findGuestLibrary(const std::string &installName, const std:
         return {};
     }
     std::string base = installName.substr(installName.rfind('/') + 1);
+    // DYLD_LIBRARY_PATH as the guest set it (setenv goes to this process's environment), searched by the leaf name as
+    // dyld does: Titanium Desktop's starter points it at its runtime folder, whose Poco libraries name the build
+    // machine's folders (Number Pyramid).
+    if (const char *paths = getenv("DYLD_LIBRARY_PATH")) {
+        std::string list = paths;
+        for (size_t start = 0; start <= list.size();) {
+            size_t end = list.find(':', start);
+            if (end == std::string::npos) end = list.size();
+            std::string dir = list.substr(start, end - start);
+            if (!dir.empty() && readable(dir + "/" + base)) return dir + "/" + base;
+            start = end + 1;
+        }
+    }
     // A framework named by where it was installed (Xcode 2's in /Developer/Library/PrivateFrameworks) may
     // come with the app instead: its bundle, from Name.framework on, in a guest library folder.
     if (size_t framework = installName.rfind("/" + base + ".framework/"); framework != std::string::npos) {

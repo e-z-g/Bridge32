@@ -117,6 +117,17 @@ if [ -d "$input/Contents" ]; then
            [ -e "$out/Contents/$(basename "$dir")" ] || ln -s "B32Guest/$(basename "$dir")" "$out/Contents/$(basename "$dir")" ;;
         esac
     done
+    # and so do loose files there but the bundle's own (Titanium Desktop reads Contents/manifest and tiapp.xml from
+    # the bundle: Number Pyramid).
+    for file in "$guest/Contents"/* "$guest/Contents"/.[!.]*; do
+        [ -f "$file" ] && [ ! -L "$file" ] || continue
+        name=$(basename "$file")
+        case "$name" in
+        Info.plist | PkgInfo | CodeResources | version.plist) ;;
+        *) clone "$file" "$out/Contents/B32Guest/$name"
+           [ -e "$out/Contents/$name" ] || ln -s "B32Guest/$name" "$out/Contents/$name" ;;
+        esac
+    done
     # A program in the copy that lost its execute bit gets it back: a Steam download made with DepotDownloader
     # leaves them off, and Wine (TransGaming's Cider: GTA Vice City) checks Frameworks/wineserver with access(X_OK)
     # before starting it.
@@ -162,6 +173,15 @@ if [ -d "$input/Contents" ]; then
             case "$name" in
             MacOS | Resources | Frameworks | _CodeSignature) ;;
             *) ln -s "${dir%/}" "$out/Contents/B32Guest/$name"
+               [ -e "$out/Contents/$name" ] || ln -s "B32Guest/$name" "$out/Contents/$name" ;;
+            esac
+        done
+        for file in "$g/Contents"/* "$g/Contents"/.[!.]*; do
+            [ -f "$file" ] && [ ! -L "$file" ] || continue
+            name=$(basename "$file")
+            case "$name" in
+            Info.plist | PkgInfo | CodeResources | version.plist) ;;
+            *) ln -s "$file" "$out/Contents/B32Guest/$name"
                [ -e "$out/Contents/$name" ] || ln -s "B32Guest/$name" "$out/Contents/$name" ;;
             esac
         done
