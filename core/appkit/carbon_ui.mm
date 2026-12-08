@@ -232,6 +232,8 @@ GuestAddr mouseEvent(NSView *view, NSEvent *event, uint32_t kind);
 void deliverKey(NSView *view, NSEvent *event, uint32_t kind);
 }  // namespace
 
+bool postGoAwayClick(NSWindow *window);
+extern double lastClassicPull;
 // AppKit sends a control's action and a window's close here.
 @interface B32CarbonResponder : NSObject <NSWindowDelegate>
 @end
@@ -260,6 +262,11 @@ void deliverKey(NSView *view, NSEvent *event, uint32_t kind);
             setParam<uint32_t>(event, kDirectObject, handle);
             int32_t result = dispatchTo(event, window->target);
             releaseEvent(runtime(), event);
+            // A program that reads classic events (WaitNextEvent) and has no handler for the close gets the click as a
+            // Mac gave it: a mouse-down where FindWindow answers inGoAway, and the window is the program's to close.
+            // AppKit closed it at once, and the program never knew (Subway Scramble's projector: each click hid one of
+            // its windows and showed the next, 8 December 2026).
+            if (result == kEventNotHandled && postGoAwayClick(sender)) return NO;
             return result == kEventNotHandled;
         }
     return YES;
@@ -696,6 +703,7 @@ void showWindowPixels(Runtime &rt, CWindow *w) {
     }
     if (queued->exchange(true)) return;
     GuestMemory *mem = &rt.mem();
+    Runtime *runtime = &rt;
     GuestAddr map = mem->read<uint32_t>(b32::appkit::screenPixMap(rt));
     NSView *view = w->content;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -717,6 +725,20 @@ void showWindowPixels(Runtime &rt, CWindow *w) {
         static std::unordered_map<CWindow *, std::vector<uint8_t>> shown;
         std::vector<uint8_t> &last = shown[w];
         size_t rowLength = width * 4;
+        // A window moved (dragged by its title bar, or by the program) takes its pixels with it, as the Window
+        // Manager copied a moved window's bits: the screen's pixels at its new place are the ones it showed, and its
+        // port is put at the new place. Without that the picture stayed where the window had been and the window
+        // showed black until the program drew again (Subway Scramble's projector, 8 December 2026).
+        static std::unordered_map<CWindow *, NSRect> shownAt;
+        auto at = shownAt.find(w);
+        if (at != shownAt.end() && w->window.visible && !w->panesOnly && last.size() == rowLength * height &&
+            NSEqualSizes(at->second.size, g.size) && !NSEqualPoints(at->second.origin, g.origin)) {
+            for (size_t y = 0; y < height; y++)
+                std::memcpy(mem->ptr<uint8_t>(base + uint32_t(t - top + int(y)) * rowBytes + uint32_t(l - left) * 4),
+                            last.data() + y * rowLength, rowLength);
+            b32::appkit::syncWindowPort(*runtime, w->handle);
+        }
+        shownAt[w] = g;
         bool same = last.size() == rowLength * height && (w->panesOnly || view.layer.contents);
         for (size_t y = 0; same && y < height; y++)
             same = std::memcmp(last.data() + y * rowLength, mem->ptr<uint8_t>(base + uint32_t(t - top + int(y)) * rowBytes + uint32_t(l - left) * 4),
@@ -4367,6 +4389,28 @@ namespace {
 // time given; false for a null event.
 // Events the program posted itself (PostEvent), handed out before the host's.
 std::deque<PumpedEvent> postedEvents;
+}  // namespace
+// When the program last read a classic event (WaitNextEvent, GetNextEvent...).
+double lastClassicPull = -100;
+// A click on a window's close button for a program that reads classic events: a mouse-down and mouse-up at the
+// button's middle, in global coordinates, queued as the program's own events. False for a program that doesn't read
+// them (its close is AppKit's).
+bool postGoAwayClick(NSWindow *window) {
+    if (NSProcessInfo.processInfo.systemUptime - lastClassicPull > 2) return false;
+    NSButton *close = [window standardWindowButton:NSWindowCloseButton];
+    if (!close) return false;
+    NSRect box = [window convertRectToScreen:[close convertRect:close.bounds toView:nil]];
+    PumpedEvent event;
+    event.valid = true;
+    event.where = NSMakePoint(NSMidX(box), NSScreen.screens.firstObject.frame.size.height - NSMidY(box));
+    event.modifiers = carbonModifiers(NSEvent.modifierFlags);
+    event.what = 1;
+    postedEvents.push_back(event);
+    event.what = 2;
+    postedEvents.push_back(event);
+    return true;
+}
+namespace {
 // A key or mouse event the program pulls with WaitNextEvent goes first, as a raw keyboard Carbon event, to the handlers of the
 // focused window and on up to the application's, as Carbon's event dispatcher does; one a handler takes isn't
 // handed out as an EventRecord. Worms Reloaded reads its keys and pointer only from handlers on the application target
@@ -4397,6 +4441,7 @@ bool keyTakenByHandler(Call &c, const PumpedEvent &event) {
     return result != kEventNotHandled;
 }
 bool fillEvent(Call &c, GuestAddr record, double seconds, bool highLevel = true) {
+    lastClassicPull = NSProcessInfo.processInfo.systemUptime;
     if (highLevel && takeLaunchEvent(c, record)) return true;
     PumpedEvent event;
     if (!postedEvents.empty()) {
@@ -5014,8 +5059,13 @@ B32_THUNK(_FindWindow) {
             if (out) c.mem.write<uint32_t>(out, handle);
             NSRect content = [ns contentRectForFrameRect:ns.frame];
             static const bool trace = getenv("B32_TRACE_WINDOWS") != nullptr;
-            if (trace) log("FindWindow(%d, %d): 0x%08x '%s'", h, v, handle, ns.title.UTF8String);
-            return c.ret(NSPointInRect(cocoa, content) ? 3 : 4);
+            int part = NSPointInRect(cocoa, content) ? 3 : 4;  // inContent, inDrag
+            if (NSButton *close = [ns standardWindowButton:NSWindowCloseButton]; close && !close.hidden) {
+                NSRect box = [ns convertRectToScreen:[close convertRect:close.bounds toView:nil]];
+                if (NSPointInRect(cocoa, box)) part = 6;  // inGoAway
+            }
+            if (trace) log("FindWindow(%d, %d): 0x%08x '%s', part %d", h, v, handle, ns.title.UTF8String, part);
+            return c.ret(part);
         }
     }
     if (getenv("B32_TRACE_WINDOWS")) {

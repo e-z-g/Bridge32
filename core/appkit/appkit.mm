@@ -264,6 +264,18 @@ void scheduleScriptedInput() {
                             NSStringFromRect(w.frame).UTF8String, w.visible, (long)w.level);
                     return;
                 }
+                // On a title bar button (close, minimize, zoom): the button is pressed, as a click there does; a posted
+                // event never reaches it.
+                for (NSWindowButton kind : {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton}) {
+                    NSButton *button = [target standardWindowButton:kind];
+                    if (!button || button.hidden) continue;
+                    if (NSPointInRect(cocoa, [target convertRectToScreen:[button convertRect:button.bounds toView:nil]])) {
+                        log("scripted click at screen %.0f,%.0f: '%s', its title bar button %ld", screenPoint.x, screenPoint.y,
+                            target.title.UTF8String, (long)kind);
+                        [button performClick:nil];
+                        return;
+                    }
+                }
                 NSRect content = [target contentRectForFrameRect:target.frame];
                 CGPoint local = CGPointMake(cocoa.x - content.origin.x, NSMaxY(content) - cocoa.y);
                 log("scripted click at screen %.0f,%.0f: '%s' at %.0f,%.0f", screenPoint.x, screenPoint.y, target.title.UTF8String, local.x, local.y);
