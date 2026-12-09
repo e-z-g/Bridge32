@@ -193,6 +193,25 @@ B32_THUNK(_get_crc_table) {
     c.ret(table);
 }
 
+// const char *zlibVersion(void): the version string, in guest memory once (Mouse Storm).
+B32_THUNK(_zlibVersion) {
+    static std::once_flag once;
+    static GuestAddr version = 0;
+    std::call_once(once, [&] {
+        const char *text = ::zlibVersion();
+        version = c.heap.alloc(uint32_t(std::strlen(text) + 1));
+        std::memcpy(c.mem.ptr<char>(version), text, std::strlen(text) + 1);
+    });
+    c.ret(version);
+}
+// char *gzgets(gzFile, char *buf, int len): buf, or NULL at the end or on an error (Eternal Lands).
+B32_THUNK(_gzgets) {
+    auto file = (gzFile)b32::hostPointer(c.args.u32());
+    GuestAddr buf = c.args.ptr();
+    int len = c.args.i32();
+    char *got = file && buf && len > 0 ? ::gzgets(file, c.mem.ptr<char>(buf), len) : nullptr;
+    c.ret(got ? buf : 0);
+}
 // gzip files: a gzFile is a host handle; paths and buffers are guest memory, which is the host's.
 namespace {
 void *zlibLibrary() { return RTLD_DEFAULT; }

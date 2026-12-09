@@ -15,6 +15,16 @@
 @implementation NSMovieView
 @end
 
+// AppKit's private controller of the application menu in Mac OS X 10.0-10.2, which early SDLMain.m makes and hands
+// the menu to (Eternal Lands): today the menu is the application's main menu's first item, so nothing is done here.
+@interface NSAppleMenuController : NSObject
+- (void)controlMenu:(NSMenu *)menu;
+@end
+@implementation NSAppleMenuController
+- (void)controlMenu:(NSMenu *)menu {
+}
+@end
+
 // QTKit is gone altogether. QTMovieView shows a movie with a picture that the guest's QTMovie (B32Compat_QTMovie,
 // core/appkit/movies.mm) plays on an AVPlayer, in an AVPlayerLayer filling the view; a nib can hold one. No
 // controller bar is drawn. The QTMovie class below is the one the host's own code would see, which plays nothing.
