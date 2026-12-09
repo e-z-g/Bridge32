@@ -1,0 +1,40 @@
+--- a/qemu/accel/tcg/translator.c	2026-12-09 02:14:45
++++ b/qemu/accel/tcg/translator.c	2026-12-09 02:22:19
+@@ -132,7 +132,20 @@
+ 
+         /* Stop translation if the output buffer is full,
+            or we have executed all of the allowed instructions.  */
+-        if (tcg_op_buf_full(tcg_ctx) || db->num_insns >= db->max_insns) {
++        /* B32_TEMPS_LIMIT: QEMU's x86 translator leaves some temporaries
++         * unfreed until the block ends, so a long straight run of such
++         * instructions fills the temporaries' array (Spec Ops: The Line).
++         * End the block while one more instruction still fits. */
++        if (tcg_op_buf_full(tcg_ctx) || db->num_insns >= db->max_insns ||
++            tcg_ctx->nb_temps >= TCG_MAX_TEMPS - 64) {
++            if (tcg_ctx->nb_temps >= TCG_MAX_TEMPS - 64) {
++                static bool logged;
++                if (!logged) {
++                    logged = true;
++                    fprintf(stderr, "tcg: block at 0x%llx ended after %d instructions, its temporaries near %d\n",
++                            (unsigned long long)db->pc_first, db->num_insns, TCG_MAX_TEMPS);
++                }
++            }
+             db->is_jmp = DISAS_TOO_MANY;
+             break;
+         }
+--- a/qemu/tcg/tcg.c	2026-12-09 02:14:45
++++ b/qemu/tcg/tcg.c	2026-12-09 02:22:19
+@@ -899,7 +899,12 @@
+ static inline TCGTemp *tcg_temp_alloc(TCGContext *s)
+ {
+     int n = s->nb_temps++;
+-    tcg_debug_assert(n < TCG_MAX_TEMPS);
++    /* B32_TEMPS_LIMIT: past the array are the op lists, which a write here
++     * would wreck silently (QEMU's own check is compiled out); stop instead. */
++    if (unlikely(n >= TCG_MAX_TEMPS)) {
++        fprintf(stderr, "tcg: more than %d temporaries in one block\n", TCG_MAX_TEMPS);
++        abort();
++    }
+     return memset(&s->temps[n], 0, sizeof(TCGTemp));
+ }
+ 

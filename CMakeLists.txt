@@ -47,7 +47,9 @@ else()
         # heap writes throw away translated code. unicorn-env gives Bridge32 the CPU
         # state's address, to read and write the general registers in place
         # (uc_reg_read and uc_reg_write cost more than a short host call);
-        # unicorn-sysenter lets its sysenter hook serve short calls inside a block. The last
+        # unicorn-sysenter lets its sysenter hook serve short calls inside a block.
+        # unicorn-temps-limit ends a block before its temporaries fill TCG's array, whose
+        # overflow wrecked the op lists beside it. The last
         # is the PowerPC target's: a running time base, the AltiVec registers, XER's
         # carry, and a per-target helper name.
         set(B32_UNICORN_PATCHES unicorn-parallel:B32_CF_PARALLEL:qemu/include/exec/exec-all.h
@@ -57,7 +59,8 @@ else()
                                 unicorn-inline-fop:B32_FOP:qemu/include/tcg/tcg-opc.h
                                 unicorn-ram-offset:B32_RAM_OFFSET:qemu/exec.c
                                 unicorn-env:B32_ENV_PTR:uc.c
-                                unicorn-sysenter:B32_SYSENTER:qemu/target/i386/seg_helper.c)
+                                unicorn-sysenter:B32_SYSENTER:qemu/target/i386/seg_helper.c
+                                unicorn-temps-limit:B32_TEMPS_LIMIT:qemu/accel/tcg/translator.c)
         if(B32_GUEST_ARCH STREQUAL "ppc")
             list(APPEND B32_UNICORN_PATCHES unicorn-ppc:B32_PPC:qemu/target/ppc/timebase_helper.c)
         endif()

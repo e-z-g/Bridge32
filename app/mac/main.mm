@@ -224,16 +224,25 @@ int main(int argc, char **argv) {
         // showWindowPixels, Spec Ops at 41 s, 8 December 2026), and the run's log said nothing.
         for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) {
             struct sigaction sa = {};
-            sa.sa_handler = [](int sig) {
+            sa.sa_sigaction = [](int sig, siginfo_t *info, void *) {
                 void *frames[64];
                 int n = backtrace(frames, 64);
-                b32::log("host signal %d (%s); the host's stack:", sig, strsignal(sig));
+                // The faulting address against this thread's stack: a fault just below the stack's
+                // low end is the stack running out, anything else a bad pointer.
+                pthread_t self = pthread_self();
+                char *top = static_cast<char *>(pthread_get_stackaddr_np(self));
+                size_t size = pthread_get_stacksize_np(self);
+                int here = 0;
+                b32::log("host signal %d (%s) at address %p; this thread's stack %p-%p (%zu KB), now at %p", sig,
+                         strsignal(sig), info ? info->si_addr : nullptr, static_cast<void *>(top - size),
+                         static_cast<void *>(top), size / 1024, static_cast<void *>(&here));
+                b32::log("the host's stack:");
                 char **names = backtrace_symbols(frames, n);
                 for (int i = 0; i < n; i++) b32::log("  %s", names ? names[i] : "?");
                 ::signal(sig, SIG_DFL);
                 ::raise(sig);
             };
-            sa.sa_flags = SA_ONSTACK;
+            sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
             sigaction(sig, &sa, nullptr);
         }
         b32::app::enterSandbox(bundle.bundlePath);
