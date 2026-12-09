@@ -1902,7 +1902,19 @@ B32_THUNK(_NSBeginAlertSheet) {
 namespace {
 void startWebStorage() {
     // That starts the storage thread's import of the origins, whose SQLite set-up the main run loop then answers.
-    ((id (*)(id, SEL))objc_msgSend)(objc_getClass("WebStorageManager"), sel_registerName("sharedWebStorageManager"));
+    // WebKit's own main-thread set-up (WTF's main RunLoop) is done in +[WebView initialize]: without it, the storage
+    // thread's call to the main thread crashes in WTF::RunLoop::dispatch (Mousie, which links WebKit and makes no web
+    // view before this). Any message runs +initialize.
+    if (Class webView = objc_getClass("WebView")) ((Class (*)(id, SEL))objc_msgSend)(webView, sel_registerName("class"));
+    Class storage = objc_getClass("WebStorageManager");
+    ((id (*)(id, SEL))objc_msgSend)(storage, sel_registerName("sharedWebStorageManager"));
+    // That only marks the tracker to be set up; the import (and the SQLite set-up in it) starts when the tracker is
+    // first asked for, usually by the first web view, which can come while the main thread is busy in the game (Where
+    // Angels Cry, 9 Dec 2026). Setting the idle interval asks for the tracker and only stores a value, so the import
+    // starts now, and nothing here waits on it. (A background -origins, tried for the same thing, crashed WebKit's
+    // start-up in other programs; -syncFileSystemAndTrackerDatabase here could wait on the import.)
+    SEL idle = sel_registerName("setStorageDatabaseIdleInterval:");
+    if ([storage respondsToSelector:idle]) ((void (*)(id, SEL, double))objc_msgSend)(storage, idle, 300.0);
     // The game's own start-up can keep the main thread from its run loop until a page script reads localStorage
     // (Legion's), so the loop is turned here, briefly, for the storage thread's request to be answered now.
     CFAbsoluteTime until = CFAbsoluteTimeGetCurrent() + 0.5;
