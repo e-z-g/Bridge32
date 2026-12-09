@@ -1902,12 +1902,23 @@ B32_THUNK(_NSBeginAlertSheet) {
 namespace {
 void startWebStorage() {
     // That starts the storage thread's import of the origins, whose SQLite set-up the main run loop then answers.
-    ((id (*)(id, SEL))objc_msgSend)(objc_getClass("WebStorageManager"), sel_registerName("sharedWebStorageManager"));
+    id manager = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("WebStorageManager"), sel_registerName("sharedWebStorageManager"));
     // The game's own start-up can keep the main thread from its run loop until a page script reads localStorage
-    // (Legion's), so the loop is turned here, briefly, for the storage thread's request to be answered now.
-    CFAbsoluteTime until = CFAbsoluteTimeGetCurrent() + 0.5;
-    while (CFAbsoluteTimeGetCurrent() < until) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
-    log("WebKit loaded: its local storage set up");
+    // (Legion's), so the loop is turned here until the import is through. A background thread asks for the origins,
+    // which waits on the tracker the import holds; the main thread itself never waits on the storage thread (a
+    // -syncFileSystemAndTrackerDatabase here did, and hung Where Angels Cry at start-up). The storage thread's
+    // first look finds no database file when there is none yet and sets up nothing, so a fixed short turn wasn't
+    // enough either.
+    static std::atomic<bool> through{false};
+    SEL origins = sel_registerName("origins");
+    if ([manager respondsToSelector:origins])
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool { ((id (*)(id, SEL))objc_msgSend)(manager, origins); }
+            through = true;
+        });
+    CFAbsoluteTime start = CFAbsoluteTimeGetCurrent(), until = start + 5;
+    while (!through && CFAbsoluteTimeGetCurrent() < until) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
+    log("WebKit loaded: its local storage %s (%.2f s)", through ? "set up" : "not through", CFAbsoluteTimeGetCurrent() - start);
 }
 void warmWebStorage(const struct mach_header *, intptr_t) {
     static std::atomic<bool> done{false};
