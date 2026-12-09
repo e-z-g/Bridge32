@@ -441,7 +441,21 @@ int cglParameterCount(CGLContextParameter p) {
     return 1;
 }
 }  // namespace
-B32_THUNK(_CGLGetCurrentContext) { c.ret(b32::appkit::guestCGLHandle(CGLGetCurrentContext())); }
+// A context an NSOpenGLContext made gets a record too, the first time the guest asks for it here: a program that
+// draws through CGLMacro.h reads cgl_ctx->rend and cgl_ctx->disp from what this returns (Outnumbered's draw_game,
+// whose NSOpenGLContext's context had been a bare handle, read at address 6).
+B32_THUNK(_CGLGetCurrentContext) {
+    CGLContextObj current = CGLGetCurrentContext();
+    if (current && !recordOfCGL.count(current)) {
+        NSOpenGLContext *context = NSOpenGLContext.currentContext;
+        if (context && context.CGLContextObj == current) {
+            GuestAddr record = aglContextRecord(c, context);
+            cglRecords[record] = current;
+            recordOfCGL[current] = record;
+        }
+    }
+    c.ret(b32::appkit::guestCGLHandle(current));
+}
 B32_THUNK(_CGLSetCurrentContext) {
     uint32_t handle = c.args.u32();
     c.ret(uint32_t(CGLSetCurrentContext(handle ? b32::appkit::cglFromGuest(handle) : nullptr)));
