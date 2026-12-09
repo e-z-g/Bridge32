@@ -1950,3 +1950,21 @@ B32_OVERRIDE_WHEN(isPaymentQueue, "addPayment:", "restoreCompletedTransactions",
 B32_OVERRIDE_WHEN(isReceiptRefresh, "start") {
     log("in-app purchase refused: -[SKReceiptRefreshRequest start] (Bridge32 never signs in to the App Store)");
 }
+
+// A window the guest releases while it is visible but faded to nothing is ordered out first. On the 10.4-10.8 AppKit
+// such a release was the last and took the window off the screen; today's AppKit keeps a visible window alive (and
+// Bridge32 holds references of its own), so it stayed in front, taking the clicks. G5's april engine fades its loading
+// overlay and ends with [[overlay parentWindow] removeChildWindow:overlay] and [overlay release], with no -orderOut:
+// (Red Crow Mysteries: Legion, Where Angels Cry: their promo pages' Play Now, 9 Dec 2026).
+namespace {
+bool isFadedVisibleWindow(id receiver) {
+    return !object_isClass(receiver) && [receiver isKindOfClass:[NSWindow class]] && [(NSWindow *)receiver isVisible] &&
+           [(NSWindow *)receiver alphaValue] < 0.05;
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isFadedVisibleWindow, "release") {
+    NSWindow *w = (NSWindow *)o.receiver;
+    if (getenv("B32_TRACE_WINDOWS")) log("a faded window released while visible ('%s', alpha %.2f): ordered out", w.title.UTF8String, w.alphaValue);
+    [w orderOut:nil];
+    [w release];
+}
