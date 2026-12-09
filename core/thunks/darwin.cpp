@@ -867,7 +867,27 @@ namespace {
 struct Mapping {
     GuestAddr raw;  // the heap allocation behind it
     uint32_t size;
+    uint32_t shared = 0;  // bytes from the start that are the file's own pages (MAP_SHARED), to put back on munmap
 };
+// A MAP_SHARED file mapping as the file's own pages, mapped over guest memory at addr, when addr and the offset fall
+// on host pages (16 KB): writes reach the file and other processes mapping it (Cider's wineserver and its client).
+// Returns the bytes mapped (whole host pages), or 0 to copy instead.
+uint32_t mapShared(Call &c, GuestAddr addr, uint32_t length, int fd, off_t offset) {
+    constexpr uint32_t page = GuestMemory::kPageSize;
+    if ((addr % page) || (offset % page) || !length) return 0;
+    uint32_t rounded = (length + page - 1) & ~(page - 1);
+    void *at = c.mem.base() + addr;
+    void *got = ::mmap(at, rounded, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, offset);
+    if (got != at) {
+        if (got != MAP_FAILED) ::munmap(got, rounded);
+        return 0;
+    }
+    return rounded;
+}
+// Puts anonymous zeroed memory back where a shared file mapping was.
+void unmapShared(GuestMemory &mem, GuestAddr addr, uint32_t bytes) {
+    ::mmap(mem.base() + addr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+}
 std::unordered_map<GuestAddr, Mapping> mappings;  // under vmLock
 }  // namespace
 namespace {
@@ -937,6 +957,11 @@ B32_THUNK(_mmap) {
         if ((flags & MAP_ANON) || fd < 0) {
             if (!fresh) std::memset(c.mem.ptr<void>(addr), 0, length);
         }
+        else if (uint32_t shared = (flags & MAP_SHARED) && mappings.count(addr) ? mapShared(c, addr, length, fd, offset) : 0) {
+            // Only where this mapping starts its own entry, so munmap puts anonymous pages back.
+            mappings[addr].shared = shared;
+            if (traceVm) log("mmap: 0x%08x is the file's own pages (shared)", addr);
+        }
         else if (::pread(fd, c.mem.ptr<void>(addr), length, offset) < 0) {
             setGuestErrno(c, errno);
             c.ret(uint32_t(-1));
@@ -945,13 +970,23 @@ B32_THUNK(_mmap) {
         c.ret(addr);
         return;
     }
-    GuestAddr raw = c.heap.calloc(1, length + 4096);
+    // A shared file mapping is placed on a host page, with room for its last page whole.
+    bool sharedFile = (flags & MAP_SHARED) && !(flags & MAP_ANON) && fd >= 0 && !(offset % GuestMemory::kPageSize);
+    uint32_t align = sharedFile ? GuestMemory::kPageSize : 4096;
+    GuestAddr raw = c.heap.calloc(1, length + (sharedFile ? 2 * align : align));
     if (!raw) {
         setGuestErrno(c, ENOMEM);
         c.ret(uint32_t(-1));
         return;
     }
-    GuestAddr aligned = (raw + 4095) & ~4095u;
+    GuestAddr aligned = (raw + align - 1) & ~(align - 1);
+    if (uint32_t shared = sharedFile ? mapShared(c, aligned, length, fd, offset) : 0) {
+        if (traceVm) log("mmap: 0x%08x is the file's own pages (shared)", aligned);
+        std::lock_guard guard(vmLock);
+        mappings[aligned] = {raw, length, shared};
+        c.ret(aligned);
+        return;
+    }
     if (!(flags & MAP_ANON) && fd >= 0) {
         ssize_t read = ::pread(fd, c.mem.ptr<void>(aligned), length, offset);
         if (read < 0) {
@@ -975,6 +1010,7 @@ B32_THUNK(_munmap) {
     if (getenv("B32_TRACE_VM")) log("munmap(0x%08x, 0x%x)", addr, length);
     std::lock_guard guard(vmLock);
     if (auto it = mappings.find(addr); it != mappings.end() && length >= it->second.size) {
+        if (it->second.shared) unmapShared(c.mem, addr, it->second.shared);
         c.heap.free(it->second.raw);
         mappings.erase(it);
     }

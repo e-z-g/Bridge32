@@ -296,6 +296,8 @@ if(B32_HAVE_ENGINE AND B32_GUEST_ARCH STREQUAL "i386")
     set_tests_properties(run-rbtree PROPERTIES PASS_REGULAR_EXPRESSION "rbtree passed")
     add_test(NAME run-threads COMMAND b32-run "${B32_GUEST_DIR}/threads")
     set_tests_properties(run-threads PROPERTIES PASS_REGULAR_EXPRESSION "threads passed")
+    add_test(NAME run-ipc COMMAND b32-run "${B32_GUEST_DIR}/ipc")
+    set_tests_properties(run-ipc PROPERTIES PASS_REGULAR_EXPRESSION "ipc passed")
     add_test(NAME run-smc COMMAND b32-run "${B32_GUEST_DIR}/smc")
     set_tests_properties(run-smc PROPERTIES PASS_REGULAR_EXPRESSION "smc passed")
     # The same hash with SSE arithmetic inline on the host FPU and all through softfloat.

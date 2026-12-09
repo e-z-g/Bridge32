@@ -36,6 +36,7 @@
 #include <signal.h>
 #include <sys/event.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -922,10 +923,102 @@ B32_THUNK(_semctl) {
     setGuestErrno(c, EINVAL);  // IPC_STAT and IPC_SET (a struct semid_ds) aren't served
     c.ret(uint32_t(-1));
 }
-B32_THUNK(_shm_open) { unavailable(c); }
-B32_THUNK(_shm_unlink) { unavailable(c); }
-B32_THUNK(_sendmsg) { unavailable(c); }
-B32_THUNK(_recvmsg) { unavailable(c); }
+// int shm_open(const char *name, int oflag, ...): the host's; the guest's descriptors are the host's. Its mode is
+// the first variadic argument, on the stack as an int. (Cider's wineserver keeps its shared memory in one.)
+B32_THUNK(_shm_open) {
+    std::string name = c.mem.cstr(c.args.ptr());
+    int flags = c.args.i32();
+    mode_t mode = mode_t(c.args.u32());
+    retErrno(c, ::shm_open(name.c_str(), flags, mode));
+}
+B32_THUNK(_shm_unlink) { retErrno(c, ::shm_unlink(c.mem.cstr(c.args.ptr()))); }
+// int socketpair(int domain, int type, int protocol, int sv[2])
+B32_THUNK(_socketpair) {
+    int domain = c.args.i32(), type = c.args.i32(), protocol = c.args.i32();
+    GuestAddr out = c.args.ptr();
+    int sv[2] = {-1, -1};
+    int rc = ::socketpair(domain, type, protocol, sv);
+    int error = errno;
+    if (rc == 0) {
+        for (int fd : sv) {
+            int on = 1;
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+        }
+        c.mem.write<int32_t>(out, sv[0]);
+        c.mem.write<int32_t>(out + 4, sv[1]);
+    }
+    errno = error;
+    retErrno(c, rc);
+}
+namespace {
+// A guest's struct msghdr (i386 and PowerPC: name, namelen, iov, iovlen, control, controllen, flags, seven words)
+// as the host's, its iovecs read from the guest. The control data (cmsghdr: length, level, type, then the data,
+// 4-byte aligned on Darwin for both) is laid out alike, the descriptors in SCM_RIGHTS being the host's; a
+// big-endian guest's words are swapped on the way through.
+struct HostMessage {
+    msghdr msg{};
+    std::vector<iovec> iov;
+    GuestAddr guest, control = 0;
+    uint32_t controlLength = 0;
+    HostMessage(Call &c, GuestAddr m) : guest(m) {
+        msg.msg_name = c.mem.read<uint32_t>(m) ? c.mem.ptr<void>(c.mem.read<uint32_t>(m)) : nullptr;
+        msg.msg_namelen = c.mem.read<uint32_t>(m + 4);
+        GuestAddr vec = c.mem.read<uint32_t>(m + 8);
+        uint32_t count = c.mem.read<uint32_t>(m + 12);
+        for (uint32_t i = 0; i < count && i < 1024; i++) {
+            GuestAddr base = c.mem.read<uint32_t>(vec + 8 * i);
+            iov.push_back({base ? c.mem.ptr<void>(base) : nullptr, c.mem.read<uint32_t>(vec + 8 * i + 4)});
+        }
+        msg.msg_iov = iov.data();
+        msg.msg_iovlen = int(iov.size());
+        control = c.mem.read<uint32_t>(m + 16);
+        controlLength = c.mem.read<uint32_t>(m + 20);
+        msg.msg_control = control ? c.mem.ptr<void>(control) : nullptr;
+        msg.msg_controllen = controlLength;
+        msg.msg_flags = c.mem.read<int32_t>(m + 24);
+    }
+    void swapControl(Call &c, uint32_t length) {
+#if defined(B32_GUEST_BIG_ENDIAN)
+        for (uint32_t at = 0; control && at + 4 <= length; at += 4) {
+            uint8_t *word = c.mem.ptr<uint8_t>(control + at);
+            std::swap(word[0], word[3]);
+            std::swap(word[1], word[2]);
+        }
+#else
+        (void)c, (void)length;
+#endif
+    }
+};
+}  // namespace
+// ssize_t sendmsg(int, const struct msghdr *, int): Cider's Wine passes descriptors to its wineserver this way.
+B32_THUNK(_sendmsg) {
+    int fd = c.args.i32();
+    HostMessage m(c, c.args.ptr());
+    int flags = c.args.i32();
+    m.swapControl(c, m.controlLength);
+    ssize_t rc = ::sendmsg(fd, &m.msg, flags);
+    int error = errno;
+    m.swapControl(c, m.controlLength);
+    errno = error;
+    retErrno(c, int(rc));
+}
+// ssize_t recvmsg(int, struct msghdr *, int)
+B32_THUNK(_recvmsg) {
+    int fd = c.args.i32();
+    GuestAddr guest = c.args.ptr();
+    HostMessage m(c, guest);
+    int flags = c.args.i32();
+    ssize_t rc = ::recvmsg(fd, &m.msg, flags);
+    int error = errno;
+    if (rc >= 0) {
+        c.mem.write<uint32_t>(guest + 4, uint32_t(m.msg.msg_namelen));
+        c.mem.write<uint32_t>(guest + 20, uint32_t(m.msg.msg_controllen));
+        c.mem.write<int32_t>(guest + 24, m.msg.msg_flags);
+        m.swapControl(c, uint32_t(m.msg.msg_controllen));
+    }
+    errno = error;
+    retErrno(c, int(rc));
+}
 
 // --- Multiprocessing Services: critical regions and counting semaphores -----------------
 
