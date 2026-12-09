@@ -170,6 +170,51 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
                       }
                       log("B32_TRACE_PCS: 0x%08llx reached (%llu) on thread %p%s", (unsigned long long)address,
                           (unsigned long long)n, (void *)pthread_self(), args.c_str());
+                      // B32_TRACE_STACK=lo-hi: the words of the stack above (1024 of them) that lie in that range,
+                      // the candidates for return addresses into that code, where frames have no frame pointers
+                      // (an optimised Windows program's: Spec Ops' road to ExitProcess).
+                      static const auto stackRange = [] {
+                          std::pair<uint32_t, uint32_t> r{0, 0};
+                          if (const char *v = getenv("B32_TRACE_STACK")) {
+                              char *dash = nullptr;
+                              r.first = uint32_t(strtoul(v, &dash, 0));
+                              if (dash && *dash == '-') r.second = uint32_t(strtoul(dash + 1, nullptr, 0));
+                          }
+                          return r;
+                      }();
+                      if (stackRange.second) {
+                          std::vector<uint32_t> stack(1024);
+                          size_t got = 0;
+                          while (got < stack.size() && uc_mem_read(uc, esp + uint32_t(got) * 4, &stack[got], 4) == UC_ERR_OK) got++;
+                          std::string found;
+                          for (size_t k = 0; k < got; k++)
+                              if (stack[k] >= stackRange.first && stack[k] < stackRange.second) {
+                                  char item[32];
+                                  snprintf(item, sizeof item, " +%zx:0x%x", k * 4, stack[k]);
+                                  found += item;
+                              }
+                          log("B32_TRACE_STACK:%s", found.c_str());
+                      }
+                      // B32_TRACE_DUMP=lo-hi:file: at the first traced hit, the guest's memory in that range is written
+                      // to the file (unmapped pages as zeros), to disassemble code a packer only unpacks in memory.
+                      static std::atomic<bool> dumped{false};
+                      if (const char *spec = getenv("B32_TRACE_DUMP"); spec && !dumped.exchange(true)) {
+                          char *rest = nullptr;
+                          uint32_t lo = uint32_t(strtoul(spec, &rest, 0)), hi = 0;
+                          if (rest && *rest == '-') hi = uint32_t(strtoul(rest + 1, &rest, 0));
+                          if (rest && *rest == ':' && hi > lo) {
+                              if (FILE *out = fopen(rest + 1, "wb")) {
+                                  std::vector<uint8_t> page(0x1000);
+                                  for (uint32_t at = lo; at < hi; at += 0x1000) {
+                                      if (uc_mem_read(uc, at, page.data(), page.size()) != UC_ERR_OK)
+                                          std::fill(page.begin(), page.end(), 0);
+                                      fwrite(page.data(), 1, page.size(), out);
+                                  }
+                                  fclose(out);
+                                  log("B32_TRACE_DUMP: 0x%x-0x%x written to %s", lo, hi, rest + 1);
+                              }
+                          }
+                      }
                       // A Microsoft C++ throw (RaiseException(0xE06D7363, flags, 3, block), from a Windows
                       // program under a layer such as eON): the block holds the thrown object and its ThrowInfo,
                       // whose catchable types name what was thrown. A thrown string is shown as text.
