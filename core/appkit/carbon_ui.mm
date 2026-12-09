@@ -1022,13 +1022,15 @@ uint16_t carbonModifiers(NSEventModifierFlags flags) {
     return m;
 }
 
-NSPoint globalMouse() {
+// The pointer on the real screen, from the top left of the first screen (Quartz's way).
+NSPoint quartzMouse() {
     double sx, sy;
     bool down;
-    if (b32::appkit::scriptedPointer(sx, sy, down)) return quartzToGuest(NSMakePoint(sx, sy));
+    if (b32::appkit::scriptedPointer(sx, sy, down)) return NSMakePoint(sx, sy);
     NSPoint p = NSEvent.mouseLocation;
-    return quartzToGuest(NSMakePoint(p.x, screenTop() - p.y));
+    return NSMakePoint(p.x, screenTop() - p.y);
 }
+NSPoint globalMouse() { return quartzToGuest(quartzMouse()); }
 
 // When the guest last pulled an event itself.
 double lastGuestPull = 0;
@@ -5034,25 +5036,33 @@ B32_THUNK(_CGEventSourceKeyState) {
     c.args.i32();  // state ID
     c.ret(b32::appkit::keyIsDown((unsigned short)c.args.u32()) ? 1 : 0);
 }
-// void GetMouse(Point *) (local to the current port), GetGlobalMouse.
+// void GetMouse(Point *) (local to the current port), GetGlobalMouse. While a game has a full-screen picture
+// (aglSetFullScreen, CGLSetFullScreen, an emulated display mode), global coordinates are those of the display it
+// believes in, as a captured display's were: the point on the real screen is carried onto the picture. A port's
+// window is measured from there too. Unity 3's player sets its port to a hidden window of its own (NewCWindow)
+// before going full screen, and measured against the real screen, every point came 28 points (the picture's
+// title bar) too low: Astroslugs' New button took clicks only above itself (9 December 2026).
+namespace {
+NSPoint guestGlobalMouse() {
+    CGPoint game;
+    if (b32::appkit::screenToGamePoint(NSPointToCGPoint(quartzMouse()), game)) return NSMakePoint(game.x, game.y);
+    return globalMouse();
+}
+}  // namespace
 B32_THUNK(_GetGlobalMouse) {
     GuestAddr out = c.args.ptr();
-    NSPoint p = globalMouse();
+    NSPoint p = guestGlobalMouse();
     c.mem.write<int16_t>(out, int16_t(p.y));
     c.mem.write<int16_t>(out + 2, int16_t(p.x));
 }
 B32_THUNK(_GetMouse) {
     GuestAddr out = c.args.ptr();
-    NSPoint p = globalMouse();
+    NSPoint p = guestGlobalMouse();
     if (CWindow *w = windowOf(currentPort)) {
         NSRect bounds = globalBounds(w);
         b32::appkit::PortState st = b32::appkit::portState(currentPort);  // SetOrigin's origin
         p.x -= bounds.origin.x - st.originH;
         p.y -= bounds.origin.y - st.originV;
-    } else {
-        // A full-screen game's port: where the pointer is on the display it believes in.
-        CGPoint game;
-        if (b32::appkit::screenToGamePoint(CGPointMake(p.x, p.y), game)) p = NSMakePoint(game.x, game.y);
     }
     c.mem.write<int16_t>(out, int16_t(p.y));
     c.mem.write<int16_t>(out + 2, int16_t(p.x));
