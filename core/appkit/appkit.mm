@@ -669,6 +669,40 @@ B32_OVERRIDE_WHEN(isGuestApplication, "stop:") {
     guestAppStopped = true;
     [(NSApplication *)o.receiver stop:o.bridge.toHost(o.args.ptr())];
 }
+// -[NSColor colorUsingColorSpaceName:] and -colorUsingColorSpace: keep the colour they make for as long as the colour
+// they were asked of. The named colours of 10.4-10.6 (blackColor, greenColor, ...) were calibrated RGB already, and a
+// conversion to that space handed back the shared colour itself, which lived on; programs counted on it and kept the
+// result unretained. Today's named colours are in other spaces and the conversion is a new autoreleased colour:
+// TeraFractal keeps [[NSColor greenColor] colorUsingColorSpaceName:NSCalibratedRGBColorSpace] in an RSTransform
+// without a retain, the colour was freed, a path made at its address, and -colorWithAlphaComponent: went to the path
+// (9 December 2026).
+namespace {
+bool isColorInstance(id r) { return !object_isClass(r) && [r isKindOfClass:[NSColor class]]; }
+char keptConversionsKey;
+NSColor *keptConversion(NSColor *from, id space, NSColor *made) {
+    if (!made || made == from) return made;
+    // One kept conversion per space, on the colour converted.
+    NSMutableDictionary *kept = objc_getAssociatedObject(from, &keptConversionsKey);
+    if (!kept) {
+        kept = [NSMutableDictionary dictionary];
+        objc_setAssociatedObject(from, &keptConversionsKey, kept, OBJC_ASSOCIATION_RETAIN);
+    }
+    id key = space ?: NSNull.null;
+    if (NSColor *before = kept[key]) return before;
+    kept[key] = made;
+    return made;
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isColorInstance, "colorUsingColorSpaceName:") {
+    NSColor *color = (NSColor *)o.receiver;
+    NSString *space = (NSString *)o.bridge.toHost(o.args.ptr());
+    o.c.ret(o.bridge.toGuest(keptConversion(color, space, [color colorUsingColorSpaceName:space])));
+}
+B32_OVERRIDE_WHEN(isColorInstance, "colorUsingColorSpace:") {
+    NSColor *color = (NSColor *)o.receiver;
+    NSColorSpace *space = (NSColorSpace *)o.bridge.toHost(o.args.ptr());
+    o.c.ret(o.bridge.toGuest(keptConversion(color, space, [color colorUsingColorSpace:space])));
+}
 // ... and a window the guest brings forward is told it became key, though a background application's window never
 // does: SDL 1.2 takes input focus from windowDidBecomeKey:, and dropped every click without it (Sword & Sworcery).
 namespace {
