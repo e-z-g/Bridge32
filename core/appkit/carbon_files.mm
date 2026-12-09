@@ -1888,6 +1888,40 @@ B32_THUNK(_FSOpenResFile) {
     SInt8 permission = SInt8(c.args.u32());
     c.ret(uint32_t(int32_t(openResFile(ref, permission))));
 }
+// OSErr FSOpenResourceFile(const FSRef *, UniCharCount forkNameLength, const UniChar *forkName, SInt8 permissions,
+// ResFileRefNum *refNum): resources in the named fork, the data fork (a .rsrc file) or the resource fork (as
+// FSOpenResFile). The fork's name is read in the guest's byte order (Rocky The Monkey, BlitzMax).
+B32_THUNK(_FSOpenResourceFile) {
+    const FSRef *ref = fsRef(c, c.args.ptr());
+    uint32_t length = c.args.u32();
+    GuestAddr name = c.args.ptr();
+    SInt8 permission = SInt8(c.args.u32());
+    GuestAddr out = c.args.ptr();
+    std::vector<UniChar> fork;
+    for (uint32_t i = 0; name && i < length && i < 255; i++) fork.push_back(c.mem.read<uint16_t>(name + i * 2));
+    HFSUniStr255 resourceFork;
+    FSGetResourceForkName(&resourceFork);
+    bool isResourceFork = fork.size() == resourceFork.length &&
+                          std::equal(fork.begin(), fork.end(), resourceFork.unicode);
+    ResFileRefNum number = -1;
+    OSErr error = noErr;
+    if (!ref) error = paramErr;
+    else if (isResourceFork) {
+        number = openResFile(ref, permission);
+        error = number == -1 ? (ResError() ?: OSErr(eofErr)) : noErr;
+    } else {
+        error = FSOpenResourceFile(ref, fork.size(), fork.data(), permission, &number);
+    }
+    static const bool trace = getenv("B32_TRACE_RESFILES") != nullptr;
+    if (trace || error) {
+        UInt8 path[1024] = {};
+        if (ref) FSRefMakePath(ref, path, sizeof path);
+        log("FSOpenResourceFile(%s, %s fork) = %d, file %d", path, isResourceFork ? "resource" : fork.empty() ? "unnamed" : "data",
+            error, number);
+    }
+    if (out) c.mem.write<uint16_t>(out, uint16_t(error ? -1 : number));
+    c.ret(uint32_t(int32_t(error)));
+}
 // ResFileRefNum FSpOpenResFile(const FSSpec *, SInt8 permission) (Nanosaur 2's skeletons and terrain)
 B32_THUNK(_FSpOpenResFile) {
     std::string path = specPath(c, c.args.ptr());

@@ -14,6 +14,7 @@
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl.h>
 #include <map>
+#include <set>
 #include <OpenGL/glext.h>
 #include <dlfcn.h>
 
@@ -630,6 +631,35 @@ B32_C_FUNCTIONS(kCGL, library);
 // Methods handing out a context or pixel format as a raw pointer.
 B32_OVERRIDE("CGLContextObj") { o.c.ret(hostHandle([(NSOpenGLContext *)o.receiver CGLContextObj])); }
 B32_OVERRIDE("CGLPixelFormatObj") { o.c.ret(hostHandle([(NSOpenGLPixelFormat *)o.receiver CGLPixelFormatObj])); }
+
+// -[NSOpenGLPixelFormat initWithAttributes:]: the list is read in the guest's byte order (the host would read a
+// big-endian guest's words swapped, and refuse them: Rocky The Monkey's "Unable to create shared GL context"), and
+// attributes today's macOS no longer takes are left out: full screen, off screen, the screen mask (the guest's
+// display numbers), and the rest removed by 10.9 (window, robust, MP safe, multi-screen, compliant, single
+// renderer, pixel buffers, stereo).
+namespace {
+bool isPixelFormat(id receiver) { return [receiver isKindOfClass:NSOpenGLPixelFormat.class]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isPixelFormat, "initWithAttributes:") {
+    GuestAddr list = o.args.ptr();
+    // Attributes followed by a value (NSOpenGL.h).
+    static const std::set<uint32_t> withValue = {7, 8, 11, 12, 13, 14, 55, 56, 70, 84, 99, 128};
+    static const std::set<uint32_t> dropped = {6, 53, 54, 71, 75, 78, 80, 81, 83, 84, 90, 91};
+    std::vector<NSOpenGLPixelFormatAttribute> out;
+    for (uint32_t i = 0; list && i < 256; i++) {
+        uint32_t attribute = o.c.mem.read<uint32_t>(list + i * 4);
+        if (!attribute) break;
+        bool hasValue = withValue.count(attribute);
+        uint32_t value = hasValue ? o.c.mem.read<uint32_t>(list + ++i * 4) : 0;
+        if (dropped.count(attribute)) continue;
+        out.push_back(attribute);
+        if (hasValue) out.push_back(value);
+    }
+    out.push_back(0);
+    NSOpenGLPixelFormat *format = [(NSOpenGLPixelFormat *)o.receiver initWithAttributes:out.data()];
+    if (!format) log("NSOpenGLPixelFormat refused the guest's attributes");
+    o.c.ret(o.bridge.toGuest(format));
+}
 
 // Today's compiler refuses a #define of a name starting GL_, which old ones
 // took and ES-derived shaders do ("#ifndef GL_ES / #define GL_ES 0"), and it

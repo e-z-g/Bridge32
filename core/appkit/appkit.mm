@@ -89,6 +89,9 @@ NSArray<NSWindow *> *visibleWindows() {
 }
 NSWindow *inputWindow() {
     if (screenClickWindow) return screenClickWindow;
+    // A modal alert or panel takes the input while it is up. Its window may be AppKit's own class (left out above),
+    // and the windows behind it take no events (Rocky The Monkey's "Play Fullscreen?").
+    if (NSWindow *modal = NSApp.modalWindow; modal.isVisible) return modal;
     return visibleWindows().firstObject ?: NSApp.windows.firstObject;
 }
 bool scripted = false, scriptedDown = false;

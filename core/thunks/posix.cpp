@@ -20,6 +20,7 @@
 #include <poll.h>
 #include <pwd.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <malloc/malloc.h>
@@ -104,8 +105,47 @@ B32_THUNK(_fcntl) {
 B32_PATH_CALL(_unlink, ::unlink(path))
 B32_PATH_CALL(_remove, std::remove(path))
 B32_PATH_CALL(_rmdir, ::rmdir(path))
+namespace {
+// A program that finds its folder by looking for ".app/Contents/MacOS/" in its own path (BlitzMax's AppDir: the
+// folder that holds the .app) doesn't find it in a wrapped app's Contents/B32Guest/MacOS, and changes into its
+// program's folder instead (Rocky The Monkey then opened media/*.png there). Such a program's change into that
+// folder goes to the folder that holds the wrapped app, as its own search would have found on a Mac.
+std::string appFolderFor(const Runtime &rt, const char *path) {
+    static const std::string marker = ".app/Contents/MacOS/", guestDir = "/Contents/B32Guest/MacOS";
+    const std::string &image = rt.image().path;
+    std::string::size_type slash = image.rfind('/');
+    if (slash == std::string::npos) return {};
+    std::string folder = image.substr(0, slash);
+    if (folder.size() < guestDir.size() || folder.compare(folder.size() - guestDir.size(), guestDir.size(), guestDir)) return {};
+    char wanted[PATH_MAX], own[PATH_MAX];
+    if (!realpath(path, wanted) || !realpath(folder.c_str(), own) || std::strcmp(wanted, own)) return {};
+    // Whether the program holds the marker, read once from the file (mapped, not read whole).
+    static int holds = -1;
+    if (holds < 0) {
+        holds = 0;
+        int fd = ::open(image.c_str(), O_RDONLY);
+        struct stat st {};
+        if (fd >= 0 && fstat(fd, &st) == 0 && st.st_size > 0) {
+            void *data = mmap(nullptr, size_t(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+            if (data != MAP_FAILED) {
+                holds = memmem(data, size_t(st.st_size), marker.data(), marker.size()) != nullptr;
+                munmap(data, size_t(st.st_size));
+            }
+        }
+        if (fd >= 0) ::close(fd);
+    }
+    if (!holds) return {};
+    std::string app = folder.substr(0, folder.size() - guestDir.size());
+    return app.substr(0, app.rfind('/'));
+}
+}  // namespace
 B32_THUNK(_chdir) {
     const char *path = c.mem.cstr(c.args.ptr());
+    std::string appFolder = appFolderFor(c.rt, path);
+    if (!appFolder.empty()) {
+        log("chdir(%s): to the folder that holds the app, %s", path, appFolder.c_str());
+        path = appFolder.c_str();
+    }
     int rc = ::chdir(path), error = errno;
     B32_FILE_LOG("chdir(%s) = %d", path, rc);
     errno = error;
