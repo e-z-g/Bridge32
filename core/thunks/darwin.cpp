@@ -73,6 +73,14 @@ B32_THUNK(_OSAtomicOr32Barrier) {
     uint32_t mask = c.args.u32();
     c.ret(c.mem.atomicUpdate<uint32_t>(c.args.ptr(), [&](uint32_t v) { return v | mask; }) | mask);
 }
+B32_THUNK(_OSAtomicAnd32) {
+    uint32_t mask = c.args.u32();
+    c.ret(c.mem.atomicUpdate<uint32_t>(c.args.ptr(), [&](uint32_t v) { return v & mask; }) & mask);
+}
+B32_THUNK(_OSAtomicOr32) {
+    uint32_t mask = c.args.u32();
+    c.ret(c.mem.atomicUpdate<uint32_t>(c.args.ptr(), [&](uint32_t v) { return v | mask; }) | mask);
+}
 
 // bool OSAtomicCompareAndSwap32(int32_t old, int32_t new, volatile int32_t *value),
 // and the pointer, int and long flavors, which are all 32-bit in the guest.
@@ -1054,6 +1062,60 @@ B32_THUNK(_arc4random_buf) {
     arc4random_buf(c.mem.ptr<void>(buf), c.args.u32());
 }
 B32_THUNK(_isdigit) { c.ret(uint32_t(std::isdigit(c.args.i32()))); }
+B32_THUNK(_isalpha) { c.ret(uint32_t(std::isalpha(c.args.i32()))); }
+// int getchar(void): the host's standard input, which is the guest's.
+B32_THUNK(_getchar) { c.ret(uint32_t(std::getchar())); }
+// char *tmpnam(char *): a name in the user's temporary folder as confstr gives it (which the sandbox lets a guest
+// write), into the buffer given or one kept for it (L_tmpnam is 1024 on the Mac); NULL without one.
+B32_THUNK(_tmpnam) {
+    static GuestAddr kept = 0;
+    GuestAddr out = c.args.ptr();
+    if (!out) {
+        if (!kept) kept = c.heap.calloc(1, 1024);
+        out = kept;
+    }
+    static std::atomic<uint32_t> counter{0};
+    char dir[1024] = "";
+    if (!confstr(_CS_DARWIN_USER_TEMP_DIR, dir, sizeof dir)) return c.ret(0);
+    std::string name = std::string(dir) + "b32tmp." + std::to_string(getpid()) + "." + std::to_string(counter++);
+    if (name.size() >= 1024) return c.ret(0);
+    c.mem.copyIn(out, name.c_str(), name.size() + 1);
+    c.ret(out);
+}
+// char *getlogin(void): the user's name, in a buffer kept for it.
+B32_THUNK(_getlogin) {
+    static GuestAddr kept = 0;
+    const char *name = getlogin();
+    if (!name) return c.ret(0);
+    if (!kept) kept = c.heap.calloc(1, 256);
+    size_t n = std::min<size_t>(std::strlen(name), 255);
+    c.mem.copyIn(kept, name, n);
+    c.mem.write<uint8_t>(kept + uint32_t(n), 0);
+    c.ret(kept);
+}
+// int mblen(const char *, size_t): the C library's own (the bytes are read where they are).
+B32_THUNK(_mblen) {
+    GuestAddr s = c.args.ptr();
+    uint32_t n = c.args.u32();
+    c.ret(uint32_t(mblen(s ? c.mem.ptr<char>(s) : nullptr, n)));
+}
+// double __powidf2(double, int): compiler-rt's x to an integer power, as the compiler's own helper does it.
+B32_THUNK(___powidf2) {
+    double x = c.args.f64();
+    int32_t n = c.args.i32();
+    bool reciprocal = n < 0;
+    double r = 1;
+    for (int64_t m = reciprocal ? -int64_t(n) : n; m; m >>= 1, x *= x)
+        if (m & 1) r *= x;
+    c.retF64(reciprocal ? 1 / r : r);
+}
+// kern_return_t thread_stack_pcs(vm_address_t *buffer, unsigned max, unsigned *count): no frames, as backtrace.
+B32_THUNK(_thread_stack_pcs) {
+    c.args.ptr();
+    c.args.u32();
+    if (GuestAddr count = c.args.ptr()) c.mem.write<uint32_t>(count, 0);
+    c.ret(0);
+}
 B32_THUNK(_isalnum) { c.ret(uint32_t(std::isalnum(c.args.i32()))); }
 B32_THUNK(_isspace) { c.ret(uint32_t(std::isspace(c.args.i32()))); }
 B32_THUNK(_iswspace) { c.ret(uint32_t(std::iswspace(wint_t(c.args.u32())))); }

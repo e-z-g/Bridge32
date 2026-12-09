@@ -317,6 +317,29 @@ B32_THUNK(_FSMakeFSRefUnicode) {
     c.ret(uint32_t(int32_t(error)));
 }
 
+// OSErr PBMakeFSRefUnicodeSync(FSRefParam *): FSMakeFSRefUnicode with its arguments in the block (10.6 SDK, i386:
+// ioResult at 16, ref 28, nameLength 40, name 44, newRef 60, textEncodingHint 64).
+B32_THUNK(_PBMakeFSRefUnicodeSync) {
+    GuestAddr pb = c.args.ptr();
+    GuestAddr parent = c.mem.read<uint32_t>(pb + 28);
+    uint32_t length = c.mem.read<uint32_t>(pb + 40);
+    GuestAddr name = c.mem.read<uint32_t>(pb + 44);
+    GuestAddr out = c.mem.read<uint32_t>(pb + 60);
+    TextEncoding hint = c.mem.read<uint32_t>(pb + 64);
+    std::vector<UniChar> text = c.mem.readArray<UniChar>(name, length);
+    OSErr error = parent && out ? FSMakeFSRefUnicode(fsRef(c, parent), length, text.data(), hint, fsRef(c, out)) : paramErr;
+    c.mem.write<int16_t>(pb + 16, error);
+    c.ret(uint32_t(int32_t(error)));
+}
+// OSStatus FSEjectVolumeSync(FSVolumeRefNum, OptionBits, pid_t *dissenter): nothing is ejected (a guest has no
+// business with the Mac's own volumes; CD games ask on quitting), and it says it went well.
+B32_THUNK(_FSEjectVolumeSync) {
+    c.args.i32();
+    c.args.u32();
+    if (GuestAddr dissenter = c.args.ptr()) c.mem.write<int32_t>(dissenter, 0);
+    c.ret(0);
+}
+
 #if defined(B32_GUEST_BIG_ENDIAN)
 // OSErr FSGetDataForkName(HFSUniStr255 *): { UInt16 length; UniChar unicode[255] }
 B32_THUNK(_FSGetDataForkName) {
@@ -856,6 +879,23 @@ B32_THUNK(_CGEventGetLocation) {
     if (b32::appkit::scriptedPointer(x, y, down)) at = CGPointMake(x, y);
     c.mem.write<float>(out, float(at.x));
     c.mem.write<float>(out + 4, float(at.y));
+}
+// CGEventFlags CGEventGetFlags(CGEventRef): 64 bits, in eax and edx.
+B32_THUNK(_CGEventGetFlags) {
+    auto event = (CGEventRef)c.rt.bridge().toHost(c.args.ptr());
+    c.ret64(event ? uint64_t(CGEventGetFlags(event)) : 0);
+}
+// bool CGRectMakeWithDictionaryRepresentation(CFDictionaryRef, CGRect *): the rectangle as the guest's four floats.
+B32_THUNK(_CGRectMakeWithDictionaryRepresentation) {
+    auto dict = (CFDictionaryRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    CGRect r = CGRectZero;
+    bool ok = dict && CGRectMakeWithDictionaryRepresentation(dict, &r);
+    if (ok && out) {
+        float v[4] = {float(r.origin.x), float(r.origin.y), float(r.size.width), float(r.size.height)};
+        for (int i = 0; i < 4; i++) c.mem.write<float>(out + 4 * i, v[i]);
+    }
+    c.ret(ok ? 1 : 0);
 }
 // CGError CGGetDisplaysWithPoint(CGPoint, uint32_t max, CGDirectDisplayID *displays, uint32_t *count): the point
 // by value, two floats in the argument words (on PowerPC too: a struct's members never travel in the float registers).
@@ -1638,6 +1678,27 @@ B32_THUNK(_KeyTranslate) {
 }
 B32_THUNK(_SetQDGlobalsRandomSeed) {}
 B32_THUNK(_RegisterEventHotKey) { c.ret(0); }
+B32_THUNK(_UnregisterEventHotKey) { c.ret(0); }
+// OSStatus GetProcessForPID(pid_t, ProcessSerialNumber *) and GetProcessPID(const ProcessSerialNumber *, pid_t *):
+// this process is {0, kCurrentProcess} (GetCurrentProcess), and no other is known (procNotFound).
+B32_THUNK(_GetProcessForPID) {
+    int32_t pid = c.args.i32();
+    GuestAddr psn = c.args.ptr();
+    if (pid != getpid()) return c.ret(uint32_t(int32_t(procNotFound)));
+    if (psn) {
+        c.mem.write<uint32_t>(psn, 0);
+        c.mem.write<uint32_t>(psn + 4, 2);
+    }
+    c.ret(0);
+}
+B32_THUNK(_GetProcessPID) {
+    GuestAddr psn = c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    uint32_t high = psn ? c.mem.read<uint32_t>(psn) : 1, low = psn ? c.mem.read<uint32_t>(psn + 4) : 0;
+    if (high != 0 || low != 2) return c.ret(uint32_t(int32_t(procNotFound)));
+    if (out) c.mem.write<int32_t>(out, getpid());
+    c.ret(0);
+}
 B32_THUNK(__ZSt15set_new_handlerPFvvE) { c.ret(0); }
 // OSErr GetCurrentProcess(ProcessSerialNumber *): {0, kCurrentProcess}, which the Process Manager calls here
 // take as this process.

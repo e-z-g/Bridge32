@@ -545,6 +545,15 @@ B32_THUNK(_div) {
     c.mem.write<int32_t>(out, b ? a / b : 0);
     c.mem.write<int32_t>(out + 4, b ? a % b : 0);
 }
+// ldiv_t ldiv(long, long): long is 32 bits in the guest, as div.
+B32_THUNK(_ldiv) {
+    StructResult out(c, 8);
+    int a = c.args.i32(), b = c.args.i32();
+    c.mem.write<int32_t>(out, b ? a / b : 0);
+    c.mem.write<int32_t>(out + 4, b ? a % b : 0);
+}
+// const double pi (fp.h, CoreServices' CarbonCore).
+B32_DATA(_pi, 8) { rt.mem().write<double>(addr, 3.14159265358979323846); }
 
 // --- user and group databases, reentrant forms ------------------------------------------
 // The guest structs hold 32-bit pointers into the caller's buffer.
