@@ -1279,6 +1279,7 @@ void normalizeTm(Call &c, time_t (*convert)(struct tm *)) {
 }  // namespace
 B32_THUNK(_mktime) { normalizeTm(c, ::mktime); }
 B32_THUNK(_timegm) { normalizeTm(c, ::timegm); }
+B32_THUNK(_timelocal) { normalizeTm(c, ::timelocal); }
 
 // struct lconv *localeconv(void): the C locale's, built once.
 // char *nl_langinfo(nl_item): the host's answer (the items are numbered alike).

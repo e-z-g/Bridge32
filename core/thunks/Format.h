@@ -19,6 +19,7 @@ std::wstring utf8ToWide(const std::string &text);
 // Scans `input` by a scanf-style format, storing through the guest pointers
 // `args` supplies; returns scanf's result, and how much input it used in
 // *consumed (posix.cpp).
+// %ls, %l[ and %lc store wide characters (the UTF-8 input decoded), as in both sscanf and swscanf.
 int scanGuest(Call &c, Args &args, const char *input, const char *format, size_t *consumed = nullptr);
 
 }  // namespace b32

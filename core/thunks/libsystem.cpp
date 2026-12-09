@@ -28,6 +28,8 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -202,6 +204,33 @@ B32_THUNK(_sysctlbyname) {
     c.ret(uint32_t(-1));
 }
 
+// int sysctlnametomib(const char *name, int *mibp, size_t *sizep): the guest gets a made-up MIB, {kNamedMib, n}, that
+// sysctl below turns back into the n-th name asked for, so the names sysctlbyname answers are answered this way too.
+namespace {
+constexpr int32_t kNamedMib = 0x0B32;
+std::mutex namedMibsLock;
+std::vector<std::string> namedMibs;
+}  // namespace
+B32_THUNK(_sysctlnametomib) {
+    std::string name = c.mem.cstr(c.args.ptr());
+    GuestAddr mib = c.args.ptr(), sizep = c.args.ptr();
+    if (!sizep || c.mem.read<uint32_t>(sizep) < 2) {
+        setGuestErrno(c, EINVAL);
+        return c.ret(uint32_t(-1));
+    }
+    int32_t n;
+    {
+        std::lock_guard guard(namedMibsLock);
+        auto it = std::find(namedMibs.begin(), namedMibs.end(), name);
+        n = int32_t(it - namedMibs.begin());
+        if (it == namedMibs.end()) namedMibs.push_back(name);
+    }
+    c.mem.write<int32_t>(mib, kNamedMib);
+    c.mem.write<int32_t>(mib + 4, n);
+    c.mem.write<uint32_t>(sizep, 2);
+    c.ret(0);
+}
+
 // int sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen)
 B32_THUNK(_sysctl) {
     GuestAddr mib = c.args.ptr();
@@ -217,6 +246,16 @@ B32_THUNK(_sysctl) {
         {int64_t(CTL_KERN) << 32 | KERN_OSTYPE, "kern.ostype"}, {int64_t(CTL_KERN) << 32 | KERN_OSRELEASE, "kern.osrelease"},
         {int64_t(CTL_KERN) << 32 | KERN_OSVERSION, "kern.osversion"},
     };
+    if (top == kNamedMib && length == 2) {
+        std::string name;
+        {
+            std::lock_guard guard(namedMibsLock);
+            if (second >= 0 && size_t(second) < namedMibs.size()) name = namedMibs[size_t(second)];
+        }
+        if (!name.empty() && sysctlAnswer(c, name, out, lenp)) return c.ret(0);
+        log("sysctl of %s (by sysctlnametomib) not supported", name.c_str());
+        return c.ret(uint32_t(-1));
+    }
     if (auto it = names.find(int64_t(top) << 32 | uint32_t(second)); it != names.end() && sysctlAnswer(c, it->second, out, lenp)) {
         c.ret(0);
         return;

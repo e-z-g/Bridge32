@@ -1930,3 +1930,23 @@ void warmWebStorage(const struct mach_header *, intptr_t) {
 }
 __attribute__((constructor)) void watchForWebKit() { _dyld_register_func_for_add_image(warmWebStorage); }
 }  // namespace
+
+// In-app purchases never reach the host's StoreKit: a guest's payment would be made with the Apple Account of whoever
+// runs Bridge32 (Mahjong World Contest asked for a sign-in to buy stars, 9 Dec 2026). A payment, a restore and a
+// receipt refresh are dropped with a log line, so the guest's observer hears nothing back; product requests, which
+// only read prices, still go through.
+namespace {
+bool isKindOfNamed(id receiver, const char *name) {
+    Class cls = objc_getClass(name);
+    return cls && !object_isClass(receiver) && [receiver isKindOfClass:cls];
+}
+bool isPaymentQueue(id receiver) { return isKindOfNamed(receiver, "SKPaymentQueue"); }
+bool isReceiptRefresh(id receiver) { return isKindOfNamed(receiver, "SKReceiptRefreshRequest"); }
+}  // namespace
+B32_OVERRIDE_WHEN(isPaymentQueue, "addPayment:", "restoreCompletedTransactions",
+                  "restoreCompletedTransactionsWithApplicationUsername:") {
+    log("in-app purchase refused: -[SKPaymentQueue %s] (Bridge32 never buys or restores purchases)", o.name);
+}
+B32_OVERRIDE_WHEN(isReceiptRefresh, "start") {
+    log("in-app purchase refused: -[SKReceiptRefreshRequest start] (Bridge32 never signs in to the App Store)");
+}

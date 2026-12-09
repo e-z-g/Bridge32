@@ -956,6 +956,27 @@ B32_THUNK(_inflateReset2) {
 
 // Scans `input` by `format`, storing through the guest pointers `args`
 // supplies; returns sscanf's result, and how much input it used in *consumed.
+namespace {
+// UTF-8 bytes as the guest's wchar_t (UTF-32), each read as one character; a bad byte stays as it is.
+std::u32string decodeUtf8(const char *s, size_t n) {
+    std::u32string out;
+    for (size_t i = 0; i < n;) {
+        unsigned char b = (unsigned char)s[i];
+        int extra = b >= 0xf0 ? 3 : b >= 0xe0 ? 2 : b >= 0xc0 ? 1 : 0;
+        char32_t ch = extra ? b & (0x3f >> extra) : b;
+        if (extra && i + extra >= n) extra = 0, ch = b;
+        for (int k = 1; k <= extra; k++) ch = ch << 6 | ((unsigned char)s[i + k] & 0x3f);
+        out.push_back(ch);
+        i += 1 + extra;
+    }
+    return out;
+}
+void writeUtf32(Call &c, GuestAddr out, const std::u32string &text, bool terminate) {
+    for (size_t i = 0; i < text.size(); i++) c.mem.write<uint32_t>(out + GuestAddr(i * 4), uint32_t(text[i]));
+    if (terminate) c.mem.write<uint32_t>(out + GuestAddr(text.size() * 4), 0);
+}
+}  // namespace
+
 int b32::scanGuest(Call &c, Args &args, const char *input, const char *format, size_t *consumed) {
     const char *pos = input;
     int assigned = 0;
@@ -1046,8 +1067,14 @@ int b32::scanGuest(Call &c, Args &args, const char *input, const char *format, s
             else
                 c.mem.write<float>(out, value.fl);
             break;
-        case 's': case '[': c.mem.copyIn(out, value.buf, std::strlen(value.buf) + 1); break;
-        case 'c': c.mem.copyIn(out, value.buf, 1); break;
+        case 's': case '[':
+            if (length == "l") writeUtf32(c, out, decodeUtf8(value.buf, std::strlen(value.buf)), true);
+            else c.mem.copyIn(out, value.buf, std::strlen(value.buf) + 1);
+            break;
+        case 'c':
+            if (length == "l") writeUtf32(c, out, decodeUtf8(value.buf, size_t(used)).substr(0, 1), false);
+            else c.mem.copyIn(out, value.buf, 1);
+            break;
         case 'p': c.mem.write<uint32_t>(out, uint32_t(value.ll)); break;
         default: fatal("sscanf conversion %%%c is not supported", conv);
         }
@@ -1063,19 +1090,22 @@ B32_THUNK(_sscanf) {
     c.ret(uint32_t(scanGuest(c, c.args, input, format)));
 }
 
-// int swscanf(const wchar_t *, const wchar_t *format, ...): numbers only, so
-// the narrow scanner reads them. %s and %c would store wide characters.
+// int swscanf(const wchar_t *, const wchar_t *format, ...): the input and format as UTF-8 through the narrow scanner.
+// As in C, %s, %[ and %c store chars there (Robots vs Zombies' %s into a char buffer, 9 Dec 2026), and %ls, %l[ and
+// %lc wide characters. Widths count bytes, so a width over characters past ASCII stops early.
 B32_THUNK(_swscanf) {
     auto narrow = [&](GuestAddr p) {
         std::string out;
         for (;; p += 4) {
             uint32_t ch = c.mem.read<uint32_t>(p);
             if (!ch) return out;
-            out.push_back(ch < 128 ? char(ch) : '?');
+            if (ch < 0x80) out.push_back(char(ch));
+            else if (ch < 0x800) out += {char(0xc0 | ch >> 6), char(0x80 | (ch & 0x3f))};
+            else if (ch < 0x10000) out += {char(0xe0 | ch >> 12), char(0x80 | (ch >> 6 & 0x3f)), char(0x80 | (ch & 0x3f))};
+            else out += {char(0xf0 | ch >> 18), char(0x80 | (ch >> 12 & 0x3f)), char(0x80 | (ch >> 6 & 0x3f)), char(0x80 | (ch & 0x3f))};
         }
     };
     std::string input = narrow(c.args.ptr()), format = narrow(c.args.ptr());
-    if (format.find_first_of("sc[") != std::string::npos) fatal("swscanf with a wide-character conversion: %s", format.c_str());
     c.ret(uint32_t(scanGuest(c, c.args, input.c_str(), format.c_str())));
 }
 

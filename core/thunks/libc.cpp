@@ -17,6 +17,7 @@
 #include <cctype>
 #include <cstring>
 #include <cwchar>
+#include <vector>
 #include <mutex>
 #include <unordered_map>
 #include <dlfcn.h>
@@ -179,6 +180,16 @@ B32_THUNK(_strtoul) {
 }
 
 B32_THUNK(_strtoll) {
+    GuestAddr str = c.args.ptr(), endptr = c.args.ptr();
+    int base = c.args.i32();
+    const char *s = c.mem.cstr(str);
+    char *end;
+    long long value = std::strtoll(s, &end, base);
+    if (endptr) c.mem.write<uint32_t>(endptr, str + GuestAddr(end - s));
+    c.ret64(uint64_t(value));
+}
+// intmax_t strtoimax(const char *, char **, int): intmax_t is 64 bits in the guest too.
+B32_THUNK(_strtoimax) {
     GuestAddr str = c.args.ptr(), endptr = c.args.ptr();
     int base = c.args.i32();
     const char *s = c.mem.cstr(str);
@@ -445,6 +456,12 @@ B32_THUNK(_perror) {
 B32_THUNK(_wcscpy) {
     GuestAddr dst = c.args.ptr();
     c.mem.writeWide(dst, c.mem.readWide(c.args.ptr()));
+    c.ret(dst);
+}
+B32_THUNK(_wcscat) {
+    GuestAddr dst = c.args.ptr();
+    std::wstring text = c.mem.readWide(dst);
+    c.mem.writeWide(dst, text + c.mem.readWide(c.args.ptr()));
     c.ret(dst);
 }
 B32_THUNK(_wcscmp) {
@@ -808,6 +825,18 @@ B32_THUNK(_fgets) {
     int size = c.args.i32();
     char *r = std::fgets(c.mem.ptr<char>(buf), size, hostFile(c, c.args.ptr()));
     c.ret(r ? buf : 0);
+}
+
+// wchar_t *fgetws(wchar_t *ws, int n, FILE *)
+B32_THUNK(_fgetws) {
+    GuestAddr buf = c.args.ptr();
+    int size = c.args.i32();
+    FILE *f = hostFile(c, c.args.ptr());
+    if (size <= 0) return c.ret(0);
+    std::vector<wchar_t> line(size_t(size), L'\0');
+    if (!std::fgetws(line.data(), size, f)) return c.ret(0);
+    c.mem.writeWide(buf, std::wstring(line.data()));
+    c.ret(buf);
 }
 
 B32_THUNK(_putc) {
