@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <fts.h>
 #include <fcntl.h>
+#include <filesystem>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/semaphore.h>
@@ -1596,12 +1597,59 @@ B32_THUNK(_execvp) {
     c.ret(uint32_t(-1));
 }
 #endif
-// int system(const char *command): no shell either; system(NULL) asks
-// whether there is one.
+// The folders of a command "mkdir -p PATH..." whose paths are each in double or single quotes or plain words with
+// nothing a shell would expand, or false for any other command.
+static bool plainMkdirP(const std::string &command, std::vector<std::string> &paths) {
+    static const std::string head = "mkdir -p ";
+    if (command.compare(0, head.size(), head) != 0) return false;
+    size_t i = head.size();
+    while (i < command.size()) {
+        if (command[i] == ' ') { ++i; continue; }
+        std::string path;
+        if (command[i] == '"' || command[i] == '\'') {
+            char quote = command[i];
+            size_t end = command.find(quote, i + 1);
+            if (end == std::string::npos) return false;
+            path = command.substr(i + 1, end - i - 1);
+            if (quote == '"' && path.find_first_of("$`\\") != std::string::npos) return false;
+            i = end + 1;
+        } else {
+            size_t end = command.find(' ', i);
+            if (end == std::string::npos) end = command.size();
+            path = command.substr(i, end - i);
+            if (path.find_first_of("$`\\\"'*?[]{}~;&|<>()!#") != std::string::npos) return false;
+            i = end;
+        }
+        if (path.empty()) return false;
+        paths.push_back(path);
+    }
+    return !paths.empty();
+}
+
+// int system(const char *command): no shell either; system(NULL) asks whether there is one. A plain "mkdir -p" of
+// quoted paths is done here, as the shell would: Playground SDK games make their save folders that way (Making
+// Mr. Right's ~/Library/GameBrains/<game>/user, whose prefsdb.dat could not be written without it).
 B32_THUNK(_system) {
     GuestAddr command = c.args.ptr();
-    if (command) log("system(\"%s\") ignored", c.mem.cstr(command));
-    c.ret(command ? uint32_t(-1) : 0);
+    if (!command) {
+        c.ret(0);
+        return;
+    }
+    std::string text = c.mem.cstr(command);
+    std::vector<std::string> paths;
+    if (plainMkdirP(text, paths)) {
+        bool ok = true;
+        for (const std::string &path : paths) {
+            std::error_code error;
+            std::filesystem::create_directories(path, error);
+            if (error) ok = false;
+        }
+        log("system(\"%s\") done here (%s)", text.c_str(), ok ? "made" : "failed");
+        c.ret(ok ? 0 : uint32_t(1 << 8));  // the exit status as wait() reports it
+        return;
+    }
+    log("system(\"%s\") ignored", text.c_str());
+    c.ret(uint32_t(-1));
 }
 
 // --- logging: os_log goes nowhere -----------------------------------------------------------------
