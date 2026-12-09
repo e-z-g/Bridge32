@@ -94,11 +94,20 @@ NSWindow *inputWindow() {
     if (NSWindow *modal = NSApp.modalWindow; modal.isVisible) return modal;
     return visibleWindows().firstObject ?: NSApp.windows.firstObject;
 }
+// The window a scripted click goes to: the input window, past any that lets clicks through (a guest window drawn clear
+// over a full-screen picture, carbon_ui.mm's ShowWindow), as the user's click would pass it.
+NSWindow *mouseInputWindow() {
+    NSWindow *w = inputWindow();
+    if (!w.ignoresMouseEvents) return w;
+    for (NSWindow *other in visibleWindows())
+        if (!other.ignoresMouseEvents) return other;
+    return w;
+}
 bool scripted = false, scriptedDown = false;
 NSPoint scriptedAt;  // on the screen, from the main display's top left
 NSPoint scriptedContent;  // in the window's content, from its top left
 void postMouse(NSEventType type, CGPoint topLeft) {
-    NSWindow *w = inputWindow();
+    NSWindow *w = mouseInputWindow();
     if (!w) return;
     NSPoint delta = scripted ? NSMakePoint(topLeft.x - scriptedContent.x, topLeft.y - scriptedContent.y) : NSZeroPoint;
     NSRect content = [w contentRectForFrameRect:w.frame];

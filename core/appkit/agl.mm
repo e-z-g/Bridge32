@@ -65,7 +65,9 @@ void dispatchForward(Call &c) {
         found = targets.emplace(c.name, Target{ThunkRegistry::find(name), name}).first;
     }
     GuestAddr record = c.args.ptr();
-    if (auto context = aglContexts.find(record); context != aglContexts.end() && NSOpenGLContext.currentContext != context->second)
+    // By the CGL context, which a CGL program makes current itself (CGLSetCurrentContext): no NSOpenGLContext is
+    // current then.
+    if (auto context = aglContexts.find(record); context != aglContexts.end() && CGLGetCurrentContext() != context->second.CGLContextObj)
         [context->second makeCurrentContext];
     Call call{c.rt, c.cpu, c.mem, c.heap, c.args, found->second.name.c_str()};
     found->second.function(call);
@@ -89,6 +91,30 @@ GuestAddr aglContextRecord(Call &c, NSOpenGLContext *context) {
     aglContexts[record] = context;
     return record;
 }
+// CGL contexts made by CGLCreateContext get the same record (Plants vs. Zombies calls OpenGL through CGLMacro.h's
+// cgl_ctx->disp), over an NSOpenGLContext that wraps them; the record is the guest's CGLContextObj.
+std::unordered_map<GuestAddr, CGLContextObj> cglRecords;
+std::unordered_map<CGLContextObj, GuestAddr> recordOfCGL;
+// The NSOpenGLContext over each CGL context, which CGLSetFullScreen shows in the full-screen view.
+NSMutableDictionary<NSValue *, NSOpenGLContext *> *cglWrappers() {
+    static NSMutableDictionary<NSValue *, NSOpenGLContext *> *wrappers = [[NSMutableDictionary alloc] init];
+    return wrappers;
+}
+}  // namespace
+namespace b32::appkit {
+CGLContextObj cglFromGuest(uint32_t handle) {
+    if (!handle) return nullptr;
+    if (auto it = cglRecords.find(handle); it != cglRecords.end()) return it->second;
+    if (auto it = aglContexts.find(handle); it != aglContexts.end()) return it->second.CGLContextObj;
+    return (CGLContextObj)hostPointer(handle);
+}
+uint32_t guestCGLHandle(CGLContextObj context) {
+    if (!context) return 0;
+    if (auto it = recordOfCGL.find(context); it != recordOfCGL.end()) return it->second;
+    return hostHandle(context);
+}
+}  // namespace b32::appkit
+namespace {
 NSOpenGLContext *contextOf(uint32_t handle) {
     if (!handle) return nil;
     if (auto it = aglContexts.find(handle); it != aglContexts.end()) return it->second;
@@ -379,30 +405,46 @@ B32_THUNK(_CGLCreateContext) {
     uint32_t share = c.args.u32();
     GuestAddr out = c.args.ptr();
     CGLContextObj context = nullptr;
-    CGLError error = CGLCreateContext(format, share ? (CGLContextObj)hostPointer(share) : nullptr, &context);
-    c.mem.write<uint32_t>(out, context ? hostHandle(context) : 0);
+    CGLError error = CGLCreateContext(format, share ? b32::appkit::cglFromGuest(share) : nullptr, &context);
+    GuestAddr record = 0;
+    if (context) {
+        NSOpenGLContext *wrapper = [[NSOpenGLContext alloc] initWithCGLContextObj:context];
+        cglWrappers()[[NSValue valueWithPointer:context]] = wrapper;  // CGLSetFullScreen's, if it comes
+        record = aglContextRecord(c, wrapper);
+        cglRecords[record] = context;
+        recordOfCGL[context] = record;
+    }
+    c.mem.write<uint32_t>(out, record);
     c.ret(uint32_t(error));
 }
 B32_THUNK(_CGLDestroyContext) {
     uint32_t handle = c.args.u32();
-    if (handle) CGLDestroyContext((CGLContextObj)hostPointer(handle));
+    CGLContextObj context = b32::appkit::cglFromGuest(handle);
+    if (auto it = cglRecords.find(handle); it != cglRecords.end()) {
+        cglRecords.erase(it);
+        recordOfCGL.erase(context);
+        aglContexts.erase(handle);
+        [cglWrappers() removeObjectForKey:[NSValue valueWithPointer:context]];
+        c.heap.free(handle);
+    }
+    if (context) CGLDestroyContext(context);
     c.ret(0);
 }
 // The rest of CGL's context calls a Wine port makes (TransGaming's Cider: GTA Vice City), on the host's context
 // through its handle. A parameter's values are as many as it has: four for the swap rectangle, two for the surface
 // backing size, one for the others.
 namespace {
-CGLContextObj cglContext(Call &c) { return (CGLContextObj)hostPointer(c.args.u32()); }
+CGLContextObj cglContext(Call &c) { return b32::appkit::cglFromGuest(c.args.u32()); }
 int cglParameterCount(CGLContextParameter p) {
     if (p == kCGLCPSwapRectangle) return 4;
     if (p == kCGLCPSurfaceBackingSize) return 2;
     return 1;
 }
 }  // namespace
-B32_THUNK(_CGLGetCurrentContext) { c.ret(hostHandle(CGLGetCurrentContext())); }
+B32_THUNK(_CGLGetCurrentContext) { c.ret(b32::appkit::guestCGLHandle(CGLGetCurrentContext())); }
 B32_THUNK(_CGLSetCurrentContext) {
     uint32_t handle = c.args.u32();
-    c.ret(uint32_t(CGLSetCurrentContext(handle ? (CGLContextObj)hostPointer(handle) : nullptr)));
+    c.ret(uint32_t(CGLSetCurrentContext(handle ? b32::appkit::cglFromGuest(handle) : nullptr)));
 }
 B32_THUNK(_CGLLockContext) { c.ret(uint32_t(CGLLockContext(cglContext(c)))); }
 B32_THUNK(_CGLUnlockContext) { c.ret(uint32_t(CGLUnlockContext(cglContext(c)))); }
@@ -462,10 +504,10 @@ B32_THUNK(_CGLGetParameter) {
 // AGL one does (aglSetFullScreen), at the size of the mode the game switched to.
 namespace {
 void setCGLFullScreen(Call &c) {
-    auto cgl = (CGLContextObj)hostPointer(c.args.u32());
+    CGLContextObj cgl = b32::appkit::cglFromGuest(c.args.u32());
     if (!cgl) return c.ret(uint32_t(kCGLBadContext));
     // An NSOpenGLContext over the same CGL context, kept as long as the guest runs, to hold the view.
-    static NSMutableDictionary<NSValue *, NSOpenGLContext *> *wrappers = [[NSMutableDictionary alloc] init];
+    NSMutableDictionary<NSValue *, NSOpenGLContext *> *wrappers = cglWrappers();
     NSValue *key = [NSValue valueWithPointer:cgl];
     NSOpenGLContext *context = wrappers[key];
     if (!context) wrappers[key] = context = [[NSOpenGLContext alloc] initWithCGLContextObj:cgl];

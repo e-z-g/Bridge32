@@ -567,7 +567,7 @@ B32_THUNK(_CVDisplayLinkSetOutputCallback) {
 }
 B32_THUNK(_CVDisplayLinkSetCurrentCGDisplayFromOpenGLContext) {
     CVDisplayLinkRef link = linkArg(c);
-    auto context = static_cast<CGLContextObj>(hostPointer(c.args.u32()));
+    CGLContextObj context = b32::appkit::cglFromGuest(c.args.u32());
     auto format = static_cast<CGLPixelFormatObj>(hostPointer(c.args.u32()));
     c.ret(uint32_t(CVDisplayLinkSetCurrentCGDisplayFromOpenGLContext(link, context, format)));
 }

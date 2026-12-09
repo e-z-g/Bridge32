@@ -9,6 +9,7 @@
 
 @class NSView;
 @class NSWindow;
+typedef struct _CGLContextObject *CGLContextObj;
 
 #include <vector>
 
@@ -104,6 +105,10 @@ void pumpCarbonEvents(double seconds);
 // For a frame being presented: runs the queue for a guest that doesn't pull events itself, so its window
 // stays live. A guest that pulls its own (ReceiveNextEvent, WaitNextEvent) is left them, keys included.
 void pumpForPresent();
+// A guest's CGLContextObj (a context record CGLCreateContext made, an AGL context's record, or a host handle) as the
+// host's, and the other way.
+CGLContextObj cglFromGuest(uint32_t handle);
+uint32_t guestCGLHandle(CGLContextObj context);
 
 // The current resource chain's resource of that type and id, as its file holds it (for a big-endian guest, not the
 // host's byte-swapped copy of Apple's own types): false if there is none.

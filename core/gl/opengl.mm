@@ -975,7 +975,7 @@ B32_THUNK(_CGLFlushDrawable) {
     b32::gl::anaglyphBeforePresent();
     countPresent();
     snapshotIfAsked();
-    c.ret(uint32_t(CGLFlushDrawable(static_cast<CGLContextObj>(hostPointer(c.args.u32())))));
+    c.ret(uint32_t(CGLFlushDrawable(b32::appkit::cglFromGuest(c.args.u32()))));
 }
 
 // B32_TRACE_SHADERS=1 logs each shader's source and compile log.

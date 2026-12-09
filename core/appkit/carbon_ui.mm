@@ -231,6 +231,9 @@ namespace {
 // mouse positions are in that screen's coordinates, wherever the view really is.
 NSView *gameView = nil;
 NSSize gameSize = NSZeroSize;
+// A guest window drawn clear over the full-screen picture (clearIfUnderFullScreen): it stays key, as the guest's
+// own window is, so the picture's window doesn't take the keyboard from it.
+NSWindow *coveringWindow = nil;
 // Set while an event is being pulled for ReceiveNextEvent or WaitNextEvent, which hand it to the guest
 // themselves: then the view doesn't also send it to the handlers.
 bool handingEventToGuest = false;
@@ -300,7 +303,9 @@ extern double lastClassicPull;
 @interface B32GameWindow : NSWindow
 @end
 @implementation B32GameWindow
-- (BOOL)canBecomeKeyWindow { return YES; }
+// Not while a guest window lies clear over the picture: a click on the picture would make this window key, the guest's
+// would resign and be told it was deactivated, and Peggle Deluxe then ignored every click after the first.
+- (BOOL)canBecomeKeyWindow { return !(coveringWindow && coveringWindow.visible); }
 - (BOOL)canBecomeMainWindow { return YES; }
 @end
 
@@ -317,6 +322,8 @@ extern double lastClassicPull;
 @implementation B32CarbonContent
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
+// A click in a window that isn't key (the full-screen picture's, under a guest window drawn clear) is a click.
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 // Keys are tracked at the queue for GetKeys; here they go to the handlers of a guest that has an event
 // loop run rather than pulling events itself. No beep either way.
 - (void)keyDown:(NSEvent *)event { deliverKey(self, event, event.isARepeat ? kKeyRepeat : kKeyDown); }
@@ -950,6 +957,10 @@ NSRect readRect(Call &c, GuestAddr in) {
     return NSMakeRect(l, t, r - l, b - t);
 }
 NSRect globalBounds(CWindow *w) {
+    // A window drawn clear over the full-screen picture is where the program put it, over the picture's whole screen:
+    // the mouse positions it is given are in that screen's coordinates (Peggle Deluxe takes its window's corner from
+    // the mouse's, and its real place on the Mac's screen put every click 62 points low).
+    if (w->window == coveringWindow && gameSize.width > 0) return NSMakeRect(0, 0, gameSize.width, gameSize.height);
     NSRect content = [w->window contentRectForFrameRect:w->window.frame];
     NSPoint corner = quartzToGuest(NSMakePoint(content.origin.x, screenTop() - NSMaxY(content)));
     return NSMakeRect(corner.x, corner.y, content.size.width, content.size.height);
@@ -1279,7 +1290,7 @@ NSView *carbonFullScreenView(int &width, int &height) {
                 height = requestedHeight > 0 ? requestedHeight : 768;
             }
             NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
-            window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, width, height) styleMask:style backing:NSBackingStoreBuffered defer:NO];
+            window = [[B32GameWindow alloc] initWithContentRect:NSMakeRect(0, 0, width, height) styleMask:style backing:NSBackingStoreBuffered defer:NO];
             window.title = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: @"Bridge32";
             window.releasedWhenClosed = NO;
             [window center];
@@ -1824,6 +1835,7 @@ bool clearIfUnderFullScreen(CWindow *w) {
         gameSize.height);
     w->window.alphaValue = 0;
     w->window.ignoresMouseEvents = YES;
+    coveringWindow = w->window;
     return true;
 }
 }  // namespace
@@ -4357,20 +4369,28 @@ B32_THUNK(_CreateEvent) {
 }
 // A window's update the program's handlers leave alone gets the standard window handler's: kEventWindowDrawContent
 // sent to the window. Its update region is emptied after either, as EndUpdate empties it.
-// The event dispatcher target sends keyboard and text events to the user focus, the key window's target (whose
-// chain goes on to the application's), as Carbon's does: Peggle Deluxe hands each event ReceiveNextEvent gives to the
+// The event dispatcher target sends keyboard and text events to the user focus, the key window's target (or the
+// frontmost guest window's; its chain goes on to the application's), as Carbon's does: Peggle Deluxe hands each event ReceiveNextEvent gives to the
 // dispatcher and has its key handlers on its window, so no key had reached them.
 B32_THUNK(_SendEventToEventTarget) {
     GuestAddr event = c.args.ptr(), target = c.args.ptr();
     auto it = events.find(event);
     if (it == events.end()) return c.ret(uint32_t(kEventNotHandled));
     bool toFocus = target && target == dispatcherTarget;
-    if (toFocus && (it->second->cls == kClassKeyboard || it->second->cls == kClassTextInput))
-        for (auto &[handle, window] : windows)
-            if (window->window.isKeyWindow) {
-                target = window->target;
-                break;
-            }
+    if (toFocus && (it->second->cls == kClassKeyboard || it->second->cls == kClassTextInput)) {
+        // The key window if it is the guest's, else its frontmost visible one (a click on a full-screen picture's
+        // window makes that window key; Plants vs. Zombies' Return then went to the application, past its handler).
+        __block GuestAddr focus = 0;
+        runOnMainThread(^{
+            for (NSWindow *ns in NSApp.orderedWindows)
+                for (auto &[handle, window] : windows)
+                    if (window->window == ns && ns.isVisible && (ns.isKeyWindow || !focus)) {
+                        if (ns.isKeyWindow || !focus) focus = window->target;
+                        if (ns.isKeyWindow) return;
+                    }
+        });
+        if (focus) target = focus;
+    }
     int32_t result = dispatchTo(event, target);
     if (toFocus && it->second->cls == kClassKeyboard && getenv("B32_TRACE_EVENTS"))
         log("dispatched key event %u to target 0x%08x: %d", it->second->kind, target, result);
