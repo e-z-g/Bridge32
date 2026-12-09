@@ -638,7 +638,9 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
         values[i] = storage[i].data();
     }
 
-    HostIvarMirror mirror(*this, recv, receiver);
+    // Not after -dealloc: [super dealloc] from a guest -dealloc frees the object whatever the mirror retained (Stand
+    // O'Food 3's views, released by an autorelease pool after its promo page closed).
+    HostIvarMirror mirror(*this, strcmp(name, "dealloc") == 0 ? nil : recv, receiver);
     alignas(16) uint8_t result[256] = {};
     if (sig.ret.hostSize() > sizeof result) fatal("return type of %s is too large", name);
     // The guest can't catch a host exception (no unwinding into guest
