@@ -87,13 +87,18 @@ uint32_t wordsFor(uint32_t bytes) { return (bytes + 3) / 4; }
 // after each message the guest sends it.
 //   NSTextStorage: _editedRange at 4, _editedDelta at 12, _flags at 16 { editedMask:8, :8,
 //   disabled:16 }, the nesting of -beginEditing, which Xcode 3's text storages test.
+//   NSView: _frame at 8 and _bounds at 24 (NSRects of floats), _superview at 40, _window at 48 (the 10.6 SDK's
+//   layout): Apple's sample OpenGL view, as Clandestiny's MyOpenGLView has it, sizes itself in -reshape with
+//   [self setFrame:[_superview frame]], which read nil and made it 0 x 0, its OpenGL drawing never seen.
 // Whether `host` (the guest object `guest`) has host ivars to mirror. Asked while it's surely alive.
 bool mirrorsHostIvars([[maybe_unused]] Bridge &bridge, [[maybe_unused]] id host, [[maybe_unused]] GuestAddr guest) {
 #if defined(B32_GUEST_MAC)
-    static Class textStorage = objc_getClass("NSTextStorage");
-    if (!host || !guest || !textStorage || object_isClass(host) || ![host isKindOfClass:textStorage]) return false;
+    static Class textStorage = objc_getClass("NSTextStorage"), view = objc_getClass("NSView");
+    if (!host || !guest || object_isClass(host)) return false;
+    uint32_t needs = textStorage && [host isKindOfClass:textStorage] ? 20 : view && [host isKindOfClass:view] ? 52 : 0;
+    if (!needs) return false;
     ClassInfo *cls = bridge.classOf(guest);
-    return cls && cls->isGuest && cls->instanceSize >= 20;
+    return cls && cls->isGuest && cls->instanceSize >= needs;
 #else
     return false;
 #endif
@@ -104,6 +109,27 @@ void mirrorHostIvars([[maybe_unused]] Bridge &bridge, [[maybe_unused]] id host, 
     static thread_local bool mirroring = false;
     if (mirroring) return;
     mirroring = true;
+    static Class view = objc_getClass("NSView");
+    if (view && [host isKindOfClass:view]) {
+        auto own = [](const char *name) { return method_getImplementation(class_getInstanceMethod(view, sel_registerName(name))); };
+        static IMP frame = own("frame"), bounds = own("bounds"), superview = own("superview"), window = own("window");
+        GuestMemory &mem = bridge.runtime().mem();
+        auto rect = [&](IMP get, const char *name, GuestAddr at) {
+            NSRect r = reinterpret_cast<NSRect (*)(id, SEL)>(get)(host, sel_registerName(name));
+            mem.write<float>(at, float(r.origin.x));
+            mem.write<float>(at + 4, float(r.origin.y));
+            mem.write<float>(at + 8, float(r.size.width));
+            mem.write<float>(at + 12, float(r.size.height));
+        };
+        rect(frame, "frame", guest + 8);
+        rect(bounds, "bounds", guest + 24);
+        id above = reinterpret_cast<id (*)(id, SEL)>(superview)(host, sel_registerName("superview"));
+        id in = reinterpret_cast<id (*)(id, SEL)>(window)(host, sel_registerName("window"));
+        mem.write<uint32_t>(guest + 40, above ? bridge.toGuest(above) : 0);
+        mem.write<uint32_t>(guest + 48, in ? bridge.toGuest(in) : 0);
+        mirroring = false;
+        return;
+    }
     static Class textStorage = objc_getClass("NSTextStorage");
     auto own = [](const char *name) { return method_getImplementation(class_getInstanceMethod(textStorage, sel_registerName(name))); };
     static IMP editedRange = own("editedRange"), changeInLength = own("changeInLength"), editedMask = own("editedMask"),

@@ -14,6 +14,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cctype>
 #include <cstring>
 #include <cwchar>
 #include <mutex>
@@ -901,7 +902,11 @@ B32_THUNK(_setbuf) {
 }
 
 // int fscanf(FILE *, const char *format, ...): scans what follows in the
-// file, then leaves it positioned just after what the scan used.
+// file, then leaves it positioned just after what the scan used. A scan that
+// reached the end of the file (it used all there was, or found only white
+// space before it) leaves the file at its end with its end-of-file flag set,
+// as the C library's does: the seek back clears that flag, and a program that
+// reads until feof() would go round for ever (Clandestiny's "%s %d" list).
 B32_THUNK(_fscanf) {
     FILE *f = hostFile(c, c.args.ptr());
     const char *format = c.mem.cstr(c.args.ptr());
@@ -913,9 +918,18 @@ B32_THUNK(_fscanf) {
         c.ret(uint32_t(-1));  // EOF
         return;
     }
+    bool atEnd = got < sizeof chunk - 1 && std::feof(f);
     size_t used = 0;
     int result = scanGuest(c, c.args, chunk, format, &used);
-    std::fseek(f, start + long(used), SEEK_SET);
+    size_t rest = used;
+    while (rest < got && std::isspace(static_cast<unsigned char>(chunk[rest]))) rest++;
+    if (atEnd && (used >= got || (result <= 0 && rest >= got))) {
+        std::fseek(f, start + long(got), SEEK_SET);
+        std::fgetc(f);  // sets the end-of-file flag
+        if (result == 0 && rest >= got) result = -1;  // nothing converted before the end: EOF
+    } else {
+        std::fseek(f, start + long(used), SEEK_SET);
+    }
     c.ret(uint32_t(result));
 }
 

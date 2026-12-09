@@ -197,8 +197,11 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
                       }
                       // B32_TRACE_DUMP=lo-hi:file: at the first traced hit, the guest's memory in that range is written
                       // to the file (unmapped pages as zeros), to disassemble code a packer only unpacks in memory.
+                      // B32_TRACE_DUMP_HIT=N: at the first logged hit whose count is N or more instead (a frame
+                      // buffer some frames in: Clandestiny's video).
+                      static const uint64_t dumpHit = getenv("B32_TRACE_DUMP_HIT") ? strtoull(getenv("B32_TRACE_DUMP_HIT"), nullptr, 0) : 0;
                       static std::atomic<bool> dumped{false};
-                      if (const char *spec = getenv("B32_TRACE_DUMP"); spec && !dumped.exchange(true)) {
+                      if (const char *spec = getenv("B32_TRACE_DUMP"); spec && n >= dumpHit && !dumped.exchange(true)) {
                           char *rest = nullptr;
                           uint32_t lo = uint32_t(strtoul(spec, &rest, 0)), hi = 0;
                           if (rest && *rest == '-') hi = uint32_t(strtoul(rest + 1, &rest, 0));
@@ -212,6 +215,8 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
                                   }
                                   fclose(out);
                                   log("B32_TRACE_DUMP: 0x%x-0x%x written to %s", lo, hi, rest + 1);
+                              } else {
+                                  log("B32_TRACE_DUMP: %s: %s", rest + 1, strerror(errno));
                               }
                           }
                       }

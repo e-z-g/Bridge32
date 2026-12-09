@@ -3,6 +3,7 @@
 // on the host, and stand in as views and objects that show nothing.
 
 #import <AppKit/AppKit.h>
+#import <AVFoundation/AVFoundation.h>
 
 @interface NSQuickDrawView : NSView
 @end
@@ -14,10 +15,54 @@
 @implementation NSMovieView
 @end
 
-// QTKit is gone altogether. A class can inherit these, and a movie never plays.
-@interface QTMovieView : NSView
+// QTKit is gone altogether. QTMovieView shows a movie with a picture that the guest's QTMovie (B32Compat_QTMovie,
+// core/appkit/movies.mm) plays on an AVPlayer, in an AVPlayerLayer filling the view; a nib can hold one. No
+// controller bar is drawn. The QTMovie class below is the one the host's own code would see, which plays nothing.
+@interface QTMovieView : NSView {
+    id movie_;
+    AVPlayerLayer *playerLayer_;
+    BOOL preservesAspectRatio_;
+}
 @end
 @implementation QTMovieView
+- (void)dealloc {
+    [playerLayer_ removeFromSuperlayer];
+    [playerLayer_ release];
+    [movie_ release];
+    [super dealloc];
+}
+- (id)movie { return movie_; }
+- (void)setMovie:(id)movie {
+    if (movie == movie_) return;
+    [movie retain];
+    [movie_ release];
+    movie_ = movie;
+    [playerLayer_ removeFromSuperlayer];
+    [playerLayer_ release];
+    playerLayer_ = nil;
+    AVPlayer *player = [movie respondsToSelector:@selector(b32VideoPlayer)] ? [movie performSelector:@selector(b32VideoPlayer)] : nil;
+    if (!player) return;
+    self.wantsLayer = YES;
+    playerLayer_ = [[AVPlayerLayer playerLayerWithPlayer:player] retain];
+    playerLayer_.frame = self.bounds;
+    playerLayer_.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+    playerLayer_.videoGravity = preservesAspectRatio_ ? AVLayerVideoGravityResizeAspect : AVLayerVideoGravityResize;
+    [self.layer addSublayer:playerLayer_];
+}
+- (void)play:(id)sender { [movie_ performSelector:@selector(play)]; }
+- (void)pause:(id)sender { [movie_ performSelector:@selector(stop)]; }
+- (void)gotoBeginning:(id)sender { [movie_ performSelector:@selector(gotoBeginning)]; }
+- (BOOL)preservesAspectRatio { return preservesAspectRatio_; }
+- (void)setPreservesAspectRatio:(BOOL)preserves {
+    preservesAspectRatio_ = preserves;
+    playerLayer_.videoGravity = preserves ? AVLayerVideoGravityResizeAspect : AVLayerVideoGravityResize;
+}
+- (BOOL)isControllerVisible { return NO; }
+- (void)setControllerVisible:(BOOL)visible {}
+- (BOOL)isEditable { return NO; }
+- (void)setEditable:(BOOL)editable {}
+- (void)setFillColor:(NSColor *)color {}
+- (void)setShowsResizeIndicator:(BOOL)shows {}
 @end
 
 @interface QTMovie : NSObject

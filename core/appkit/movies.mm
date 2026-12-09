@@ -522,11 +522,16 @@ B32_THUNK(_MCDoAction) {
     c.ret(0);
 }
 
-// QTKit's QTMovie, for movies that are sound only (Mr Dork 2's music): what the guest gets for the class name
-// QTMovie, which the host no longer has (see Bridge::stubForName). The rest of QTKit (pictures, visual
-// contexts, editing) isn't here.
+// QTKit's QTMovie: what the guest gets for the class name QTMovie, which the host no longer has (see
+// Bridge::stubForName). A movie that is sound only plays on an AVAudioPlayer (Mr Dork 2's music); one with a picture
+// on an AVPlayer, shown by a QTMovieView it is given to (core/appkit/compat.mm) and posting QTMovieDidEndNotification
+// at its end (Clandestiny's background loop). The rest of QTKit (visual contexts, editing) isn't here.
 @interface B32Compat_QTMovie : NSObject {
     AVAudioPlayer *player_;
+    AVPlayer *video_;
+    id endObserver_;
+@public
+    BOOL ended_;  // played to its end (AVPlayer's time can stop short of the duration there)
 }
 @end
 @implementation B32Compat_QTMovie
@@ -540,7 +545,18 @@ B32_THUNK(_MCDoAction) {
     if (!(self = [super init])) return nil;
     AVURLAsset *asset = url ? [AVURLAsset URLAssetWithURL:url options:nil] : nil;
     if (asset && [asset tracksWithMediaType:AVMediaTypeVideo].count > 0) {
-        log("QTMovie %s: has a picture, not played", url.path.UTF8String ?: "");
+        video_ = [[AVPlayer alloc] initWithPlayerItem:[AVPlayerItem playerItemWithAsset:asset]];
+        video_.actionAtItemEnd = AVPlayerActionAtItemEndPause;
+        B32Compat_QTMovie *movie = self;  // not retained: the observer goes in dealloc
+        endObserver_ = [[[NSNotificationCenter defaultCenter]
+            addObserverForName:AVPlayerItemDidPlayToEndTimeNotification object:video_.currentItem queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *) {
+                        // QTMovieDidEndNotification by its name, as the guest gets it (QTKit's string constant).
+                        movie->ended_ = YES;
+                        [[NSNotificationCenter defaultCenter] postNotificationName:@"QTMovieDidEndNotification" object:movie];
+                    }] retain];
+        log("QTMovie %s: picture and sound", url.path.UTF8String ?: "");
+        return self;
     } else if (url) {
         NSError *failure = nil;
         player_ = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&failure];
@@ -555,21 +571,52 @@ B32_THUNK(_MCDoAction) {
     return self;
 }
 - (void)dealloc {
+    if (endObserver_) [[NSNotificationCenter defaultCenter] removeObserver:endObserver_];
+    [endObserver_ release];
+    [video_ pause];
+    [video_ release];
     [player_ stop];
     [player_ release];
     [super dealloc];
 }
-- (void)play { [player_ play]; }
-- (void)stop { [player_ pause]; }
-- (void)gotoBeginning { player_.currentTime = 0; }
-- (void)gotoEnd { player_.currentTime = player_.duration; }
-- (float)volume { return player_.volume; }
-- (void)setVolume:(float)volume { player_.volume = volume; }
-- (BOOL)muted { return player_.volume == 0; }
-- (void)setMuted:(BOOL)muted { if (muted) player_.volume = 0; }
-- (float)rate { return player_.playing ? 1 : 0; }
+// The AVPlayer of a movie with a picture, for QTMovieView; nil for one that is sound only.
+- (AVPlayer *)b32VideoPlayer { return video_; }
+// Played at its end, a movie with a picture starts again from the beginning (Clandestiny loops its background so).
+- (void)play {
+    if (video_) {
+        if (ended_) [video_ seekToTime:kCMTimeZero];
+        ended_ = NO;
+        [video_ play];
+    }
+    [player_ play];
+}
+- (void)stop {
+    [video_ pause];
+    [player_ pause];
+}
+- (void)gotoBeginning {
+    [video_ seekToTime:kCMTimeZero];
+    ended_ = NO;
+    player_.currentTime = 0;
+}
+- (void)gotoEnd {
+    if (video_) [video_ seekToTime:video_.currentItem.duration];
+    player_.currentTime = player_.duration;
+}
+- (float)volume { return video_ ? video_.volume : player_.volume; }
+- (void)setVolume:(float)volume {
+    video_.volume = volume;
+    player_.volume = volume;
+}
+- (BOOL)muted { return video_ ? video_.muted : player_.volume == 0; }
+- (void)setMuted:(BOOL)muted {
+    video_.muted = muted;
+    if (muted) player_.volume = 0;
+}
+- (float)rate { return video_ ? video_.rate : player_.playing ? 1 : 0; }
 - (void)setRate:(float)rate {
-    if (rate > 0) [player_ play];
+    if (video_) video_.rate = rate;
+    else if (rate > 0) [player_ play];
     else [player_ pause];
 }
 // QTMovieLoopsAttribute ("QTMovieLoopsAttribute") as a number: whether it plays over again for ever.

@@ -19,6 +19,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
@@ -637,6 +638,46 @@ B32_OVERRIDE("CGLPixelFormatObj") { o.c.ret(hostHandle([(NSOpenGLPixelFormat *)o
 // attributes today's macOS no longer takes are left out: full screen, off screen, the screen mask (the guest's
 // display numbers), and the rest removed by 10.9 (window, robust, MP safe, multi-screen, compliant, single
 // renderer, pixel buffers, stereo).
+// B32_TRACE_GL_READ=N:file: at the guest's Nth -[NSOpenGLContext flushBuffer], the back buffer as the guest left it
+// (the viewport's size, RGBA rows from the bottom, after a 16-byte header: "B32R", width, height, 0) is written to the
+// file before the flush: whether a black window is the guest's drawing or what becomes of it (Clandestiny).
+namespace {
+bool readingGL(id receiver) {
+    static const bool on = getenv("B32_TRACE_GL_READ") != nullptr;
+    return on && [receiver isKindOfClass:NSOpenGLContext.class];
+}
+}  // namespace
+B32_OVERRIDE_WHEN(readingGL, "flushBuffer") {
+    static std::atomic<long> count{0};
+    const char *spec = getenv("B32_TRACE_GL_READ");
+    char *rest = nullptr;
+    long at = strtol(spec, &rest, 0);
+    if (++count == at && rest && *rest == ':') {
+        GLint viewport[4] = {};
+        glGetIntegerv(GL_VIEWPORT, viewport);
+        GLint width = viewport[2], height = viewport[3];
+        std::vector<uint8_t> pixels(size_t(std::max(width, 0)) * size_t(std::max(height, 0)) * 4);
+        glReadBuffer(GL_BACK);
+        glReadPixels(viewport[0], viewport[1], width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        if (FILE *out = fopen(rest + 1, "wb")) {
+            uint32_t header[4] = {0x52323342, uint32_t(width), uint32_t(height), 0};
+            fwrite(header, 1, sizeof header, out);
+            fwrite(pixels.data(), 1, pixels.size(), out);
+            fclose(out);
+            log("B32_TRACE_GL_READ: flush %ld, %dx%d at %d,%d, error 0x%x, written to %s", at, width, height, viewport[0],
+                viewport[1], glGetError(), rest + 1);
+            // Read off the main thread, which may be waiting on this context's lock: for the trace only.
+            NSView *view = ((NSOpenGLContext *)o.receiver).view;
+            NSRect frame = view.frame, inWindow = [view convertRect:view.bounds toView:nil];
+            BOOL hidden = view.isHiddenOrHasHiddenAncestor;
+            log("B32_TRACE_GL_READ: the context's view %s %p, frame %.0f,%.0f %.0fx%.0f, in its window %.0f,%.0f %.0fx%.0f%s",
+                view ? object_getClassName(view) : "(none)", (void *)view, frame.origin.x, frame.origin.y, frame.size.width,
+                frame.size.height, inWindow.origin.x, inWindow.origin.y, inWindow.size.width, inWindow.size.height,
+                hidden ? ", hidden" : "");
+        }
+    }
+    [(NSOpenGLContext *)o.receiver flushBuffer];
+}
 namespace {
 bool isPixelFormat(id receiver) { return [receiver isKindOfClass:NSOpenGLPixelFormat.class]; }
 }  // namespace
