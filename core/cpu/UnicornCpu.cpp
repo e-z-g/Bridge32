@@ -139,7 +139,7 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
                       uc_mem_read(uc, esp, words, sizeof words);
                       std::string args;
                       for (int i = 0; i < 5; i++) {
-                          char text[80] = {}, buf[120];
+                          char text[80] = {}, buf[160];
                           std::string shown;
                           if (i > 0 && uc_mem_read(uc, words[i], text, sizeof text - 1) == UC_ERR_OK) {
                               int len = 0;
@@ -155,12 +155,54 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
                               while (len < 79 && wide[len] >= 0x20 && wide[len] < 0x7f) narrow += char(wide[len++]);
                               if (len >= 3 && (wide[len] == 0 || len == 79)) shown = " L\"" + narrow + "\"";
                           }
+                          // Otherwise the first three words it points to, when it points to memory: an
+                          // argument block (RaiseException's, whose third word for a C++ throw is the ThrowInfo).
+                          uint32_t inner[3];
+                          if (i > 0 && shown.empty() && words[i] >= 0x1000 &&
+                              uc_mem_read(uc, words[i], inner, sizeof inner) == UC_ERR_OK) {
+                              char deref[48];
+                              snprintf(deref, sizeof deref, " [0x%x 0x%x 0x%x]", inner[0], inner[1], inner[2]);
+                              shown = deref;
+                          }
                           snprintf(buf, sizeof buf, "%s0x%x%s", i ? ", " : " from ", words[i], shown.c_str());
                           args += buf;
                           if (i == 0) args += ", args";
                       }
                       log("B32_TRACE_PCS: 0x%08llx reached (%llu) on thread %p%s", (unsigned long long)address,
                           (unsigned long long)n, (void *)pthread_self(), args.c_str());
+                      // A Microsoft C++ throw (RaiseException(0xE06D7363, flags, 3, block), from a Windows
+                      // program under a layer such as eON): the block holds the thrown object and its ThrowInfo,
+                      // whose catchable types name what was thrown. A thrown string is shown as text.
+                      if (words[1] == 0xE06D7363 && words[3] == 3) {
+                          auto word = [uc](uint32_t at) {
+                              uint32_t v = 0;
+                              uc_mem_read(uc, at, &v, 4);
+                              return v;
+                          };
+                          auto text = [uc](uint32_t at, bool wide) {
+                              std::string out;
+                              for (int k = 0; k < 120; k++) {
+                                  uint16_t c = 0;
+                                  if (uc_mem_read(uc, at + uint32_t(k) * (wide ? 2 : 1), &c, wide ? 2 : 1) != UC_ERR_OK || !c)
+                                      break;
+                                  out += c >= 0x20 && c < 0x7f ? char(c) : '?';
+                              }
+                              return out;
+                          };
+                          uint32_t object = word(words[4] + 4), info = word(words[4] + 8);
+                          uint32_t types = word(info + 12), count = word(types);
+                          std::string thrown;
+                          for (uint32_t k = 0; k < count && k < 8; k++) {
+                              uint32_t descriptor = word(word(types + 4 + 4 * k) + 4);
+                              std::string name = text(descriptor + 8, false);
+                              thrown += (k ? ", " : "") + name;
+                              if (k == 0 && (name == ".PB_W" || name == ".PA_W"))
+                                  thrown += " L\"" + text(word(object), true) + "\"";
+                              else if (k == 0 && (name == ".PBD" || name == ".PAD"))
+                                  thrown += " \"" + text(word(object), false) + "\"";
+                          }
+                          log("B32_TRACE_PCS: C++ throw of %s", thrown.c_str());
+                      }
                   }), this, at, at),
                   "pc trace hook");
             p = *end == ',' ? end + 1 : end;
