@@ -755,6 +755,17 @@ B32_THUNK(_SubAbsoluteFromAbsolute) {
     uint64_t a = c.args.u64(), b = c.args.u64();
     c.mem.write<uint64_t>(out, a > b ? a - b : 0);
 }
+// AbsoluteTime AddNanosecondsToAbsolute(Nanoseconds, AbsoluteTime), and SubNanosecondsFromAbsolute (Peggle Deluxe).
+B32_THUNK(_AddNanosecondsToAbsolute) {
+    StructResult out(c, 8);
+    uint64_t nanos = c.args.u64(), absolute = c.args.u64();
+    c.mem.write<uint64_t>(out, absolute + ticksFromNanos(nanos));
+}
+B32_THUNK(_SubNanosecondsFromAbsolute) {
+    StructResult out(c, 8);
+    uint64_t nanos = c.args.u64(), absolute = c.args.u64(), ticks = ticksFromNanos(nanos);
+    c.mem.write<uint64_t>(out, absolute > ticks ? absolute - ticks : 0);
+}
 // UInt32 MPProcessors(void): the processors a Multiprocessing Services task could use.
 // Boolean _MPIsFullyInitialized(void) (Multiprocessing.h): the Multiprocessing Services are ready (Penny Arcade
 // Adventures' engine asks before each use; unanswered it asked thousands of times a second).

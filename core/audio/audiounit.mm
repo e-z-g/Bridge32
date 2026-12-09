@@ -20,6 +20,7 @@
 #include <AudioToolbox/AudioToolbox.h>
 
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -42,12 +43,25 @@ struct Callback {
 struct Unit {
     AudioUnit host;
     uint32_t handle;
-    Callback render;
+    // A render callback for each input (scope and element): a mixer has one for each of its buses (Peggle Deluxe's
+    // sounds each feed one of a stereo mixer's inputs, and with one callback for the unit every bus called the sound
+    // set last, so a sound being released was never serviced and the game waited for it for ever). Kept until the
+    // unit is disposed: the host may be calling one when the guest replaces it.
+    std::map<std::pair<AudioUnitScope, AudioUnitElement>, Callback *> renders;
     std::vector<Callback *> notifications;
+    Callback *renderFor(AudioUnitScope scope, AudioUnitElement element);
 };
 
 std::mutex lock;
 std::unordered_map<uint32_t, Unit *> units;
+
+// The guest sets callbacks from its audio thread too (Peggle's post-render notification reconnects its sounds).
+Callback *Unit::renderFor(AudioUnitScope scope, AudioUnitElement element) {
+    std::lock_guard guard(lock);
+    Callback *&r = renders[{scope, element}];
+    if (!r) r = new Callback;
+    return r;
+}
 
 // The unit for a guest handle; for an unknown one (games stop units they
 // never made, even NULL) the thunk returns paramErr, as the host would.
@@ -162,7 +176,10 @@ B32_THUNK(_AudioComponentInstanceDispose) {
         units.erase(unit->handle);
     }
     forgetHostHandle(unit->host);
-    if (unit->render.scratch) c.heap.free(unit->render.scratch);
+    for (auto &[key, r] : unit->renders) {
+        if (r->scratch) c.heap.free(r->scratch);
+        delete r;
+    }
     for (Callback *n : unit->notifications) {
         if (n->scratch) c.heap.free(n->scratch);
         delete n;
@@ -274,19 +291,35 @@ B32_THUNK(_AudioUnitSetProperty) {
     constexpr AudioUnitPropertyID kVersion1InputCallback = 7;  // kAudioUnitProperty_SetInputCallback, gone since 10.5's SDK
     if (property == kVersion1InputCallback) {
         // AudioUnitInputCallback { inputProc, inputProcRefCon }, run as today's render callback.
-        unit->render.proc = data ? c.mem.read<uint32_t>(data) : 0;
-        unit->render.refCon = data ? c.mem.read<uint32_t>(data + 4) : 0;
-        unit->render.version1 = true;
-        AURenderCallbackStruct callback = {unit->render.proc ? callGuest : nullptr, &unit->render};
+        Callback *render = unit->renderFor(scope, element);
+        render->proc = data ? c.mem.read<uint32_t>(data) : 0;
+        render->refCon = data ? c.mem.read<uint32_t>(data + 4) : 0;
+        render->version1 = true;
+        AURenderCallbackStruct callback = {render->proc ? callGuest : nullptr, render};
         c.ret(uint32_t(AudioUnitSetProperty(unit->host, kAudioUnitProperty_SetRenderCallback, scope, element, &callback, sizeof callback)));
         return;
     }
     if (property == kAudioUnitProperty_SetRenderCallback) {
         // AURenderCallbackStruct { proc, refCon }: two guest words.
-        unit->render.proc = data ? c.mem.read<uint32_t>(data) : 0;
-        unit->render.refCon = data ? c.mem.read<uint32_t>(data + 4) : 0;
-        AURenderCallbackStruct callback = {unit->render.proc ? callGuest : nullptr, &unit->render};
+        Callback *render = unit->renderFor(scope, element);
+        render->proc = data ? c.mem.read<uint32_t>(data) : 0;
+        render->refCon = data ? c.mem.read<uint32_t>(data + 4) : 0;
+        render->version1 = false;
+        AURenderCallbackStruct callback = {render->proc ? callGuest : nullptr, render};
         c.ret(uint32_t(AudioUnitSetProperty(unit->host, property, scope, element, &callback, sizeof callback)));
+        return;
+    }
+    // AudioUnitConnection { AudioUnit sourceAudioUnit; UInt32 sourceOutputNumber, destInputNumber }: the source is a
+    // guest handle, the host unit behind it here (Peggle Deluxe joins its mixer to its output so).
+    if (property == kAudioUnitProperty_MakeConnection && data && size >= 12) {
+        AudioUnitConnection connection = {nullptr, c.mem.read<uint32_t>(data + 4), c.mem.read<uint32_t>(data + 8)};
+        if (uint32_t source = c.mem.read<uint32_t>(data)) {
+            std::lock_guard guard(lock);
+            auto it = units.find(source);
+            if (it == units.end()) return c.ret(uint32_t(kAudio_ParamError));
+            connection.sourceAudioUnit = it->second->host;
+        }
+        c.ret(uint32_t(AudioUnitSetProperty(unit->host, property, scope, element, &connection, sizeof connection)));
         return;
     }
     // The guest's device is the HAL's virtual one (hal.mm), which the host's units don't know; they stay on

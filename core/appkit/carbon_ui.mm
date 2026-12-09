@@ -1810,11 +1810,29 @@ void drawUserPanes(CWindow *w) {
 namespace {
 void eraseWindowPixels(CWindow *w);
 }
+// A guest window over the whole screen a full-screen picture stands for (Peggle Deluxe sizes its event window to
+// the 800 x 600 mode after CGLSetFullScreen and shows it) was under that picture on a real Mac, which took over the
+// display: it is shown, as the guest believes, and stays key (the guest's events come through it), but is drawn
+// clear and passes clicks to the windows below.
+namespace {
+bool clearIfUnderFullScreen(CWindow *w) {
+    if (!gameView || gameView.window == w->window || gameSize.width <= 0) return false;
+    NSRect g = globalBounds(w);
+    if (g.origin.x > 0 || g.origin.y > 0 || g.size.width < gameSize.width || g.size.height < gameSize.height) return false;
+    if (w->window.alphaValue == 0) return true;
+    log("window %s covers the full-screen picture's %gx%g screen: drawn clear", w->window.title.UTF8String ?: "", gameSize.width,
+        gameSize.height);
+    w->window.alphaValue = 0;
+    w->window.ignoresMouseEvents = YES;
+    return true;
+}
+}  // namespace
 B32_THUNK(_ShowWindow) {
     CWindow *w = windowOf(c.args.ptr());
     __block bool wasVisible = true;
     if (w) runOnMainThread(^{
             wasVisible = w->window.visible;
+            clearIfUnderFullScreen(w);
             [w->window makeKeyAndOrderFront:nil];
             // In a test run's background application the window never becomes key: say it did (B32_ASSUME_ACTIVE).
             static const bool assume = getenv("B32_ASSUME_ACTIVE") != nullptr;
@@ -4339,11 +4357,43 @@ B32_THUNK(_CreateEvent) {
 }
 // A window's update the program's handlers leave alone gets the standard window handler's: kEventWindowDrawContent
 // sent to the window. Its update region is emptied after either, as EndUpdate empties it.
+// The event dispatcher target sends keyboard and text events to the user focus, the key window's target (whose
+// chain goes on to the application's), as Carbon's does: Peggle Deluxe hands each event ReceiveNextEvent gives to the
+// dispatcher and has its key handlers on its window, so no key had reached them.
 B32_THUNK(_SendEventToEventTarget) {
     GuestAddr event = c.args.ptr(), target = c.args.ptr();
     auto it = events.find(event);
     if (it == events.end()) return c.ret(uint32_t(kEventNotHandled));
+    bool toFocus = target && target == dispatcherTarget;
+    if (toFocus && (it->second->cls == kClassKeyboard || it->second->cls == kClassTextInput))
+        for (auto &[handle, window] : windows)
+            if (window->window.isKeyWindow) {
+                target = window->target;
+                break;
+            }
     int32_t result = dispatchTo(event, target);
+    if (toFocus && it->second->cls == kClassKeyboard && getenv("B32_TRACE_EVENTS"))
+        log("dispatched key event %u to target 0x%08x: %d", it->second->kind, target, result);
+    // Then the Text Services Manager's turn: raw key handlers get a press "before the Text Services Manager processes
+    // them" (Carbon Event Manager Programming Guide), and the press becomes text for the focus. Peggle Deluxe takes
+    // every raw key down (noErr) and still has its name field's characters from kEventTextInputUnicodeForKeyEvent
+    // alone, so the text event follows whatever the raw handler answered. The raw event's result is returned.
+    if (toFocus && it->second->cls == kClassKeyboard &&
+        (it->second->kind == kKeyDown || it->second->kind == kKeyRepeat)) {
+        CEvent *key = it->second;
+        auto unicodes = key->params.find(kKeyUnicodesParam);
+        uint32_t modifiers = 0;
+        if (auto m = key->params.find(kModifiersParam); m != key->params.end() && m->second.size() == 4)
+            modifiers = GuestMemory::inGuestOrder(*reinterpret_cast<const uint32_t *>(m->second.data()));
+        if (unicodes != key->params.end() && !unicodes->second.empty() && !(modifiers & 0x100)) {  // cmdKey
+            GuestAddr text = makeEvent(c.rt, kClassTextInput, kTextInputUnicodeForKeyEvent);
+            setParamBytes(text, kTextInputTextParam, unicodes->second.data(), unicodes->second.size());
+            setParam<uint32_t>(text, kTextInputKeyEventParam, event);
+            int32_t textResult = dispatchTo(text, target);
+            if (getenv("B32_TRACE_EVENTS")) log("text input event for the dispatched key: %d", textResult);
+            releaseEvent(c.rt, text);
+        }
+    }
     CEvent *e = it->second;
     if (e->cls == kClassWindow && e->kind == kWindowUpdate) {
         GuestAddr window = 0;
