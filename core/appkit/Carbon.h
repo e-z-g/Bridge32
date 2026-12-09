@@ -58,6 +58,9 @@ void noteHidKey(unsigned short code, bool down);
 std::string specFilePath(b32::Call &c, GuestAddr spec);
 // The same pointer in the frontmost window's content, from its top left, as B32_CLICKS gives it.
 bool scriptedContentPoint(double &x, double &y);
+// The program moved the pointer (CGWarpMouseCursorPosition): the next scripted event first takes a program that
+// moves a pointer of its own by the events' movement to a known place (appkit.mm's postMouse).
+void scriptedPointerWarped();
 // With B32_ASSUME_ACTIVE, once: every window of the application, hidden ones too, is announced as having become key
 // (called at the first presented frame; SDL 1.2 in full screen draws through Bridge32's own window and never
 // heard its own become key).

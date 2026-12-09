@@ -106,10 +106,25 @@ NSWindow *mouseInputWindow() {
 bool scripted = false, scriptedDown = false;
 NSPoint scriptedAt;  // on the screen, from the main display's top left
 NSPoint scriptedContent;  // in the window's content, from its top left
-void postMouse(NSEventType type, CGPoint topLeft) {
+// Set when the program moved the pointer itself (CGWarpMouseCursorPosition): a program that then moves a pointer of
+// its own by each event's movement keeps it where it read the pointer last, before the warp (PTK's captured mouse in
+// full screen, Avernum 6: read before its display was up, on the Mac's screen). The next scripted event first sends
+// the still movement such a program throws away after its warp (as the warp's own jump), then a long one up and left
+// that its pointer stops at the corner, and goes on from the corner: its pointer and the scripted one then agree.
+bool warpPending = false;
+void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta = nullptr);
+void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta) {
     NSWindow *w = mouseInputWindow();
     if (!w) return;
-    NSPoint delta = scripted ? NSMakePoint(topLeft.x - scriptedContent.x, topLeft.y - scriptedContent.y) : NSZeroPoint;
+    if (warpPending) {
+        warpPending = false;
+        const NSPoint still = NSZeroPoint, toCorner = NSMakePoint(-20000, -20000);
+        postMouse(NSEventTypeMouseMoved, CGPointMake(scriptedContent.x, scriptedContent.y), &still);
+        postMouse(NSEventTypeMouseMoved, CGPointZero, &toCorner);
+    }
+    NSPoint delta = givenDelta ? *givenDelta
+                    : scripted  ? NSMakePoint(topLeft.x - scriptedContent.x, topLeft.y - scriptedContent.y)
+                                : NSZeroPoint;
     NSRect content = [w contentRectForFrameRect:w.frame];
     NSPoint at = NSMakePoint(topLeft.x, content.size.height - topLeft.y);
     // A point on a sheet in front of the window goes to the sheet (Otis's New Game sheet, not in -orderedWindows),
@@ -328,6 +343,7 @@ void scheduleScriptedInput() {
     }
 }
 }  // namespace
+void b32::appkit::scriptedPointerWarped() { warpPending = true; }
 bool b32::appkit::scriptedContentPoint(double &x, double &y) {
     if (!scripted) return false;
     x = scriptedContent.x;

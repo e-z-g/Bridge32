@@ -115,7 +115,9 @@ B32_THUNK(_CGDisplayScreenSize) {
 }
 B32_THUNK(_CGWarpMouseCursorPosition) {
     float x = c.args.structFloat();  // a CGPoint passed by value
-    c.ret(CGWarpMouseCursorPosition(appkit::gameScreenPoint(CGPointMake(x, c.args.structFloat()))));
+    CGPoint point = CGPointMake(x, c.args.structFloat());
+    appkit::scriptedPointerWarped();
+    c.ret(CGWarpMouseCursorPosition(appkit::gameScreenPoint(point)));
 }
 // CGError CGSetLocalEventsSuppressionInterval(CFTimeInterval): how long the mouse stays still after
 // a warp; mouse-look games set it to 0.

@@ -306,7 +306,7 @@ extern double lastClassicPull;
 // Not while a guest window lies clear over the picture: a click on the picture would make this window key, the guest's
 // would resign and be told it was deactivated, and Peggle Deluxe then ignored every click after the first.
 - (BOOL)canBecomeKeyWindow { return !(coveringWindow && coveringWindow.visible); }
-- (BOOL)canBecomeMainWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return !(coveringWindow && coveringWindow.visible); }
 @end
 
 // An HIView a program made of its own class (HIObjectCreate): drawn by its handlers, in the flipped coordinates
@@ -1271,6 +1271,17 @@ void setRequestedDisplaySize(int width, int height) {
     requestedWidth = width;
     requestedHeight = height;
 }
+namespace {
+void keepUnderPicture(NSWindow *under, NSWindow *picture) {
+    if (!under || under == picture || !under.visible || [under isKindOfClass:[NSPanel class]]) return;
+    log("window '%s' is under the full-screen picture: drawn clear, and kept key and main", under.title.UTF8String ?: "");
+    under.alphaValue = 0;
+    under.ignoresMouseEvents = YES;
+    coveringWindow = under;
+    [under makeKeyAndOrderFront:nil];
+    [under makeMainWindow];
+}
+}  // namespace
 NSView *carbonFullScreenView(int &width, int &height) {
     if (!NSThread.isMainThread) {  // aglSetFullScreen from a game thread (Torque's Improviso)
         __block NSView *view = nil;
@@ -1283,6 +1294,12 @@ NSView *carbonFullScreenView(int &width, int &height) {
     static NSWindow *window = nil;
     if (!window) {
         ensureCarbonApplication();
+        // A Cocoa program's own window, key when its full-screen context is made (Avernum 6 orders it front and then
+        // calls CGLSetFullScreen): on a Mac of the time it lay under the picture and stayed key and main. Here it is
+        // drawn clear and kept so, or the program finds its window isn't main any more and waits as if put away.
+        NSWindow *under = NSApp.keyWindow;
+        for (auto &[handle, w] : windows)
+            if (w->window == under) under = nil;  // a Carbon window: ShowWindow's clearIfUnderFullScreen takes it
         bool windowed = getenv("B32_WINDOWED") || [[NSBundle.mainBundle objectForInfoDictionaryKey:@"B32Windowed"] boolValue];
         if (windowed) {
             if (width <= 0 || height <= 0) {
@@ -1300,6 +1317,7 @@ NSView *carbonFullScreenView(int &width, int &height) {
             [window makeFirstResponder:window.contentView];
             gameView = window.contentView;
             gameSize = NSMakeSize(width, height);
+            keepUnderPicture(under, window);
             return window.contentView;
         }
         // Full screen as it was before Lion gave it a space of its own: a borderless window over the whole
@@ -1328,6 +1346,7 @@ NSView *carbonFullScreenView(int &width, int &height) {
         NSApp.presentationOptions = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
         [window makeKeyAndOrderFront:nil];
         [window makeFirstResponder:gameView];
+        keepUnderPicture(under, window);
     } else {
         // A later mode of another size (SDL 1.2 sets its video mode again, Lazarus GameMaker runners at 640 x 480 and
         // then the room's size): the picture takes the new size; it kept the first, and the game drew a 1024 x 768
