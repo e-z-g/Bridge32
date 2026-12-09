@@ -12,6 +12,8 @@
 #include "core/arch/Arch.h"
 #include "core/objc/Bridge.h"
 #include <dlfcn.h>
+#include <csignal>
+#include <execinfo.h>
 #include <set>
 #if defined(B32_GUEST_PPC)
 #include "core/cpu/UnicornPowerCpu.h"
@@ -216,6 +218,23 @@ int main(int argc, char **argv) {
             UInt32 no = 0;
             OSStatus status = AudioObjectSetPropertyData(kAudioObjectSystemObject, &audible, 0, nullptr, sizeof no, &no);
             b32::log("B32_MUTE: this process's audio %s", status == noErr ? "not heard" : "could not be muted");
+        }
+        // A fault in the host's own code (Bridge32's, AppKit's) is logged with the host's stack before the process
+        // dies as it would have: macOS parses such a crash and often keeps no report (TouchFly's segfault in
+        // showWindowPixels, Spec Ops at 41 s, 8 December 2026), and the run's log said nothing.
+        for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) {
+            struct sigaction sa = {};
+            sa.sa_handler = [](int sig) {
+                void *frames[64];
+                int n = backtrace(frames, 64);
+                b32::log("host signal %d (%s); the host's stack:", sig, strsignal(sig));
+                char **names = backtrace_symbols(frames, n);
+                for (int i = 0; i < n; i++) b32::log("  %s", names ? names[i] : "?");
+                ::signal(sig, SIG_DFL);
+                ::raise(sig);
+            };
+            sa.sa_flags = SA_ONSTACK;
+            sigaction(sig, &sa, nullptr);
         }
         b32::app::enterSandbox(bundle.bundlePath);
         rt.load(path.fileSystemRepresentation);
