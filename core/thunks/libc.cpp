@@ -961,6 +961,14 @@ B32_THUNK(_strcat) {
 
 B32_THUNK(_srand) { std::srand(c.args.u32()); }
 B32_THUNK(_rand) { c.ret(uint32_t(std::rand())); }
+// int rand_r(unsigned *seed): the seed is the caller's, read and written back (libxml2's dictionary, Number Pyramid).
+B32_THUNK(_rand_r) {
+    GuestAddr seed = c.args.ptr();
+    unsigned value = seed ? c.mem.read<uint32_t>(seed) : 0;
+    int result = ::rand_r(&value);
+    if (seed) c.mem.write<uint32_t>(seed, value);
+    c.ret(uint32_t(result));
+}
 // void sranddev(void): rand's seed from the random device; rand is the host's, so is this (Spec Ops: The Line).
 B32_THUNK(_sranddev) { sranddev(); }
 B32_THUNK(_atan2f) {

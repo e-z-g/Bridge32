@@ -329,6 +329,21 @@ void loadHostLibrary(const std::string &path) {
 std::string Runtime::findGuestLibrary(const std::string &installName, const std::string &loader) const {
     auto readable = [](const std::string &path) { return access(path.c_str(), R_OK) == 0; };
     std::string loaderDir = loader.empty() ? mainDir_ : loader.substr(0, loader.rfind('/'));
+    // DYLD_FRAMEWORK_PATH as the guest set it, searched first for a framework, from Name.framework on, as dyld does
+    // (an @executable_path name too): Titanium Desktop's starter points it at its runtime folder, which holds
+    // Growl.framework (Number Pyramid).
+    std::string leaf = installName.substr(installName.rfind('/') + 1);
+    if (const char *paths = getenv("DYLD_FRAMEWORK_PATH"))
+        if (size_t framework = installName.rfind("/" + leaf + ".framework/"); framework != std::string::npos) {
+            std::string rest = installName.substr(framework + 1), list = paths;
+            for (size_t start = 0; start <= list.size();) {
+                size_t end = list.find(':', start);
+                if (end == std::string::npos) end = list.size();
+                std::string dir = list.substr(start, end - start);
+                if (!dir.empty() && readable(dir + "/" + rest)) return dir + "/" + rest;
+                start = end + 1;
+            }
+        }
     // @loader_path is the folder of the image naming the library; @executable_path the program's.
     if (installName.rfind("@loader_path/", 0) == 0) {
         std::string path = loaderDir + installName.substr(std::strlen("@loader_path"));
@@ -455,7 +470,21 @@ void Runtime::loadLinkedLibraries(const std::vector<std::string> &dylibs, const 
         if (librariesSeen_.count(d)) continue;
         librariesSeen_[d] = true;
         std::string path = findGuestLibrary(d, loader);
-        if (path.empty() || librariesByPath_.count(path)) continue;
+        // A system framework named by the folder it was built in, found nowhere else, is the system's, as dyld's
+        // fallback framework path gives it: Titanium Desktop links its build machine's WebKit and JavaScriptCore.
+        if (path.empty()) {
+            std::string base = d.substr(d.rfind('/') + 1);
+            size_t framework = d.rfind("/" + base + ".framework/");
+            if (framework != std::string::npos) {
+                std::string system = "/System/Library/Frameworks/" + d.substr(framework + 1);
+                if (dlopen(system.c_str(), RTLD_NOLOAD | RTLD_LAZY) || access(("/System/Library/Frameworks/" + base + ".framework").c_str(), F_OK) == 0) {
+                    log("%s: the system's %s.framework", d.c_str(), base.c_str());
+                    loadHostLibrary(system);
+                }
+            }
+            continue;
+        }
+        if (librariesByPath_.count(path)) continue;
         if (long copy = copyOfLoadedLibrary(path); copy >= 0) {
             librariesByPath_[path] = size_t(copy);
             continue;

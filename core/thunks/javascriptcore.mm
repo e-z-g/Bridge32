@@ -17,9 +17,11 @@
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
+#include "core/objc/Dispatch.h"
 
 #include <JavaScriptCore/JavaScriptCore.h>
 #include <ffi/ffi.h>
+#include <objc/message.h>
 
 #include <cstring>
 #include <mutex>
@@ -95,7 +97,8 @@ std::vector<JSValueRef> hostValues(Call &c, uint32_t count, GuestAddr array) {
 Runtime &runtime() { return objc::Bridge::shared()->runtime(); }
 
 struct GuestCallback {
-    enum Kind { Function, GetProperty, SetProperty, Constructor } kind;
+    enum Kind { Function, GetProperty, SetProperty, Constructor, Initialize, HasProperty, DeleteProperty, GetPropertyNames,
+                HasInstance, ConvertToType } kind;
     GuestAddr fn;
     ffi_cif cif;
     ffi_type *args[6];
@@ -175,6 +178,44 @@ void callGuest(ffi_cif *, void *ret, void **args, void *data) {
         *static_cast<JSObjectRef *>(ret) = r ? objectOf(r) : JSObjectMake(ctx, nullptr, nullptr);
         break;
     }
+    case GuestCallback::Initialize:
+        // void (ctx, JSObjectRef object)
+        cpu.call(cb->fn, {gctx, guestValue(ctx, (JSValueRef)ptrArg(1))});
+        break;
+    case GuestCallback::HasProperty: {
+        // bool (ctx, JSObjectRef object, JSStringRef propertyName)
+        uint32_t r = uint32_t(cpu.call(cb->fn, {gctx, guestValue(ctx, (JSValueRef)ptrArg(1)), handle(ptrArg(2))}));
+        *static_cast<ffi_arg *>(ret) = uint8_t(r);
+        break;
+    }
+    case GuestCallback::DeleteProperty: {
+        // bool (ctx, JSObjectRef object, JSStringRef propertyName, JSValueRef *exception)
+        GuestAddr exc = scratch.alloc(4);
+        uint32_t r = uint32_t(cpu.call(cb->fn, {gctx, guestValue(ctx, (JSValueRef)ptrArg(1)), handle(ptrArg(2)), exc}));
+        exceptionBack(exc, 3);
+        *static_cast<ffi_arg *>(ret) = uint8_t(r);
+        break;
+    }
+    case GuestCallback::GetPropertyNames:
+        // void (ctx, JSObjectRef object, JSPropertyNameAccumulatorRef)
+        cpu.call(cb->fn, {gctx, guestValue(ctx, (JSValueRef)ptrArg(1)), handle(ptrArg(2))});
+        break;
+    case GuestCallback::HasInstance: {
+        // bool (ctx, JSObjectRef constructor, JSValueRef possibleInstance, JSValueRef *exception)
+        GuestAddr exc = scratch.alloc(4);
+        uint32_t r = uint32_t(cpu.call(cb->fn, {gctx, guestValue(ctx, (JSValueRef)ptrArg(1)), guestValue(ctx, (JSValueRef)ptrArg(2)), exc}));
+        exceptionBack(exc, 3);
+        *static_cast<ffi_arg *>(ret) = uint8_t(r);
+        break;
+    }
+    case GuestCallback::ConvertToType: {
+        // JSValueRef (ctx, JSObjectRef object, JSType type, JSValueRef *exception)
+        GuestAddr exc = scratch.alloc(4);
+        uint32_t r = uint32_t(cpu.call(cb->fn, {gctx, guestValue(ctx, (JSValueRef)ptrArg(1)), *static_cast<uint32_t *>(args[2]), exc}));
+        exceptionBack(exc, 3);
+        *static_cast<JSValueRef *>(ret) = r ? valueOf(r) : nullptr;
+        break;
+    }
     }
 }
 
@@ -206,6 +247,27 @@ void *hostCallback(GuestAddr fn, GuestCallback::Kind kind) {
     case GuestCallback::Constructor:
         argc = 5;
         cb->args[0] = p, cb->args[1] = p, cb->args[2] = z, cb->args[3] = p, cb->args[4] = p;
+        break;
+    case GuestCallback::Initialize:
+        argc = 2, result = &ffi_type_void;
+        cb->args[0] = p, cb->args[1] = p;
+        break;
+    case GuestCallback::HasProperty:
+        argc = 3, result = &ffi_type_uint8;
+        cb->args[0] = p, cb->args[1] = p, cb->args[2] = p;
+        break;
+    case GuestCallback::DeleteProperty:
+    case GuestCallback::HasInstance:
+        argc = 4, result = &ffi_type_uint8;
+        cb->args[0] = p, cb->args[1] = p, cb->args[2] = p, cb->args[3] = p;
+        break;
+    case GuestCallback::GetPropertyNames:
+        argc = 3, result = &ffi_type_void;
+        cb->args[0] = p, cb->args[1] = p, cb->args[2] = p;
+        break;
+    case GuestCallback::ConvertToType:
+        argc = 4;
+        cb->args[0] = p, cb->args[1] = p, cb->args[2] = &ffi_type_uint32, cb->args[3] = p;
         break;
     }
     void *code = nullptr;
@@ -242,6 +304,7 @@ B32_THUNK(_JSContextGetGlobalObject) {
     JSContextRef ctx = ctxOf(c.args.u32());
     c.ret(guestValue(ctx, JSContextGetGlobalObject(ctx)));
 }
+B32_THUNK(_JSContextGetGroup) { c.ret(handle(JSContextGetGroup(ctxOf(c.args.u32())))); }
 B32_THUNK(_JSGarbageCollect) { JSGarbageCollect(ctxOf(c.args.u32())); }
 // JSValueRef JSEvaluateScript(ctx, JSStringRef script, JSObjectRef thisObject, JSStringRef sourceURL, int line, JSValueRef *exception)
 B32_THUNK(_JSEvaluateScript) {
@@ -298,11 +361,21 @@ B32_THUNK(_JSClassCreate) {
         std::copy(list.begin(), list.end(), copy);
         def.staticFunctions = copy;
     }
-    static const char *const callbackNames[] = {"initialize", "finalize", "hasProperty", "getProperty", "setProperty",
-                                                "deleteProperty", "getPropertyNames", "callAsFunction",
-                                                "callAsConstructor", "hasInstance", "convertToType"};
-    for (int i = 0; i < 11; i++)
-        if (word(6 + i)) log("JavaScriptCore: class %s's %s callback isn't bridged", def.className ? def.className : "?", callbackNames[i]);
+    // The class callbacks (Titanium Desktop's bound objects: Number Pyramid). finalize is left out: the collector may
+    // run it on a thread with no guest CPU, and what it frees is the guest's; the object's guest data stays.
+    using K = GuestCallback;
+    def.initialize = (JSObjectInitializeCallback)hostCallback(word(6), K::Initialize);
+    if (word(7)) log("JavaScriptCore: class %s's finalize callback isn't called (its objects' guest data stays)",
+                     def.className ? def.className : "?");
+    def.hasProperty = (JSObjectHasPropertyCallback)hostCallback(word(8), K::HasProperty);
+    def.getProperty = (JSObjectGetPropertyCallback)hostCallback(word(9), K::GetProperty);
+    def.setProperty = (JSObjectSetPropertyCallback)hostCallback(word(10), K::SetProperty);
+    def.deleteProperty = (JSObjectDeletePropertyCallback)hostCallback(word(11), K::DeleteProperty);
+    def.getPropertyNames = (JSObjectGetPropertyNamesCallback)hostCallback(word(12), K::GetPropertyNames);
+    def.callAsFunction = (JSObjectCallAsFunctionCallback)hostCallback(word(13), K::Function);
+    def.callAsConstructor = (JSObjectCallAsConstructorCallback)hostCallback(word(14), K::Constructor);
+    def.hasInstance = (JSObjectHasInstanceCallback)hostCallback(word(15), K::HasInstance);
+    def.convertToType = (JSObjectConvertToTypeCallback)hostCallback(word(16), K::ConvertToType);
     c.ret(handle(JSClassCreate(&def)));
 }
 B32_THUNK(_JSClassRelease) { JSClassRelease(ref<JSClassRef>(c.args.u32())); }
@@ -425,6 +498,32 @@ B32_THUNK(_JSPropertyNameArrayGetNameAtIndex) {
     c.ret(handle(JSPropertyNameArrayGetNameAtIndex(names, c.args.u32())));
 }
 B32_THUNK(_JSPropertyNameArrayRelease) { JSPropertyNameArrayRelease(ref<JSPropertyNameArrayRef>(c.args.u32())); }
+B32_THUNK(_JSPropertyNameArrayRetain) {
+    uint32_t h = c.args.u32();
+    JSPropertyNameArrayRetain(ref<JSPropertyNameArrayRef>(h));
+    c.ret(h);
+}
+// void JSPropertyNameAccumulatorAddName(JSPropertyNameAccumulatorRef, JSStringRef): inside a getPropertyNames callback.
+B32_THUNK(_JSPropertyNameAccumulatorAddName) {
+    auto accumulator = ref<JSPropertyNameAccumulatorRef>(c.args.u32());
+    JSPropertyNameAccumulatorAddName(accumulator, stringOf(c.args.u32()));
+}
+B32_THUNK(_JSObjectGetPrototype) {
+    JSContextRef ctx = ctxOf(c.args.u32());
+    c.ret(guestValue(ctx, JSObjectGetPrototype(ctx, objectOf(c.args.u32()))));
+}
+B32_THUNK(_JSObjectSetPrototype) {
+    JSContextRef ctx = ctxOf(c.args.u32());
+    JSObjectRef o = objectOf(c.args.u32());
+    JSObjectSetPrototype(ctx, o, valueOf(c.args.u32()));
+}
+// JSObjectRef JSObjectMakeFunctionWithCallback(ctx, JSStringRef name, JSObjectCallAsFunctionCallback)
+B32_THUNK(_JSObjectMakeFunctionWithCallback) {
+    JSContextRef ctx = ctxOf(c.args.u32());
+    JSStringRef name = stringOf(c.args.u32());
+    auto fn = (JSObjectCallAsFunctionCallback)hostCallback(c.args.ptr(), GuestCallback::Function);
+    c.ret(guestValue(ctx, JSObjectMakeFunctionWithCallback(ctx, name, fn)));
+}
 
 // --- strings -------------------------------------------------------------------------
 
@@ -556,3 +655,28 @@ B32_THUNK(_JSValueUnprotect) {
     JSContextRef ctx = ctxOf(c.args.u32());
     JSValueUnprotect(ctx, valueOf(c.args.u32()));
 }
+
+// --- WebKit ------------------------------------------------------------------------
+
+// WebKit's methods that hand out JavaScriptCore references give the guest handles from the table above, as the C
+// calls do: -[WebFrame globalContext] (Titanium Desktop binds its objects into each page's context: Number Pyramid)
+// and -[WebScriptObject JSObject].
+namespace {
+bool isWebFrame(id receiver) {
+    static Class cls = NSClassFromString(@"WebFrame");
+    return cls && [receiver isKindOfClass:cls];
+}
+bool isWebScriptObject(id receiver) {
+    static Class cls = NSClassFromString(@"WebScriptObject");
+    return cls && [receiver isKindOfClass:cls];
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isWebFrame, "globalContext") {
+    auto ctx = reinterpret_cast<JSGlobalContextRef (*)(id, SEL)>(objc_msgSend)(o.receiver, o.sel);
+    o.c.ret(handle(ctx));
+}
+B32_OVERRIDE_WHEN(isWebScriptObject, "JSObject") {
+    auto object = reinterpret_cast<JSObjectRef (*)(id, SEL)>(objc_msgSend)(o.receiver, o.sel);
+    o.c.ret(guestValue(nullptr, object));
+}
+
