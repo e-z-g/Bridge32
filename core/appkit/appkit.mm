@@ -18,6 +18,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <crt_externs.h>
+#include <mach-o/dyld.h>
 #include <cmath>
 #include <spawn.h>
 #include <unordered_map>
@@ -954,7 +955,9 @@ void keepRaisedInFront() {
         [center addObserverForName:name object:nil queue:nil usingBlock:front];
 }
 }  // namespace
-B32_OVERRIDE_WHEN(isWindow, "setLevel:") {
+// Also a guest NSWindow subclass's own -setLevel: that sends it to super (Solar 2's, a Mono game): that ends in
+// NSWindow's, not through the receiver, whose -setLevel: is the guest's.
+B32_OVERRIDE_WHEN_SUPER(isWindow, "setLevel:") {
     NSInteger level = o.args.i32();
     NSWindow *window = o.receiver;
     bool windowed = windowedRun();
@@ -970,7 +973,10 @@ B32_OVERRIDE_WHEN(isWindow, "setLevel:") {
         [raisedWindows() removeObject:window];
         if (!windowed && raisedWindows().allObjects.count == 0) NSApp.presentationOptions = NSApplicationPresentationDefault;
     }
-    window.level = level;
+    if (o.superClass)
+        ((void (*)(id, SEL, NSInteger))class_getMethodImplementation(o.superClass, o.sel))(window, o.sel, level);
+    else
+        window.level = level;
 }
 B32_OVERRIDE_WHEN(isWindowWhenWindowed, "toggleFullScreen:") { log("B32_WINDOWED: -toggleFullScreen: left out"); }
 B32_OVERRIDE_WHEN(isViewWhenWindowed, "enterFullScreenMode:withOptions:") {
@@ -1885,3 +1891,30 @@ B32_THUNK(_NSBeginAlertSheet) {
                       @"%@", message);
 }
 #pragma clang diagnostic pop
+
+// WebKit's local storage is set up as soon as WebKit is loaded, from the main run loop. A guest's page that reads
+// localStorage from script makes the main thread wait for WebKit's LocalStorage thread to open its database, and that
+// thread first sets up SQLite through the main thread (WebCore's initializeSQLiteIfNecessary,
+// callOnMainThreadAndWait): if that set-up hasn't happened yet, the two wait on each other for good (G5's promo page in
+// Red Crow Mysteries: Legion, 9 Dec 2026). Asking for the storage manager early starts the set-up while the main
+// thread is free to answer it. Turning local storage off instead left the page's script without it, and the page
+// empty.
+namespace {
+void startWebStorage() {
+    // That starts the storage thread's import of the origins, whose SQLite set-up the main run loop then answers.
+    ((id (*)(id, SEL))objc_msgSend)(objc_getClass("WebStorageManager"), sel_registerName("sharedWebStorageManager"));
+    // The game's own start-up can keep the main thread from its run loop until a page script reads localStorage
+    // (Legion's), so the loop is turned here, briefly, for the storage thread's request to be answered now.
+    CFAbsoluteTime until = CFAbsoluteTimeGetCurrent() + 0.5;
+    while (CFAbsoluteTimeGetCurrent() < until) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
+    log("WebKit loaded: its local storage set up");
+}
+void warmWebStorage(const struct mach_header *, intptr_t) {
+    static std::atomic<bool> done{false};
+    if (done || !objc_getClass("WebStorageManager")) return;
+    if (done.exchange(true)) return;
+    if (pthread_main_np()) startWebStorage();
+    else dispatch_async(dispatch_get_main_queue(), ^{ startWebStorage(); });
+}
+__attribute__((constructor)) void watchForWebKit() { _dyld_register_func_for_add_image(warmWebStorage); }
+}  // namespace
