@@ -221,9 +221,14 @@ B32_THUNK(_CGGetDisplayTransferByTable) {
 // asking for another size gets a dictionary saying so, and its picture is
 // scaled to the screen (aglSetFullScreen).
 namespace {
+// The keys are CGDirectDisplay.h's (10.6 SDK), the flags those of a mode that is valid, safe and plain: Back to the
+// Future's engine keeps only modes marked safe for the hardware and not stretched, and with none its settings menu
+// stopped on a nil list of resolutions and the main menu never opened (8 December 2026).
 NSDictionary *modeDictionary(size_t width, size_t height, double refresh) {
     return @{@"Width" : @(width), @"Height" : @(height), @"BitsPerPixel" : @32, @"BitsPerSample" : @8,
-             @"SamplesPerPixel" : @3, @"RefreshRate" : @(refresh), @"UsableForDesktopGUI" : @YES};
+             @"SamplesPerPixel" : @3, @"RefreshRate" : @(refresh), @"UsableForDesktopGUI" : @YES,
+             @"kCGDisplayBytesPerRow" : @(width * 4), @"IOFlags" : @(0x1 | 0x2), @"kCGDisplayModeIsSafeForHardware" : @YES,
+             @"kCGDisplayModeIsInterlaced" : @NO, @"kCGDisplayModeIsStretched" : @NO, @"kCGDisplayModeIsTelevisionOutput" : @NO};
 }
 }  // namespace
 // The modes offered, for CGDisplayAvailableModes and 10.6's CGDisplayMode calls (SDL 2's) alike: the sizes games of

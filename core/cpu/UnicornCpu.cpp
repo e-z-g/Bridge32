@@ -10,7 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <pthread.h>
 #include <algorithm>
 #include <set>
 #include <unordered_map>
@@ -112,6 +114,49 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
     uc_hook hook;
     check(uc_hook_add(uc_, &hook, UC_HOOK_MEM_UNMAPPED, reinterpret_cast<void *>(onUnmapped), this, 1, 0),
           "unmapped hook");
+    // B32_TRACE_PCS=addr,addr,...: each time guest code reaches one of these addresses (a function's first
+    // instruction) it is logged with the thread, the count so far, the return address and the first stack arguments, the first 20 times and then every 100th: which
+    // of a program's own functions run, and how often (Back to the Future's Lua bindings, 8 December 2026).
+    if (const char *pcs = getenv("B32_TRACE_PCS")) {
+        static std::mutex countsLock;
+        static std::map<uint64_t, uint64_t> counts;
+        for (const char *p = pcs; *p;) {
+            char *end = nullptr;
+            uint64_t at = std::strtoull(p, &end, 0);
+            if (end == p) break;
+            uc_hook pcHook;
+            check(uc_hook_add(uc_, &pcHook, UC_HOOK_CODE, reinterpret_cast<void *>(+[](uc_engine *uc, uint64_t address, uint32_t, void *) {
+                      uint64_t n;
+                      {
+                          std::lock_guard guard(countsLock);
+                          n = ++counts[address];
+                      }
+                      if (n > 20 && n % 100) return;
+                      // The return address and the first four stack arguments (a cdecl function's first
+                      // instruction), each followed by the text it points to when it points to text.
+                      uint32_t esp = 0, words[5] = {};
+                      uc_reg_read(uc, UC_X86_REG_ESP, &esp);
+                      uc_mem_read(uc, esp, words, sizeof words);
+                      std::string args;
+                      for (int i = 0; i < 5; i++) {
+                          char text[80] = {}, buf[120];
+                          std::string shown;
+                          if (i > 0 && uc_mem_read(uc, words[i], text, sizeof text - 1) == UC_ERR_OK) {
+                              int len = 0;
+                              while (len < 79 && text[len] >= 0x20 && text[len] < 0x7f) len++;
+                              if (len >= 3 && text[len] == 0) shown = std::string(" \"") + text + "\"";
+                          }
+                          snprintf(buf, sizeof buf, "%s0x%x%s", i ? ", " : " from ", words[i], shown.c_str());
+                          args += buf;
+                          if (i == 0) args += ", args";
+                      }
+                      log("B32_TRACE_PCS: 0x%08llx reached (%llu) on thread %p%s", (unsigned long long)address,
+                          (unsigned long long)n, (void *)pthread_self(), args.c_str());
+                  }), this, at, at),
+                  "pc trace hook");
+            p = *end == ',' ? end + 1 : end;
+        }
+    }
     // B32_WATCH=start-end: each guest write that touches these bytes is logged with its eip, address, size and value
     // (to find what overwrites an object). Writes from host code, a thunk's, are not seen.
     if (const char *watch = getenv("B32_WATCH")) {
