@@ -329,6 +329,19 @@ B32_THUNK(_CGDisplayBestModeForParametersAndRefreshRate) {
     appkit::setRequestedDisplaySize(int(width), int(height));
     c.ret(bridge(c).toGuest(modeDictionary(width, height, refresh > 0 ? refresh : 60)));
 }
+// The same with a property the mode must have (kCGDisplayModeIsSafeForHardware and the like), which every mode here
+// has: (display, bitsPerPixel, width, height, refresh, CFStringRef property, boolean_t *exactMatch).
+B32_THUNK(_CGDisplayBestModeForParametersAndRefreshRateWithProperty) {
+    c.args.u32();
+    c.args.u32();
+    size_t width = c.args.u32(), height = c.args.u32();
+    double refresh = c.args.f64();
+    c.args.ptr();
+    GuestAddr exact = c.args.ptr();
+    if (exact) c.mem.write<uint32_t>(exact, 1);
+    appkit::setRequestedDisplaySize(int(width), int(height));
+    c.ret(bridge(c).toGuest(modeDictionary(width, height, refresh > 0 ? refresh : 60)));
+}
 // DMGetGDeviceByDisplayID(DisplayIDType, GDHandle *, Boolean failToMain): a handle to a blank GDevice.
 B32_THUNK(_DMGetGDeviceByDisplayID) {
     c.args.u32();

@@ -4786,16 +4786,53 @@ B32_THUNK(_ConvertEventRefToEventRecord) {
         return;
     }
     CEvent *event = it->second;
-    int16_t what = event->cls == kClassKeyboard ? (event->kind == kKeyDown ? 3 : event->kind == kKeyUp ? 4 : 5) : event->kind == kMouseDown ? 1 : 2;
-    uint32_t code = 0;
-    uint8_t character = 0;
-    if (event->params.count(kKeyCodeParam)) {
-        std::memcpy(&code, event->params[kKeyCodeParam].data(), 4);
-        code = GuestMemory::inGuestOrder(code);  // kept in the guest's byte order
+    // An EventRecord: what, message, when, where (v, h: global), modifiers. Mouse moves and drags are osEvt's
+    // mouse-moved message; other classes have no record (false). `where` and `when` had been left as they were, and
+    // Pakoon III's FindWindow then put every click in the menu bar (9 Dec 2026).
+    int16_t what;
+    uint32_t message = 0;
+    if (event->cls == kClassKeyboard) {
+        what = event->kind == kKeyDown ? 3 : event->kind == kKeyUp ? 4 : 5;
+        uint32_t code = 0;
+        uint8_t character = 0;
+        if (event->params.count(kKeyCodeParam)) {
+            std::memcpy(&code, event->params[kKeyCodeParam].data(), 4);
+            code = GuestMemory::inGuestOrder(code);  // kept in the guest's byte order
+        }
+        if (event->params.count(kMacCharParam)) character = event->params[kMacCharParam][0];
+        message = uint32_t(character) | code << 8;
+    } else if (event->cls == kClassMouse && (event->kind == kMouseDown || event->kind == kMouseUp)) {
+        what = event->kind == kMouseDown ? 1 : 2;
+    } else if (event->cls == kClassMouse && (event->kind == kMouseMoved || event->kind == kMouseDragged)) {
+        what = 15;  // osEvt
+        message = 0xFA000000u;  // mouseMovedMessage
+    } else {
+        return c.ret(0);
     }
-    if (event->params.count(kMacCharParam)) character = event->params[kMacCharParam][0];
+    NSPoint where = globalMouse();
+    if (auto p = event->params.find(kMouseLocationParam); p != event->params.end() && p->second.size() == 8) {
+        uint32_t words[2];
+        std::memcpy(words, p->second.data(), 8);
+        float xy[2];
+        for (int i = 0; i < 2; i++) {
+            words[i] = GuestMemory::inGuestOrder(words[i]);
+            std::memcpy(&xy[i], &words[i], 4);
+        }
+        where = NSMakePoint(xy[0], xy[1]);
+    }
+    uint32_t modifiers = 0;
+    if (auto m = event->params.find(kModifiersParam); m != event->params.end() && m->second.size() == 4) {
+        std::memcpy(&modifiers, m->second.data(), 4);
+        modifiers = GuestMemory::inGuestOrder(modifiers);
+    }
+    modifiers &= ~0x80u;
+    if (what == 1 ? false : what == 2 ? true : NSEvent.pressedMouseButtons == 0) modifiers |= 0x80;  // btnState: up
     c.mem.write<int16_t>(record, what);
-    c.mem.write<uint32_t>(record + 2, uint32_t(character) | code << 8);
+    c.mem.write<uint32_t>(record + 2, message);
+    c.mem.write<uint32_t>(record + 6, uint32_t(NSProcessInfo.processInfo.systemUptime * 60));
+    c.mem.write<int16_t>(record + 10, int16_t(std::lround(where.y)));
+    c.mem.write<int16_t>(record + 12, int16_t(std::lround(where.x)));
+    c.mem.write<uint16_t>(record + 14, uint16_t(modifiers));
     c.ret(1);
 }
 
