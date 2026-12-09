@@ -133,7 +133,7 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
                       }
                       if (n > 20 && n % 100) return;
                       // The return address and the first four stack arguments (a cdecl function's first
-                      // instruction), each followed by the text it points to when it points to text.
+                      // instruction), each followed by the text it points to when it points to text (8 or 16 bit).
                       uint32_t esp = 0, words[5] = {};
                       uc_reg_read(uc, UC_X86_REG_ESP, &esp);
                       uc_mem_read(uc, esp, words, sizeof words);
@@ -145,6 +145,15 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
                               int len = 0;
                               while (len < 79 && text[len] >= 0x20 && text[len] < 0x7f) len++;
                               if (len >= 3 && text[len] == 0) shown = std::string(" \"") + text + "\"";
+                          }
+                          // UTF-16 text (Windows' wide strings, as eON's OutputDebugStringW takes), ASCII only.
+                          uint16_t wide[80] = {};
+                          if (i > 0 && shown.empty() &&
+                              uc_mem_read(uc, words[i], wide, sizeof wide - 2) == UC_ERR_OK) {
+                              std::string narrow;
+                              int len = 0;
+                              while (len < 79 && wide[len] >= 0x20 && wide[len] < 0x7f) narrow += char(wide[len++]);
+                              if (len >= 3 && (wide[len] == 0 || len == 79)) shown = " L\"" + narrow + "\"";
                           }
                           snprintf(buf, sizeof buf, "%s0x%x%s", i ? ", " : " from ", words[i], shown.c_str());
                           args += buf;
