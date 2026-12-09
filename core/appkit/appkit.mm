@@ -440,6 +440,18 @@ bool assumeActive(id receiver) {
 }
 }  // namespace
 B32_OVERRIDE_WHEN(assumeActive, "isActive") { o.c.ret(1u); }
+// With it, the frontmost visible window says it is key and main, as it would be in the active application: G5's KD
+// layer (Stand O'Food 3) waits while its window isn't key, and PTK while it isn't main.
+namespace {
+bool assumeKeyWindow(id receiver) {
+    static const bool on = getenv("B32_ASSUME_ACTIVE") != nullptr;
+    if (!on || object_isClass(receiver) || ![receiver isKindOfClass:[NSWindow class]] || NSApp.isActive) return false;
+    for (NSWindow *w in NSApp.orderedWindows)
+        if (w.isVisible && !w.ignoresMouseEvents && w.alphaValue > 0) return w == receiver;
+    return false;
+}
+}  // namespace
+B32_OVERRIDE_WHEN(assumeKeyWindow, "isKeyWindow", "isMainWindow") { o.c.ret(1u); }
 // -[NSView getRectsBeingDrawn:(const NSRect **)rects count:(NSInteger *)count]: the host's list of rects is its own
 // memory, in doubles; the guest gets them as its own NSRects (four floats each) in a block of its memory kept for
 // the purpose, valid until the next call, as the real list is valid during -drawRect:. Adobe AIR's view asks.
