@@ -234,6 +234,13 @@ NSSize gameSize = NSZeroSize;
 // A guest window drawn clear over the full-screen picture (clearIfUnderFullScreen): it stays key, as the guest's
 // own window is, so the picture's window doesn't take the keyboard from it.
 NSWindow *coveringWindow = nil;
+// Retained: the window can close while it is still named here (Unity's configuration window, key when Snowman's Day
+// Out made its picture, is closed after), and a closed window then says it isn't visible.
+void setCoveringWindow(NSWindow *w) {
+    [w retain];
+    [coveringWindow release];
+    coveringWindow = w;
+}
 // Set while an event is being pulled for ReceiveNextEvent or WaitNextEvent, which hand it to the guest
 // themselves: then the view doesn't also send it to the handlers.
 bool handingEventToGuest = false;
@@ -1277,7 +1284,7 @@ void keepUnderPicture(NSWindow *under, NSWindow *picture) {
     log("window '%s' is under the full-screen picture: drawn clear, and kept key and main", under.title.UTF8String ?: "");
     under.alphaValue = 0;
     under.ignoresMouseEvents = YES;
-    coveringWindow = under;
+    setCoveringWindow(under);
     [under makeKeyAndOrderFront:nil];
     [under makeMainWindow];
 }
@@ -1854,7 +1861,7 @@ bool clearIfUnderFullScreen(CWindow *w) {
         gameSize.height);
     w->window.alphaValue = 0;
     w->window.ignoresMouseEvents = YES;
-    coveringWindow = w->window;
+    setCoveringWindow(w->window);
     return true;
 }
 }  // namespace
