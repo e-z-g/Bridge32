@@ -5,9 +5,18 @@
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
 
+// "A new flipped, non-opaque view" (AppKit's release notes for Mac OS X 10.1, in reference/apple-docs): SDL 1.2.11
+// turns the pointer into its own top-down coordinates with -convertPoint:fromView: on one, and with an unflipped
+// view Pingus 0.7.2's clicks landed upside down (10 December 2026).
 @interface NSQuickDrawView : NSView
 @end
 @implementation NSQuickDrawView
+- (BOOL)isFlipped {
+    return YES;
+}
+- (BOOL)isOpaque {
+    return NO;
+}
 @end
 
 @interface NSMovieView : NSView

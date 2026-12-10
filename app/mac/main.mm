@@ -281,7 +281,17 @@ int main(int argc, char **argv) {
         // the game with no arguments.
         NSDictionary *info = bundle.infoDictionary;
         bool ciderWithoutOptions = info[@"CiderBuild"] && !info[@"CiderGameOptions"];
-        if (argc == 1 && getppid() == 1 && !ciderWithoutOptions) guestArgv.push_back("-psn_0_0");
+        // B32_GUEST_ARGS: the arguments a launcher script gave the program, separated by spaces, in place of the
+        // serial number (Pingus 0.7.2's AppleScript Studio launcher ran "./pingus -g" from Resources, so SDLMain's
+        // Finder start, which works from the app's folder, never happened; with B32_GUEST_CWD=Resources: 10 December
+        // 2026).
+        const char *guestArgs = getenv("B32_GUEST_ARGS");
+        if (guestArgs) {
+            for (NSString *arg in [@(guestArgs) componentsSeparatedByString:@" "])
+                if (arg.length) guestArgv.push_back(arg.UTF8String);
+        } else if (argc == 1 && getppid() == 1 && !ciderWithoutOptions) {
+            guestArgv.push_back("-psn_0_0");
+        }
         std::vector<std::string> envp = {std::string("HOME=") + NSHomeDirectory().fileSystemRepresentation,
                                          std::string("TMPDIR=") + NSTemporaryDirectory().fileSystemRepresentation,
                                          std::string("USER=") + NSUserName().UTF8String, "PATH=/usr/bin:/bin:/usr/sbin:/sbin"};

@@ -524,6 +524,16 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
                         std::memcpy(&indirect, slice + dysymtab.indirectsymoff + (sect.reserved1 + k) * 4, 4);
                         if (indirect & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) continue;
                         GuestAddr entry = sect.addr + slide + k * kJumpTableEntry;
+                        // A symbol the linker made private to this image (Pingus's libSDL 1.2.11 calls its own
+                        // SDL_GetErrBuf through the table): the jump goes to it, where the image now is.
+                        struct nlist own;
+                        own = fetch<decltype(own)>(slice + symtab.symoff + indirect * sizeof own);
+                        if ((own.n_type & N_TYPE) == N_SECT && !(own.n_type & N_EXT)) {
+                            GuestAddr target = own.n_value + slide;
+                            mem_.write<uint8_t>(entry, 0xE9);
+                            mem_.write<uint32_t>(entry + 1, target - (entry + kJumpTableEntry));
+                            continue;
+                        }
                         std::string symbol = symbolName(indirect);
                         GuestAddr target = targetOf(symbol);
                         mem_.write<uint8_t>(entry, 0xE9);
