@@ -135,12 +135,49 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
             if (end == p) break;
             uc_hook pcHook;
             check(uc_hook_add(uc_, &pcHook, UC_HOOK_CODE, reinterpret_cast<void *>(+[](uc_engine *uc, uint64_t address, uint32_t, void *) {
+                      // B32_TRACE_PCS_IF=index:value: only the hits where the stack word at that index (0 the
+                      // return address, or at a call instruction its first argument) has that value, every one of
+                      // them (which sprite draws bind Robokill's floor texture, 10 December 2026).
+                      // The value may instead be learnt as the program runs: index:@pc:word takes it from stack word
+                      // `word` each time `pc` (one of the traced addresses, always logged) is reached, as an object's
+                      // address is taken from the call that hands it over.
+                      struct Filter {
+                          int index = -1;
+                          std::atomic<uint32_t> value{0};
+                          uint64_t learnAt = 0;
+                          int learnWord = 0;
+                      };
+                      static Filter only;
+                      static std::once_flag parsed;
+                      std::call_once(parsed, [] {
+                          const char *v = getenv("B32_TRACE_PCS_IF");
+                          const char *colon = v ? std::strchr(v, ':') : nullptr;
+                          if (!colon) return;
+                          only.index = std::atoi(v);
+                          if (colon[1] == '@') {
+                              char *end = nullptr;
+                              only.learnAt = std::strtoull(colon + 2, &end, 0);
+                              if (end && *end == ':') only.learnWord = std::atoi(end + 1);
+                          } else {
+                              only.value = uint32_t(std::strtoul(colon + 1, nullptr, 0));
+                          }
+                      });
+                      if (only.index >= 0 && only.index < 5) {
+                          uint32_t esp = 0, word = 0;
+                          uc_reg_read(uc, UC_X86_REG_ESP, &esp);
+                          if (only.learnAt && address == only.learnAt) {
+                              if (uc_mem_read(uc, esp + 4 * only.learnWord, &word, 4) == UC_ERR_OK) only.value = word;
+                          } else if (uc_mem_read(uc, esp + 4 * only.index, &word, 4) != UC_ERR_OK || !only.value ||
+                                     word != only.value) {
+                              return;
+                          }
+                      }
                       uint64_t n;
                       {
                           std::lock_guard guard(countsLock);
                           n = ++counts[address];
                       }
-                      if (n > 20 && n % 100) return;
+                      if (only.index < 0 && n > 20 && n % 100) return;
                       // The return address and the first four stack arguments (a cdecl function's first
                       // instruction), each followed by the text it points to when it points to text (8 or 16 bit).
                       uint32_t esp = 0, words[5] = {};

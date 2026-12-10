@@ -833,6 +833,11 @@ void snapshotFramebuffers(const char *path) {
         NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:w pixelsHigh:h bitsPerSample:8
             samplesPerPixel:3 hasAlpha:NO isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:w * 3 bitsPerPixel:24];
         for (int y = 0; y < h; y++) std::memcpy(rep.bitmapData + y * w * 3, pixels.data() + (h - 1 - y) * size_t(w) * 3, size_t(w) * 3);
+        // and its alpha's range: a picture whose alpha is 0 throughout draws as nothing when blended by it (Robokill).
+        std::vector<uint8_t> alpha(size_t(w) * h);
+        glReadPixels(0, 0, w, h, GL_ALPHA, GL_UNSIGNED_BYTE, alpha.data());
+        auto [low, high] = std::minmax_element(alpha.begin(), alpha.end());
+        log("framebuffer %u: alpha %u to %u", id, *low, *high);
         NSString *file = [[@(path) stringByDeletingPathExtension] stringByAppendingFormat:@"-fb%u.png", id];
         [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:file atomically:YES];
         [rep release];

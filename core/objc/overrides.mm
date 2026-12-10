@@ -86,6 +86,20 @@ B32_OVERRIDE("initWithFormat:locale:", "stringWithFormat:locale:") {
                         : [static_cast<NSString *>(o.receiver) initWithString:text]);
 }
 
+// +[NSString stringWithString:] given one of the guest's constant strings: the constant itself. Robokill names each
+// object's layer with [NSString stringWithString:@""] and finds the layer again by comparing names with ==, which on a
+// Mac finds the room's floor layer, so there the call gave back the constant. The host made a new string, no layer
+// matched, and every room's floor and walls were added to no layer and never drawn (10 December 2026). Subclasses
+// (NSMutableString) and every other argument make a new string as before.
+namespace {
+bool isStringClass(id receiver) { return receiver == [NSString class]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isStringClass, "stringWithString:") {
+    GuestAddr argument = o.args.ptr();
+    if (o.bridge.isConstantString(argument)) return o.c.ret(argument);  // immortal: nothing to retain or release
+    returnObject(o, [NSString stringWithString:o.bridge.toHost(argument)]);
+}
+
 // +[NSException raise:format:] and +raise:format:arguments: build the reason from the guest's
 // arguments, then throw it to the guest, as an exception from any host call is.
 namespace {

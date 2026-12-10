@@ -74,6 +74,16 @@ B32_THUNK(_CTFontCreateUIFontForLanguage) {
     auto language = ref<CFStringRef>(c);
     c.ret(guest(c, CTFontCreateUIFontForLanguage(type, size, language)));
 }
+// CTFontRef CTFontCreateWithGraphicsFont(CGFontRef, CGFloat size, const CGAffineTransform *, CTFontDescriptorRef)
+// (cocos2d's text from a font file: Robokill)
+B32_THUNK(_CTFontCreateWithGraphicsFont) {
+    auto graphicsFont = ref<CGFontRef>(c);
+    CGFloat size = cgf(c);
+    CGAffineTransform t;
+    bool has = transformAt(c, c.args.ptr(), t);
+    auto descriptor = ref<CTFontDescriptorRef>(c);
+    c.ret(guest(c, graphicsFont ? CTFontCreateWithGraphicsFont(graphicsFont, size, has ? &t : nullptr, descriptor) : nullptr));
+}
 // CTFontDescriptorRef CTFontCopyFontDescriptor(CTFontRef)
 B32_THUNK(_CTFontCopyFontDescriptor) { c.ret(guest(c, CTFontCopyFontDescriptor(ref<CTFontRef>(c)))); }
 // CFTypeRef CTFontDescriptorCopyAttribute(CTFontDescriptorRef, CFStringRef attribute): an attribute's value at +1.
@@ -292,6 +302,14 @@ B32_THUNK(_CTLineGetGlyphRuns) { c.ret(guest(c, CTLineGetGlyphRuns(ref<CTLineRef
 B32_THUNK(_CTLineGetStringRange) {
     StructResult out(c, 8);
     writeRange(c, out, CTLineGetStringRange(ref<CTLineRef>(c)));
+}
+// CGRect CTLineGetImageBounds(CTLineRef, CGContextRef): through r0.
+B32_THUNK(_CTLineGetImageBounds) {
+    StructResult out(c, 16);
+    auto line = ref<CTLineRef>(c);
+    CGRect r = CTLineGetImageBounds(line, ref<CGContextRef>(c));
+    const float f[4] = {float(r.origin.x), float(r.origin.y), float(r.size.width), float(r.size.height)};
+    c.mem.writeArray<float>(out, f, 4);
 }
 // double CTLineGetTypographicBounds(CTLineRef, CGFloat *ascent, CGFloat *descent, CGFloat *leading)
 B32_THUNK(_CTLineGetTypographicBounds) {
