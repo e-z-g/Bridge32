@@ -228,6 +228,10 @@ int main(int argc, char **argv) {
         // No System V semaphores here (semget fails): Mono's io-layer (Unity 2.x) asks for them again for ever,
         // or aborts, unless told to keep its handles in the process.
         setenv("MONO_DISABLE_SHM", "1", 0);
+        // Apple's OpenSSL 0.9.8 (libcrypto run as guest code) asks the Trust Evaluation Agent for a certificate
+        // chain it cannot build itself (TEACertificateChainCreate), which isn't here; this switch of Apple's build
+        // turns that off, and a receipt check then fails or passes on OpenSSL's own (XLarn, 10 December 2026).
+        setenv("OPENSSL_X509_TEA_DISABLE", "1", 0);
         // B32_MUTE=1: nothing this process plays is heard, whichever audio path the guest uses (Sound Manager,
         // OpenAL, AudioQueue, AudioUnit, the HAL), and the Mac's own volume is left as its user set it.
         if (const char *mute = getenv("B32_MUTE"); mute && *mute && std::strcmp(mute, "0") != 0) {

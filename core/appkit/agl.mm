@@ -138,11 +138,9 @@ std::vector<CGLPixelFormatAttribute> hostAttributes(Call &c, GuestAddr list) {
 }
 }  // namespace
 
-// AGLPixelFormat aglChoosePixelFormat(const AGLDevice *devs, GLint ndev, const GLint *attribs)
-B32_THUNK(_aglChoosePixelFormat) {
-    c.args.ptr();
-    c.args.i32();
-    GuestAddr attribs = c.args.ptr();
+namespace {
+// The pixel format for an AGL attribute list, as a handle (0 when the host has none).
+uint32_t choosePixelFormat(Call &c, GuestAddr attribs) {
     std::vector<NSOpenGLPixelFormatAttribute> out{NSOpenGLPFAAccelerated};
     for (uint32_t i = 0;; i++) {
         int32_t attribute = c.mem.read<int32_t>(attribs + i * 4);
@@ -184,8 +182,18 @@ B32_THUNK(_aglChoosePixelFormat) {
     }
     out.push_back(0);
     NSOpenGLPixelFormat *format = [[NSOpenGLPixelFormat alloc] initWithAttributes:out.data()];
-    c.ret(format ? hostHandle(format) : 0);
+    return format ? hostHandle(format) : 0;
 }
+}  // namespace
+
+// AGLPixelFormat aglChoosePixelFormat(const AGLDevice *devs, GLint ndev, const GLint *attribs)
+B32_THUNK(_aglChoosePixelFormat) {
+    c.args.ptr();
+    c.args.i32();
+    c.ret(choosePixelFormat(c, c.args.ptr()));
+}
+// AGLPixelFormat aglCreatePixelFormat(const GLint *attribs): 10.5's form, without devices (XLarn, 10 December 2026).
+B32_THUNK(_aglCreatePixelFormat) { c.ret(choosePixelFormat(c, c.args.ptr())); }
 B32_THUNK(_aglDestroyPixelFormat) {}
 // AGLPixelFormat aglNextPixelFormat(pix): one format is chosen, so there is no next.
 B32_THUNK(_aglNextPixelFormat) { c.ret(0); }
