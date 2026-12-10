@@ -200,8 +200,17 @@ struct Surface {
     // ports, in the host's order) rather than x, R, G, B (k32ARGBPixelFormat, a GWorld's: Nanosaur 2 swaps its
     // calibration pictures' words to ARGB on Intel, as their bytes were on Mac OS X).
     bool bgra = false;
+    // A 16-bit map's pixelFormat when it names one (NewGWorldFromPtr's 'L565', 'B565', 'L555', 'B555': Jane's Hotel
+    // draws in 'L565'): read and written with that layout and byte order, as the 1555 value the rest takes. 0: 1555
+    // words in the guest's order.
+    uint32_t format16 = 0;
     std::vector<std::array<int, 4>> covered;  // pixmap rects of windows in front, left alone (a window's visRgn)
 };
+uint32_t format16Of(GuestMemory &mem, GuestAddr pixMap, int depth) {
+    if (depth != 16) return 0;
+    uint32_t f = mem.read<uint32_t>(pixMap + 38);
+    return f == 'L565' || f == 'B565' || f == 'L555' || f == 'B555' ? f : 0;
+}
 
 bool surfaceForPort(Runtime &rt, GuestAddr port, Surface &s) {
     if (!port) return false;
@@ -222,6 +231,7 @@ bool surfaceForPort(Runtime &rt, GuestAddr port, Surface &s) {
         s.depth = (rb & 0x8000) ? mem.read<int16_t>(map + 32) : 1;
         if (s.depth <= 8 && s.depth > 1) s.palette = paletteOf(mem, mem.read<uint32_t>(map + 42));
         s.bgra = s.depth == 32 && mem.read<uint32_t>(map + 38) == b32::appkit::kPixelFormatBGRA;
+        s.format16 = format16Of(mem, map, s.depth);
         // The port's rect clips too.
         GuestAddr rect = port + b32::appkit::kPortRect;
         int pt = mem.read<int16_t>(rect), pl = mem.read<int16_t>(rect + 2), pb = mem.read<int16_t>(rect + 4),
@@ -265,6 +275,7 @@ Surface surfaceForBits(GuestMemory &mem, GuestAddr map) {
     s.depth = (rb & 0x8000) ? mem.read<int16_t>(map + 32) : 1;
     if (s.depth <= 8 && s.depth > 1) s.palette = paletteOf(mem, mem.read<uint32_t>(map + 42));
     s.bgra = s.depth == 32 && mem.read<uint32_t>(map + 38) == b32::appkit::kPixelFormatBGRA;
+    s.format16 = (rb & 0x8000) ? format16Of(mem, map, s.depth) : 0;
     s.clipTop = s.top, s.clipLeft = s.left, s.clipBottom = s.bottom, s.clipRight = s.right;
     return s;
 }
@@ -280,7 +291,13 @@ uint32_t getRaw(const Surface &s, int x, int y) {
         const uint8_t *q = s.mem->ptr<uint8_t>(at + c * 4);
         return s.bgra ? uint32_t(q[2]) << 16 | uint32_t(q[1]) << 8 | q[0] : uint32_t(q[1]) << 16 | uint32_t(q[2]) << 8 | q[3];
     }
-    case 16: return s.mem->read<uint16_t>(at + c * 2);
+    case 16: {
+        if (!s.format16) return s.mem->read<uint16_t>(at + c * 2);
+        const uint8_t *q = s.mem->ptr<uint8_t>(at + c * 2);
+        uint16_t w = s.format16 >> 24 == 'L' ? uint16_t(q[0] | q[1] << 8) : uint16_t(q[0] << 8 | q[1]);
+        if ((s.format16 & 0xFFFF) == '65') w = uint16_t((w >> 1 & 0x7FE0) | (w & 0x1F));  // 565 to 555
+        return w & 0x7FFF;
+    }
     case 8: return row[c];
     case 4: return (row[c / 2] >> (c & 1 ? 0 : 4)) & 0xF;
     case 2: return (row[c / 4] >> (6 - 2 * (c & 3))) & 3;
@@ -300,7 +317,18 @@ void putRaw(const Surface &s, int x, int y, uint32_t v) {
         else q[0] = 0xFF, q[1] = uint8_t(v >> 16), q[2] = uint8_t(v >> 8), q[3] = uint8_t(v);
         break;
     }
-    case 16: s.mem->write<uint16_t>(at + c * 2, uint16_t(v)); break;
+    case 16: {
+        if (!s.format16) {
+            s.mem->write<uint16_t>(at + c * 2, uint16_t(v));
+            break;
+        }
+        uint16_t w = uint16_t(v & 0x7FFF);
+        if ((s.format16 & 0xFFFF) == '65') w = uint16_t((w & 0x7FE0) << 1 | (w >> 4 & 0x20) | (w & 0x1F));  // 555 to 565
+        uint8_t *q = s.mem->ptr<uint8_t>(at + c * 2);
+        if (s.format16 >> 24 == 'L') q[0] = uint8_t(w), q[1] = uint8_t(w >> 8);
+        else q[0] = uint8_t(w >> 8), q[1] = uint8_t(w);
+        break;
+    }
     case 8: row[c] = uint8_t(v); break;
     case 4: {
         int shift = c & 1 ? 0 : 4;

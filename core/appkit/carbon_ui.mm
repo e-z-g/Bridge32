@@ -102,6 +102,7 @@ struct CWindow {
     // among sliders and text, which the black screen behind it hid).
     bool panesOnly = false;
     uint32_t windowClass = 6;  // CreateNewWindow's WindowClass (MacWindows.h; 6 kDocumentWindowClass), for GetWindowClass
+    bool standardHandler = false;  // kWindowStandardHandlerAttribute (1 << 25): the system answers its updates
     NSRect hostFrame = NSZeroRect;  // the frame when last seen to move (windowDidMove:)
     bool userMoved = false;         // dragged by its title bar since the picture was last shown
     // In full screen (B32_WINDOWED's title bar's button): the frame it had before, where the program still sees it.
@@ -1804,6 +1805,7 @@ B32_THUNK(_CreateNewWindow) {
     }
     CWindow *window = registerWindow(c, makeNSWindow(rect, style));
     window->windowClass = windowClass;
+    window->standardHandler = attributes & (1u << 25);
     c.mem.write<uint32_t>(out, window->handle);
     c.ret(0);
 }
@@ -4730,10 +4732,28 @@ PumpedEvent pumpClassic(Call &c, double seconds) {
     // What the user did, else an update event.
     event = pumpOne(0);
     if (event.valid || event.mouse) return event;
+    // A window with the standard window handler has its update answered by it (kEventWindowUpdate to the window, else
+    // kEventWindowDrawContent, the update region emptied as EndUpdate does), and WaitNextEvent never returns it: Jane's
+    // Hotel has no BeginUpdate or EndUpdate, and its loop took the same update event 7,500 times a second and never
+    // reached its game (10 December 2026).
     uint32_t message;
-    if (takeUpdateEvent(c, message)) {
-        event.valid = true, event.what = 6, event.message = message, event.where = globalMouse();
-        return event;
+    while (takeUpdateEvent(c, message)) {
+        CWindow *w = windowOf(message);
+        if (!w || !w->standardHandler) {
+            event.valid = true, event.what = 6, event.message = message, event.where = globalMouse();
+            return event;
+        }
+        GuestAddr update = makeEvent(c.rt, kClassWindow, kWindowUpdate);
+        setParam<uint32_t>(update, kDirectObject, message);
+        int32_t result = dispatchTo(update, w->target);
+        releaseEvent(c.rt, update);
+        if (result == kEventNotHandled) {
+            GuestAddr draw = makeEvent(c.rt, kClassWindow, kWindowDrawContent);
+            setParam<uint32_t>(draw, kDirectObject, message);
+            dispatchTo(draw, w->target);
+            releaseEvent(c.rt, draw);
+        }
+        writeRectRegion(c.mem, c.mem.read<uint32_t>(w->handle + kUpdateRgn), 0, 0, 0, 0);
     }
     return seconds > 0 ? pumpOne(seconds) : event;
 }

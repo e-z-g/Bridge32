@@ -586,16 +586,23 @@ B32_THUNK(_GetPixelsState) {
 B32_THUNK(_SetPixelsState) {}
 // QDErr NewGWorldFromPtr(GWorldPtr *out, short depth, Rect *bounds, CTabHandle, GDHandle,
 //                       GWorldFlags, Ptr base, long rowBytes): the guest's buffer, as it is.
+// OSErr NewGWorldFromPtr(GWorldPtr *out, unsigned long pixelFormat, const Rect *bounds, CTabHandle, GDHandle,
+// GWorldFlags, Ptr base, long rowBytes): a depth or, as QTNewGWorldFromPtr takes, a four-character format (Jane's
+// Hotel's 'L565'; read as a depth, its low half made 13877-bit pixels and a black window: 10 December 2026).
 B32_THUNK(_NewGWorldFromPtr) {
     GuestAddr out = c.args.ptr();
-    int16_t depth = c.args.i32();
+    uint32_t format = c.args.u32();
     GuestAddr bounds = c.args.ptr();
     c.args.ptr();
     c.args.ptr();
     c.args.u32();
     GuestAddr base = c.args.ptr();
     uint32_t rowBytes = c.args.u32();
-    GuestAddr port = newWorldPort(c.rt, newPixMapHandle(c.rt, base, rowBytes & 0x3fff, bounds, depth), bounds);
+    int16_t depth = format <= 32 ? int16_t(format)
+                    : (format == 'b16g' || format == 'L565' || format == 'B565' || format == 'L555' || format == 'B555') ? 16 : 32;
+    GuestAddr pixmapHandle = newPixMapHandle(c.rt, base, rowBytes & 0x3fff, bounds, depth);
+    if (format > 32) c.mem.write<uint32_t>(c.mem.read<uint32_t>(pixmapHandle) + 38, format);
+    GuestAddr port = newWorldPort(c.rt, pixmapHandle, bounds);
     c.mem.write<uint32_t>(out, port);
     c.ret(0);
 }
