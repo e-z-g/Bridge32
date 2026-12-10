@@ -1279,6 +1279,23 @@ void setRequestedDisplaySize(int width, int height) {
     requestedHeight = height;
 }
 namespace {
+// A Carbon window as large as the game's screen, shown before the full-screen picture was made, lay under it on a
+// real Mac (the captured display covered it): drawn clear, passing clicks to the picture. ShowWindow's
+// clearIfUnderFullScreen does this for one shown after. Worms Reloaded shows its 1024 x 768 window, then sets the mode;
+// its window stayed in front of the windowed picture, and clicks went to it, with the mouse's place in the real
+// screen's coordinates, not the game's (Decline and Apply Changes and Exit were never chosen).
+void clearCarbonWindowsUnderPicture(NSWindow *picture) {
+    for (auto &[handle, w] : windows) {
+        NSWindow *ns = w->window;
+        if (ns == picture || !ns.visible || ns.alphaValue == 0 || [ns isKindOfClass:[NSPanel class]]) continue;
+        NSRect g = globalBounds(w);
+        if (g.size.width < gameSize.width || g.size.height < gameSize.height) continue;
+        log("window '%s' was shown before the full-screen picture: drawn clear under it", ns.title.UTF8String ?: "");
+        ns.alphaValue = 0;
+        ns.ignoresMouseEvents = YES;
+        setCoveringWindow(ns);
+    }
+}
 void keepUnderPicture(NSWindow *under, NSWindow *picture) {
     if (!under || under == picture || !under.visible || [under isKindOfClass:[NSPanel class]]) return;
     log("window '%s' is under the full-screen picture: drawn clear, and kept key and main", under.title.UTF8String ?: "");
@@ -1325,6 +1342,7 @@ NSView *carbonFullScreenView(int &width, int &height) {
             gameView = window.contentView;
             gameSize = NSMakeSize(width, height);
             keepUnderPicture(under, window);
+            clearCarbonWindowsUnderPicture(window);
             return window.contentView;
         }
         // Full screen as it was before Lion gave it a space of its own: a borderless window over the whole
@@ -1354,6 +1372,7 @@ NSView *carbonFullScreenView(int &width, int &height) {
         [window makeKeyAndOrderFront:nil];
         [window makeFirstResponder:gameView];
         keepUnderPicture(under, window);
+        clearCarbonWindowsUnderPicture(window);
     } else {
         // A later mode of another size (SDL 1.2 sets its video mode again, Lazarus GameMaker runners at 640 x 480 and
         // then the room's size): the picture takes the new size; it kept the first, and the game drew a 1024 x 768
