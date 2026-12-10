@@ -207,6 +207,24 @@ int main(int argc, char **argv) {
         // test of a program that opens its data by relative paths.
         if (const char *cwd = getenv("B32_GUEST_CWD"))
             chdir(std::strcmp(cwd, "Resources") == 0 ? bundle.resourcePath.fileSystemRepresentation : cwd);
+        // A Steam game started other than by Steam: the app ID Steam would have put in the environment (SteamAppId),
+        // from a steam_appid.txt in the bundle. libsteam_api looks for that file only in the current folder, which
+        // here isn't the game's, and SteamAPI_Init then fails with "no appID found" before it reaches the Steam
+        // client. Unity players keep it in Contents/Plugins (Fractal), others beside the program.
+        if (!getenv("SteamAppId")) {
+            NSString *contents = [bundle.bundlePath stringByAppendingPathComponent:@"Contents"];
+            for (NSString *dir in @[ macos, [guest stringByAppendingPathComponent:@"Plugins"],
+                                     [contents stringByAppendingPathComponent:@"Plugins"], bundle.resourcePath ?: @"",
+                                     bundle.bundlePath.stringByDeletingLastPathComponent ]) {
+                NSString *text = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"steam_appid.txt"]
+                                                           encoding:NSUTF8StringEncoding error:nil];
+                long long id = text ? [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].longLongValue : 0;
+                if (id <= 0) continue;
+                setenv("SteamAppId", std::to_string(id).c_str(), 1);
+                b32::log("SteamAppId=%lld, from %s/steam_appid.txt", id, dir.fileSystemRepresentation);
+                break;
+            }
+        }
         // No System V semaphores here (semget fails): Mono's io-layer (Unity 2.x) asks for them again for ever,
         // or aborts, unless told to keep its handles in the process.
         setenv("MONO_DISABLE_SHM", "1", 0);

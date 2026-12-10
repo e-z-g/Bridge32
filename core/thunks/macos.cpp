@@ -325,6 +325,15 @@ B32_THUNK(_kill) {
     }
     if (pid == getpid() && sig != 0)
         log("guest kill(self, %d) from 0x%08x with no handler: the signal's own action", sig, c.cpu.returnAddress());
+    // Signal 0 to another process is answered from the process table: B32_SANDBOX denies signals to other processes,
+    // so kill said EPERM even for one that exists, and Steamworks then took the Steam client for dead (Fractal: "steam
+    // found, but process is dead").
+    if (sig == 0 && pid != getpid()) {
+        struct proc_bsdinfo info {};
+        if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof info) == int(sizeof info)) return c.ret(0);
+        setGuestErrno(c, ESRCH);
+        return c.ret(uint32_t(-1));
+    }
     retErrno(c, ::kill(pid, sig));
 }
 // exec, posix_spawn and wait are in spawn.cpp.
