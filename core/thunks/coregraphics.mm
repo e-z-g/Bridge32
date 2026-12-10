@@ -1248,6 +1248,15 @@ B32_THUNK(_CFStringGetRangeOfComposedCharactersAtIndex) {
     c.mem.write<int32_t>(out, int32_t(r.location));
     c.mem.write<int32_t>(out + 4, int32_t(r.length));
 }
+// CFRange CFStringTokenizerGetCurrentTokenRange(CFStringTokenizerRef): the same way (Hero Academy's tutorial,
+// 10 December 2026).
+B32_THUNK(_CFStringTokenizerGetCurrentTokenRange) {
+    StructResult out(c, 8);
+    auto tokenizer = ref<CFStringTokenizerRef>(c);
+    CFRange r = CFStringTokenizerGetCurrentTokenRange(tokenizer);
+    c.mem.write<int32_t>(out, int32_t(r.location));
+    c.mem.write<int32_t>(out + 4, int32_t(r.length));
+}
 // CFPropertyListRef CFPropertyListCreateWithData(CFAllocatorRef, CFDataRef, CFOptionFlags,
 //     CFPropertyListFormat *, CFErrorRef *): the format is a 32-bit CFIndex in the guest.
 B32_THUNK(_CFPropertyListCreateWithData) {

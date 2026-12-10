@@ -703,6 +703,24 @@ B32_OVERRIDE_WHEN(isArray, "sortUsingFunction:context:") {
     GuestAddr function = o.args.ptr(), context = o.args.ptr();
     [static_cast<NSMutableArray *>(o.receiver) sortUsingComparator:guestComparator(o, function, context)];
 }
+// -[NSView sortSubviewsUsingFunction:context:] has no comparator form, so the host gets a host function whose
+// context is the comparator (Hero Academy, a cocos2d game, sorts its views so at its start: the guest function
+// called as host code was a bus error, 10 December 2026).
+@protocol B32SortsSubviews
+- (void)sortSubviewsUsingFunction:(NSComparisonResult (*)(id, id, void *))compare context:(void *)context;
+@end
+namespace {
+bool isView(id receiver) {
+    static Class view = NSClassFromString(@"NSView");  // this file has Foundation only
+    return view && [receiver isKindOfClass:view];
+}
+NSComparisonResult byGuestComparator(id a, id b, void *comparator) { return ((NSComparator)comparator)(a, b); }
+}  // namespace
+B32_OVERRIDE_WHEN(isView, "sortSubviewsUsingFunction:context:") {
+    GuestAddr function = o.args.ptr(), context = o.args.ptr();
+    [(id<B32SortsSubviews>)o.receiver sortSubviewsUsingFunction:byGuestComparator
+                                                        context:(void *)guestComparator(o, function, context)];
+}
 
 // --- -keyValueBindingForKey:typeMask: on a guest object ------------------------------------------
 // Foundation's old private key-value bindings, which Xcode 3's project unarchiver reads and writes
