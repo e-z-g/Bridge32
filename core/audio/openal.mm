@@ -44,6 +44,7 @@ constexpr CFunction kOpenAL[] = {
     {"alListenerf", "v:if"}, {"alListener3f", "v:ifff"}, {"alListenerfv", "v:ip"}, {"alListeneri", "v:ii"},
     {"alGetListenerf", "v:ip"}, {"alGetListenerfv", "v:ip"},
     {"alDistanceModel", "v:i"}, {"alDopplerFactor", "v:f"}, {"alSpeedOfSound", "v:f"},
+    {"alDopplerVelocity", "v:f"},  // OpenAL 1.0's, still in the host's (No Gravity)
     {"alEnable", "v:i"}, {"alDisable", "v:i"}, {"alGetString", "s:i"}, {"alGetInteger", "i:i"}, {"alGetFloat", "f:i"},
     {"alIsExtensionPresent", "B:p"}, {"alcIsExtensionPresent", "B:hp"}, {"alGetEnumValue", "i:p"},
     {"alGetBufferi", "v:uip"}, {"alGetBufferf", "v:uip"}, {"alcGetEnumValue", "i:hp"},

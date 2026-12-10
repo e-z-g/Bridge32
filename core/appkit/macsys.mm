@@ -254,6 +254,19 @@ NSArray *modeList(CGDirectDisplayID display) {
     lists[@(display)] = modes;  // kept, as the system's modes would be while the guest holds them
     return modes;
 }
+// The listed mode of a size, the one CGDisplayAvailableModes holds, else the smallest listed that holds the size, else
+// a new one: CGDisplayBestModeForParameters gave one of the system's own list, and No Gravity finds the mode it was
+// given in that list by its address, then switches to it (a new dictionary was in no list, and it switched to NULL).
+NSDictionary *listedMode(CGDirectDisplayID display, size_t width, size_t height, double refresh) {
+    NSDictionary *best = nil;
+    for (NSDictionary *mode in modeList(display)) {
+        size_t w = [mode[@"Width"] unsignedLongValue], h = [mode[@"Height"] unsignedLongValue];
+        if (w == width && h == height) return mode;
+        if (w >= width && h >= height && (!best || w * h < [best[@"Width"] unsignedLongValue] * [best[@"Height"] unsignedLongValue]))
+            best = mode;
+    }
+    return best ?: modeDictionary(width, height, refresh);
+}
 double modeValue(id mode, NSString *key) {
     if ([mode isKindOfClass:[NSDictionary class]]) return [((NSDictionary *)mode)[key] doubleValue];
     if (!mode) return 0;
@@ -310,7 +323,7 @@ B32_THUNK(_CGDisplaySwitchToMode) {
     NSDictionary *mode = bridge(c).toHost(c.args.ptr());
     NSNumber *width = mode[@"Width"], *height = mode[@"Height"];
     if (width && height) appkit::setRequestedDisplaySize(width.intValue, height.intValue);
-    if (getenv("B32_TRACE_WINDOWS")) log("CGDisplaySwitchToMode %d x %d", width.intValue, height.intValue);
+    if (getenv("B32_TRACE_WINDOWS")) log("CGDisplaySwitchToMode %d x %d (%s)", width.intValue, height.intValue, [[mode description] UTF8String] ?: "nil");
     c.ret(0);
 }
 B32_THUNK(_CGDisplayCurrentMode) {
@@ -320,19 +333,19 @@ B32_THUNK(_CGDisplayCurrentMode) {
 // CFDictionaryRef CGDisplayBestModeForParametersAndRefreshRate(display, bitsPerPixel, width, height, refresh,
 //                                                              boolean_t *exactMatch)
 B32_THUNK(_CGDisplayBestModeForParametersAndRefreshRate) {
-    c.args.u32();
+    CGDirectDisplayID display = c.args.u32();
     c.args.u32();
     size_t width = c.args.u32(), height = c.args.u32();
     double refresh = c.args.f64();
     GuestAddr exact = c.args.ptr();
     if (exact) c.mem.write<uint32_t>(exact, 1);
     appkit::setRequestedDisplaySize(int(width), int(height));
-    c.ret(bridge(c).toGuest(modeDictionary(width, height, refresh > 0 ? refresh : 60)));
+    c.ret(bridge(c).toGuest(listedMode(display, width, height, refresh > 0 ? refresh : 60)));
 }
 // The same with a property the mode must have (kCGDisplayModeIsSafeForHardware and the like), which every mode here
 // has: (display, bitsPerPixel, width, height, refresh, CFStringRef property, boolean_t *exactMatch).
 B32_THUNK(_CGDisplayBestModeForParametersAndRefreshRateWithProperty) {
-    c.args.u32();
+    CGDirectDisplayID display = c.args.u32();
     c.args.u32();
     size_t width = c.args.u32(), height = c.args.u32();
     double refresh = c.args.f64();
@@ -340,7 +353,7 @@ B32_THUNK(_CGDisplayBestModeForParametersAndRefreshRateWithProperty) {
     GuestAddr exact = c.args.ptr();
     if (exact) c.mem.write<uint32_t>(exact, 1);
     appkit::setRequestedDisplaySize(int(width), int(height));
-    c.ret(bridge(c).toGuest(modeDictionary(width, height, refresh > 0 ? refresh : 60)));
+    c.ret(bridge(c).toGuest(listedMode(display, width, height, refresh > 0 ? refresh : 60)));
 }
 // DMGetGDeviceByDisplayID(DisplayIDType, GDHandle *, Boolean failToMain): a handle to a blank GDevice.
 B32_THUNK(_DMGetGDeviceByDisplayID) {
@@ -363,7 +376,7 @@ B32_THUNK(_CGDisplayBestModeForParameters) {
     GuestAddr exact = c.args.ptr();
     if (exact) c.mem.write<uint32_t>(exact, 1);
     if (getenv("B32_TRACE_WINDOWS")) log("CGDisplayBestModeForParameters %zu x %zu", width, height);
-    c.ret(bridge(c).toGuest(modeDictionary(width, height, 60)));
+    c.ret(bridge(c).toGuest(listedMode(display, width, height, 60)));
 }
 // Display palettes, gamma and direct framebuffer access, gone from 64-bit
 // CoreGraphics; SDL 1.2's Quartz driver asks for them while setting up. None

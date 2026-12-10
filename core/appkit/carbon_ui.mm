@@ -4817,7 +4817,16 @@ bool fillEvent(Call &c, GuestAddr record, double seconds, bool highLevel = true)
     lastClassicPull = NSProcessInfo.processInfo.systemUptime;
     if (highLevel && takeLaunchEvent(c, record)) return true;
     PumpedEvent event;
-    if (!postedEvents.empty()) {
+    // Suspend and resume (an osEvt, message suspendResumeMessage 1 in the top byte and resumeFlag in bit 0), as Mac OS X
+    // gives a WaitNextEvent program when it comes to the front, at its start too, and when it goes to the background.
+    // No Gravity waits in a loop of WaitNextEvent and Delay until a resume event says it is in front, and had none
+    // (10 December 2026).
+    static bool toldActive = false;
+    bool active = NSApp.isActive;
+    if (active != toldActive) {
+        toldActive = active;
+        event.valid = true, event.what = 15, event.message = 0x01000000u | (active ? 1u : 0u), event.where = globalMouse();
+    } else if (!postedEvents.empty()) {
         event = postedEvents.front();
         postedEvents.pop_front();
     } else {
