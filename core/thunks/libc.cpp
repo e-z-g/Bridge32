@@ -698,7 +698,14 @@ B32_THUNK(_fopen) {
     const char *path = c.mem.cstr(c.args.ptr());
     const char *mode = c.mem.cstr(c.args.ptr());
     FILE *f = std::fopen(path, mode);
-    if (!f) log("fopen(%s, %s) failed: %s", path, mode, std::strerror(errno));
+    // The guest reads errno after a failed fopen: c-ares (linked into Plobb!'s libcurl) takes ENOENT for
+    // /etc/nsswitch.conf as "no such file" and anything else as an error that fails ares_init, and with it
+    // curl_easy_init.
+    if (!f) {
+        int error = errno;
+        log("fopen(%s, %s) failed: %s", path, mode, std::strerror(error));
+        setGuestErrno(c, error);
+    }
     if (getenv("B32_TRACE_FILES")) log("fopen(%s, %s) = %p", path, mode, (void *)f);
     c.ret(wrapFile(c, f));
 }

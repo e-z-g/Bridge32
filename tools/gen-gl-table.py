@@ -26,14 +26,17 @@ ELEMENT = {"glDrawElements", "glDrawRangeElements", "glDrawRangeElementsEXT", "g
 SKIP = {"glMapBuffer", "glMapBufferARB", "glMapBufferRange", "glMapObjectBufferATI", "glCompileShader", "glShaderSource",
         "glCompileShaderARB", "glShaderSourceARB", "glProgramStringARB", "glGetStringi"}
 
-INTEGER = {"GLint": "i", "GLsizei": "i", "GLshort": "i", "GLbyte": "i", "GLclampx": "i", "GLfixed": "i",
-           "GLenum": "u", "GLuint": "u", "GLbitfield": "u", "GLboolean": "u", "GLubyte": "u", "GLushort": "u",
+# A byte or short argument has its own code: arm64 callers widen them to 32 bits and the host's functions rely
+# on it, while an i386 guest leaves whatever was there in the rest of the stack slot (Plobb!'s glColor4ub, from
+# movb stores, was a bus error inside OpenGL).
+INTEGER = {"GLint": "i", "GLsizei": "i", "GLshort": "w", "GLbyte": "c", "GLclampx": "i", "GLfixed": "i",
+           "GLenum": "u", "GLuint": "u", "GLbitfield": "u", "GLboolean": "C", "GLubyte": "C", "GLushort": "W",
            "GLfloat": "f", "GLclampf": "f", "GLdouble": "d", "GLclampd": "d",
            "GLintptr": "z", "GLsizeiptr": "z", "GLintptrARB": "z", "GLsizeiptrARB": "z",
            # On the Mac a GLhandleARB is a pointer whose value is the object's name, so a program can make
            # a shader with the ARB calls and use it with the core ones: the guest's 32-bit value, widened.
            "GLhandleARB": "z"}
-RETURNS = dict(INTEGER, GLboolean="B", void="v")
+RETURNS = dict(INTEGER, GLboolean="B", GLubyte="u", GLushort="u", GLshort="i", GLbyte="i", void="v")
 
 
 def code(tokens, is_return, name, index):

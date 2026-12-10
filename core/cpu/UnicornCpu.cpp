@@ -106,6 +106,15 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
     check(uc_reg_read(uc_, UC_X86_REG_CR4, &cr4), "cr4");
     cr4 |= 0x200 | 0x400;  // OSFXSR, OSXMMEXCPT
     check(uc_reg_write(uc_, UC_X86_REG_CR4, &cr4), "cr4");
+    // A Mac thread starts with the x87 control word 0x37F (64-bit precision, round to nearest, exceptions masked)
+    // and MXCSR 0x1F80. Unicorn's reset leaves both 0 without recomputing its rounding state, so the first guest
+    // fnstcw/fldcw pair (a compiler's float-to-int conversion) loaded 0 for real: precision control 24 bits from
+    // then on, every x87 result rounded to a float. Plobb!'s pack decoder adds a 2^-24 fraction to a 29-bit
+    // integer, and one byte of its splash picture came out wrong (9 December 2026).
+    uint16_t fpcw = 0x37F;
+    check(uc_reg_write(uc_, UC_X86_REG_FPCW, &fpcw), "fpcw");
+    uint32_t mxcsr = 0x1F80;
+    check(uc_reg_write(uc_, UC_X86_REG_MXCSR, &mxcsr), "mxcsr");
     findRegisters();
     uc_hook sysenter;
     check(uc_hook_add(uc_, &sysenter, UC_HOOK_INSN, reinterpret_cast<void *>(onSysenter), this, 1, 0,

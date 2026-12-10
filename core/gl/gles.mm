@@ -43,7 +43,7 @@ constexpr CFunction kFunctions[] = {
     {"glClear", "v:u"}, {"glClearColor", "v:ffff"}, {"glClearColorx", "v:iiii"},
     {"glClearDepthf", "v:f"}, {"glClearDepthx", "v:i"}, {"glClearStencil", "v:i"},
     {"glClientActiveTexture", "v:u"}, {"glClipPlanef", "v:up"}, {"glClipPlanex", "v:up"},
-    {"glColor4f", "v:ffff"}, {"glColor4ub", "v:uuuu"}, {"glColor4x", "v:iiii"},
+    {"glColor4f", "v:ffff"}, {"glColor4ub", "v:CCCC"}, {"glColor4x", "v:iiii"},
     {"glColorMask", "v:uuuu"}, {"glColorPointer", "v:iuia"},
     {"glCompressedTexImage2D", "v:uiuiiiip"}, {"glCompressedTexSubImage2D", "v:uiiiiiuip"},
     {"glCopyTexImage2D", "v:uiuiiiii"}, {"glCopyTexSubImage2D", "v:uiiiiiii"},
