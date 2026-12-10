@@ -5419,6 +5419,75 @@ B32_THUNK(_TrackMouseRegion) {
     if (result) c.mem.write<uint16_t>(result, uint16_t(outcome));
     c.ret(0);
 }
+// OSStatus TrackMouseLocationWithOptions(GrafPtr, OptionBits, EventTimeout, Point *outPt, UInt32 *outModifiers,
+// MouseTrackingResult *) and TrackMouseLocation(GrafPtr, Point *, MouseTrackingResult *): wait for the button to
+// go down (kMouseTrackingMouseDown 1) or up (kMouseTrackingMouseUp 2), or the pointer to move (dragged 5 with the
+// button down, moved 9 without), or the timeout in seconds to pass (kMouseTrackingTimedOut 8; kEventDurationForever,
+// below zero, never does); the point is in the port's coordinates (the current port's with none) (Sequoia, 10
+// December 2026).
+namespace {
+void trackMouseLocation(Call &c, GuestAddr port, double timeout, GuestAddr outPoint, GuestAddr outModifiers,
+                        GuestAddr outResult) {
+    GuestAddr saved = currentPort;
+    if (port) currentPort = port;
+    GuestAddr point = c.heap.calloc(1, 4);
+    b32_getMouseLocal(c, point);
+    uint32_t start = c.mem.read<uint32_t>(point);
+    // The state the button is in now, without taking a latched press (a quick click let go before anyone asked,
+    // which the loop takes as a press): reading it here missed scripted clicks. A press that was only latched is
+    // reported down, and up at the next call.
+    static bool latchedDown = false;
+    auto held = [] {
+        double x, y;
+        bool down = false;
+        return b32::appkit::scriptedPointer(x, y, down) ? down : bool(NSEvent.pressedMouseButtons & 1);
+    };
+    bool wasDown = held() || latchedDown;
+    latchedDown = false;
+    NSTimeInterval until = NSProcessInfo.processInfo.systemUptime + timeout;
+    uint16_t outcome = 8;
+    for (;;) {
+        // A call that doesn't wait only looks, leaving a latched press for the program's own button check (Sequoia's
+        // getMouse asks for the pointer so, many times a second, and took its clicks); one that waits takes it.
+        bool down;
+        if (timeout == 0) {
+            if (pthread_main_np()) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
+            down = held();
+        } else {
+            down = b32_buttonDown(c);
+            if (down && !wasDown) latchedDown = !held();
+        }
+        b32_getMouseLocal(c, point);
+        if (down != wasDown) {
+            outcome = down ? 1 : 2;
+            break;
+        }
+        if (c.mem.read<uint32_t>(point) != start) {
+            outcome = down ? 5 : 9;
+            break;
+        }
+        if (timeout >= 0 && NSProcessInfo.processInfo.systemUptime >= until) break;
+        usleep(5000);
+    }
+    if (outPoint) c.mem.write<uint32_t>(outPoint, c.mem.read<uint32_t>(point));
+    if (outModifiers) c.mem.write<uint32_t>(outModifiers, carbonModifiers(NSEvent.modifierFlags));
+    if (outResult) c.mem.write<uint16_t>(outResult, outcome);
+    c.heap.free(point);
+    currentPort = saved;
+    c.ret(0);
+}
+}  // namespace
+B32_THUNK(_TrackMouseLocationWithOptions) {
+    GuestAddr port = c.args.ptr();
+    c.args.u32();  // options (kTrackMouseLocationOptionDontConsumeMouseUp): no queue is taken from here
+    double timeout = c.args.f64();
+    GuestAddr outPoint = c.args.ptr(), outModifiers = c.args.ptr(), outResult = c.args.ptr();
+    trackMouseLocation(c, port, timeout, outPoint, outModifiers, outResult);
+}
+B32_THUNK(_TrackMouseLocation) {
+    GuestAddr port = c.args.ptr(), outPoint = c.args.ptr(), outResult = c.args.ptr();
+    trackMouseLocation(c, port, -1, outPoint, 0, outResult);
+}
 void b32_endUpdate(Call &c, GuestAddr window) {
     if (CWindow *w = windowOf(window)) writeRectRegion(c.mem, c.mem.read<uint32_t>(w->handle + kUpdateRgn), 0, 0, 0, 0);
 }
