@@ -1921,14 +1921,27 @@ void startWebStorage() {
     while (CFAbsoluteTimeGetCurrent() < until) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
     log("WebKit loaded: its local storage set up");
 }
-void warmWebStorage(const struct mach_header *, intptr_t) {
-    static std::atomic<bool> done{false};
-    if (done || !objc_getClass("WebStorageManager")) return;
-    if (done.exchange(true)) return;
-    if (pthread_main_np()) startWebStorage();
-    else dispatch_async(dispatch_get_main_queue(), ^{ startWebStorage(); });
+std::atomic<bool> webStorageStarted{false};
+void startWebStorageOnce() {
+    if (!webStorageStarted.exchange(true)) startWebStorage();
 }
-__attribute__((constructor)) void watchForWebKit() { _dyld_register_func_for_add_image(warmWebStorage); }
+}  // namespace
+
+// Runtime calls this after loading a host framework a guest image links, once dlopen has returned and the framework's
+// initializers have run. For WebKit the storage set-up starts at once, on the main thread, before the program's own
+// code can keep the main thread from its run loop (Legion's start-up).
+// Only then: AppKit itself loads WebKit inside -[NSApplication finishLaunching] (soft-linking the menu bar agent's
+// library, which links it), and a start for that load, from dyld's add-image callback or queued from it, crashed
+// WebKit's storage thread on a main RunLoop that wasn't made (Solar 2, a Mono game that makes no web view, 9 Dec
+// 2026). Legion links WebKit through its own fb_wrapper and xpromo_wrapper frameworks.
+extern "C" void (*b32HostLibraryLoaded)(const char *path);
+namespace {
+void webKitLoaded(const char *path) {
+    if (!std::strstr(path, "/WebKit.framework/") || !objc_getClass("WebStorageManager")) return;
+    if (pthread_main_np()) startWebStorageOnce();
+    else dispatch_async(dispatch_get_main_queue(), ^{ startWebStorageOnce(); });
+}
+__attribute__((constructor)) void watchForWebKit() { b32HostLibraryLoaded = webKitLoaded; }
 }  // namespace
 
 // In-app purchases never reach the host's StoreKit: a guest's payment would be made with the Apple Account of whoever

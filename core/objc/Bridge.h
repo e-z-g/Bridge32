@@ -163,6 +163,9 @@ public:
     // class_addMethod (replace = false: fails if the class itself has one)
     // and class_replaceMethod; returns the previous IMP (or 1 for added).
     GuestAddr addMethod(ClassInfo *cls, GuestAddr sel, GuestAddr imp, const std::string &types, bool replace);
+    // A guest NSView subclass with its own -lockFocus gets a -viewWillDraw that sends it (shadowViewWillDraw), at
+    // the shadow class's making or when -lockFocus is added to it later (MonoMac's classes, made at run time).
+    void addViewWillDrawForLockFocus(ClassInfo *cls);
     // The host implementation behind a stub IMP made by findMethod.
     bool hostMethodFor(GuestAddr method, IMP &imp, SEL &sel);
     // Calls a host IMP directly for the guest call in progress (self in r0).

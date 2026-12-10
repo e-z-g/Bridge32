@@ -785,3 +785,76 @@ B32_THUNK(_AudioConverterFillComplexBuffer) {
     for (uint32_t i = 0; i < count; i++) c.mem.write<uint32_t>(list + 4 + i * 12 + 4, host->mBuffers[i].mDataByteSize);
     c.ret(uint32_t(status));
 }
+
+// OSStatus AudioFileStreamOpen(void *clientData, AudioFileStream_PropertyListenerProc,
+//     AudioFileStream_PacketsProc, AudioFileTypeID hint, AudioFileStreamID *out)
+// The two procs are guest code, called from inside AudioFileStreamParseBytes (forwarded, on the guest's own
+// thread). MonoMac's AudioFileStream, which MonoGame's SoundEffect loads its sounds through (Solar 2's
+// "Audio loading error", 9 Dec 2026). The stream's other calls are forwarded; its handle is hostHandle's.
+namespace {
+struct FileStream {
+    GuestAddr clientData, propertyProc, packetsProc;
+    uint32_t handle = 0;
+};
+
+void fileStreamProperty(void *data, AudioFileStreamID, AudioFileStreamPropertyID property,
+                        AudioFileStreamPropertyFlags *flags) {
+    auto *s = static_cast<FileStream *>(data);
+    if (!s->propertyProc) return;
+    GuestHeap &heap = guestHeap();
+    GuestMemory &mem = guestMemory();
+    GuestAddr guestFlags = heap.calloc(1, 4);
+    mem.write<uint32_t>(guestFlags, flags ? *flags : 0);
+    Runtime::threadCpu().call(s->propertyProc, {s->clientData, s->handle, property, guestFlags});
+    if (flags) *flags = mem.read<uint32_t>(guestFlags);
+    heap.free(guestFlags);
+}
+
+void fileStreamPackets(void *data, UInt32 bytes, UInt32 packets, const void *input,
+                       AudioStreamPacketDescription *descriptions) {
+    auto *s = static_cast<FileStream *>(data);
+    if (!s->packetsProc) return;
+    GuestHeap &heap = guestHeap();
+    GuestMemory &mem = guestMemory();
+    // The bytes are usually in the buffer the guest handed to AudioFileStreamParseBytes; a packet split over two
+    // calls comes from the stream's own buffer, copied in.
+    auto *p = static_cast<const uint8_t *>(input);
+    bool inGuest = p >= mem.base() && p + bytes <= mem.base() + GuestMemory::kSize;
+    GuestAddr guestInput = 0;
+    if (input) {
+        if (inGuest) {
+            guestInput = mem.guestAddrOf(input);
+        } else {
+            guestInput = heap.calloc(1, std::max<UInt32>(bytes, 1));
+            mem.copyIn(guestInput, input, bytes);
+        }
+    }
+    GuestAddr guestDescriptions = 0;
+    if (descriptions && packets) {
+        guestDescriptions = heap.calloc(packets, 16);
+        ga::writePacketDescriptions(mem, guestDescriptions, descriptions, packets);
+    }
+    Runtime::threadCpu().call(s->packetsProc, {s->clientData, bytes, packets, guestInput, guestDescriptions});
+    if (guestDescriptions) heap.free(guestDescriptions);
+    if (input && !inGuest) heap.free(guestInput);
+}
+}  // namespace
+
+B32_THUNK(_AudioFileStreamOpen) {
+    auto *s = new FileStream{};
+    s->clientData = c.args.ptr();
+    s->propertyProc = c.args.ptr();
+    s->packetsProc = c.args.ptr();
+    AudioFileTypeID hint = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    AudioFileStreamID stream = nullptr;
+    OSStatus status = AudioFileStreamOpen(s, fileStreamProperty, fileStreamPackets, hint, &stream);
+    if (status != noErr) {
+        delete s;
+        c.ret(uint32_t(status));
+        return;
+    }
+    s->handle = hostHandle(stream);
+    if (out) c.mem.write<uint32_t>(out, s->handle);
+    c.ret(0);
+}

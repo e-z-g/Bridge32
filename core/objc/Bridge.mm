@@ -402,6 +402,18 @@ void shadowViewWillDraw(id self, SEL _cmd) {
 }  // namespace
 #endif
 
+void Bridge::addViewWillDrawForLockFocus(ClassInfo *cls) {
+#if defined(B32_GUEST_MAC)
+    Class shadow = cls->host;
+    if (Class view = NSClassFromString(@"NSView"); shadow && view && [shadow isSubclassOfClass:view] &&
+                                                   cls->methods.count(guestSel("lockFocus")) &&
+                                                   !cls->methods.count(guestSel("viewWillDraw")))
+        class_addMethod(shadow, sel_registerName("viewWillDraw"), reinterpret_cast<IMP>(shadowViewWillDraw), "v@:");
+#else
+    (void)cls;
+#endif
+}
+
 const GuestIvar *Bridge::ivarForKey(ClassInfo *cls, const std::string &key) {
     for (ClassInfo *c = cls; c && c->isGuest; c = c->super)
         for (const auto &ivar : c->ivars)
@@ -966,9 +978,7 @@ void Bridge::createShadowClass(ClassInfo *cls, GuestAddr ro) {
     if (cls->methods.count(guestSel("forwardInvocation:")) && !cls->methods.count(guestSel("methodSignatureForSelector:")))
         class_addMethod(shadow, @selector(methodSignatureForSelector:), reinterpret_cast<IMP>(shadowMethodSignature), "@@::");
 #if defined(B32_GUEST_MAC)
-    if (Class view = NSClassFromString(@"NSView"); view && [shadow isSubclassOfClass:view] && cls->methods.count(guestSel("lockFocus")) &&
-                                                   !cls->methods.count(guestSel("viewWillDraw")))
-        class_addMethod(shadow, sel_registerName("viewWillDraw"), reinterpret_cast<IMP>(shadowViewWillDraw), "v@:");
+    addViewWillDrawForLockFocus(cls);
     // Old nibs name an outlet by its ivar ("_navigationBar"), which AppKit sets through a setter
     // named for it as it is (set_navigationBar:) or the ivar itself, which a shadow class doesn't
     // have; newer ones by the property (setNavigationBar:). Both setters store the guest's ivar.

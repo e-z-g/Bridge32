@@ -79,6 +79,8 @@ void Bridge::setMethodImp(GuestAddr method, GuestAddr imp) {
     std::string types = mem.cstr(mem.read<uint32_t>(method + kMethodTypes));
     if (cls->isGuest) cls->methods[sel] = GuestMethod{imp, types, method};
     if (!cls->host) return;
+    // MonoMac's MonoMacGameView, built at run time, attaches its OpenGL context in its -lockFocus (Solar 2).
+    if (cls->isGuest && selName(sel) == std::string("lockFocus")) addViewWillDrawForLockFocus(cls);
     // The host side: another host method's original implementation goes in
     // as is; guest code gets a trampoline.
     IMP hostImp;

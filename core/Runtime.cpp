@@ -316,12 +316,20 @@ GuestAddr Runtime::lookUp(const std::string &symbol, bool inApp) {
     return bridge_->resolveHostConstant(symbol);
 }
 
+// Set by core/appkit/appkit.mm where the build has it (WebKit's storage set-up): called after a host framework a guest
+// image links is loaded.
+extern "C" void (*b32HostLibraryLoaded)(const char *path);
+void (*b32HostLibraryLoaded)(const char *path) = nullptr;
+
 namespace {
 // Loads the host's copy of a framework the guest links, preferring the
 // iOSSupport (Mac Catalyst) variant, so its classes and constants exist.
 void loadHostLibrary(const std::string &path) {
     for (std::string candidate : {"/System/iOSSupport" + path, path})
-        if (dlopen(candidate.c_str(), RTLD_NOW | RTLD_GLOBAL)) return;
+        if (dlopen(candidate.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
+            if (b32HostLibraryLoaded) b32HostLibraryLoaded(candidate.c_str());
+            return;
+        }
     log("no host library for %s", path.c_str());
 }
 }  // namespace
