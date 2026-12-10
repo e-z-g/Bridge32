@@ -32,10 +32,14 @@ const Section *Image::section(const char *segment, const char *name) const {
 
 namespace {
 
+// Read whole in one go: through istreambuf_iterator, a byte at a time, Subway Scramble's 2.2 MB DPLib took a second.
 std::vector<uint8_t> readFile(const std::string &path) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) fatal("cannot open %s", path.c_str());
-    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    std::vector<uint8_t> bytes(size_t(in.tellg()));
+    in.seekg(0);
+    in.read(reinterpret_cast<char *>(bytes.data()), std::streamsize(bytes.size()));
+    return bytes;
 }
 
 std::string fixedName(const char *name, size_t len) { return std::string(name, strnlen(name, len)); }

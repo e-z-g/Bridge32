@@ -11,10 +11,14 @@ namespace b32 {
 
 namespace {
 
+// Read whole in one go: through istreambuf_iterator, a byte at a time, Subway Scramble's 2.2 MB DPLib took a second.
 std::vector<uint8_t> readFile(const std::string &path) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) fatal("cannot open %s", path.c_str());
-    return {std::istreambuf_iterator<char>(in), {}};
+    std::vector<uint8_t> bytes(size_t(in.tellg()));
+    in.seekg(0);
+    in.read(reinterpret_cast<char *>(bytes.data()), std::streamsize(bytes.size()));
+    return bytes;
 }
 
 struct Reader {
@@ -217,9 +221,11 @@ std::vector<std::string> PefLoader::importedLibraries(const std::string &path) {
 
 std::vector<PefLoader::Member> PefLoader::fragmentMembers(const std::string &resourceForkPath) {
     std::vector<Member> names;
-    std::ifstream in(resourceForkPath, std::ios::binary);
+    std::ifstream in(resourceForkPath, std::ios::binary | std::ios::ate);
     if (!in) return names;
-    std::vector<uint8_t> fork{std::istreambuf_iterator<char>(in), {}};
+    std::vector<uint8_t> fork(size_t(std::max<std::streamoff>(in.tellg(), 0)));
+    in.seekg(0);
+    in.read(reinterpret_cast<char *>(fork.data()), std::streamsize(fork.size()));
     auto u32 = [&](size_t at) -> uint32_t {
         return at + 4 <= fork.size() ? uint32_t(fork[at]) << 24 | uint32_t(fork[at + 1]) << 16 | uint32_t(fork[at + 2]) << 8 | fork[at + 3] : 0;
     };

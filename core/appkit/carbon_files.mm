@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstring>
 #include <sys/xattr.h>
+#include <list>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -336,6 +337,36 @@ int32_t directoryOn(int16_t volume, int32_t dir);
 void writeCatalogInfo(Call &c, GuestAddr info, const std::string &path, const struct stat &st);
 }
 
+namespace {
+// A folder's entries as a walk by index sees them (1, 2, 3...): listed when a walk starts (index 1, or `fresh`) and
+// kept, so the order holds through the walk and the folder isn't listed again for every item. Kept for each folder,
+// not only the last: a walk that goes down into each subfolder and back (Subway Scramble's Xtras at start) listed
+// the parent again for every entry, 14 seconds of its start. The 64 folders used last are kept.
+NSArray *folderListing(const std::string &path, bool fresh) {
+    static std::mutex lock;
+    static std::list<std::pair<std::string, NSArray *>> kept;
+    std::lock_guard guard(lock);
+    for (auto it = kept.begin(); it != kept.end(); ++it) {
+        if (it->first != path) continue;
+        if (fresh) {
+            [it->second release];
+            kept.erase(it);
+            break;
+        }
+        kept.splice(kept.begin(), kept, it);
+        return [[it->second retain] autorelease];
+    }
+    NSArray *entries = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:@(path.c_str()) error:nil] retain];
+    if (!entries) entries = [@[] retain];
+    kept.emplace_front(path, entries);
+    while (kept.size() > 64) {
+        [kept.back().second release];
+        kept.pop_back();
+    }
+    return [[entries retain] autorelease];
+}
+}  // namespace
+
 // OSErr PBGetCatInfoSync(CInfoPBRec *): ioNamePtr 18, ioVRefNum 22, ioFDirIndex 28,
 // ioFlAttrib 30, ioDrDirID 48, ioDrParID 100. An index of -1 asks about the
 // directory itself; 0 about the named item.
@@ -354,21 +385,7 @@ B32_THUNK(_PBGetCatInfoSync) {
     // being anything at all.
     std::string path = index != 0 || !namePtr ? pathForId(dir) : resolve(dir, pascalString(c, namePtr));
     if (index > 0) {
-        // A walk asks for 1, 2, 3...: the folder is listed at the first and kept, so the order stays the same
-        // through the walk and it isn't listed again for every item.
-        static std::mutex listingLock;
-        static std::string listedPath;
-        static NSArray *listing = nil;
-        NSArray *entries;
-        {
-            std::lock_guard guard(listingLock);
-            if (index == 1 || listedPath != path || !listing) {
-                [listing release];
-                listing = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:@(path.c_str()) error:nil] retain];
-                listedPath = path;
-            }
-            entries = [[listing retain] autorelease];
-        }
+        NSArray *entries = folderListing(path, index == 1);
         if (size_t(index) > entries.count) return finish(int16_t(kFnfErr));
         path = (path == "/" ? "" : path) + "/" + [entries[size_t(index) - 1] fileSystemRepresentation];
     }
@@ -386,7 +403,7 @@ B32_THUNK(_PBGetCatInfoSync) {
     struct stat st{};
     ::stat(path.c_str(), &st);
     if (directory) {
-        NSArray *entries = [NSFileManager.defaultManager contentsOfDirectoryAtPath:@(path.c_str()) error:nil];
+        NSArray *entries = folderListing(path, true);
         c.mem.write<uint16_t>(pb + 52, uint16_t(std::min<NSUInteger>(entries.count, 0xFFFF)));
     } else {
         uint8_t finder[32] = {};
@@ -859,6 +876,14 @@ B32_THUNK(_PBHDeleteSync) {
     int16_t result = int16_t((isDirectory(path) ? ::rmdir(path.c_str()) : ::unlink(path.c_str())) == 0 ? kNoErr : errnoStatus());
     c.mem.write<int16_t>(pb + 16, result);
     c.ret(uint32_t(int32_t(result)));
+}
+// OSErr HDelete(short vRefNum, long dirID, ConstStr255Param name): PBHDeleteSync's call by its arguments (Director's
+// projector removes the copies of its Xtras from the temporary folder when it quits: Subway Scramble).
+B32_THUNK(_HDelete) {
+    int16_t volume = int16_t(c.args.u32());
+    int32_t dirID = c.args.i32();
+    std::string path = resolve(directoryOn(volume, dirID), pascalString(c, c.args.ptr()));
+    c.ret(uint32_t(int32_t((isDirectory(path) ? ::rmdir(path.c_str()) : ::unlink(path.c_str())) == 0 ? kNoErr : errnoStatus())));
 }
 // OSErr PBSetCatInfoSync(CInfoPBPtr): Finder information and dates aren't kept; the item has only to exist.
 B32_THUNK(_PBSetCatInfoSync) {
@@ -1998,18 +2023,31 @@ B32_THUNK(_GetCTable) {
     int16_t id = int16_t(c.args.u32());
     if (Handle h = GetResource('clut', id)) return c.ret(toGuestHandle(c, h));
     std::vector<uint16_t> colours;  // r, g, b triples
-    const uint16_t cube[6] = {0xFFFF, 0xCCCC, 0x9999, 0x6666, 0x3333, 0x0000};
-    for (int r = 0; r < 6; r++)
-        for (int g = 0; g < 6; g++)
-            for (int b = 0; b < 6; b++)
-                if (r < 5 || g < 5 || b < 5) colours.insert(colours.end(), {cube[r], cube[g], cube[b]});
-    const uint16_t ramp[10] = {0xEEEE, 0xDDDD, 0xBBBB, 0xAAAA, 0x8888, 0x7777, 0x5555, 0x4444, 0x2222, 0x1111};
-    for (int channel = 0; channel < 4; channel++)
-        for (uint16_t level : ramp)
-            colours.insert(colours.end(), {uint16_t(channel == 0 || channel == 3 ? level : 0),
-                                           uint16_t(channel == 1 || channel == 3 ? level : 0),
-                                           uint16_t(channel == 2 || channel == 3 ? level : 0)});
-    colours.insert(colours.end(), {0, 0, 0});
+    // The grey tables, the depth plus 32 (QuickDraw's reference: "black, 14 shades of gray, white" for 36 and so on),
+    // and 1, the 1-bit table: even steps from white at 0 to black at the last, as a 1-bit map's set bit is black.
+    // Director's Text Xtra draws its glyphs as 4-bit greys (36) into an 8-bit grey line (40) whose values it reads as
+    // ink: from the colour table below in their place, its text came out faint (Subway Scramble, 9 December 2026).
+    if (id == 1 || id == 33 || id == 34 || id == 36 || id == 40) {
+        uint32_t levels = id == 1 ? 2 : 1u << (id - 32);
+        for (uint32_t i = 0; i < levels; i++) {
+            uint16_t v = uint16_t(0xFFFF - i * (0xFFFF / (levels - 1)));
+            colours.insert(colours.end(), {v, v, v});
+        }
+    }
+    if (colours.empty()) {
+        const uint16_t cube[6] = {0xFFFF, 0xCCCC, 0x9999, 0x6666, 0x3333, 0x0000};
+        for (int r = 0; r < 6; r++)
+            for (int g = 0; g < 6; g++)
+                for (int b = 0; b < 6; b++)
+                    if (r < 5 || g < 5 || b < 5) colours.insert(colours.end(), {cube[r], cube[g], cube[b]});
+        const uint16_t ramp[10] = {0xEEEE, 0xDDDD, 0xBBBB, 0xAAAA, 0x8888, 0x7777, 0x5555, 0x4444, 0x2222, 0x1111};
+        for (int channel = 0; channel < 4; channel++)
+            for (uint16_t level : ramp)
+                colours.insert(colours.end(), {uint16_t(channel == 0 || channel == 3 ? level : 0),
+                                               uint16_t(channel == 1 || channel == 3 ? level : 0),
+                                               uint16_t(channel == 2 || channel == 3 ? level : 0)});
+        colours.insert(colours.end(), {0, 0, 0});
+    }
     uint32_t count = uint32_t(colours.size() / 3);
     GuestAddr table = c.heap.calloc(1, 8 + count * 8), handle = c.heap.calloc(1, 4);
     c.mem.write<uint32_t>(table, uint32_t(id));

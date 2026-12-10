@@ -195,6 +195,8 @@ int32_t openMovie(Call &c, const std::string &path, bool allowPicture, GuestAddr
 }  // namespace
 
 B32_THUNK(_EnterMovies) { c.ret(0); }
+// void ExitMovies(void): nothing to end (Director's projector calls it as it quits: Subway Scramble).
+B32_THUNK(_ExitMovies) {}
 
 // OSErr OpenMovieFile(const FSSpec *, short *resRefNum, SInt8 permission)
 B32_THUNK(_OpenMovieFile) {

@@ -726,6 +726,18 @@ void drawTextAtPen(Call &c, NSString *text) {
             }
         });
         if (s.window) b32::appkit::showCarbonWindowPort(c.rt, port);
+        // B32_TRACE_TEXT=1: each string drawn, with the port's state and how many of its pixels came out (Subway
+        // Scramble's faint labels: its text was drawn elsewhere, by Director's Text Xtra).
+        static const bool traceText = getenv("B32_TRACE_TEXT") != nullptr;
+        if (traceText) {
+            int lit = 0;
+            for (uint8_t v : alpha) lit += v >= 128;
+            log("text \"%s\" port 0x%08x depth %d%s font %d size %d face %d mode %d fore %04x,%04x,%04x (%08x) back "
+                "%04x,%04x,%04x (%08x) at %d,%d box %dx%d lit %d, bounds %d,%d,%d,%d", text.UTF8String, port, s.depth,
+                s.window ? " (window)" : "", st.textFont, st.textSize, st.textFace, st.textMode, st.fore.red,
+                st.fore.green, st.fore.blue, fore, st.back.red, st.back.green, st.back.blue, back, left, top, w, h, lit,
+                s.top, s.left, s.bottom, s.right);
+        }
     }
     CFRelease(line);
     CFRelease(font);

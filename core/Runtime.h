@@ -8,6 +8,7 @@
 #if defined(B32_GUEST_PPC)
 #include "core/loader/Pef.h"
 #include <map>
+#include <set>
 #endif
 #include "core/mem/GuestHeap.h"
 #include "core/thunks/Thunks.h"
@@ -213,6 +214,9 @@ private:
     // A CFM program (a PEF container) and the fragments it imports from its own folder (core/loader/Pef.h).
     bool pef_ = false;
     std::map<std::string, PefFragment> pefLibraries_;  // by the name the program imports them by
+    // Names no file in those folders provides (CarbonLib and the other system libraries), so the folders are searched
+    // once a name, not once an imported symbol: 535 searches for IMLLib alone, each opening every file of its folder.
+    std::set<std::string> pefNotFound_;
     std::vector<std::pair<GuestAddr, std::string>> pefInits_;  // the fragments' init routines and files, dependencies first
     size_t pefInitsRun_ = 0;  // how many of them have run
     std::unordered_map<std::string, GuestAddr> thunkVectors_;  // a thunk's transition vector, by symbol

@@ -36,6 +36,12 @@ inline std::string sandboxQuote(NSString *path) {
 inline void enterSandbox(NSString *bundlePath) {
     const char *on = getenv("B32_SANDBOX");
     if (!on || !*on || std::string(on) == "0") return;
+    // A program the guest opened (Subway Scramble's DRM wrapper opens its projector in a second Bridge32) is already
+    // in its parent's sandbox, which holds for every process started from it, and macOS refuses a second.
+    if (getenv("B32_SANDBOX_ENTERED")) {
+        b32::log("B32_SANDBOX: in the sandbox of the process that started this one");
+        return;
+    }
     NSString *home = NSHomeDirectory();
     NSMutableArray<NSString *> *writable = [NSMutableArray arrayWithObjects:bundlePath.stringByDeletingLastPathComponent,
                                                                            NSTemporaryDirectory(), @"/private/tmp",
@@ -69,6 +75,7 @@ inline void enterSandbox(NSString *bundlePath) {
         if (error) sandbox_free_error(error);
         std::exit(1);
     }
+    setenv("B32_SANDBOX_ENTERED", "1", 1);
     b32::log("B32_SANDBOX: signals to this process and its children only; writes only in %lu folders. The profile:\n%s",
              (unsigned long)writable.count, profile.c_str());
 }

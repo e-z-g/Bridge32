@@ -789,6 +789,7 @@ PefLoader Runtime::makePefLoader() {
 // folder, loaded (its own imports first) the first time; null for a system library.
 const PefFragment *Runtime::pefLibrary(const std::string &name) {
     if (auto it = pefLibraries_.find(name); it != pefLibraries_.end()) return &it->second;
+    if (pefNotFound_.count(name)) return nullptr;
     std::vector<std::string> dirs = {mainDir_};
     dirs.insert(dirs.end(), guestLibraryDirs_.begin(), guestLibraryDirs_.end());
     // A fragment already on its way in (its own imports name it) is left alone here.
@@ -830,6 +831,7 @@ const PefFragment *Runtime::pefLibrary(const std::string &name) {
         if (fragment.init) pefInits_.push_back({fragment.init, file});
         return &(pefLibraries_[name] = std::move(fragment));
     }
+    pefNotFound_.insert(name);
     return nullptr;
 }
 
