@@ -113,6 +113,16 @@ std::terminate_handler previousTerminate = nullptr;
     std::abort();
 }
 
+// exit() from a thread other than the main one. std::exit ran the host's static destructors on that thread while the
+// main thread was still in guest code: The Island: Castaway 2's game thread exits as its main thread closes the
+// window, and AppKit's search for the next key window called through tables already torn down (a crash report on
+// every quit that lost the race). Guest atexit handlers are never run (posix.cpp, cxxabi.cpp), so nothing is lost by
+// ending at once, output flushed, as terminateOnExitRequest does.
+[[noreturn]] void exitFromOtherThread(int status) {
+    std::fflush(nullptr);
+    std::_Exit(status);
+}
+
 // An attached host thread's CPU, handed back when the thread exits. GCD
 // retires its worker threads and starts new ones all the time, and each
 // that calls into the guest would otherwise keep a stack slot for good
@@ -165,7 +175,7 @@ void Runtime::detachThreadCpu(Cpu *cpu, GuestAddr stackTop) {
     try {
         runKeyDestructors(*this, *cpu);
     } catch (const ExitRequest &request) {
-        std::exit(request.status);
+        exitFromOtherThread(request.status);
     }
     cpu->unbindThread();
     // The next thread to take the CPU starts with empty pthread slots.
@@ -224,12 +234,12 @@ uint32_t Runtime::runThread(uint32_t slot, GuestAddr fn, GuestAddr arg) {
     } catch (const ThreadExit &exit) {
         result = exit.value;
     } catch (const ExitRequest &request) {
-        std::exit(request.status);
+        exitFromOtherThread(request.status);
     }
     try {
         runKeyDestructors(*this, *cpu);
     } catch (const ExitRequest &request) {
-        std::exit(request.status);
+        exitFromOtherThread(request.status);
     }
     objc_autoreleasePoolPop(pool);
     cpu->unbindThread();

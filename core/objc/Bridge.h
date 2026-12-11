@@ -363,6 +363,7 @@ private:
     struct MutableBuffer {
         GuestAddr guest;
         uint32_t length;
+        Class cls;  // the data's class: another class at the address means the data is gone and the entry stale
     };
     std::unordered_map<id, MutableBuffer> mutableBuffers_;  // NSMutableData -> its guest buffer
     void syncMutableBytes(id data);

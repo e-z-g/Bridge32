@@ -1589,6 +1589,9 @@ GuestAddr Bridge::mutableBytes(id data) {
     std::lock_guard guard(lock_);
     auto *mutableData = static_cast<NSMutableData *>(data);
     uint32_t length = uint32_t(mutableData.length);
+    if (auto it = mutableBuffers_.find(data); it != mutableBuffers_.end() && it->second.cls != object_getClass(data)) {
+        mutableBuffers_.erase(it);  // a stale entry (see syncMutableBytes): this is another object
+    }
     if (auto it = mutableBuffers_.find(data); it != mutableBuffers_.end()) {
         if (it->second.length == length) return it->second.guest;
         // Resized on the host: a new buffer (the old one is freed with the data).
@@ -1602,13 +1605,19 @@ GuestAddr Bridge::mutableBytes(id data) {
         [sentinel release];
     }
     GuestAddr guest = guestBytes(mutableData.bytes, length, data);
-    mutableBuffers_[data] = {guest, length};
+    mutableBuffers_[data] = {guest, length, object_getClass(data)};
     return guest;
 }
 
 void Bridge::syncMutableBytes(id data) {
     auto it = mutableBuffers_.find(data);
     if (it == mutableBuffers_.end()) return;
+    if (it->second.cls != object_getClass(data)) {
+        // The data went without its sentinel's dealloc removing it, and the address is another object's now (the
+        // NSApplication of a Castaway 2 run, asked for its length): the entry is stale.
+        mutableBuffers_.erase(it);
+        return;
+    }
     auto *mutableData = static_cast<NSMutableData *>(data);
     if (mutableData.length != it->second.length) return;
     if (it->second.length) std::memcpy(mutableData.mutableBytes, rt_.mem().ptr<void>(it->second.guest), it->second.length);

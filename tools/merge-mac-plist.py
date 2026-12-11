@@ -7,6 +7,7 @@ usage: merge-mac-plist.py GUEST_INFO_PLIST SHELL_INFO_PLIST OUT_INFO_PLIST [GUES
 
 GUEST_EXECUTABLE overrides the guest's CFBundleExecutable, for launcher scripts.
 """
+import os
 import plistlib
 import subprocess
 import sys
@@ -57,6 +58,10 @@ def main():
     # (magnified); the shell, built against today's SDK, would be given 2. StarCraft 1.18 sets its content size to its
     # view's size in backing pixels from its frame-change notification, which at 2 doubled the window without end.
     merged.setdefault("NSHighResolutionCapable", False)
+    # B32_HIGH_RESOLUTION=1 when wrapping: marked as supporting them all the same, for a program whose menus and text
+    # are otherwise blurred (its own drawing may stay at a backing scale of 1, as an OpenGL view does unless it asks).
+    if os.environ.get("B32_HIGH_RESOLUTION") == "1":
+        merged["NSHighResolutionCapable"] = True
     with open(out_path, "wb") as f:
         plistlib.dump(merged, f)
 

@@ -1974,20 +1974,34 @@ B32_OVERRIDE_WHEN(isReceiptRefresh, "start") {
     log("in-app purchase refused: -[SKReceiptRefreshRequest start] (Bridge32 never signs in to the App Store)");
 }
 
-// A window the guest releases while it is visible but faded to nothing is ordered out first. On the 10.4-10.8 AppKit
-// such a release was the last and took the window off the screen; today's AppKit keeps a visible window alive (and
-// Bridge32 holds references of its own), so it stayed in front, taking the clicks. G5's april engine fades its loading
-// overlay and ends with [[overlay parentWindow] removeChildWindow:overlay] and [overlay release], with no -orderOut:
-// (Red Crow Mysteries: Legion, Where Angels Cry: their promo pages' Play Now, 9 Dec 2026).
+// A window the guest releases while it is visible, faded to nothing or just taken off its parent window, is ordered
+// out first. On the 10.4-10.8 AppKit such a release was the last and took the window off the screen; today's AppKit
+// keeps a visible window alive (and Bridge32 holds references of its own), so it stayed in front, taking the clicks.
+// G5's april engine fades its loading overlay and ends with [[overlay parentWindow] removeChildWindow:overlay] and
+// [overlay release], with no -orderOut: (Red Crow Mysteries: Legion, Where Angels Cry: their promo pages' Play Now,
+// 9 Dec 2026). Its movie player does the same with its windows unfaded: the black window behind each intro movie of
+// The Island: Castaway 2 stayed over the main menu, which played on unseen (10 Dec 2026). Only a child window taken
+// off counts unfaded, so a window a program still shows while it holds another reference stays.
+namespace {
+char removedChildKey;
+}  // namespace
+B32_OVERRIDE_WHEN(isWindowInstance, "removeChildWindow:") {
+    NSWindow *child = o.bridge.toHost(o.args.ptr());
+    [(NSWindow *)o.receiver removeChildWindow:child];
+    if (child) objc_setAssociatedObject(child, &removedChildKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
 namespace {
 bool isFadedVisibleWindow(id receiver) {
-    return !object_isClass(receiver) && [receiver isKindOfClass:[NSWindow class]] && [(NSWindow *)receiver isVisible] &&
-           [(NSWindow *)receiver alphaValue] < 0.05;
+    if (object_isClass(receiver) || ![receiver isKindOfClass:[NSWindow class]]) return false;
+    NSWindow *w = (NSWindow *)receiver;
+    if (!w.isVisible) return false;
+    return w.alphaValue < 0.05 || (!w.parentWindow && objc_getAssociatedObject(w, &removedChildKey));
 }
 }  // namespace
 B32_OVERRIDE_WHEN(isFadedVisibleWindow, "release") {
     NSWindow *w = (NSWindow *)o.receiver;
-    if (getenv("B32_TRACE_WINDOWS")) log("a faded window released while visible ('%s', alpha %.2f): ordered out", w.title.UTF8String, w.alphaValue);
+    if (getenv("B32_TRACE_WINDOWS"))
+        log("a window released while visible ('%s' %s, alpha %.2f): ordered out", w.title.UTF8String, object_getClassName(w), w.alphaValue);
     [w orderOut:nil];
     [w release];
 }
