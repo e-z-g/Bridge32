@@ -904,11 +904,11 @@ B32_OVERRIDE_WHEN_SUPER(isEmulatedDisplayWindow, "mouseLocationOutsideOfEventStr
 // Retina for the host, scale 1 for the guest. A wrapper is always marked NSHighResolutionCapable, so what macOS draws
 // for the program (its menus, title bar, dialogs, system text) is sharp; a program whose own Info.plist doesn't say it
 // supports high-resolution displays (B32GuestHighResolution, written by tools/merge-mac-plist.py) is told a backing
-// scale of 1, as macOS told it in 2012, and its OpenGL views get surfaces of their size in points. StarCraft 1.18 set
+// scale of 1, as macOS told it in 2012; its OpenGL is drawn at the screen's scale behind its back (core/gl/retina.mm). StarCraft 1.18 set
 // its window's size to its view's size in backing pixels and doubled it without end at a scale of 2 (6 Dec 2026);
 // The Island: Castaway 2 read the screen as 2880 x 1800 at 2 (10 Dec 2026). A program that says it supports them, or
 // one wrapped with B32_HIGH_RESOLUTION=1, sees the real scale.
-namespace {
+namespace b32::appkit {
 bool guestHighResolution() {
     static const bool high = [] {
         NSDictionary *info = NSBundle.mainBundle.infoDictionary;
@@ -917,20 +917,13 @@ bool guestHighResolution() {
     }();
     return high;
 }
+}  // namespace b32::appkit
+namespace {
 bool isScaledForGuest(id receiver) {
-    if (guestHighResolution() || object_isClass(receiver)) return false;
+    if (b32::appkit::guestHighResolution() || object_isClass(receiver)) return false;
     return [receiver isKindOfClass:[NSWindow class]] || [receiver isKindOfClass:[NSScreen class]] ||
            [receiver isKindOfClass:[NSView class]];
 }
-// NSView's -wantsBestResolutionOpenGLSurface answers NO for such a program, whatever was set: NSOpenGLContext sizes
-// a view's surface by it, and the program sets its viewport in points.
-BOOL noBestResolution(id, SEL) { return NO; }
-[[maybe_unused]] const bool openGLSurfacesInPoints = [] {
-    if (guestHighResolution()) return false;
-    Method m = class_getInstanceMethod([NSView class], @selector(wantsBestResolutionOpenGLSurface));
-    if (m) method_setImplementation(m, (IMP)noBestResolution);
-    return true;
-}();
 }  // namespace
 B32_OVERRIDE_WHEN_SUPER(isScaledForGuest, "backingScaleFactor", "userSpaceScaleFactor") { o.c.retF32(1.0f); }
 B32_OVERRIDE_WHEN_SUPER(isScaledForGuest, "convertRectToBacking:", "convertRectFromBacking:") {

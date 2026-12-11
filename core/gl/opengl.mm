@@ -37,6 +37,15 @@
 using namespace b32;
 using namespace b32::objc;
 
+namespace b32::gl {
+// core/gl/retina.mm
+bool retinaBox(GLenum name, GLint out[4]);
+void retinaShaderSource(GLuint shader, const std::string &source);
+void retinaProgramString(GLenum target, const char *text, size_t length);
+void retinaAfterPresent();
+void retinaSetBackingSize(CGLContextObj cgl, GLint size[2]);
+}  // namespace b32::gl
+
 namespace {
 void *library() {
     static void *handle = [] {
@@ -182,6 +191,9 @@ template <typename T, typename Get> void getValues(Call &c, Get get) {
     std::memset(filler, 0xA5, sizeof filler);
     for (T &value : values) std::memcpy(&value, filler, sizeof(T));
     get(name, values);
+    GLint box[4];
+    if (b32::gl::retinaBox(name, box))
+        for (int i = 0; i < 4; i++) values[i] = T(box[i]);
     size_t count = kMost;
     while (count > 0 && std::memcmp(&values[count - 1], filler, sizeof(T)) == 0) count--;
     if (out && count) c.mem.writeArray<T>(out, values, count);
@@ -730,6 +742,7 @@ B32_THUNK(_glShaderSource) {
         source += length < 0 ? std::string(c.mem.cstr(text)) : std::string(c.mem.ptr<char>(text), size_t(length));
     }
     source = withoutReservedDefines(std::move(source));
+    b32::gl::retinaShaderSource(shader, source);
     // A shader naming no version is GLSL 1.10, which today's compiler holds to: a uniform given a value where it's
     // declared ("uniform bool base_only = false;", Sam & Max Season 3) is refused, as 1.20 first allowed it. The
     // Mac drivers of the time took it, so such a shader is compiled as 1.20, otherwise the same language.
@@ -938,6 +951,7 @@ B32_OVERRIDE_WHEN(isOpenGLContext, "setFullScreen") {
     context.view = b32::appkit::carbonFullScreenView(width, height);
     GLint size[2] = {width, height};
     if (width > 0 && height > 0) {
+        b32::gl::retinaSetBackingSize(context.CGLContextObj, size);
         CGLSetParameter(context.CGLContextObj, kCGLCPSurfaceBackingSize, size);
         CGLEnable(context.CGLContextObj, kCGLCESurfaceBackingSize);
     }
@@ -959,6 +973,7 @@ B32_OVERRIDE_WHEN_SUPER(isOpenGLContext, "update") {
     static NSMapTable<NSOpenGLContext *, NSNumber *> *scaled = [[NSMapTable weakToStrongObjectsMapTable] retain];
     if (emulated) {
         GLint size[2] = {width, height};
+        b32::gl::retinaSetBackingSize(context.CGLContextObj, size);
         CGLSetParameter(context.CGLContextObj, kCGLCPSurfaceBackingSize, size);
         CGLEnable(context.CGLContextObj, kCGLCESurfaceBackingSize);
         if (![scaled objectForKey:context]) log("context %p draws at %d x %d, scaled to its window", context, width, height);
@@ -974,6 +989,7 @@ B32_OVERRIDE_WHEN(isOpenGLContext, "flushBuffer") {
     countPresent();
     snapshotIfAsked();
     [(NSOpenGLContext *)o.receiver flushBuffer];
+    b32::gl::retinaAfterPresent();
 }
 B32_THUNK(_CGLFlushDrawable) {
     b32::appkit::announceKeyWindowsOnce();
@@ -981,6 +997,7 @@ B32_THUNK(_CGLFlushDrawable) {
     countPresent();
     snapshotIfAsked();
     c.ret(uint32_t(CGLFlushDrawable(b32::appkit::cglFromGuest(c.args.u32()))));
+    b32::gl::retinaAfterPresent();
 }
 
 // B32_TRACE_SHADERS=1 logs each shader's source and compile log.
@@ -1004,6 +1021,7 @@ B32_THUNK(_glProgramStringARB) {
     GLsizei length = c.args.i32();
     GuestAddr text = c.args.ptr();
     glProgramStringARB(target, format, length, c.mem.ptr<void>(text));
+    b32::gl::retinaProgramString(target, c.mem.ptr<char>(text), size_t(length));
     static const bool trace = getenv("B32_TRACE_SHADERS") != nullptr;
     if (!trace) return;
     GLint errorAt = -1, native = 0;

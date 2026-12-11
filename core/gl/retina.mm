@@ -1,0 +1,488 @@
+// Desktop OpenGL at the screen's scale for a program that doesn't support high-resolution displays.
+//
+// Such a program is told a backing scale of 1 (core/appkit/appkit.mm) and sets up its drawing in points. Its
+// views' OpenGL surfaces are made at the screen's scale all the same, and the calls that take sizes in the
+// screen's pixels are scaled while the screen is the framebuffer drawn to: the viewport, the scissor box,
+// line width and point size, and a blit's rectangle on the screen's side. What the program reads back is in
+// points: the viewport and scissor box it set, and the screen's pixels, read or copied into a texture through
+// a framebuffer of the size it asked for. So it draws its textures at the screen's full resolution and never
+// sees a difference.
+//
+// A few calls can't be hidden so: glDrawPixels, glBitmap and glCopyPixels on the screen, a depth or stencil
+// read from it, a GLSL program that reads gl_FragCoord drawing on the screen, and an ARB fragment program
+// that reads fragment.position. The first of these drops the program's OpenGL back to scale 1 for the rest
+// of the run (logged as "Retina: ...").
+//
+// B32_GL_SCALE=1 keeps every OpenGL surface at scale 1 from the start; B32_GL_SCALE=drop:N drops to 1 after the Nth
+// present, a test of the switch. A program that supports high-resolution
+// displays gets none of this: it sees the real scale and sizes its own drawing.
+
+#include "core/Log.h"
+#include "core/appkit/Carbon.h"
+#include "core/thunks/Thunks.h"
+
+#import <AppKit/AppKit.h>
+#include <OpenGL/OpenGL.h>
+#include <OpenGL/gl.h>
+#include <OpenGL/glext.h>
+#include <objc/runtime.h>
+
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
+using namespace b32;
+
+namespace {
+
+constexpr GLenum kFramebuffer = 0x8D40, kReadFramebuffer = 0x8CA8, kDrawFramebuffer = 0x8CA9;
+constexpr GLenum kDrawFramebufferBinding = 0x8CA6, kReadFramebufferBinding = 0x8CAA;
+constexpr GLenum kRenderbuffer = 0x8D41, kColorAttachment0 = 0x8CE0;
+constexpr GLenum kPixelPackBufferBinding = 0x88ED, kCurrentProgram = 0x8B8D;
+
+std::atomic<bool> droppedToOne{false};
+
+// B32_TRACE_RETINA=1 logs each viewport and scissor box with the scale it is put to the host at.
+bool tracing() {
+    static const bool on = getenv("B32_TRACE_RETINA") != nullptr;
+    return on;
+}
+
+bool offFromStart() {
+    static const bool off = [] {
+        const char *setting = getenv("B32_GL_SCALE");
+        return setting && atoi(setting) == 1;
+    }();
+    return off;
+}
+
+bool active() { return !b32::appkit::guestHighResolution() && !offFromStart() && !droppedToOne.load(); }
+
+// Contexts whose surface has a set size (CGLSetParameter's kCGLCPSurfaceBackingSize), from the program (The Island:
+// Castaway 2 sizes it to the screen) or from Bridge32 for a display mode or full screen (Nanosaur 2), which was
+// multiplied by this scale.
+std::mutex sizedLock;
+std::unordered_map<CGLContextObj, int> sizedByProgram;
+int programSizedScale(CGLContextObj cgl) {
+    std::lock_guard<std::mutex> guard(sizedLock);
+    auto it = sizedByProgram.find(cgl);
+    return it == sizedByProgram.end() ? 0 : it->second;
+}
+
+// The surface's pixels to a point for the current context: the window's scale for a context drawing in a view,
+// 1 for one drawing at a set size (an emulated display mode, full screen) or with no view.
+int contextScale() {
+    if (!active()) return 1;
+    CGLContextObj cgl = CGLGetCurrentContext();
+    if (!cgl) return 1;
+    GLint fixedSize = 0;
+    if (CGLIsEnabled(cgl, kCGLCESurfaceBackingSize, &fixedSize) == kCGLNoError && fixedSize) {
+        int scale = programSizedScale(cgl);
+        return scale ? scale : 1;
+    }
+    NSOpenGLContext *context = [NSOpenGLContext currentContext];
+    NSWindow *window = context.view.window;
+    if (!window) return 1;
+    CGFloat scale = window.backingScaleFactor;
+    return scale >= 2 ? int(scale) : 1;
+}
+
+GLint binding(GLenum name) {
+    GLint value = 0;
+    glGetIntegerv(name, &value);
+    return value;
+}
+bool drawingOnScreen() { return binding(kDrawFramebufferBinding) == 0; }
+bool readingScreen() { return binding(kReadFramebufferBinding) == 0; }
+// The scale to apply to a size the program gives for what it draws on now.
+int drawScale() {
+    int scale = contextScale();
+    return scale > 1 && drawingOnScreen() ? scale : 1;
+}
+int readScale() {
+    int scale = contextScale();
+    return scale > 1 && readingScreen() ? scale : 1;
+}
+
+// What the program set, per context: the viewport and scissor box in its own units.
+struct Boxes {
+    GLint viewport[4] = {0, 0, 0, 0}, scissor[4] = {0, 0, 0, 0};
+    bool viewportSet = false, scissorSet = false;
+    int appliedScale = 1;  // the scale the boxes were last put to the host at, while drawing on the screen
+};
+std::mutex boxesLock;
+std::unordered_map<CGLContextObj, Boxes> boxesByContext;
+
+void applyViewport(const GLint box[4], int scale) { glViewport(box[0] * scale, box[1] * scale, box[2] * scale, box[3] * scale); }
+void applyScissor(const GLint box[4], int scale) { glScissor(box[0] * scale, box[1] * scale, box[2] * scale, box[3] * scale); }
+
+// The current context's boxes put to the host again at the scale of what it draws on now.
+void reapplyBoxes() {
+    CGLContextObj cgl = CGLGetCurrentContext();
+    if (!cgl) return;
+    Boxes boxes;
+    {
+        std::lock_guard<std::mutex> guard(boxesLock);
+        auto it = boxesByContext.find(cgl);
+        if (it == boxesByContext.end()) return;
+        boxes = it->second;
+    }
+    int scale = drawScale();
+    if (boxes.viewportSet) applyViewport(boxes.viewport, scale);
+    if (boxes.scissorSet) applyScissor(boxes.scissor, scale);
+    if (drawingOnScreen()) {
+        std::lock_guard<std::mutex> guard(boxesLock);
+        boxesByContext[cgl].appliedScale = scale;
+    }
+}
+
+void dropToOne(const char *why) {
+    if (droppedToOne.exchange(true)) return;
+    log("Retina: %s; this program's OpenGL is drawn at scale 1 from here on", why);
+    CGLContextObj cgl = CGLGetCurrentContext();
+    if (int scale = cgl ? programSizedScale(cgl) : 0) {  // a set size goes back to what it was given as
+        GLint size[2] = {0, 0};
+        CGLGetParameter(cgl, kCGLCPSurfaceBackingSize, size);
+        size[0] /= scale, size[1] /= scale;
+        CGLSetParameter(cgl, kCGLCPSurfaceBackingSize, size);
+        std::lock_guard<std::mutex> guard(sizedLock);
+        sizedByProgram.erase(cgl);
+    }
+    NSOpenGLContext *context = [NSOpenGLContext currentContext];
+    NSView *view = context.view;
+    if (view) {
+        // The view's getter answers NO from now on (below); its setter has AppKit make the surface again.
+        if (NSThread.isMainThread)
+            view.wantsBestResolutionOpenGLSurface = NO;
+        else
+            dispatch_async(dispatch_get_main_queue(), ^{ view.wantsBestResolutionOpenGLSurface = NO; });
+        [context update];
+    }
+    reapplyBoxes();
+}
+
+// GLSL shaders that read gl_FragCoord, and the programs they are part of.
+std::mutex shadersLock;
+std::unordered_set<GLuint> fragCoordShaders, fragCoordPrograms;
+bool usesFragCoord(GLuint program) {
+    std::lock_guard<std::mutex> guard(shadersLock);
+    return fragCoordPrograms.count(program) != 0;
+}
+void checkProgramOnScreen() {
+    if (contextScale() < 2 || !drawingOnScreen()) return;
+    GLint program = binding(kCurrentProgram);
+    if (program && usesFragCoord(GLuint(program))) dropToOne("a shader that reads gl_FragCoord draws on the screen");
+}
+
+// Framebuffers the screen's pixels are read through, at the size the program asked for: per context, as
+// framebuffers aren't shared.
+struct ReadTarget {
+    GLuint framebuffer = 0, renderbuffer = 0;
+    GLsizei width = 0, height = 0;
+};
+struct ReadTargets {
+    ReadTarget small, resolved;
+};
+std::mutex targetsLock;
+std::unordered_map<CGLContextObj, ReadTargets> targetsByContext;
+
+void sizeTarget(ReadTarget &target, GLsizei width, GLsizei height) {
+    if (!target.framebuffer) {
+        glGenFramebuffers(1, &target.framebuffer);
+        glGenRenderbuffers(1, &target.renderbuffer);
+    }
+    if (target.width == width && target.height == height) return;
+    GLint previous = binding(0x8CA7 /* GL_RENDERBUFFER_BINDING */);
+    glBindRenderbuffer(kRenderbuffer, target.renderbuffer);
+    glRenderbufferStorage(kRenderbuffer, GL_RGBA8, width, height);
+    glBindRenderbuffer(kRenderbuffer, GLuint(previous));
+    glBindFramebuffer(kDrawFramebuffer, target.framebuffer);
+    glFramebufferRenderbuffer(kDrawFramebuffer, kColorAttachment0, kRenderbuffer, target.renderbuffer);
+    target.width = width, target.height = height;
+}
+
+// Runs `read` with the screen's pixels of the box (in points) at (0, 0) of the read framebuffer, scaled down
+// to the box's size, then puts the framebuffer bindings back.
+template <typename Read> void readScreenScaled(GLint x, GLint y, GLsizei width, GLsizei height, int scale, Read read) {
+    CGLContextObj cgl = CGLGetCurrentContext();
+    ReadTargets *targets;
+    {
+        std::lock_guard<std::mutex> guard(targetsLock);
+        targets = &targetsByContext[cgl];
+    }
+    GLint drawFramebuffer = binding(kDrawFramebufferBinding);
+    GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+    if (scissor) glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(kDrawFramebuffer, 0);
+    GLint samples = binding(GL_SAMPLE_BUFFERS);
+    GLint x0 = x * scale, y0 = y * scale, x1 = (x + width) * scale, y1 = (y + height) * scale;
+    GLuint source = 0;
+    if (samples > 0) {  // a multisampled screen is resolved at its own size first
+        sizeTarget(targets->resolved, std::max(x1, targets->resolved.width), std::max(y1, targets->resolved.height));
+        glBindFramebuffer(kDrawFramebuffer, targets->resolved.framebuffer);
+        glBlitFramebuffer(x0, y0, x1, y1, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        source = targets->resolved.framebuffer;
+        glBindFramebuffer(kReadFramebuffer, source);
+    }
+    sizeTarget(targets->small, std::max<GLsizei>(width, 1), std::max<GLsizei>(height, 1));
+    glBindFramebuffer(kDrawFramebuffer, targets->small.framebuffer);
+    glBlitFramebuffer(x0, y0, x1, y1, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    glBindFramebuffer(kReadFramebuffer, targets->small.framebuffer);
+    read();
+    glBindFramebuffer(kReadFramebuffer, 0);
+    glBindFramebuffer(kDrawFramebuffer, GLuint(drawFramebuffer));
+    if (scissor) glEnable(GL_SCISSOR_TEST);
+}
+
+void *packPointer(Call &c, GuestAddr address) {
+    if (binding(kPixelPackBufferBinding)) return reinterpret_cast<void *>(uintptr_t(address));
+    return address ? c.mem.ptr<void>(address) : nullptr;
+}
+
+bool isDepthOrStencil(GLenum format) {
+    return format == GL_DEPTH_COMPONENT || format == GL_STENCIL_INDEX || format == 0x84F9 /* GL_DEPTH_STENCIL */;
+}
+
+void bindFramebuffer(Call &c, void (*bind)(GLenum, GLuint)) {
+    GLenum target = c.args.u32();
+    GLuint framebuffer = c.args.u32();
+    bind(target, framebuffer);
+    if (target == kReadFramebuffer) return;
+    reapplyBoxes();
+    if (framebuffer == 0) checkProgramOnScreen();
+}
+
+void blit(Call &c, void (*blitFn)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum)) {
+    GLint box[8];
+    for (GLint &value : box) value = c.args.i32();
+    GLbitfield mask = c.args.u32();
+    GLenum filter = c.args.u32();
+    int from = readScale(), to = drawScale();
+    for (int i = 0; i < 4; i++) box[i] *= from, box[4 + i] *= to;
+    blitFn(box[0], box[1], box[2], box[3], box[4], box[5], box[6], box[7], mask, filter);
+}
+
+// -[NSView wantsBestResolutionOpenGLSurface]: YES for a program told scale 1, until it drops to 1.
+BOOL bestResolution(id, SEL) { return !droppedToOne.load() && !offFromStart(); }
+[[maybe_unused]] const bool surfacesAtScreenScale = [] {
+    if (b32::appkit::guestHighResolution()) return false;
+    Method m = class_getInstanceMethod([NSView class], @selector(wantsBestResolutionOpenGLSurface));
+    if (m) method_setImplementation(m, (IMP)bestResolution);
+    return true;
+}();
+
+// A thunk here replaces opengl.mm's generated table entry of the same name, whichever file's statics run first
+// (ThunkRegistry keeps the first it is given).
+struct Replacing {
+    Replacing(const char *symbol, ThunkFn fn) { ThunkRegistry::all()[symbol] = fn; }
+};
+#define RETINA_THUNK(symbol)                                         \
+    static void thunk_##symbol(::b32::Call &c);                      \
+    static Replacing replacing_##symbol(#symbol, thunk_##symbol);    \
+    static void thunk_##symbol(::b32::Call &c)
+
+}  // namespace
+
+namespace b32::gl {
+// The viewport or scissor box the program set, for glGet: false when it set none (the host's answer stands).
+bool retinaBox(GLenum name, GLint out[4]) {
+    if (name != GL_VIEWPORT && name != GL_SCISSOR_BOX) return false;
+    CGLContextObj cgl = CGLGetCurrentContext();
+    std::lock_guard<std::mutex> guard(boxesLock);
+    auto it = boxesByContext.find(cgl);
+    if (it != boxesByContext.end()) {
+        const Boxes &boxes = it->second;
+        if (name == GL_VIEWPORT && boxes.viewportSet) return std::memcpy(out, boxes.viewport, sizeof boxes.viewport), true;
+        if (name == GL_SCISSOR_BOX && boxes.scissorSet) return std::memcpy(out, boxes.scissor, sizeof boxes.scissor), true;
+    }
+    // Never set: the host's box, which covers the surface, in points.
+    int scale = drawScale();
+    if (scale == 1) return false;
+    glGetIntegerv(name, out);
+    for (int i = 0; i < 4; i++) out[i] /= scale;
+    return true;
+}
+// After each present: a program that set its viewport once, before its view was on a screen of another scale
+// (Sheep Goes Left), has its boxes put to the host again at the scale the surface has now.
+void retinaAfterPresent() {
+    static const long dropAt = [] {
+        const char *setting = getenv("B32_GL_SCALE");
+        return setting && std::strncmp(setting, "drop:", 5) == 0 ? atol(setting + 5) : 0L;
+    }();
+    static std::atomic<long> presents{0};
+    if (dropAt && ++presents == dropAt) dropToOne("B32_GL_SCALE asked for it");
+    CGLContextObj cgl = CGLGetCurrentContext();
+    if (!cgl || !drawingOnScreen()) return;
+    int scale = contextScale();
+    {
+        std::lock_guard<std::mutex> guard(boxesLock);
+        auto it = boxesByContext.find(cgl);
+        if (it == boxesByContext.end() || it->second.appliedScale == scale) return;
+    }
+    if (tracing()) log("Retina: the surface's scale is now %d; boxes put again", scale);
+    reapplyBoxes();
+}
+// A surface size about to be set with CGLSetParameter's kCGLCPSurfaceBackingSize, by the program or by Bridge32: it
+// is multiplied by the main screen's scale, and the context counted as drawing at that scale.
+void retinaSetBackingSize(CGLContextObj cgl, GLint size[2]) {
+    int scale = 1;
+    if (active()) {
+        CGFloat screen = NSScreen.mainScreen.backingScaleFactor;
+        scale = screen >= 2 ? int(screen) : 1;
+    }
+    {
+        std::lock_guard<std::mutex> guard(sizedLock);
+        if (scale > 1) sizedByProgram[cgl] = scale;
+        else sizedByProgram.erase(cgl);
+    }
+    if (tracing()) log("Retina: a surface sized %d x %d is made %d x %d", size[0], size[1], size[0] * scale, size[1] * scale);
+    size[0] *= scale, size[1] *= scale;
+}
+// CGLGetParameter's kCGLCPSurfaceBackingSize: the size as the program gave it.
+void retinaGetBackingSize(CGLContextObj cgl, GLint size[2]) {
+    if (int scale = programSizedScale(cgl)) size[0] /= scale, size[1] /= scale;
+}
+// Called with each GLSL shader's source (core/gl/opengl.mm).
+void retinaShaderSource(GLuint shader, const std::string &source) {
+    if (source.find("gl_FragCoord") == std::string::npos) return;
+    std::lock_guard<std::mutex> guard(shadersLock);
+    fragCoordShaders.insert(shader);
+}
+// Called with each ARB program's text as it is loaded (core/gl/opengl.mm).
+void retinaProgramString(GLenum target, const char *text, size_t length) {
+    if (target != GL_FRAGMENT_PROGRAM_ARB || contextScale() < 2) return;
+    if (std::string(text, length).find("fragment.position") != std::string::npos)
+        dropToOne("an ARB fragment program reads fragment.position");
+}
+}  // namespace b32::gl
+
+RETINA_THUNK(_glViewport) {
+    GLint box[4] = {c.args.i32(), c.args.i32(), c.args.i32(), c.args.i32()};
+    if (CGLContextObj cgl = CGLGetCurrentContext()) {
+        std::lock_guard<std::mutex> guard(boxesLock);
+        Boxes &boxes = boxesByContext[cgl];
+        std::memcpy(boxes.viewport, box, sizeof box);
+        boxes.viewportSet = true;
+        if (drawingOnScreen()) boxes.appliedScale = contextScale();
+    }
+    if (tracing())
+        log("Retina: glViewport %d %d %d %d on framebuffer %d at scale %d (context %d)", box[0], box[1], box[2], box[3],
+            binding(kDrawFramebufferBinding), drawScale(), contextScale());
+    applyViewport(box, drawScale());
+}
+RETINA_THUNK(_glScissor) {
+    GLint box[4] = {c.args.i32(), c.args.i32(), c.args.i32(), c.args.i32()};
+    if (CGLContextObj cgl = CGLGetCurrentContext()) {
+        std::lock_guard<std::mutex> guard(boxesLock);
+        Boxes &boxes = boxesByContext[cgl];
+        std::memcpy(boxes.scissor, box, sizeof box);
+        boxes.scissorSet = true;
+        if (drawingOnScreen()) boxes.appliedScale = contextScale();
+    }
+    applyScissor(box, drawScale());
+}
+RETINA_THUNK(_glLineWidth) { glLineWidth(c.args.f32() * float(drawScale())); }
+RETINA_THUNK(_glPointSize) { glPointSize(c.args.f32() * float(drawScale())); }
+// glPopAttrib may put back a viewport or scissor box set at another scale: the host's own answer is taken again.
+RETINA_THUNK(_glPopAttrib) {
+    glPopAttrib();
+    if (CGLContextObj cgl = CGLGetCurrentContext()) {
+        std::lock_guard<std::mutex> guard(boxesLock);
+        boxesByContext.erase(cgl);
+    }
+}
+RETINA_THUNK(_glBindFramebuffer) { bindFramebuffer(c, glBindFramebuffer); }
+RETINA_THUNK(_glBindFramebufferEXT) { bindFramebuffer(c, glBindFramebufferEXT); }
+RETINA_THUNK(_glBlitFramebuffer) { blit(c, glBlitFramebuffer); }
+RETINA_THUNK(_glBlitFramebufferEXT) { blit(c, glBlitFramebufferEXT); }
+
+// void glReadPixels(x, y, width, height, format, type, pixels)
+RETINA_THUNK(_glReadPixels) {
+    GLint x = c.args.i32(), y = c.args.i32();
+    GLsizei width = c.args.i32(), height = c.args.i32();
+    GLenum format = c.args.u32(), type = c.args.u32();
+    void *pixels = packPointer(c, c.args.ptr());
+    int scale = readScale();
+    if (scale > 1 && isDepthOrStencil(format)) {
+        dropToOne("the program reads the screen's depth or stencil");
+        scale = 1;
+    }
+    if (scale == 1) return glReadPixels(x, y, width, height, format, type, pixels);
+    readScreenScaled(x, y, width, height, scale, [&] { glReadPixels(0, 0, width, height, format, type, pixels); });
+}
+// void glCopyTexImage2D(target, level, internal, x, y, width, height, border)
+RETINA_THUNK(_glCopyTexImage2D) {
+    GLenum target = c.args.u32();
+    GLint level = c.args.i32();
+    GLenum internal = c.args.u32();
+    GLint x = c.args.i32(), y = c.args.i32();
+    GLsizei width = c.args.i32(), height = c.args.i32();
+    GLint border = c.args.i32();
+    int scale = readScale();
+    if (scale == 1 || isDepthOrStencil(internal) || internal == GL_DEPTH_COMPONENT16 || internal == GL_DEPTH_COMPONENT24 ||
+        internal == GL_DEPTH_COMPONENT32)
+        return glCopyTexImage2D(target, level, internal, x, y, width, height, border);
+    readScreenScaled(x, y, width, height, scale, [&] { glCopyTexImage2D(target, level, internal, 0, 0, width, height, border); });
+}
+// void glCopyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height)
+RETINA_THUNK(_glCopyTexSubImage2D) {
+    GLenum target = c.args.u32();
+    GLint level = c.args.i32(), xoffset = c.args.i32(), yoffset = c.args.i32();
+    GLint x = c.args.i32(), y = c.args.i32();
+    GLsizei width = c.args.i32(), height = c.args.i32();
+    int scale = readScale();
+    GLint format = 0;
+    if (scale > 1) glGetTexLevelParameteriv(target, level, GL_TEXTURE_INTERNAL_FORMAT, &format);
+    if (scale == 1 || format == GL_DEPTH_COMPONENT || format == GL_DEPTH_COMPONENT16 || format == GL_DEPTH_COMPONENT24 ||
+        format == GL_DEPTH_COMPONENT32)
+        return glCopyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height);
+    readScreenScaled(x, y, width, height, scale,
+                     [&] { glCopyTexSubImage2D(target, level, xoffset, yoffset, 0, 0, width, height); });
+}
+
+// Pixel drawing on the screen, which has no scale: the program drops to 1 first.
+RETINA_THUNK(_glDrawPixels) {
+    GLsizei width = c.args.i32(), height = c.args.i32();
+    GLenum format = c.args.u32(), type = c.args.u32();
+    GuestAddr pixels = c.args.ptr();
+    if (drawScale() > 1) dropToOne("the program draws pixels on the screen (glDrawPixels)");
+    GLint unpack = binding(0x88EF /* GL_PIXEL_UNPACK_BUFFER_BINDING */);
+    glDrawPixels(width, height, format, type,
+                 unpack ? reinterpret_cast<void *>(uintptr_t(pixels)) : pixels ? c.mem.ptr<void>(pixels) : nullptr);
+}
+RETINA_THUNK(_glBitmap) {
+    GLsizei width = c.args.i32(), height = c.args.i32();
+    GLfloat xorig = c.args.f32(), yorig = c.args.f32(), xmove = c.args.f32(), ymove = c.args.f32();
+    GuestAddr bitmap = c.args.ptr();
+    if (drawScale() > 1) dropToOne("the program draws bitmaps on the screen (glBitmap)");
+    GLint unpack = binding(0x88EF);
+    glBitmap(width, height, xorig, yorig, xmove, ymove,
+             unpack ? reinterpret_cast<const GLubyte *>(uintptr_t(bitmap)) : bitmap ? c.mem.ptr<GLubyte>(bitmap) : nullptr);
+}
+RETINA_THUNK(_glCopyPixels) {
+    GLint x = c.args.i32(), y = c.args.i32();
+    GLsizei width = c.args.i32(), height = c.args.i32();
+    GLenum type = c.args.u32();
+    if (drawScale() > 1 || readScale() > 1) dropToOne("the program copies pixels on the screen (glCopyPixels)");
+    glCopyPixels(x, y, width, height, type);
+}
+
+// Which programs have a shader that reads gl_FragCoord, and whether one is put to use on the screen.
+RETINA_THUNK(_glAttachShader) {
+    GLuint program = c.args.u32(), shader = c.args.u32();
+    glAttachShader(program, shader);
+    std::lock_guard<std::mutex> guard(shadersLock);
+    if (fragCoordShaders.count(shader)) fragCoordPrograms.insert(program);
+}
+RETINA_THUNK(_glAttachObjectARB) { thunk__glAttachShader(c); }
+RETINA_THUNK(_glUseProgram) {
+    glUseProgram(c.args.u32());
+    checkProgramOnScreen();
+}
+RETINA_THUNK(_glUseProgramObjectARB) { thunk__glUseProgram(c); }

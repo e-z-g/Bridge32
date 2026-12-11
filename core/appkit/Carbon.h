@@ -117,6 +117,10 @@ uint32_t guestCGLHandle(CGLContextObj context);
 // host's byte-swapped copy of Apple's own types): false if there is none.
 bool resourceBytes(uint32_t type, int16_t id, std::vector<uint8_t> &out);
 
+// Whether the program says it supports high-resolution displays (B32GuestHighResolution, or the wrapper's
+// NSHighResolutionCapable when that is missing): it is told the real backing scale. core/appkit/appkit.mm
+bool guestHighResolution();
+
 }  // namespace b32::appkit
 
 }  // namespace b32

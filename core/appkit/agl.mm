@@ -25,6 +25,9 @@ namespace b32::gl {
 // core/gl/opengl.mm
 void swapGuestPixels();
 void snapshotPresented();
+void retinaAfterPresent();  // core/gl/retina.mm
+void retinaSetBackingSize(CGLContextObj cgl, GLint size[2]);
+void retinaGetBackingSize(CGLContextObj cgl, GLint size[2]);
 }
 
 namespace {
@@ -305,6 +308,7 @@ B32_THUNK(_aglSetFullScreen) {
     GLint size[2] = {c.args.i32(), c.args.i32()};
     log("aglSetFullScreen %d x %d", size[0], size[1]);
     context.view = b32::appkit::carbonFullScreenView(size[0], size[1]);
+    if (size[0] > 0 && size[1] > 0) b32::gl::retinaSetBackingSize(context.CGLContextObj, size);
     if (size[0] > 0 && size[1] > 0) CGLSetParameter(context.CGLContextObj, kCGLCPSurfaceBackingSize, size);
     if (size[0] > 0 && size[1] > 0) CGLEnable(context.CGLContextObj, kCGLCESurfaceBackingSize);
     [context update];
@@ -329,6 +333,7 @@ B32_THUNK(_aglUpdateContext) {
 B32_THUNK(_aglSwapBuffers) {
     b32::gl::snapshotPresented();
     [contextOf(c.args.u32()) flushBuffer];
+    b32::gl::retinaAfterPresent();
     b32::appkit::pumpForPresent();
 }
 // GLboolean aglEnable(ctx, pname) and aglDisable: the AGL_BUFFER_RECT and AGL_SWAP_RECT switches, which a
@@ -510,6 +515,7 @@ B32_THUNK(_CGLSetParameter) {
     GuestAddr in = c.args.ptr();
     GLint values[4] = {};
     for (int i = 0; i < cglParameterCount(pname) && in; i++) values[i] = c.mem.read<int32_t>(in + i * 4);
+    if (pname == kCGLCPSurfaceBackingSize) b32::gl::retinaSetBackingSize(context, values);
     c.ret(uint32_t(CGLSetParameter(context, pname, values)));
 }
 B32_THUNK(_CGLGetParameter) {
@@ -518,6 +524,7 @@ B32_THUNK(_CGLGetParameter) {
     GuestAddr out = c.args.ptr();
     GLint values[4] = {};
     CGLError error = CGLGetParameter(context, pname, values);
+    if (pname == kCGLCPSurfaceBackingSize) b32::gl::retinaGetBackingSize(context, values);
     for (int i = 0; i < cglParameterCount(pname) && out; i++) c.mem.write<int32_t>(out + i * 4, values[i]);
     c.ret(uint32_t(error));
 }
@@ -537,6 +544,7 @@ void setCGLFullScreen(Call &c) {
     context.view = b32::appkit::carbonFullScreenView(width, height);
     GLint size[2] = {width, height};
     if (width > 0 && height > 0) {
+        b32::gl::retinaSetBackingSize(cgl, size);
         CGLSetParameter(cgl, kCGLCPSurfaceBackingSize, size);
         CGLEnable(cgl, kCGLCESurfaceBackingSize);
     }

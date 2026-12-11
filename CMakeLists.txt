@@ -233,7 +233,7 @@ if(B32_MAC)
         message(FATAL_ERROR "The AppKit shell is the Mac guests' and needs Unicorn in external/unicorn")
     endif()
     target_sources(b32core PRIVATE core/objc/foundation.mm core/objc/legacytables.mm core/objc/nxmaptable.mm core/appkit/appkit.mm core/appkit/compat.mm
-        core/appkit/macsys.mm core/appkit/carbon.mm core/appkit/carbon_ui.mm core/appkit/carbon_files.mm core/appkit/quickdraw.mm core/appkit/qddraw.mm core/appkit/listmgr.mm core/appkit/classicui.mm core/appkit/ats.mm core/appkit/hitheme.mm core/appkit/agl.mm core/appkit/glut.mm core/appkit/movies.mm core/appkit/controller.mm core/gl/opengl.mm core/gl/anaglyph.mm core/audio/hal.mm core/audio/qtmusic.mm)
+        core/appkit/macsys.mm core/appkit/carbon.mm core/appkit/carbon_ui.mm core/appkit/carbon_files.mm core/appkit/quickdraw.mm core/appkit/qddraw.mm core/appkit/listmgr.mm core/appkit/classicui.mm core/appkit/ats.mm core/appkit/hitheme.mm core/appkit/agl.mm core/appkit/glut.mm core/appkit/movies.mm core/appkit/controller.mm core/gl/opengl.mm core/gl/retina.mm core/gl/anaglyph.mm core/audio/hal.mm core/audio/qtmusic.mm)
     # The PowerPC guest's values are converted to and from big-endian field by field; its sample data passes as
     # it is, in the byte order its stream format names.
     target_sources(b32core PRIVATE core/audio/audiounit.mm core/audio/audioqueue.mm core/audio/openal.mm core/audio/soundmanager.mm)
