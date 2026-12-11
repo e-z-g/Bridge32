@@ -2040,6 +2040,42 @@ B32_THUNK(_RectMatrix) {
                          0x40000000};  // the last column is Fract (2.30): 0, 0, 1
     for (int i = 0; i < 9; i++) c.mem.write<int32_t>(matrix + uint32_t(i) * 4, values[i]);
 }
+// MatrixRecord: Fixed matrix[3][3] (ImageCompression.h), a point taken as the row [x y 1] times it; the last column is
+// Fract (2.30). void SetIdentityMatrix(MatrixRecord *).
+B32_THUNK(_SetIdentityMatrix) {
+    GuestAddr matrix = c.args.ptr();
+    if (!matrix) return;
+    const int32_t values[9] = {0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000};
+    for (int i = 0; i < 9; i++) c.mem.write<int32_t>(matrix + uint32_t(i) * 4, values[i]);
+}
+// void ScaleMatrix(MatrixRecord *m, Fixed scaleX, Fixed scaleY, Fixed aboutX, Fixed aboutY): "concatenates" a scaling
+// about the anchor onto what is in m (QuickTime Compression and Decompression Reference): m times
+// [[sx 0 0] [0 sy 0] [ax(1-sx) ay(1-sy) 1]], so the third column is unchanged.
+B32_THUNK(_ScaleMatrix) {
+    GuestAddr matrix = c.args.ptr();
+    double sx = int32_t(c.args.u32()) / 65536.0, sy = int32_t(c.args.u32()) / 65536.0;
+    double ax = int32_t(c.args.u32()) / 65536.0, ay = int32_t(c.args.u32()) / 65536.0;
+    if (!matrix) return;
+    for (uint32_t row = 0; row < 3; row++) {
+        GuestAddr at = matrix + row * 12;
+        double m0 = c.mem.read<int32_t>(at) / 65536.0, m1 = c.mem.read<int32_t>(at + 4) / 65536.0;
+        double w = c.mem.read<int32_t>(at + 8) / 1073741824.0;
+        c.mem.write<int32_t>(at, int32_t(lround((m0 * sx + w * ax * (1 - sx)) * 65536)));
+        c.mem.write<int32_t>(at + 4, int32_t(lround((m1 * sy + w * ay * (1 - sy)) * 65536)));
+    }
+}
+// OSErr FindCodec(CodecType, CodecComponent specCodec, CompressorComponent *, DecompressorComponent *): there are no
+// codec components here (a sequence decompresses only a PixMap's own description, below), so both are 0 and the
+// answer is noCodecErr (-8961, MacErrors.h). SDL 1.2's Quartz YUV overlay (SDL_QuartzYUV.m, 1.2.8 to 1.2.13) asks for
+// 'y420' and on an error makes its overlay in software instead.
+B32_THUNK(_FindCodec) {
+    c.args.u32();
+    c.args.u32();
+    GuestAddr compressor = c.args.ptr(), decompressor = c.args.ptr();
+    if (compressor) c.mem.write<uint32_t>(compressor, 0);
+    if (decompressor) c.mem.write<uint32_t>(decompressor, 0);
+    c.ret(uint32_t(-8961));
+}
 // OSErr DecompressSequenceBeginS(ImageSequence *, ImageDescriptionHandle, Ptr data, long dataSize, CGrafPtr port,
 // GDHandle, const Rect *srcRect, MatrixRecordPtr, short mode, RgnHandle mask, CodecFlags, CodecQ accuracy,
 // DecompressorComponent): the port 0 is the current one; no matrix is the identity.
@@ -2118,6 +2154,22 @@ B32_THUNK(_DecompressSequenceFrameS) {
     copyBits(c, src, dst, s, d, mode, sequence.masked ? &sequence.mask : nullptr, nullptr, {});
     b32::appkit::showAfterCopyInto(c.rt, dst.base);
     if (outFlags) c.mem.write<uint16_t>(outFlags, 0);
+    c.ret(0);
+}
+// OSErr SetDSequenceMatrix(ImageSequence, MatrixRecordPtr): the matrix for the next frame; NULL is the identity.
+B32_THUNK(_SetDSequenceMatrix) {
+    uint32_t id = c.args.u32();
+    GuestAddr matrix = c.args.ptr();
+    if (matrix && (c.mem.read<int32_t>(matrix + 4) || c.mem.read<int32_t>(matrix + 12))) {
+        log("SetDSequenceMatrix: a rotating or skewing matrix isn't drawn here");
+        return c.ret(uint32_t(-8960));  // codecErr
+    }
+    std::lock_guard guard(sequencesLock);
+    auto it = sequences.find(id);
+    if (it == sequences.end()) return c.ret(uint32_t(kParamErr));
+    DecompressSequence &sequence = it->second;
+    sequence.scaleX = matrix ? fixedValue(c.mem, matrix) : 1, sequence.scaleY = matrix ? fixedValue(c.mem, matrix + 16) : 1;
+    sequence.offsetX = matrix ? fixedValue(c.mem, matrix + 24) : 0, sequence.offsetY = matrix ? fixedValue(c.mem, matrix + 28) : 0;
     c.ret(0);
 }
 // OSErr CDSequenceEnd(ImageSequence)

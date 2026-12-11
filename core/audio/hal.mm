@@ -539,6 +539,26 @@ B32_THUNK(_AudioDeviceRemoveIOProc) {
     device.proc = 0;
     c.ret(0);
 }
+// OSStatus AudioDeviceCreateIOProcID(device, proc, client, AudioDeviceIOProcID *out) (10.5): AddIOProc's later form;
+// an AudioDeviceIOProcID is the AudioDeviceIOProc itself (AudioHardware.h, typedef AudioDeviceIOProc
+// AudioDeviceIOProcID), which AudioDeviceStart and Stop then take.
+B32_THUNK(_AudioDeviceCreateIOProcID) {
+    c.args.u32();
+    std::lock_guard guard(device.lock);
+    device.proc = c.args.ptr();
+    device.client = c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, device.proc);
+    c.ret(0);
+}
+// OSStatus AudioDeviceDestroyIOProcID(device, AudioDeviceIOProcID)
+B32_THUNK(_AudioDeviceDestroyIOProcID) {
+    std::lock_guard guard(device.lock);
+    stopUnit();
+    device.running = false;
+    device.proc = 0;
+    c.ret(0);
+}
 B32_THUNK(_AudioDeviceStart) {
     std::lock_guard guard(device.lock);
     OSStatus status = noErr;
