@@ -54,14 +54,15 @@ def main():
         merged["CFBundleIdentifier"] = "local.bridge32." + identifier
     merged.update({k: shell[k] for k in FROM_SHELL if k in shell})
     merged.setdefault("NSPrincipalClass", "NSApplication")
-    # A program that doesn't say it supports high-resolution displays ran on a Retina Mac at a backing scale of 1
-    # (magnified); the shell, built against today's SDK, would be given 2. StarCraft 1.18 sets its content size to its
-    # view's size in backing pixels from its frame-change notification, which at 2 doubled the window without end.
-    merged.setdefault("NSHighResolutionCapable", False)
-    # B32_HIGH_RESOLUTION=1 when wrapping: marked as supporting them all the same, for a program whose menus and text
-    # are otherwise blurred (its own drawing may stay at a backing scale of 1, as an OpenGL view does unless it asks).
-    if os.environ.get("B32_HIGH_RESOLUTION") == "1":
-        merged["NSHighResolutionCapable"] = True
+    # Retina for what macOS draws (menus, title bar, dialogs), scale 1 for what the program sees unless it says it
+    # supports high-resolution displays: the wrapper is always marked NSHighResolutionCapable, and the program's own
+    # answer goes in B32GuestHighResolution, by which Bridge32 tells a program that doesn't a backing scale of 1
+    # (core/appkit/appkit.mm). StarCraft 1.18 set its content size to its view's size in backing pixels from its
+    # frame-change notification, which at a scale of 2 doubled the window without end. B32_HIGH_RESOLUTION=1 when
+    # wrapping lets the program see the real scale all the same (The Island: Castaway 2 draws at full resolution).
+    guest_high = bool(merged.get("NSHighResolutionCapable", False)) or os.environ.get("B32_HIGH_RESOLUTION") == "1"
+    merged["NSHighResolutionCapable"] = True
+    merged["B32GuestHighResolution"] = guest_high
     with open(out_path, "wb") as f:
         plistlib.dump(merged, f)
 
