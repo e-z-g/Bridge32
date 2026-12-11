@@ -7,8 +7,6 @@
 #include "core/thunks/Format.h"
 
 #import <Foundation/Foundation.h>
-#include <unordered_map>
-#include <mutex>
 #include <vector>
 #include <objc/objc-sync.h>
 #include <objc/runtime.h>
@@ -357,27 +355,29 @@ B32_THUNK(_NSSearchPathForDirectoriesInDomains) {
 
 // --- @synchronized ------------------------------------------------------------------
 
-// @synchronized: the runtime keys its locks by the object's address alone, so a block whose object is freed
-// inside it (Fly Fu Pro's onExit) still leaves cleanly, and so does one that ends with objc_sync_exit(self)
-// after [super release] freed self (Xcode 2's XCAttributeDictionary). The guest's address keys a host token of
-// its own here, and the object is never looked at.
+// @synchronized: the runtime keys its locks by the object's address and never looks inside it, so
+// -release can leave a block that ends with objc_sync_exit(self) after [super release] freed self (Xcode 2's
+// XCAttributeDictionary does). Each thread remembers the host object each enter was given, so the exit finds
+// its lock without asking for an object that has gone.
 namespace {
-id syncToken(GuestAddr object) {
-    static std::mutex lock;
-    static std::unordered_map<GuestAddr, id> tokens;
-    std::lock_guard guard(lock);
-    id &token = tokens[object];
-    if (!token) token = [[NSObject alloc] init];
-    return token;
-}
+thread_local std::vector<std::pair<GuestAddr, id>> syncHeld;
 }  // namespace
 B32_THUNK(_objc_sync_enter) {
-    GuestAddr object = c.args.ptr();
-    c.ret(object ? uint32_t(objc_sync_enter(syncToken(object))) : 0u);
+    GuestAddr addr = c.args.ptr();
+    id host = bridge(c).toHost(addr);
+    syncHeld.emplace_back(addr, host);
+    c.ret(uint32_t(objc_sync_enter(host)));
 }
 B32_THUNK(_objc_sync_exit) {
-    GuestAddr object = c.args.ptr();
-    c.ret(object ? uint32_t(objc_sync_exit(syncToken(object))) : 0u);
+    GuestAddr addr = c.args.ptr();
+    for (auto it = syncHeld.rbegin(); it != syncHeld.rend(); ++it)
+        if (it->first == addr) {
+            id host = it->second;
+            syncHeld.erase(std::next(it).base());
+            c.ret(uint32_t(objc_sync_exit(host)));
+            return;
+        }
+    c.ret(uint32_t(objc_sync_exit(bridge(c).toHost(addr))));
 }
 
 // --- @try/@catch support: only reached once something throws -----------------------
