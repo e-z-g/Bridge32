@@ -139,7 +139,15 @@ if [ -d "$input/Contents" ]; then
     [ -n "$chdir_flag" ] && /usr/libexec/PlistBuddy -c "Add :B32GuestChdir bool true" "$out/Contents/Info.plist"
     # Where the app came from: a Mac App Store app checks its own bundle against "anchor apple generic" before its
     # receipt (The Island: Castaway 2), and the wrapper is signed ad hoc, so Bridge32 checks the original instead.
-    original=$(cd "$guest" 2>/dev/null && pwd -P) && /usr/libexec/PlistBuddy -c "Add :B32OriginalApp string $original" "$out/Contents/Info.plist"
+    # B32_KEEP_ORIGINAL=1 (an app that is to run on its own, away from the original): an untouched copy of an App
+    # Store original goes inside, in Contents/B32Original, and is the one checked.
+    if [ -n "${B32_KEEP_ORIGINAL:-}" ] && [ -d "$guest/Contents/_MASReceipt" ]; then
+        mkdir -p "$out/Contents/B32Original"
+        ditto "$guest" "$out/Contents/B32Original/$(basename "$guest")"
+        /usr/libexec/PlistBuddy -c "Add :B32OriginalApp string Contents/B32Original/$(basename "$guest")" "$out/Contents/Info.plist"
+    else
+        original=$(cd "$guest" 2>/dev/null && pwd -P) && /usr/libexec/PlistBuddy -c "Add :B32OriginalApp string $original" "$out/Contents/Info.plist"
+    fi
     if [ -z "$link" ]; then
     # Resource forks go alongside as plain files, since signing can't take them.
     (cd "$guest/Contents" && find . -type f -xattrname com.apple.ResourceFork) | while IFS= read -r file; do

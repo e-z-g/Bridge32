@@ -92,14 +92,30 @@ static void chooseLayoutFor(const char *executable) {
     if (wants) setenv("B32_HIGH_MEMORY", "1", 0);
 }
 
+// The guest libraries (GCC's libstdc++, OpenSSL and the like, i386 builds the host lacks): the folders B32_GUEST_LIBS
+// names, one or several separated by colons; else those an app exported to run on its own carries in
+// Contents/B32GuestLibs (lib and i386, as in the opener's GuestLibs folder).
+static void addGuestLibraries(b32::Runtime &rt) {
+    if (const char *dirs = getenv("B32_GUEST_LIBS")) {
+        for (NSString *dir in [@(dirs) componentsSeparatedByString:@":"]) if (dir.length) rt.addGuestLibraryDir(dir.fileSystemRepresentation);
+        return;
+    }
+    NSString *carried = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents/B32GuestLibs"];
+    for (NSString *sub in @[@"lib", @"i386"]) {
+        NSString *dir = [carried stringByAppendingPathComponent:sub];
+        BOOL isDir = NO;
+        if ([NSFileManager.defaultManager fileExistsAtPath:dir isDirectory:&isDir] && isDir)
+            rt.addGuestLibraryDir(dir.fileSystemRepresentation);
+    }
+}
+
 // Bridge32 --b32-exec <guest executable> <argv0> [args...]: another program the guest started (with
 // exec, fork and exec, or posix_spawn), a command-line tool more often than not. It runs as b32-run
 // would run it, with the wrapped app's frameworks to hand.
 int runStartedProgram(int argc, char **argv) {
     chooseLayoutFor(argv[2]);
     static b32::Runtime &rt = *new b32::Runtime(makeCpu);
-    if (const char *dirs = getenv("B32_GUEST_LIBS"))  // one folder, or several separated by colons
-            for (NSString *dir in [@(dirs) componentsSeparatedByString:@":"]) if (dir.length) rt.addGuestLibraryDir(dir.fileSystemRepresentation);
+    addGuestLibraries(rt);
     NSString *guest = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents/B32Guest"];
     rt.addGuestLibraryDir([guest stringByAppendingPathComponent:@"Frameworks"].fileSystemRepresentation);
     rt.load(argv[2]);
@@ -188,8 +204,7 @@ int main(int argc, char **argv) {
         // Never destroyed: quitting runs exit()'s static destructors while the
         // guest's threads are still running.
         static b32::Runtime &rt = *new b32::Runtime(makeCpu);
-        if (const char *dirs = getenv("B32_GUEST_LIBS"))  // one folder, or several separated by colons
-            for (NSString *dir in [@(dirs) componentsSeparatedByString:@":"]) if (dir.length) rt.addGuestLibraryDir(dir.fileSystemRepresentation);
+        addGuestLibraries(rt);
         // A guest's libraries: its Frameworks folder and, for apps that set
         // DYLD_LIBRARY_PATH in a launcher script, folders beside the executable.
         rt.addGuestLibraryDir([guest stringByAppendingPathComponent:@"Frameworks"].fileSystemRepresentation);

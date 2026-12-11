@@ -328,11 +328,13 @@ B32_THUNK(_SecCodeCheckValidity) {
 }
 // The app a wrapper was made from (B32OriginalApp, written by tools/make-app.sh) when a path names the wrapper
 // itself: the wrapper is signed ad hoc, the original keeps the signature the app was shipped with. Only while the
-// original is still there with the same bundle identifier.
+// original is still there with the same bundle identifier. A relative path is inside the wrapper (an untouched copy
+// of the original, B32_KEEP_ORIGINAL=1 to make-app.sh, for an app that is to run on its own).
 static CFURLRef originalForWrapper(CFURLRef url) {
     NSBundle *main = NSBundle.mainBundle;
     NSString *original = [main objectForInfoDictionaryKey:@"B32OriginalApp"];
     if (!url || !original) return nullptr;
+    if (!original.absolutePath) original = [main.bundlePath stringByAppendingPathComponent:original];
     NSString *path = [((__bridge NSURL *)url).path stringByStandardizingPath];
     if (![path isEqualToString:[main.bundlePath stringByStandardizingPath]]) return nullptr;
     NSBundle *source = [NSBundle bundleWithPath:original];
