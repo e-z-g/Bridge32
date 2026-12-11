@@ -262,10 +262,20 @@ void scheduleScriptedInput() {
                 log("scripted menu choice %ld,%ld; the menu bar:%s", long(menuIndex), long(itemIndex), titles.UTF8String);
                 if (menuIndex < 0 || menuIndex >= NSApp.mainMenu.numberOfItems) return;
                 NSMenu *menu = [NSApp.mainMenu itemAtIndex:menuIndex].submenu;
-                if (!menu || itemIndex < 1 || itemIndex > menu.numberOfItems) return;
+                if (!menu) return;
                 [menu.delegate menuNeedsUpdate:menu];
+                if (itemIndex < 1 || itemIndex > menu.numberOfItems) {
+                    // An item it doesn't have: the menu's items listed, to number the next run's choice.
+                    NSMutableString *items = [NSMutableString string];
+                    for (NSMenuItem *item in menu.itemArray) [items appendFormat:@" '%@'", item.title];
+                    log("  no item %ld; the menu:%s", long(itemIndex), items.UTF8String);
+                    return;
+                }
                 log("  choosing '%s'", [menu itemAtIndex:itemIndex - 1].title.UTF8String);
-                [menu performActionForItemAtIndex:itemIndex - 1];
+                // From a run-loop block, as macOS 26's menu bar delivers a choice, not from inside this main-queue
+                // block: a program that drains the main queue while it quits (Castaway 2) can't from inside one.
+                CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ [menu performActionForItemAtIndex:itemIndex - 1]; });
+                CFRunLoopWakeUp(CFRunLoopGetMain());
             });
             continue;
         }

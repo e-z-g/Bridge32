@@ -18,6 +18,7 @@
 #include <dispatch/dispatch.h>
 
 #include <mutex>
+#include <pthread.h>
 
 using namespace b32;
 
@@ -87,6 +88,13 @@ B32_THUNK(_dispatch_get_global_queue) {
     c.ret(guest(c, dispatch_get_global_queue(priority, c.args.u32())));
 }
 B32_THUNK(_dispatch_get_main_queue) { c.ret(guest(c, dispatch_get_main_queue())); }
+// CoreFoundation's private call that runs the blocks waiting on the main queue, which a program finds with dlsym
+// (The Island: Castaway 2's quit drains the main queue with it while it waits for its game thread, and crashed
+// calling the NULL it got). The host's runs the host's main queue, where the guest's main-queue blocks are.
+extern "C" void _dispatch_main_queue_callback_4CF(void *);
+B32_THUNK(__dispatch_main_queue_callback_4CF) {
+    if (pthread_main_np()) _dispatch_main_queue_callback_4CF(nullptr);
+}
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 B32_THUNK(_dispatch_get_current_queue) { c.ret(guest(c, dispatch_get_current_queue())); }
