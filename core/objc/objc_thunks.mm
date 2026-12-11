@@ -9,6 +9,7 @@
 #import <Foundation/Foundation.h>
 #include <unordered_map>
 #include <mutex>
+#include <vector>
 #include <objc/objc-sync.h>
 #include <objc/runtime.h>
 
@@ -357,8 +358,9 @@ B32_THUNK(_NSSearchPathForDirectoriesInDomains) {
 // --- @synchronized ------------------------------------------------------------------
 
 // @synchronized: the runtime keys its locks by the object's address alone, so a block whose object is freed
-// inside it (Fly Fu Pro's onExit) still leaves cleanly. The guest's address keys a host token of its own here,
-// and the object is never looked at.
+// inside it (Fly Fu Pro's onExit) still leaves cleanly, and so does one that ends with objc_sync_exit(self)
+// after [super release] freed self (Xcode 2's XCAttributeDictionary). The guest's address keys a host token of
+// its own here, and the object is never looked at.
 namespace {
 id syncToken(GuestAddr object) {
     static std::mutex lock;

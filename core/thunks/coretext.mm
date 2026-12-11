@@ -94,6 +94,12 @@ B32_THUNK(_CTFontDescriptorCopyAttribute) {
     c.ret(guest(c, descriptor && attribute ? CTFontDescriptorCopyAttribute(descriptor, attribute) : nullptr));
 }
 B32_THUNK(_CTFontCopyFullName) { c.ret(guest(c, CTFontCopyFullName(ref<CTFontRef>(c)))); }
+// CGFontRef CTFontGetGraphicsFont(CTFontRef): Tiger's and Leopard's name for what is now
+// CTFontCopyGraphicsFont(font, NULL); the font is the font's own, not a copy the caller owns.
+B32_THUNK(_CTFontGetGraphicsFont) {
+    CGFontRef graphics = CTFontCopyGraphicsFont(ref<CTFontRef>(c), nullptr);
+    c.ret(guest(c, graphics ? (CFTypeRef)CFAutorelease(graphics) : nullptr));
+}
 B32_THUNK(_CTFontGetSize) { c.retF32(float(CTFontGetSize(ref<CTFontRef>(c)))); }
 B32_THUNK(_CTFontGetAscent) { c.retF32(float(CTFontGetAscent(ref<CTFontRef>(c)))); }
 B32_THUNK(_CTFontGetLeading) { c.retF32(float(CTFontGetLeading(ref<CTFontRef>(c)))); }

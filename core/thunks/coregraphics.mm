@@ -11,6 +11,7 @@
 
 #import <Accelerate/Accelerate.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreText/CoreText.h>
 #import <Foundation/Foundation.h>
 
 #include <dlfcn.h>
@@ -775,6 +776,70 @@ B32_THUNK(_CGContextSetFontSize) {
     std::lock_guard guard(textLock);
     textStates[ctx].size = size;
 }
+
+// CGFontRef CGContextGetFont(CGContextRef): the font the guest set last, which CG doesn't hand back.
+B32_THUNK(_CGContextGetFont) {
+    auto ctx = ref<CGContextRef>(c);
+    std::lock_guard guard(textLock);
+    auto it = textStates.find(ctx);
+    c.ret(it != textStates.end() && it->second.font ? c.rt.bridge().toGuest((id)it->second.font) : 0);
+}
+
+// void CGContextShowGlyphsWithDeviceAdvances(CGContextRef, const CGGlyph *, const CGSize *advances, size_t):
+// the advances are two floats each in the guest.
+B32_THUNK(_CGContextShowGlyphsWithDeviceAdvances) {
+    auto ctx = ref<CGContextRef>(c);
+    GuestAddr glyphs = c.args.ptr(), advances = c.args.ptr();
+    size_t count = c.args.u32();
+    std::vector<CGGlyph> hostGlyphs = c.mem.readArray<CGGlyph>(glyphs, count);
+    std::vector<float> sizes = c.mem.readArray<float>(advances, count * 2);
+    std::vector<CGSize> hostAdvances(count);
+    for (size_t i = 0; i < count; i++) hostAdvances[i] = CGSizeMake(sizes[i * 2], sizes[i * 2 + 1]);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CGContextShowGlyphsWithAdvances(ctx, hostGlyphs.data(), hostAdvances.data(), count);
+#pragma clang diagnostic pop
+}
+
+// void CGFontGetGlyphsForUnicodes(CGFontRef, const UniChar[], CGGlyph[], size_t count): through a CTFont of the
+// same font, which is what answers it now.
+B32_THUNK(_CGFontGetGlyphsForUnicodes) {
+    auto font = ref<CGFontRef>(c);
+    GuestAddr characters = c.args.ptr(), glyphsOut = c.args.ptr();
+    size_t count = c.args.u32();
+    std::vector<UniChar> chars = c.mem.readArray<UniChar>(characters, count);
+    std::vector<CGGlyph> glyphs(count, 0);
+    if (CTFontRef ct = CTFontCreateWithGraphicsFont(font, 0, nullptr, nullptr)) {
+        CTFontGetGlyphsForCharacters(ct, chars.data(), glyphs.data(), CFIndex(count));
+        CFRelease(ct);
+    }
+    c.mem.writeArray<CGGlyph>(glyphsOut, glyphs.data(), count);
+}
+
+B32_THUNK(_CGContextAddCurveToPoint) {
+    auto ctx = ref<CGContextRef>(c);
+    CGFloat x1 = cgf(c), y1 = cgf(c), x2 = cgf(c), y2 = cgf(c), x = cgf(c);
+    CGContextAddCurveToPoint(ctx, x1, y1, x2, y2, x, cgf(c));
+}
+B32_THUNK(_CGContextStrokeRectWithWidth) {
+    auto ctx = ref<CGContextRef>(c);
+    CGRect r = rect(c);
+    CGContextStrokeRectWithWidth(ctx, r, cgf(c));
+}
+B32_THUNK(_CGContextSetPatternPhase) {
+    auto ctx = ref<CGContextRef>(c);
+    CGFloat w = cgs(c);
+    CGContextSetPatternPhase(ctx, CGSizeMake(w, cgs(c)));
+}
+
+// CoreGraphics Services, the window server's private calls (windows grouped to move and order together,
+// a window's opacity): there's no window server to ask here, so they succeed and do nothing.
+B32_THUNK(_CGSDefaultConnectionForThread) { c.ret(1); }
+B32_THUNK(_CGSAddWindowToWindowOrderingGroup) { c.ret(0); }
+B32_THUNK(_CGSRemoveFromOrderingGroup) { c.ret(0); }
+B32_THUNK(_CGSAddWindowToWindowMovementGroup) { c.ret(0); }
+B32_THUNK(_CGSRemoveWindowFromWindowMovementGroup) { c.ret(0); }
+B32_THUNK(_CGSSetWindowOpacity) { c.ret(0); }
 
 // void CGContextShowGlyphsAtPoint(CGContextRef, CGFloat x, CGFloat y, const CGGlyph glyphs[], size_t count)
 namespace {

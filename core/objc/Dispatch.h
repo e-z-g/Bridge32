@@ -34,6 +34,9 @@ bool overrideAcceptsSuper(OverrideFn fn);
 // Whether a host NSHashTable was made (by the guest) with a personality that isn't objects, so
 // it holds plain guest values (overrides.mm).
 bool isRawHashTable(id table);
+// What a CF collection the guest made holds as plain guest values rather than objects: 1 for its
+// values, 2 for its keys, 0 for neither (core/thunks/corefoundation.mm).
+int rawCollectionFlags(id collection);
 // Decides from the receiver alone (without reading arguments) whether the
 // override applies, e.g. -bounds only for UIScreen.
 using OverrideCondition = bool (*)(id receiver);

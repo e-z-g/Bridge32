@@ -8,6 +8,7 @@
 #include "core/Runtime.h"
 #include "core/objc/Blocks.h"
 #include "core/objc/Bridge.h"
+#include "core/objc/Dispatch.h"
 
 #import <Foundation/Foundation.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -105,6 +106,8 @@ constexpr CFunction kCoreFoundation[] = {
     {"CFStringUppercase", "v:oo"}, {"CFStringCreateArrayBySeparatingStrings", "o:ooo"},
     {"CFStringAppend", "v:oo"},
     // Mutable string edits and lookups Xcode 3's plug-ins make (a CFRange is its two words).
+    // CoreFoundation's private character-set tests, which Xcode 2's text code calls (a UTF32Char and a set).
+    {"CFUniCharIsMemberOf", "B:uu"}, {"CFUniCharGetBidiCategory", "B:u"},
     {"CFStringReplace", "v:ozzo"}, {"CFStringInsert", "v:ozo"}, {"CFStringTrimWhitespace", "v:o"},
     {"CFStringCompareWithOptions", "z:oozzz"}, {"CFStringCreateWithFileSystemRepresentation", "o:op"},
     {"CFUUIDCreateFromString", "o:oo"}, {"CFUUIDGetTypeID", "z:"},
@@ -172,6 +175,7 @@ GuestAddr guestValue(Call &c, bool raw, const void *value) {
     return raw ? GuestAddr(uintptr_t(value)) : bridge(c).toGuest((id)value);
 }
 }  // namespace
+int b32::objc::rawCollectionFlags(id collection) { return rawFlags(collection); }
 
 // CFArrayRef CFArrayCreate(CFAllocatorRef, const void **values, CFIndex count, const CFArrayCallBacks *)
 // HFS paths (kCFURLHFSPathStyle, 1): "Volume:folder:file", relative when it starts with ':', an empty part between
@@ -453,6 +457,54 @@ B32_THUNK(_CFArrayGetFirstIndexOfValue) {
 }
 
 // CFIndex CFArrayGetCountOfValue(CFArrayRef, CFRange, const void *value)
+// const uint8_t *CFUniCharGetBitmapPtrForPlane(uint32_t charset, uint32_t plane): the host's 8 KB bitmap of a
+// set's characters in a plane, copied into the guest's heap the first time it's asked for.
+B32_THUNK(_CFUniCharGetBitmapPtrForPlane) {
+    static auto function = reinterpret_cast<const uint8_t *(*)(uint32_t, uint32_t)>(
+        dlsym(RTLD_DEFAULT, "CFUniCharGetBitmapPtrForPlane"));
+    static std::mutex lock;
+    static std::map<std::pair<uint32_t, uint32_t>, GuestAddr> copies;
+    uint32_t set = c.args.u32(), plane = c.args.u32();
+    std::lock_guard guard(lock);
+    auto it = copies.find({set, plane});
+    if (it == copies.end()) {
+        const uint8_t *bits = function ? function(set, plane) : nullptr;
+        GuestAddr copy = 0;
+        if (bits) {
+            copy = c.heap.alloc(8192);
+            c.mem.copyIn(copy, bits, 8192);
+        }
+        it = copies.emplace(std::make_pair(set, plane), copy).first;
+    }
+    c.ret(it->second);
+}
+// const void *CFUniCharGetUnicodePropertyDataForPlane(uint32_t property, uint32_t plane): a table the
+// caller indexes itself, so it's copied into the guest's heap. The combining (0) and bidi (1) properties
+// are byte tables whose first 256 bytes give each page's block, the first block being that index itself:
+// table[(table[ch >> 8] << 8) + (ch & 0xFF)]. So it is (the largest block + 1) * 256 bytes. Any other
+// property has a table of another shape, and has no answer here.
+B32_THUNK(_CFUniCharGetUnicodePropertyDataForPlane) {
+    static auto function = reinterpret_cast<const uint8_t *(*)(uint32_t, uint32_t)>(
+        dlsym(RTLD_DEFAULT, "CFUniCharGetUnicodePropertyDataForPlane"));
+    static std::mutex lock;
+    static std::map<std::pair<uint32_t, uint32_t>, GuestAddr> copies;
+    uint32_t property = c.args.u32(), plane = c.args.u32();
+    std::lock_guard guard(lock);
+    auto it = copies.find({property, plane});
+    if (it == copies.end()) {
+        const uint8_t *table = function && property <= 1 ? function(property, plane) : nullptr;
+        GuestAddr copy = 0;
+        if (table) {
+            uint32_t blocks = 0;
+            for (int i = 0; i < 256; i++) blocks = std::max<uint32_t>(blocks, table[i]);
+            copy = c.heap.alloc((blocks + 1) * 256);
+            c.mem.copyIn(copy, table, (blocks + 1) * 256);
+        }
+        it = copies.emplace(std::make_pair(property, plane), copy).first;
+    }
+    c.ret(it->second);
+}
+
 B32_THUNK(_CFArrayGetCountOfValue) {
     id array = bridge(c).toHost(c.args.ptr());
     CFRange r = range(c);

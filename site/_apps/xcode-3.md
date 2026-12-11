@@ -64,6 +64,16 @@ reports:
     screenshots:
       - url: https://github.com/user-attachments/assets/94dd4884-1e95-4e0c-9ae2-a0ef7fbd1a82
         caption: Overview showing the 10.5 base SDK
+  - date: 2026-11-22
+    bridge32: "882ddb78"
+    pr: 25
+    guest: i386
+    level: 3
+    source: pr
+    notes: Opens the BMI Calculator project into its project window and stays up. Its base SDK shows as missing because the project asks for 10.6.
+    screenshots:
+      - url: https://github.com/user-attachments/assets/06ce7a3a-2a8c-4e5a-896b-65ebac60b990
+        caption: BMI Calculator's project window
 ---
 
 Xcode takes the wrapped app's `Contents` for its Developer folder. To give it the base SDK and

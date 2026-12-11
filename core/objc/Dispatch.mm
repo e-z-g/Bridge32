@@ -283,7 +283,10 @@ HostCall &hostCall(const std::string &types, const char *selName, const std::str
         "seekToEndOfFile", "offsetInFile", "seekToFileOffset:", "truncateFileAtOffset:", "fileSize", "physicalMemory"};
     bool wide = std::strstr(selName, "LongLong") != nullptr || std::strstr(selName, "Int64") != nullptr ||
                 wideSelectors.count(selName);
-    std::string key = (wide ? "W" : "N") + types;
+    // Methods that answer a CF object as a plain pointer (NSFont's -ctFontRef: a CTFontRef as const void *).
+    bool cfPointer = false;
+    for (const char *name : {"ctFontRef", "_ctFontRef"}) cfPointer = cfPointer || std::strcmp(selName, name) == 0;
+    std::string key = (wide ? "W" : "N") + std::string(cfPointer ? "C" : "") + types;
     // Which doubles are CGFloats depends on the guest's encoding, or else the selector.
     if (types.find('d') != std::string::npos) key += guestTypes ? "|" + *guestTypes : std::string("/") + selName;
     std::lock_guard guard(lock);
@@ -301,7 +304,7 @@ HostCall &hostCall(const std::string &types, const char *selName, const std::str
         markWide(a);
         a.code = isCFRef(a) ? '@' : a.code;
     }
-    if (isCFRef(call->sig.ret)) call->sig.ret.code = '@';
+    if (isCFRef(call->sig.ret) || (cfPointer && call->sig.ret.code == '^')) call->sig.ret.code = '@';
     for (const auto &a : call->sig.args) call->argTypes.push_back(ffiType(a));
     if (ffi_prep_cif(&call->cif, FFI_DEFAULT_ABI, unsigned(call->argTypes.size()), ffiType(call->sig.ret),
                      call->argTypes.data()) != FFI_OK)
@@ -909,6 +912,24 @@ void trampolineEntry(ffi_cif *cif, void *ret, void **args, void *user) {
         return;
     }
     Bridge &bridge = *t->bridge;
+    // A guest NSDictionary subclass of the time can count more pairs than it enumerates (Xcode 2's
+    // XCAttributeDictionary counts the pairs it was given, and two keys can share a slot). The Foundation
+    // of the time copied a dictionary by enumerating it; today's trusts -count and leaves the copy a slot of
+    // garbage. The host is told how many the dictionary enumerates. A keyEnumerator that asks -count itself
+    // gets the guest's own answer.
+    static thread_local const void *counting = nullptr;
+    if (std::strcmp(bridge.selName(t->sel), "count") == 0) {
+        id self = *static_cast<id *>(args[0]);
+        if (self && !object_isClass(self) && self != counting && [self isKindOfClass:[NSDictionary class]]) {
+            counting = (__bridge const void *)self;
+            NSUInteger n = 0;
+            NSEnumerator *keys = [self keyEnumerator];
+            while ([keys nextObject]) n++;
+            counting = nullptr;
+            *static_cast<ffi_arg *>(ret) = n;
+            return;
+        }
+    }
     // B32_TRACE_CALLS=1 logs every host-to-guest method call; any other
     // value logs the calls whose selector contains it.
     static const char *trace = getenv("B32_TRACE_CALLS");

@@ -151,6 +151,20 @@ B32_OVERRIDE("appendFormat:") {
 
 B32_OVERRIDE("arrayWithObjects:") { returnObject(o, sendSel(o, @selector(arrayWithArray:), nilTerminated(o))); }
 B32_OVERRIDE("setWithObjects:") { returnObject(o, sendSel(o, @selector(setWithArray:), nilTerminated(o))); }
+
+// An array the guest made with CFArrayCreateMutable and callbacks that aren't objects' holds plain guest
+// values (core/thunks/corefoundation.mm: Xcode 2's bookmarks). Handed to a method that copies it, the
+// host would retain the values as pointers, so the copy is made of the objects they stand for.
+B32_OVERRIDE("arrayWithArray:", "initWithArray:") {
+    id array = o.bridge.toHost(o.args.ptr());
+    if (array && (rawCollectionFlags(array) & 1)) {
+        NSMutableArray *objects = [NSMutableArray array];
+        for (CFIndex i = 0, n = CFArrayGetCount((CFArrayRef)array); i < n; i++)
+            [objects addObject:o.bridge.toHost(GuestAddr(uintptr_t(CFArrayGetValueAtIndex((CFArrayRef)array, i))))];
+        array = objects;
+    }
+    returnObject(o, sendSel(o, o.sel, array));
+}
 B32_OVERRIDE("initWithObjects:") { returnObject(o, sendSel(o, @selector(initWithArray:), nilTerminated(o))); }
 
 B32_OVERRIDE("dictionaryWithObjectsAndKeys:", "initWithObjectsAndKeys:") {

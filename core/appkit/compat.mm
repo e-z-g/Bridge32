@@ -389,3 +389,35 @@ Class documentClassForType(id self, SEL _cmd, NSString *typeName) {
     return true;
 }();
 }  // namespace
+
+// NSProcList and NSProcInfo came from Apple's private vmutils framework (Xcode 2's debugger and build
+// tools list running processes with them), which today's macOS doesn't have. A guest that hands the
+// class over needs one on the host; these answer nil to any message, as a system with no processes to
+// list would.
+namespace {
+id answerNil(id, SEL) { return nil; }
+}  // namespace
+@interface NSProcList : NSObject
+@end
+@implementation NSProcList
++ (BOOL)resolveClassMethod:(SEL)sel {
+    class_addMethod(object_getClass(self), sel, reinterpret_cast<IMP>(answerNil), "@@:");
+    return YES;
+}
++ (BOOL)resolveInstanceMethod:(SEL)sel {
+    class_addMethod(self, sel, reinterpret_cast<IMP>(answerNil), "@@:");
+    return YES;
+}
+@end
+@interface NSProcInfo : NSObject
+@end
+@implementation NSProcInfo
++ (BOOL)resolveClassMethod:(SEL)sel {
+    class_addMethod(object_getClass(self), sel, reinterpret_cast<IMP>(answerNil), "@@:");
+    return YES;
+}
++ (BOOL)resolveInstanceMethod:(SEL)sel {
+    class_addMethod(self, sel, reinterpret_cast<IMP>(answerNil), "@@:");
+    return YES;
+}
+@end
