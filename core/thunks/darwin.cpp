@@ -317,6 +317,32 @@ B32_THUNK(_NSLookupAndBindSymbol) {
     if (getenv("B32_TRACE_LOOKUP")) log("NSLookupAndBindSymbol(%s) -> 0x%08x (darwin.cpp)", name.c_str(), found);
     c.ret(found);
 }
+// NSModule NSModuleForSymbol(NSSymbol): an NSSymbol here is the symbol's address (NSAddressOfSymbol above), and the
+// module is the guest image that holds it, named by its header's address. Python 2's getpath.c (2.5, WITH_NEXT_FRAMEWORK)
+// finds its framework this way, NSModuleForSymbol(NSLookupAndBindSymbol("_Py_Initialize")) and then
+// NSLibraryNameForModule: py2app's programs, Ren'Py's games among them. 0 for an address in no guest image (a thunk).
+B32_THUNK(_NSModuleForSymbol) {
+    GuestAddr symbol = c.args.ptr();
+    for (size_t i = 0; i < c.rt.imageCount(); i++) {
+        const auto &image = c.rt.imageAt(i);
+        if (symbol >= image.base && symbol < image.end) return c.ret(image.base);
+    }
+    log("NSModuleForSymbol(0x%08x): in no guest image", symbol);
+    c.ret(0);
+}
+// const char *NSLibraryNameForModule(NSModule), NSNameOfModule(NSModule): the image's path (the same for a library
+// as for a module here), NULL for no image.
+namespace {
+GuestAddr moduleName(Call &c, GuestAddr module) {
+    for (size_t i = 0; module && i < c.rt.imageCount(); i++) {
+        const auto &image = c.rt.imageAt(i);
+        if (image.base == module) return c.rt.internString(image.path);
+    }
+    return 0;
+}
+}  // namespace
+B32_THUNK(_NSLibraryNameForModule) { c.ret(moduleName(c, c.args.ptr())); }
+B32_THUNK(_NSNameOfModule) { c.ret(moduleName(c, c.args.ptr())); }
 namespace {
 // The section named, in the 32-bit Mach-O whose header is at `header` in guest memory: the address of its
 // struct section (68 bytes: sectname, segname, addr, size, ...) among the load commands, or 0.

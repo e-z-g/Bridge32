@@ -609,8 +609,23 @@ ClassInfo *Bridge::makeStub(Class host, const std::string &name) {
     meta->super = superInfo ? superInfo->meta : cls;
 
     GuestMemory &mem = rt_.mem();
-    cls->addr = rt_.heap().calloc(1, layout32::kClassSize);
-    meta->addr = rt_.heap().calloc(1, layout32::kClassSize);
+    // As long as the Objective-C 1 runtime's struct objc_class (objc-class.h, 10.4u SDK: isa, super_class, name,
+    // version, info, instance_size, ivars, methodLists, cache, protocols; 40 bytes on i386), with the name, info
+    // (CLS_CLASS 1, CLS_META 2) and instance size filled in: code of that time reads them from the record itself
+    // (PyObjC 1.x's _objc.so, cls->name, in Ren'Py's games). The modern class_t fields Bridge32 reads (isa, super)
+    // are at the same offsets.
+    constexpr uint32_t kLegacyClassSize = 40, kLegacyName = 8, kLegacyInfo = 16, kLegacyInstanceSize = 20;
+    cls->addr = rt_.heap().calloc(1, kLegacyClassSize);
+    meta->addr = rt_.heap().calloc(1, kLegacyClassSize);
+    {
+        GuestAddr nameString = rt_.internString(name);
+        rt_.mem().write<uint32_t>(cls->addr + kLegacyName, nameString);
+        rt_.mem().write<uint32_t>(meta->addr + kLegacyName, nameString);
+        rt_.mem().write<uint32_t>(cls->addr + kLegacyInfo, 0x1);
+        rt_.mem().write<uint32_t>(meta->addr + kLegacyInfo, 0x2);
+        rt_.mem().write<uint32_t>(cls->addr + kLegacyInstanceSize, cls->instanceSize);
+        rt_.mem().write<uint32_t>(meta->addr + kLegacyInstanceSize, kLegacyClassSize);
+    }
     ClassInfo *rootMeta = meta;
     while (rootMeta->super && rootMeta->super->isMeta) rootMeta = rootMeta->super;
     mem.write<uint32_t>(cls->addr + layout32::kClassIsa, meta->addr);

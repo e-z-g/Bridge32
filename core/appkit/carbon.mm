@@ -280,6 +280,40 @@ B32_THUNK(_CFBundleGetFunctionPointerForName) {
     c.ret(code);
 }
 
+// void *CFBundleGetDataPointerForName(CFBundleRef, CFStringRef name): the address of a variable or constant, looked for
+// the bundle's own guest exports, then what Bridge32 serves as data (its data symbols, Objective-C data, the host's
+// object constants). NULL for none.
+namespace {
+GuestAddr bundleDataPointer(Call &c, CFBundleRef bundle, NSString *name) {
+    if (![name isKindOfClass:[NSString class]] || !name.length) return 0;
+    std::string symbol = std::string("_") + name.UTF8String;
+    GuestAddr found = 0;
+    if (uint32_t library = bundle ? guestBundleLibrary(c, bundle) : 0) found = c.rt.librarySymbol(library, symbol);
+    // Not lookUp, which gives a function's thunk stub: a caller reads a variable through what it gets, and PyObjC read
+    // a stub's code as a string.
+    if (!found) found = c.rt.dataSymbol(symbol);
+    if (!found) found = bridge(c).resolveDataSymbol(symbol);
+    if (!found) found = bridge(c).resolveHostConstant(symbol);
+    if (!found) log("CFBundleGetDataPointerForName(%s): none here", name.UTF8String);
+    return found;
+}
+}  // namespace
+B32_THUNK(_CFBundleGetDataPointerForName) {
+    CFBundleRef bundle = (__bridge CFBundleRef)object(c);
+    NSString *name = object(c);
+    c.ret(bundleDataPointer(c, bundle, name));
+}
+// void CFBundleGetDataPointersForNames(CFBundleRef, CFArrayRef names, void *pointers[]): one at a time, as above.
+// PyObjC's Foundation and AppKit modules get the frameworks' constants so (Ren'Py's games).
+B32_THUNK(_CFBundleGetDataPointersForNames) {
+    CFBundleRef bundle = (__bridge CFBundleRef)object(c);
+    NSArray *names = object(c);
+    GuestAddr out = c.args.ptr();
+    if (![names isKindOfClass:[NSArray class]] || !out) return;
+    for (NSUInteger i = 0; i < names.count; i++)
+        c.mem.write<uint32_t>(out + uint32_t(i) * 4, bundleDataPointer(c, bundle, names[i]));
+}
+
 // --- File Manager: FSRef is opaque and the same on both sides ------------------------------
 // The rest isn't for a big-endian guest: UTF-16 names, 64-bit outputs and the
 // catalog info structure, which have the host's byte order, get thunks of their

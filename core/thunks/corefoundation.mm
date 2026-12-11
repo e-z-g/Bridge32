@@ -781,7 +781,6 @@ B32_THUNK(_CFRunLoopTimerCreate) {
 
 // The characters live in host memory; "no direct pointer" is always allowed.
 B32_THUNK(_CFStringGetCharactersPtr) { c.ret(0); }
-B32_THUNK(_CFBundleGetDataPointerForName) { c.ret(0); }
 
 // CFStringRef CFStringCreateWithFormat(CFAllocatorRef, CFDictionaryRef options, CFStringRef format, ...)
 B32_THUNK(_CFStringCreateWithFormat) {

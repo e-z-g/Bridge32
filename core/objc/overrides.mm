@@ -278,15 +278,20 @@ B32_OVERRIDE_WHEN(isData, "enumerateByteRangesUsingBlock:") {
 // own drawRect: is wx's. objc_msgSend, handed out before, sent it from the view's class again, to wx's method, which
 // called it again, until the stack ran out (MooPuu). A method returning a struct keeps objc_msgSend, as before:
 // whether the guest returns it in memory isn't known from the host's types.
+// The stub calls the host's implementation as it was when the IMP was asked for, as the runtime's IMP is: PyObjC 1.x
+// takes [NSBundle methodForSelector:@selector(bundleForClass:)], then adds its own +bundleForClass: to NSBundle and calls
+// the first from it; a send starting at NSBundle reached the new method again, until the stack ran out (Ren'Py's
+// games, 11 December 2026).
 
 namespace {
 struct HostImp {
     GuestAddr cls, sel;
     bool fpret;
+    IMP imp;  // the host's, when asked for
 };
 std::mutex hostImpsLock;
 std::vector<HostImp> hostImps;
-std::map<std::pair<GuestAddr, GuestAddr>, GuestAddr> hostImpStubs;
+std::map<std::tuple<GuestAddr, GuestAddr, IMP>, GuestAddr> hostImpStubs;
 
 void callHostImp(Call &c) {
     HostImp imp;
@@ -300,12 +305,7 @@ void callHostImp(Call &c) {
         c.cpu.setResult64(0);
         return;
     }
-    GuestAddr super = c.heap.alloc(8);  // struct objc_super { receiver, class }
-    c.mem.write<uint32_t>(super, receiver);
-    c.mem.write<uint32_t>(super + 4, imp.cls);
-    c.cpu.setArg(0, super);
-    bridge.msgSend(c, false, Bridge::SuperKind::Super, imp.fpret);
-    c.heap.free(super);
+    bridge.sendToHostImp(c, receiver, imp.sel, imp.imp);
 }
 ThunkPrefix hostImpThunks("__b32imp$", callHostImp);
 
@@ -320,9 +320,10 @@ GuestAddr hostImp(Bridge &bridge, ClassInfo *cls, GuestAddr sel) {
     while (*types && std::strchr("rnNoORV", *types)) types++;
     if (*types == '{' || *types == '(') return send;
     std::lock_guard guard(hostImpsLock);
-    auto key = std::make_pair(cls->addr, sel);
+    IMP impl = method_getImplementation(method);
+    auto key = std::make_tuple(cls->addr, sel, impl);
     if (auto it = hostImpStubs.find(key); it != hostImpStubs.end()) return it->second;
-    hostImps.push_back({cls->addr, sel, *types == 'f' || *types == 'd'});
+    hostImps.push_back({cls->addr, sel, *types == 'f' || *types == 'd', impl});
     GuestAddr stub = bridge.runtime().thunks().stubFor("__b32imp$" + std::to_string(hostImps.size() - 1));
     hostImpStubs[key] = stub;
     return stub;

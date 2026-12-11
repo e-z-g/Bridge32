@@ -200,6 +200,20 @@ B32_THUNK(_class_addMethod) {
     GuestAddr sel = c.args.u32(), imp = c.args.ptr(), types = c.args.ptr();
     c.ret(cls && bridge(c).addMethod(cls, sel, imp, types ? c.mem.cstr(types) : "", false) ? 1 : 0);
 }
+// void class_addMethods(Class, struct objc_method_list *), the Objective-C 1 runtime's (objc-class.h, 10.4u SDK):
+// {obsolete, method_count, {SEL, types, IMP}...}, i386 12 bytes a method. A list added later is searched first, so
+// its methods replace ones of the same selector. PyObjC 1.x (Ren'Py's games through py2app) adds its methods this way.
+B32_THUNK(_class_addMethods) {
+    ClassInfo *cls = classArg(c);
+    GuestAddr list = c.args.ptr();
+    if (!cls || !list) return;
+    int32_t count = c.mem.read<int32_t>(list + 4);
+    for (int32_t i = 0; i < count; i++) {
+        GuestAddr m = list + 8 + uint32_t(i) * 12;
+        GuestAddr sel = c.mem.read<uint32_t>(m), types = c.mem.read<uint32_t>(m + 4), imp = c.mem.read<uint32_t>(m + 8);
+        if (sel && imp) bridge(c).addMethod(cls, sel, imp, types ? c.mem.cstr(types) : "", true);
+    }
+}
 // IMP class_replaceMethod(Class, SEL, IMP, const char *types)
 B32_THUNK(_class_replaceMethod) {
     ClassInfo *cls = classArg(c);

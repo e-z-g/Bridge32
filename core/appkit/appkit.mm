@@ -63,6 +63,15 @@ bool isApplicationClass(id receiver) { return object_isClass(receiver) && [(Clas
 }  // namespace
 
 B32_DATA(_NSApp, 4) {}
+// const float *NSFontIdentityMatrix (NSFont.h): six floats, the identity transform {1, 0, 0, 1, 0, 0}. A data import
+// with no entry here is bound to a function stub, which a caller reads as the pointer (PyObjC's _AppKit.so read the
+// stub's code, 0x9090c3f4, as the matrix's address: Ren'Py's games).
+B32_DATA(_NSFontIdentityMatrix, 4) {
+    GuestAddr matrix = rt.heap().calloc(6, 4);
+    rt.mem().write<float>(matrix, 1.0f);
+    rt.mem().write<float>(matrix + 12, 1.0f);
+    rt.mem().write<uint32_t>(addr, matrix);
+}
 
 // B32_CLICKS="seconds:x,y seconds:x,y-x2,y2 seconds:@x,y seconds:kCODE seconds:mN,I ...": input for a test run with no one at the
 // screen, posted into the application's own event queue (nothing outside it is moved or pressed). A point is

@@ -370,6 +370,8 @@ private:
 
 public:
     void forgetMutableBytesOf(id data);  // for the sentinel
+    // Calls a host IMP fixed earlier (methodForSelector:'s answer) with the guest's arguments: hostDispatch's `direct`.
+    void sendToHostImp(Call &c, GuestAddr receiver, GuestAddr sel, IMP imp) { hostDispatch(c, receiver, sel, nullptr, false, imp); }
 private:
 };
 
