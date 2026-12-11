@@ -1398,7 +1398,8 @@ void keepUnderPicture(NSWindow *under, NSWindow *picture) {
     under.ignoresMouseEvents = YES;
     setCoveringWindow(under);
     [under makeKeyAndOrderFront:nil];
-    [under makeMainWindow];
+    // AppKit raises when a window that cannot be main is made so (Lost Souls' borderless Cocoa window).
+    if (under.canBecomeMainWindow) [under makeMainWindow];
 }
 }  // namespace
 NSView *carbonFullScreenView(int &width, int &height) {

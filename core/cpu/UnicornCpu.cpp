@@ -214,8 +214,11 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
                           args += buf;
                           if (i == 0) args += ", args";
                       }
-                      log("B32_TRACE_PCS: 0x%08llx reached (%llu) on thread %p%s", (unsigned long long)address,
-                          (unsigned long long)n, (void *)pthread_self(), args.c_str());
+                      // and eax, which just after a call is what the call returned
+                      uint32_t eax = 0;
+                      uc_reg_read(uc, UC_X86_REG_EAX, &eax);
+                      log("B32_TRACE_PCS: 0x%08llx reached (%llu) on thread %p%s; eax 0x%x", (unsigned long long)address,
+                          (unsigned long long)n, (void *)pthread_self(), args.c_str(), eax);
                       // B32_TRACE_STACK=lo-hi: the words of the stack above (1024 of them) that lie in that range,
                       // the candidates for return addresses into that code, where frames have no frame pointers
                       // (an optimised Windows program's: Spec Ops' road to ExitProcess).

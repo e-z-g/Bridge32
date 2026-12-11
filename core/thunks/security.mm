@@ -14,6 +14,11 @@
 #include <Security/Security.h>
 #include <dlfcn.h>
 
+#include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
 using namespace b32;
 
 // OSStatus SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result)
@@ -205,6 +210,13 @@ constexpr CFunction kTrust[] = {
     // OSStatus SecKeyRawVerify(SecKeyRef, SecPadding, const uint8_t *signedData, size_t,
     //                          const uint8_t *sig, size_t)
     {"SecKeyRawVerify", "i:oupzpz"},
+    // A Mac App Store receipt read and its Apple signature checked through CMS (The Island: Castaway 2, 10 December
+    // 2026). CMSSignerStatus and OSStatus are 32-bit in both ABIs; CMSDecoderGetNumSigners has its own thunk below.
+    {"CMSDecoderCreate", "i:O"}, {"CMSDecoderUpdateMessage", "i:opz"}, {"CMSDecoderFinalizeMessage", "i:o"},
+    {"CMSDecoderCopyContent", "i:oO"},
+    // OSStatus CMSDecoderCopySignerStatus(CMSDecoderRef, size_t signerIndex, CFTypeRef policyOrArray,
+    //                                     Boolean evaluateSecTrust, CMSSignerStatus *, SecTrustRef *, OSStatus *)
+    {"CMSDecoderCopySignerStatus", "i:ozoBpOp"},
 };
 }  // namespace
 
@@ -314,11 +326,31 @@ B32_THUNK(_SecCodeCheckValidity) {
     b32::log("SecCodeCheckValidity = %d", int(status));
     c.ret(uint32_t(status));
 }
+// The app a wrapper was made from (B32OriginalApp, written by tools/make-app.sh) when a path names the wrapper
+// itself: the wrapper is signed ad hoc, the original keeps the signature the app was shipped with. Only while the
+// original is still there with the same bundle identifier.
+static CFURLRef originalForWrapper(CFURLRef url) {
+    NSBundle *main = NSBundle.mainBundle;
+    NSString *original = [main objectForInfoDictionaryKey:@"B32OriginalApp"];
+    if (!url || !original) return nullptr;
+    NSString *path = [((__bridge NSURL *)url).path stringByStandardizingPath];
+    if (![path isEqualToString:[main.bundlePath stringByStandardizingPath]]) return nullptr;
+    NSBundle *source = [NSBundle bundleWithPath:original];
+    if (!source || ![source.bundleIdentifier isEqualToString:main.bundleIdentifier]) return nullptr;
+    return (__bridge CFURLRef)[NSURL fileURLWithPath:original];
+}
 // OSStatus SecStaticCodeCreateWithPath(CFURLRef path, SecCSFlags flags, SecStaticCodeRef *staticCode)
+// A Mac App Store app checks its own bundle against "anchor apple generic" before reading its receipt (The Island:
+// Castaway 2, 10 December 2026): the wrapper's path is answered with the original app's.
 B32_THUNK(_SecStaticCodeCreateWithPath) {
     CFURLRef url = (CFURLRef)c.rt.bridge().toHost(c.args.ptr());
     SecCSFlags flags = c.args.u32();
     GuestAddr out = c.args.ptr();
+    if (CFURLRef original = originalForWrapper(url)) {
+        b32::log("SecStaticCodeCreateWithPath: the wrapper answered with the original, %s",
+                 [((__bridge NSURL *)original).path UTF8String]);
+        url = original;
+    }
     SecStaticCodeRef code = nullptr;
     OSStatus status = url ? SecStaticCodeCreateWithPath(url, flags, &code) : errSecCSInvalidObjectRef;
     if (out) c.mem.write<uint32_t>(out, code ? c.rt.bridge().toGuest((id)code) : 0);
@@ -329,7 +361,9 @@ B32_THUNK(_SecStaticCodeCheckValidity) {
     SecStaticCodeRef code = (SecStaticCodeRef)c.rt.bridge().toHost(c.args.ptr());
     SecCSFlags flags = c.args.u32();
     SecRequirementRef requirement = (SecRequirementRef)c.rt.bridge().toHost(c.args.ptr());
-    c.ret(uint32_t(code ? SecStaticCodeCheckValidity(code, flags, requirement) : errSecCSInvalidObjectRef));
+    OSStatus status = code ? SecStaticCodeCheckValidity(code, flags, requirement) : errSecCSInvalidObjectRef;
+    b32::log("SecStaticCodeCheckValidity = %d", int(status));
+    c.ret(uint32_t(status));
 }
 // OSStatus SecRequirementCreateWithString(CFStringRef text, SecCSFlags flags, SecRequirementRef *requirement)
 // (10.6): the host compiles the requirement; Adobe AIR 3.5 checks its own process against one at start-up.
@@ -484,4 +518,185 @@ B32_THUNK(_CCHmacUpdate) {
 B32_THUNK(_CCHmacFinal) {
     auto *ctx = opaque<CCHmacContext>(c, c.args.ptr());
     CCHmacFinal(ctx, c.mem.ptr<void>(c.args.ptr()));
+}
+
+// OSStatus CMSDecoderGetNumSigners(CMSDecoderRef, size_t *numSignersOut): the count is a 32-bit size_t in the guest.
+B32_THUNK(_CMSDecoderGetNumSigners) {
+    CMSDecoderRef decoder = (CMSDecoderRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    size_t count = 0;
+    OSStatus status = decoder ? CMSDecoderGetNumSigners(decoder, &count) : errSecParam;
+    if (out) c.mem.write<uint32_t>(out, uint32_t(count));
+    c.ret(uint32_t(status));
+}
+
+// --- SecAsn1 (10.7): DER decoding driven by the guest's own templates -------------------------------------------
+//
+// A Mac App Store receipt check decodes the receipt's attributes with SecAsn1Decode and templates of its own (The
+// Island: Castaway 2, 10 December 2026: a SET OF SEQUENCE { INTEGER, INTEGER, OCTET STRING }, then the values with
+// kSecAsn1IntegerTemplate, kSecAsn1UTF8StringTemplate and kSecAsn1IA5StringTemplate). The templates and the structures
+// they fill are in the guest's 32-bit layout (SecAsn1Template: kind, offset, sub, size; SecAsn1Item: length, data), so
+// they are read here in guest memory rather than handed to the host's decoder. What it knows: a SEQUENCE template
+// with its fields, SET OF and SEQUENCE OF, and primitive items; any other kind fails the decode with a log line.
+// Decoded bytes and arrays are guest allocations freed with the coder.
+namespace {
+constexpr uint32_t kAsn1TagMask = 0xff, kAsn1Optional = 0x100, kAsn1Group = 0x2000, kAsn1Sequence = 0x10,
+                   kAsn1Set = 0x11, kAsn1Constructed = 0x20;
+constexpr OSStatus kAsn1DecodeError = -26275;  // errSecDecode
+
+struct Asn1Coder {
+    std::vector<GuestAddr> blocks;
+};
+std::mutex gAsn1Lock;
+std::unordered_map<uint32_t, Asn1Coder> gAsn1Coders;
+uint32_t gAsn1NextCoder = 0x5ec0a000;
+
+struct Asn1Template {
+    uint32_t kind, offset;
+    GuestAddr sub;
+    uint32_t size;
+};
+
+struct Asn1Decoder {
+    Call &c;
+    Asn1Coder &coder;
+
+    Asn1Template entry(GuestAddr at) {
+        return {c.mem.read<uint32_t>(at), c.mem.read<uint32_t>(at + 4), c.mem.read<uint32_t>(at + 8),
+                c.mem.read<uint32_t>(at + 12)};
+    }
+    GuestAddr alloc(uint32_t size) {
+        GuestAddr block = c.rt.heap().alloc(size ? size : 1);
+        std::memset(c.mem.ptr<uint8_t>(block), 0, size ? size : 1);
+        coder.blocks.push_back(block);
+        return block;
+    }
+    // One TLV at [pos, end): its tag byte and content range. False if it does not fit.
+    bool element(const uint8_t *der, size_t &pos, size_t end, uint8_t &tag, size_t &start, size_t &length) {
+        if (pos + 2 > end) return false;
+        tag = der[pos++];
+        size_t n = der[pos++];
+        if (n & 0x80) {
+            size_t bytes = n & 0x7f;
+            if (bytes == 0 || bytes > 4 || pos + bytes > end) return false;
+            n = 0;
+            while (bytes--) n = (n << 8) | der[pos++];
+        }
+        if (n > end - pos) return false;
+        start = pos;
+        length = n;
+        pos += n;
+        return true;
+    }
+    static uint8_t expectedTag(uint32_t kind) {
+        uint8_t tag = uint8_t(kind & kAsn1TagMask);
+        uint8_t number = tag & 0x1f;
+        if (number == kAsn1Sequence || number == kAsn1Set) tag |= kAsn1Constructed;
+        return tag;
+    }
+    // A template's first entry describing what goes at dest.
+    bool decodeTop(GuestAddr templates, const uint8_t *der, size_t &pos, size_t end, GuestAddr dest) {
+        Asn1Template top = entry(templates);
+        if (!(top.kind & kAsn1Group) && (top.kind & 0x1f) == kAsn1Sequence) {
+            uint8_t tag;
+            size_t start, length;
+            if (!element(der, pos, end, tag, start, length) || tag != expectedTag(top.kind)) return false;
+            size_t inner = start, innerEnd = start + length;
+            for (GuestAddr at = templates + 16;; at += 16) {
+                Asn1Template field = entry(at);
+                if (field.kind == 0) break;
+                if (!decodeOne(field, der, inner, innerEnd, dest + top.offset)) return false;
+            }
+            return true;
+        }
+        return decodeOne(top, der, pos, end, dest);
+    }
+    bool decodeOne(const Asn1Template &t, const uint8_t *der, size_t &pos, size_t end, GuestAddr base) {
+        uint32_t flags = t.kind & ~kAsn1TagMask;
+        if (flags & ~(kAsn1Optional | kAsn1Group)) {
+            log("SecAsn1Decode: template kind 0x%x is not handled", t.kind);
+            return false;
+        }
+        size_t save = pos;
+        uint8_t tag;
+        size_t start, length;
+        if (!element(der, pos, end, tag, start, length) || tag != expectedTag(t.kind)) {
+            pos = save;
+            return (t.kind & kAsn1Optional) != 0;
+        }
+        if (t.kind & kAsn1Group) {
+            if (!t.sub) return false;
+            uint32_t size = entry(t.sub).size;
+            std::vector<GuestAddr> items;
+            size_t inner = start, innerEnd = start + length;
+            while (inner < innerEnd) {
+                GuestAddr item = alloc(size);
+                if (!decodeTop(t.sub, der, inner, innerEnd, item)) return false;
+                items.push_back(item);
+            }
+            GuestAddr array = alloc(uint32_t(items.size() + 1) * 4);
+            for (size_t k = 0; k < items.size(); k++) c.mem.write<uint32_t>(array + uint32_t(k) * 4, items[k]);
+            c.mem.write<uint32_t>(base + t.offset, array);
+            return true;
+        }
+        GuestAddr data = alloc(uint32_t(length));
+        std::memcpy(c.mem.ptr<uint8_t>(data), der + start, length);
+        c.mem.write<uint32_t>(base + t.offset, uint32_t(length));
+        c.mem.write<uint32_t>(base + t.offset + 4, data);
+        return true;
+    }
+};
+
+// Security's one-item templates, in the guest's layout: the item's tag, then a terminating entry.
+void writeItemTemplate(Runtime &rt, GuestAddr addr, uint32_t tag) {
+    rt.mem().write<uint32_t>(addr, tag);
+    rt.mem().write<uint32_t>(addr + 4, 0);
+    rt.mem().write<uint32_t>(addr + 8, 0);
+    rt.mem().write<uint32_t>(addr + 12, 8);  // sizeof(SecAsn1Item)
+    for (uint32_t k = 16; k < 32; k += 4) rt.mem().write<uint32_t>(addr + k, 0);
+}
+}  // namespace
+
+B32_DATA(_kSecAsn1IntegerTemplate, 32) { writeItemTemplate(rt, addr, 0x02); }
+B32_DATA(_kSecAsn1OctetStringTemplate, 32) { writeItemTemplate(rt, addr, 0x04); }
+B32_DATA(_kSecAsn1UTF8StringTemplate, 32) { writeItemTemplate(rt, addr, 0x0c); }
+B32_DATA(_kSecAsn1IA5StringTemplate, 32) { writeItemTemplate(rt, addr, 0x16); }
+
+// OSStatus SecAsn1CoderCreate(SecAsn1CoderRef *coder)
+B32_THUNK(_SecAsn1CoderCreate) {
+    GuestAddr out = c.args.ptr();
+    std::lock_guard<std::mutex> lock(gAsn1Lock);
+    uint32_t coder = gAsn1NextCoder++;
+    gAsn1Coders[coder];
+    if (out) c.mem.write<uint32_t>(out, coder);
+    c.ret(0);
+}
+// OSStatus SecAsn1CoderRelease(SecAsn1CoderRef coder)
+B32_THUNK(_SecAsn1CoderRelease) {
+    uint32_t coder = c.args.u32();
+    std::lock_guard<std::mutex> lock(gAsn1Lock);
+    auto found = gAsn1Coders.find(coder);
+    if (found == gAsn1Coders.end()) return c.ret(uint32_t(errSecParam));
+    for (GuestAddr block : found->second.blocks) c.rt.heap().free(block);
+    gAsn1Coders.erase(found);
+    c.ret(0);
+}
+// OSStatus SecAsn1Decode(SecAsn1CoderRef coder, const void *src, size_t len, const SecAsn1Template *templates,
+//                        void *dest)
+B32_THUNK(_SecAsn1Decode) {
+    uint32_t coder = c.args.u32();
+    GuestAddr src = c.args.ptr();
+    uint32_t length = c.args.u32();
+    GuestAddr templates = c.args.ptr();
+    GuestAddr dest = c.args.ptr();
+    std::lock_guard<std::mutex> lock(gAsn1Lock);
+    auto found = gAsn1Coders.find(coder);
+    if (found == gAsn1Coders.end() || !src || !templates || !dest) return c.ret(uint32_t(errSecParam));
+    std::vector<uint8_t> der(length);
+    std::memcpy(der.data(), c.mem.ptr<uint8_t>(src), length);
+    Asn1Decoder decoder{c, found->second};
+    size_t pos = 0;
+    bool ok = decoder.decodeTop(templates, der.data(), pos, der.size(), dest);
+    if (!ok) log("SecAsn1Decode: %u bytes did not match the template at 0x%08x", length, templates);
+    c.ret(uint32_t(ok ? 0 : kAsn1DecodeError));
 }

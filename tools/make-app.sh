@@ -137,6 +137,9 @@ if [ -d "$input/Contents" ]; then
     fi
     python3 -I "$here/merge-mac-plist.py" "$guest/Contents/Info.plist" "$root/app/mac/Info.plist" "$out/Contents/Info.plist" "$executable"
     [ -n "$chdir_flag" ] && /usr/libexec/PlistBuddy -c "Add :B32GuestChdir bool true" "$out/Contents/Info.plist"
+    # Where the app came from: a Mac App Store app checks its own bundle against "anchor apple generic" before its
+    # receipt (The Island: Castaway 2), and the wrapper is signed ad hoc, so Bridge32 checks the original instead.
+    original=$(cd "$guest" 2>/dev/null && pwd -P) && /usr/libexec/PlistBuddy -c "Add :B32OriginalApp string $original" "$out/Contents/Info.plist"
     if [ -z "$link" ]; then
     # Resource forks go alongside as plain files, since signing can't take them.
     (cd "$guest/Contents" && find . -type f -xattrname com.apple.ResourceFork) | while IFS= read -r file; do
