@@ -888,6 +888,11 @@ B32_THUNK(_freopen) {
     c.ret(f);
 }
 B32_THUNK(_fileno) { c.ret(uint32_t(::fileno(hostFile(c, c.args.ptr())))); }
+// int fwide(FILE *, int mode): the host stream's orientation, set as asked if it has none yet.
+B32_THUNK(_fwide) {
+    FILE *f = hostFile(c, c.args.ptr());
+    c.ret(uint32_t(::fwide(f, c.args.i32())));
+}
 // FILE *popen(const char *command, const char *mode) and int pclose(FILE *): the host's shell runs
 // the command, and Bridge32 the program it starts if that's a guest's (Xcode 3 asks its gcc this
 // way what it predefines).

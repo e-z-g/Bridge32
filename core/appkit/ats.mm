@@ -898,6 +898,31 @@ B32_THUNK(_ATSUOffsetToPosition) {
 }
 // OSStatus ATSUGetLineControl(ATSUTextLayout, UniCharArrayOffset, ATSUAttributeTag, ByteCount, void *value,
 // ByteCount *actual): the line's ascent (8) and descent (9), as Fixed, from its first run's font.
+// OSStatus ATSUSetTabArray(ATSUTextLayout, const ATSUTab[], ItemCount): tab stops aren't used in drawing here; the
+// layout is checked and the call succeeds.
+B32_THUNK(_ATSUSetTabArray) {
+    uint32_t handle = c.args.u32();
+    std::lock_guard guard(atsuiLock);
+    c.ret(layouts.count(handle) ? uint32_t(kNoErr) : uint32_t(kInvalidLayoutStatus));
+}
+// OSStatus ATSUTextMoved(ATSUTextLayout, ConstUniCharArrayPtr newLocation): the same text, now at another address.
+B32_THUNK(_ATSUTextMoved) {
+    uint32_t handle = c.args.u32();
+    GuestAddr text = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    it->second.text = text;
+    c.ret(uint32_t(kNoErr));
+}
+// OSStatus ATSUSetLineControls(ATSUTextLayout, UniCharArrayOffset lineStart, ItemCount, const ATSUAttributeTag[],
+// const ByteCount[], const ATSUAttributeValuePtr[]): a line's controls aren't kept apart from the layout's here; the
+// layout is checked and the call succeeds.
+B32_THUNK(_ATSUSetLineControls) {
+    uint32_t handle = c.args.u32();
+    std::lock_guard guard(atsuiLock);
+    c.ret(layouts.count(handle) ? uint32_t(kNoErr) : uint32_t(kInvalidLayoutStatus));
+}
 B32_THUNK(_ATSUGetLineControl) {
     uint32_t handle = c.args.u32();
     c.args.u32();

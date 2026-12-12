@@ -702,3 +702,64 @@ B32_THUNK(_SecAsn1Decode) {
     if (!ok) log("SecAsn1Decode: %u bytes did not match the template at 0x%08x", length, templates);
     c.ret(uint32_t(ok ? 0 : kAsn1DecodeError));
 }
+
+// The Security transforms of 10.7 (SecTransform.h, SecEncodeTransform.h, SecDecodeTransform.h,
+// SecDigestTransform.h), the host's: Bass Cat, Treble Cat and My Donut Days decode base64 and take SHA-1 digests
+// with them. Transforms, values and results are CF objects, passed through the bridge; a created or executed result
+// belongs to the guest (+1), as the headers say. An error goes back the same way.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+namespace {
+void writeTransformError(Call &c, GuestAddr out, CFErrorRef error) {
+    if (out) c.mem.write<uint32_t>(out, error ? c.rt.bridge().toGuest((id)error) : 0);
+    else if (error) CFRelease(error);
+}
+}  // namespace
+// SecTransformRef SecDecodeTransformCreate(CFTypeRef type, CFErrorRef *), SecEncodeTransformCreate (the same)
+B32_THUNK(_SecDecodeTransformCreate) {
+    CFTypeRef type = (CFTypeRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr errorOut = c.args.ptr();
+    CFErrorRef error = nullptr;
+    SecTransformRef t = SecDecodeTransformCreate(type, &error);
+    writeTransformError(c, errorOut, error);
+    c.ret(t ? c.rt.bridge().toGuest((id)t) : 0);
+}
+B32_THUNK(_SecEncodeTransformCreate) {
+    CFTypeRef type = (CFTypeRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr errorOut = c.args.ptr();
+    CFErrorRef error = nullptr;
+    SecTransformRef t = SecEncodeTransformCreate(type, &error);
+    writeTransformError(c, errorOut, error);
+    c.ret(t ? c.rt.bridge().toGuest((id)t) : 0);
+}
+// SecTransformRef SecDigestTransformCreate(CFTypeRef type, CFIndex length, CFErrorRef *)
+B32_THUNK(_SecDigestTransformCreate) {
+    CFTypeRef type = (CFTypeRef)c.rt.bridge().toHost(c.args.ptr());
+    CFIndex length = c.args.i32();
+    GuestAddr errorOut = c.args.ptr();
+    CFErrorRef error = nullptr;
+    SecTransformRef t = SecDigestTransformCreate(type, length, &error);
+    writeTransformError(c, errorOut, error);
+    c.ret(t ? c.rt.bridge().toGuest((id)t) : 0);
+}
+// Boolean SecTransformSetAttribute(SecTransformRef, CFStringRef key, CFTypeRef value, CFErrorRef *)
+B32_THUNK(_SecTransformSetAttribute) {
+    SecTransformRef t = (SecTransformRef)c.rt.bridge().toHost(c.args.ptr());
+    CFStringRef key = (CFStringRef)c.rt.bridge().toHost(c.args.ptr());
+    CFTypeRef value = (CFTypeRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr errorOut = c.args.ptr();
+    CFErrorRef error = nullptr;
+    Boolean ok = t && key ? SecTransformSetAttribute(t, key, value, &error) : false;
+    writeTransformError(c, errorOut, error);
+    c.ret(ok ? 1u : 0u);
+}
+// CFTypeRef SecTransformExecute(SecTransformRef, CFErrorRef *)
+B32_THUNK(_SecTransformExecute) {
+    SecTransformRef t = (SecTransformRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr errorOut = c.args.ptr();
+    CFErrorRef error = nullptr;
+    CFTypeRef result = t ? SecTransformExecute(t, &error) : nullptr;
+    writeTransformError(c, errorOut, error);
+    c.ret(result ? c.rt.bridge().toGuest((id)result) : 0);
+}
+#pragma clang diagnostic pop

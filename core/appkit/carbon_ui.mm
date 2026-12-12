@@ -1981,8 +1981,8 @@ bool clearIfUnderFullScreen(CWindow *w) {
     return true;
 }
 }  // namespace
-B32_THUNK(_ShowWindow) {
-    CWindow *w = windowOf(c.args.ptr());
+namespace {
+void showWindowNow(Call &c, CWindow *w) {
     __block bool wasVisible = true;
     if (w) runOnMainThread(^{
             wasVisible = w->window.visible;
@@ -2001,11 +2001,13 @@ B32_THUNK(_ShowWindow) {
     }
     if (w) drawUserPanes(w);
 }
-B32_THUNK(_HideWindow) {
-    CWindow *w = windowOf(c.args.ptr());
+void hideWindowNow(Call &c, CWindow *w) {
     if (w) runOnMainThread(^{ [w->window orderOut:nil]; });
     linkWindows(c);
 }
+}  // namespace
+B32_THUNK(_ShowWindow) { showWindowNow(c, windowOf(c.args.ptr())); }
+B32_THUNK(_HideWindow) { hideWindowNow(c, windowOf(c.args.ptr())); }
 B32_THUNK(_SelectWindow) {
     CWindow *w = windowOf(c.args.ptr());
     if (w) runOnMainThread(^{ [w->window makeKeyAndOrderFront:nil]; });
@@ -2344,10 +2346,16 @@ B32_THUNK(_AEDisposeDesc) {
     if (GuestAddr desc = c.args.ptr()) c.mem.write<uint32_t>(desc + 4, 0), c.mem.write<uint32_t>(desc, 'null');
     c.ret(0);
 }
+namespace {
+void setWindowBoundsNow(Call &c, CWindow *w, NSRect rect);
+}
 B32_THUNK(_SetWindowBounds) {
     CWindow *w = windowOf(c.args.ptr());
     c.args.u32();
-    NSRect rect = readRect(c, c.args.ptr());
+    setWindowBoundsNow(c, w, readRect(c, c.args.ptr()));
+}
+namespace {
+void setWindowBoundsNow(Call &c, CWindow *w, NSRect rect) {
     if (getenv("B32_TRACE_WINDOWS"))
         log("SetWindowBounds(%s): %g,%g %g x %g", w ? "a window" : "no window", rect.origin.x, rect.origin.y, rect.size.width, rect.size.height);
     // A rectangle with no width or height leaves the window as it is. Neither the header nor the 10.5 reference says
@@ -2364,6 +2372,41 @@ B32_THUNK(_SetWindowBounds) {
         b32::appkit::syncWindowPort(c.rt, w->handle);  // the port follows
     }
     c.ret(0);
+}
+}  // namespace
+// OSStatus TransitionWindow(WindowRef, WindowTransitionEffect, WindowTransitionAction, const Rect *) and
+// TransitionWindowWithOptions(WindowRef, effect, action, const HIRect *, Boolean async, TransitionWindowOptions *):
+// the action (MacWindows.h: show 1, hide 2, move 3, resize 4) done at once, with no animation; the bounds, for a move
+// or a resize, are the content's in global coordinates.
+namespace {
+void transitionWindow(Call &c, CWindow *w, uint32_t action, bool haveBounds, NSRect bounds) {
+    switch (action) {
+    case 1: showWindowNow(c, w); break;
+    case 2: hideWindowNow(c, w); break;
+    case 3: case 4:
+        if (haveBounds) return setWindowBoundsNow(c, w, bounds);
+        break;
+    default: log("TransitionWindow: action %u isn't done here", action);
+    }
+    c.ret(0);
+}
+}  // namespace
+B32_THUNK(_TransitionWindow) {
+    CWindow *w = windowOf(c.args.ptr());
+    c.args.u32();
+    uint32_t action = c.args.u32();
+    GuestAddr rect = c.args.ptr();
+    transitionWindow(c, w, action, rect != 0, rect ? readRect(c, rect) : NSZeroRect);
+}
+B32_THUNK(_TransitionWindowWithOptions) {
+    CWindow *w = windowOf(c.args.ptr());
+    c.args.u32();
+    uint32_t action = c.args.u32();
+    GuestAddr r = c.args.ptr();
+    NSRect bounds = r ? NSMakeRect(c.mem.read<float>(r), c.mem.read<float>(r + 4), c.mem.read<float>(r + 8),
+                                   c.mem.read<float>(r + 12))
+                      : NSZeroRect;
+    transitionWindow(c, w, action, r != 0, bounds);
 }
 B32_THUNK(_RepositionWindow) {
     if (CWindow *w = windowOf(c.args.ptr())) [w->window center];
@@ -2467,6 +2510,8 @@ B32_THUNK(_CreateWindowGroup) {
     c.ret(0);
 }
 B32_THUNK(_SetWindowGroup) { c.ret(0); }
+// OSStatus SetWindowGroupParent(WindowGroupRef, WindowGroupRef): window groups aren't kept here (SetWindowGroup).
+B32_THUNK(_SetWindowGroupParent) { c.ret(0); }
 // OSStatus CopyWindowGroupName(WindowGroupRef, CFStringRef *): groups have no names here (an empty string).
 B32_THUNK(_CopyWindowGroupName) {
     c.args.ptr();
@@ -2657,6 +2702,23 @@ void standardQuit(Runtime &rt) {
              atStart:NO];
 }
 }  // namespace
+// OSErr AEInteractWithUser(long timeout, NMRecPtr, AEIdleUPP): the program is in front here, so it may interact at
+// once (noErr); nothing is posted and the idle routine isn't called.
+B32_THUNK(_AEInteractWithUser) { c.ret(0); }
+// OSErr AEGetInteractionAllowed(AEInteractAllowed *) and AESetInteractionAllowed(AEInteractAllowed): a level (an
+// SInt8: self 0, local 1, all 2) kept and given back; nothing else reads it.
+namespace {
+std::atomic<int8_t> interactionAllowed{1};
+}  // namespace
+B32_THUNK(_AEGetInteractionAllowed) {
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint8_t>(out, uint8_t(interactionAllowed.load()));
+    c.ret(0);
+}
+B32_THUNK(_AESetInteractionAllowed) {
+    interactionAllowed = int8_t(c.args.u32());
+    c.ret(0);
+}
 B32_THUNK(_AEInstallEventHandler) {
     uint32_t cls = c.args.u32(), id = c.args.u32();
     GuestAddr handler = c.args.ptr();
@@ -3455,6 +3517,8 @@ B32_IDENTITY_UPP(_NewControlUserPaneDrawUPP)
 B32_IDENTITY_UPP(_NewEventHandlerUPP)
 B32_IDENTITY_UPP(_NewWindowDefUPP)
 B32_IDENTITY_UPP(_NewAEEventHandlerUPP)
+B32_IDENTITY_UPP(_NewAEIdleUPP)
+B32_IDENTITY_UPP(_NewControlUserPaneKeyDownUPP)  // Python 2.6's Carbon module (Ren'Py games)  // Python 2.6's _AE module makes one on import (Ren'Py games)
 B32_IDENTITY_UPP(_NewDataBrowserItemDataUPP)
 B32_IDENTITY_UPP(_NewDataBrowserItemNotificationUPP)
 B32_IDENTITY_UPP(_NewDataBrowserDrawItemUPP)
@@ -3523,6 +3587,53 @@ B32_THUNK(_CopyControlTitleAsCFString) {
     if (out) c.mem.write<uint32_t>(out, bridge(c).toGuest([(title ?: @"") copy]));
     c.ret(0);
 }
+// OSErr GetControlFeatures(ControlRef, UInt32 *): no features are reported (no embedding, focus or data tags as a
+// control definition would declare them); noErr for a control made here.
+B32_THUNK(_GetControlFeatures) {
+    GuestAddr handle = c.args.ptr(), out = c.args.ptr();
+    bool known = controlOf(handle) || b32::appkit::classicIsControl(handle);
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(known ? 0u : uint32_t(-30599));  // controlHandleInvalidErr
+}
+// OSStatus DrawThemeFocusRect(const Rect *, Boolean hasFocus): the focus ring isn't drawn here.
+B32_THUNK(_DrawThemeFocusRect) { c.ret(0); }
+// OSStatus SetControlTitleWithCFString(ControlRef, CFStringRef): the view's title, or a classic control's Pascal
+// title (Mac Roman, at most 255 bytes) drawn again.
+B32_THUNK(_SetControlTitleWithCFString) {
+    GuestAddr handle = c.args.ptr();
+    id value = bridge(c).toHost(c.args.ptr());
+    NSString *title = [value isKindOfClass:NSString.class] ? value : @"";
+    if (CControl *control = controlOf(handle)) {
+        id view = control->view;
+        if ([view respondsToSelector:@selector(setTitle:)]) runOnMainThread(^{ [view setTitle:title]; });
+        else if ([view respondsToSelector:@selector(setStringValue:)]) runOnMainThread(^{ [view setStringValue:title]; });
+    } else if (b32::appkit::classicIsControl(handle)) {
+        NSData *bytes = [title dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES] ?: [NSData data];
+        size_t length = std::min<size_t>(bytes.length, 255);
+        GuestAddr record = c.mem.read<uint32_t>(handle);
+        c.mem.write<uint8_t>(record + 40, uint8_t(length));
+        if (length) std::memcpy(c.mem.ptr<char>(record + 41), bytes.bytes, length);
+        b32::appkit::classicDrawControl(c, handle);
+    } else {
+        return c.ret(uint32_t(-30599));  // controlHandleInvalidErr
+    }
+    c.ret(0);
+}
+// OSStatus SetWindowDefaultButton(WindowRef, ControlRef) and SetWindowCancelButton: a push button made here answers
+// Return (default) or Escape (cancel) as AppKit's key equivalent; others are accepted and do nothing.
+namespace {
+void setButtonKey(Call &c, NSString *key) {
+    c.args.ptr();
+    CControl *control = controlOf(c.args.ptr());
+    if (control && [control->view isKindOfClass:NSButton.class]) {
+        NSButton *button = control->view;
+        runOnMainThread(^{ button.keyEquivalent = key; });
+    }
+    c.ret(0);
+}
+}  // namespace
+B32_THUNK(_SetWindowDefaultButton) { setButtonKey(c, @"\r"); }
+B32_THUNK(_SetWindowCancelButton) { setButtonKey(c, @"\e"); }
 B32_THUNK(_GetControlData) {
     CControl *control = controlOf(c.args.ptr());
     c.args.u32();
@@ -4099,6 +4210,37 @@ B32_THUNK(_CreateNewMenu) {
     menu->menu.autoenablesItems = NO;
     c.mem.write<uint32_t>(out, registerMenu(c, menu, id, info, 15));
     c.ret(0);
+}
+// OSStatus CreateStandardWindowMenu(OptionBits, MenuRef *): a menu titled "Window" with AppKit's own Minimize, Zoom
+// and Bring All to Front, which act on the key window as Carbon's did.
+B32_THUNK(_CreateStandardWindowMenu) {
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (!out) return c.ret(uint32_t(int32_t(-50)));
+    const char *title = "Window";
+    uint8_t info[15 + 6] = {};
+    info[10] = info[11] = info[12] = info[13] = 0xFF;
+    info[14] = 6;
+    std::memcpy(info + 15, title, 6);
+    auto *menu = new CMenu;
+    menu->menu = [[NSMenu alloc] initWithTitle:@"Window"];
+    [menu->menu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+    [menu->menu addItemWithTitle:@"Zoom" action:@selector(performZoom:) keyEquivalent:@""];
+    [menu->menu addItem:[NSMenuItem separatorItem]];
+    [menu->menu addItemWithTitle:@"Bring All to Front" action:@selector(arrangeInFront:) keyEquivalent:@""];
+    c.mem.write<uint32_t>(out, registerMenu(c, menu, 0, info, sizeof info));
+    c.ret(0);
+}
+// OSStatus SetMenuItemHierarchicalID(MenuRef, MenuItemIndex, MenuID): hierarchical menus aren't shown here (above);
+// the call succeeds and the item stays a plain one.
+B32_THUNK(_SetMenuItemHierarchicalID) { c.ret(0); }
+// Boolean IsMenuBarVisible(void)
+B32_THUNK(_IsMenuBarVisible) { c.ret(NSMenu.menuBarVisible ? 1u : 0u); }
+// CFTypeRef GetCFRunLoopFromEventLoop(EventLoopRef): there is one event loop here (GetMainEventLoop's and
+// GetCurrentEventLoop's 1), the main thread's.
+B32_THUNK(_GetCFRunLoopFromEventLoop) {
+    c.args.u32();
+    c.ret(bridge(c).toGuest((__bridge id)CFRunLoopGetMain()));
 }
 // OSStatus SetApplicationDockTileMenu(MenuRef): the Dock's menu for the program isn't added to.
 B32_THUNK(_SetApplicationDockTileMenu) {

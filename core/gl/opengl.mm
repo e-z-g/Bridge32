@@ -634,6 +634,10 @@ const CFunction kGLU[] = {
     {"gluGetString", "s:u"}, {"gluErrorString", "s:u"}, {"gluOrtho2D", "v:dddd"}, {"gluPerspective", "v:dddd"},
     {"gluLookAt", "v:ddddddddd"}, {"gluBuild2DMipmaps", "i:uiiiuup"}, {"gluScaleImage", "i:uiiupiiup"},
     {"gluProject", "i:dddpppppp"}, {"gluUnProject", "i:dddpppppp"},
+    // Quadrics (glu.h, 10.4u): the GLUquadric is the host's, a handle in the guest.
+    {"gluNewQuadric", "h:"}, {"gluDeleteQuadric", "v:h"}, {"gluQuadricNormals", "v:hu"},
+    {"gluQuadricOrientation", "v:hu"}, {"gluQuadricTexture", "v:hC"}, {"gluQuadricDrawStyle", "v:hu"},
+    {"gluSphere", "v:hdii"}, {"gluCylinder", "v:hdddii"}, {"gluDisk", "v:hddii"}, {"gluPartialDisk", "v:hddiidd"},
 };
 
 B32_C_FUNCTIONS(kFunctions, library);
@@ -712,6 +716,26 @@ B32_OVERRIDE_WHEN(isPixelFormat, "initWithAttributes:") {
     NSOpenGLPixelFormat *format = [(NSOpenGLPixelFormat *)o.receiver initWithAttributes:out.data()];
     if (!format) log("NSOpenGLPixelFormat refused the guest's attributes");
     o.c.ret(o.bridge.toGuest(format));
+}
+
+// -[NSOpenGLContext initWithFormat:shareContext:]: a context sharing with another whose format today's macOS won't
+// pair with this one is made again with the other's own format, which shares by construction, and the change logged.
+// Sam & Max Season 3 makes its full-screen context so (full screen and the screen mask left out of its format above,
+// 24-bit colour and depth, double buffered, accelerated), sharing its view's: refused, it went on with no window.
+namespace {
+bool isNewOpenGLContext(id receiver) { return [receiver isKindOfClass:[NSOpenGLContext class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isNewOpenGLContext, "initWithFormat:shareContext:") {
+    NSOpenGLPixelFormat *format = o.bridge.toHost(o.args.ptr());
+    NSOpenGLContext *share = o.bridge.toHost(o.args.ptr());
+    Class cls = object_getClass(o.receiver);
+    NSOpenGLContext *context = [(NSOpenGLContext *)o.receiver initWithFormat:format shareContext:share];
+    if (!context && share && share.pixelFormat && share.pixelFormat != format) {
+        context = [[cls alloc] initWithFormat:share.pixelFormat shareContext:share];
+        log("NSOpenGLContext: refused with its format and a share context; %s with the share context's format",
+            context ? "made" : "refused too");
+    }
+    o.c.ret(o.bridge.toGuest(context));
 }
 
 // Today's compiler refuses a #define of a name starting GL_, which old ones

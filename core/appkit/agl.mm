@@ -378,6 +378,15 @@ B32_THUNK(_aglGetInteger) {
     c.ret(0);
 }
 B32_THUNK(_aglGetError) { c.ret(0); }
+// GLboolean aglCreatePBuffer(GLint width, GLint height, GLenum target, GLenum internalFormat, long max_level,
+// AGLPbuffer *): pixel buffers went from macOS in 10.9 (Bridge32 leaves the pixel format attribute out too), so none
+// is made: GL_FALSE and a NULL buffer, which callers take as no off-screen drawing.
+B32_THUNK(_aglCreatePBuffer) {
+    for (int i = 0; i < 5; i++) c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(0);
+}
 B32_THUNK(_aglGetVersion) {
     GuestAddr major = c.args.ptr(), minor = c.args.ptr();
     if (major) c.mem.write<int32_t>(major, 2);

@@ -540,10 +540,10 @@ bool isGuestApplication(id receiver) {
 }
 bool isApplicationInstance(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSApplication class]]; }
 }  // namespace
-#if defined(B32_GUEST_PPC)
 // The main bundle's executable, as the guest asks for it, is the guest's own program (Contents/B32Guest/MacOS/<name>,
 // its argv[0]), not the wrapper's Bridge32: Allegro 4 changes into Resources/<the program's name> when that folder
-// exists, where Pyjamarama keeps data.dat. PowerPC guests only for now: i386 games that work as they are are left alone.
+// exists, where Pyjamarama keeps data.dat. PowerPC guests first; i386 ones too since 11 December 2026 (Liquid War
+// keeps liquidwar.dat in Resources/Liquid War and stopped without it).
 namespace {
 NSString *guestExecutablePath(id receiver) {
     if (object_isClass(receiver) || receiver != NSBundle.mainBundle) return nil;
@@ -557,7 +557,6 @@ B32_OVERRIDE_WHEN(isWrappedMainBundle, "executablePath") { o.c.ret(o.bridge.toGu
 B32_OVERRIDE_WHEN(isWrappedMainBundle, "executableURL") {
     o.c.ret(o.bridge.toGuest([NSURL fileURLWithPath:guestExecutablePath(o.receiver)]));
 }
-#endif
 // -[NSWorkspace launchApplication:] and -openFile: on an app tools/make-app.sh wrapped (a launcher's game inside its
 // Resources: Trine's TrineGame.app) start its Bridge32 program directly, as a child with this run's environment
 // (B32_GUEST_LIBS, B32_WINDOWED, the log), which LaunchServices wouldn't pass on. Anything else is the host's.

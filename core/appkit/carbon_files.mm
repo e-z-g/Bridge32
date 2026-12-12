@@ -1283,6 +1283,17 @@ B32_THUNK(_GetProcessInformation) {
     if (GuestAddr spec = c.mem.read<uint32_t>(info + 56)) writeSpec(c, spec, program);
     c.ret(0);
 }
+// OSStatus CopyProcessName(const ProcessSerialNumber *, CFStringRef *): the program's name as GetProcessInformation
+// gives it (the bundle's CFBundleName, else the program's file name), for any process asked about: only this one is
+// known here.
+B32_THUNK(_CopyProcessName) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    std::string program = c.rt.imageAt(0).path;
+    NSString *name = NSBundle.mainBundle.infoDictionary[@"CFBundleName"] ?: @(leafOf(program).c_str());
+    if (out) c.mem.write<uint32_t>(out, c.rt.bridge().toGuest([name copy]));
+    c.ret(0);
+}
 // OSErr HGetVol(StringPtr name, short *vRefNum, long *dirID)
 B32_THUNK(_HGetVol) {
     GuestAddr name = c.args.ptr(), volume = c.args.ptr(), dir = c.args.ptr();
@@ -1297,14 +1308,33 @@ B32_THUNK(_HGetVol) {
     c.ret(0);
 }
 
-// Boolean FSResolveAliasFile(FSRef *theRef, Boolean targetIsFolder, Boolean *wasAliased):
-// no aliases are made here; what it pointed at is what it is.
+// OSErr FSResolveAliasFile(FSRef *, Boolean resolveAliasChains, Boolean *targetIsFolder, Boolean *wasAliased)
+// (Files.h, 10.4u): aliases aren't followed here, so the file is its own target; whether it is a folder is the
+// host's answer. (Until 11 December 2026 this read three arguments, wrote its 0 into targetIsFolder and returned 1,
+// an error.)
+namespace {
+bool refIsFolder(Call &c, GuestAddr ref, bool &found) {
+    char path[PATH_MAX] = "";
+    found = ref && FSRefMakePath(fsRef(c, ref), reinterpret_cast<uint8_t *>(path), sizeof path) == noErr && exists(path);
+    return found && isDirectory(path);
+}
+}  // namespace
 B32_THUNK(_FSResolveAliasFile) {
-    c.args.ptr();
+    GuestAddr ref = c.args.ptr();
     c.args.u32();
-    GuestAddr wasAliased = c.args.ptr();
+    GuestAddr targetIsFolder = c.args.ptr(), wasAliased = c.args.ptr();
+    bool found = false, folder = refIsFolder(c, ref, found);
+    if (targetIsFolder) c.mem.write<uint8_t>(targetIsFolder, folder ? 1 : 0);
     if (wasAliased) c.mem.write<uint8_t>(wasAliased, 0);
-    c.ret(1);
+    c.ret(found ? 0u : uint32_t(kFnfErr));
+}
+// OSErr FSIsAliasFile(const FSRef *, Boolean *aliasFileFlag, Boolean *folderFlag): never an alias, as above.
+B32_THUNK(_FSIsAliasFile) {
+    GuestAddr ref = c.args.ptr(), aliasFlag = c.args.ptr(), folderFlag = c.args.ptr();
+    bool found = false, folder = refIsFolder(c, ref, found);
+    if (aliasFlag) c.mem.write<uint8_t>(aliasFlag, 0);
+    if (folderFlag) c.mem.write<uint8_t>(folderFlag, folder ? 1 : 0);
+    c.ret(found ? 0u : uint32_t(kFnfErr));
 }
 
 // OSStatus ATSFontActivateFromFileSpecification(const FSSpec *, ATSFontContext, ATSFontFormat,

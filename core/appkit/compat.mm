@@ -278,6 +278,27 @@ id buttonCellDisabledImage(id self, SEL) { return objc_getAssociatedObject(self,
 }();
 }  // namespace
 
+// A table column from a nib of Interface Builder 2 and 3 carries a number as its identifier (NSIdentifier 0), and
+// today's AppKit takes identifiers for strings: -[NSComboBoxCell _migrateTableViewToViewBasedIfNeeded] sends the
+// combo box's column identifier -isEqualToString:, and the main nib failed to load (BlockAde Blitz, Movie Effects,
+// Destination Insemination, 11 December 2026). The number becomes its string; -intValue on it still gives the number.
+namespace {
+id (*hostTableColumnInitWithCoder)(id, SEL, NSCoder *);
+id tableColumnInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
+    NSTableColumn *column = hostTableColumnInitWithCoder(self, _cmd, coder);
+    id identifier = column.identifier;
+    if ([identifier isKindOfClass:NSNumber.class]) column.identifier = [identifier stringValue];
+    return column;
+}
+[[maybe_unused]] const bool tableColumnsTakeNumbers = [] {
+    if (Method m = class_getInstanceMethod([NSTableColumn class], @selector(initWithCoder:))) {
+        hostTableColumnInitWithCoder = reinterpret_cast<id (*)(id, SEL, NSCoder *)>(method_getImplementation(m));
+        method_setImplementation(m, reinterpret_cast<IMP>(tableColumnInitWithCoder));
+    }
+    return true;
+}();
+}  // namespace
+
 // -[NSWindow _setHasShadow:], private in Mac OS X 10.1's AppKit and gone since, which Stickies calls on its windows:
 // -setHasShadow:.
 namespace {

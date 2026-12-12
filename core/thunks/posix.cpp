@@ -634,7 +634,11 @@ B32_THUNK(_closedir) {
 // --- environment and errors -----------------------------------------------------------------
 
 B32_THUNK(_getenv) {
-    const char *value = ::getenv(c.mem.cstr(c.args.ptr()));
+    const char *name = c.mem.cstr(c.args.ptr());
+    const char *value = ::getenv(name);
+    // B32_TRACE_GETENV=1 logs every variable the guest asks for and what it gets.
+    static const bool trace = ::getenv("B32_TRACE_GETENV") != nullptr;
+    if (trace) log("getenv(%s) -> %s", name, value ? value : "(none)");
     c.ret(value ? c.rt.internString(value) : 0);
 }
 // struct servent *getservbyname(name, proto): no services database is consulted; callers fall back to their port.

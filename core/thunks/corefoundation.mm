@@ -782,6 +782,23 @@ B32_THUNK(_CFRunLoopTimerCreate) {
 // The characters live in host memory; "no direct pointer" is always allowed.
 B32_THUNK(_CFStringGetCharactersPtr) { c.ret(0); }
 
+// CFMachPortRef CFMachPortCreate(CFAllocatorRef, CFMachPortCallBack, CFMachPortContext *, Boolean *shouldFree): a
+// host port with a receive right, as the guest's object. A guest callback isn't called: messages to the port go
+// nowhere. Allegro 4 makes one only to register it with the bootstrap server (darwin.cpp, bootstrap_register).
+namespace {
+void ignoreMachMessage(CFMachPortRef, void *, CFIndex, void *) {}
+}  // namespace
+B32_THUNK(_CFMachPortCreate) {
+    c.args.ptr();
+    GuestAddr callback = c.args.ptr();
+    c.args.ptr();
+    GuestAddr shouldFree = c.args.ptr();
+    if (callback) log("CFMachPortCreate: the guest's callback 0x%08x won't be called", callback);
+    CFMachPortRef port = CFMachPortCreate(kCFAllocatorDefault, ignoreMachMessage, nullptr, nullptr);
+    if (shouldFree) c.mem.write<uint8_t>(shouldFree, 0);
+    c.ret(port ? bridge(c).toGuest((id)port) : 0);  // the guest owns the +1, as CFMachPortCreate gives it
+}
+
 // CFStringRef CFStringCreateWithFormat(CFAllocatorRef, CFDictionaryRef options, CFStringRef format, ...)
 B32_THUNK(_CFStringCreateWithFormat) {
     c.args.ptr();

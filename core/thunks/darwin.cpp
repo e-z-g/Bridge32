@@ -562,6 +562,26 @@ B32_THUNK(_mach_port_deallocate) { c.ret(KERN_SUCCESS); }
 // mach_port_t mach_task_self(void): the function System.framework exports beside the mach_task_self_ variable the
 // macro reads (Bubble Trouble's CFM code looks it up by name and stops without it).
 B32_THUNK(_mach_task_self) { c.ret(mach_task_self()); }
+// kern_return_t task_get_special_port(task_t, int which, mach_port_t *): the host's own (TASK_BOOTSTRAP_PORT 4 is what
+// task_get_bootstrap_port asks for). Port names are 32 bits on both sides.
+B32_THUNK(_task_get_special_port) {
+    c.args.u32();
+    int which = c.args.i32();
+    GuestAddr out = c.args.ptr();
+    mach_port_t port = MACH_PORT_NULL;
+    kern_return_t kr = task_get_special_port(mach_task_self(), which, &port);
+    if (out) c.mem.write<uint32_t>(out, port);
+    c.ret(uint32_t(kr));
+}
+// kern_return_t bootstrap_register(mach_port_t bootstrap, name_t, mach_port_t): long deprecated, and nothing here
+// looks a name up again, so nothing is registered and the answer is success. Allegro 4's osx_bootstrap_ok registers
+// "bootstrap-ok-test" to learn whether it may use NSApplication (src/macosx/system.m, 4.4 branch) and won't start
+// unless it can (Liquid War, Garden of Coloured Lights, Zelda Classic, Wizball and others).
+B32_THUNK(_bootstrap_register) {
+    c.args.u32();
+    log("bootstrap_register(%s): not registered; success", c.mem.cstr(c.args.ptr()));
+    c.ret(0);
+}
 B32_THUNK(_mach_thread_self) { c.ret(mach_thread_self()); }
 B32_THUNK(_mach_host_self) { c.ret(mach_host_self()); }
 B32_THUNK(_mach_error_string) { c.ret(c.rt.internString(::mach_error_string(c.args.i32()))); }

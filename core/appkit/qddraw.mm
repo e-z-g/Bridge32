@@ -1755,6 +1755,13 @@ B32_THUNK(_VisibleLength) {
     c.ret(uint32_t(std::max(length, 0)));
 }
 // void DrawPicture(PicHandle, const Rect *dstRect)
+// Rect *QDGetPictureBounds(PicHandle, Rect *out): the picture's picFrame, the Rect after its 2-byte size.
+B32_THUNK(_QDGetPictureBounds) {
+    GuestAddr handle = c.args.ptr(), out = c.args.ptr();
+    GuestAddr pic = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (out) for (uint32_t i = 0; i < 8; i += 2) c.mem.write<int16_t>(out + i, pic ? c.mem.read<int16_t>(pic + 2 + i) : 0);
+    c.ret(out);
+}
 B32_THUNK(_DrawPicture) {
     GuestAddr pic = c.args.ptr();
     GuestAddr dst = c.args.ptr();

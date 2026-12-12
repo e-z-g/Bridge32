@@ -488,6 +488,9 @@ B32_THUNK(_CGDisplayBytesPerRow) {
     c.ret(uint32_t(width) * 4);
 }
 B32_THUNK(_CGDisplayBeamPosition) { c.args.u32(); c.ret(0); }
+// CGDisplayErr CGDisplayWaitForBeamPositionOutsideLines(CGDirectDisplayID, CGBeamPosition upper, CGBeamPosition lower):
+// today's displays have no beam to wait for (CGDisplayBeamPosition above answers 0); success at once.
+B32_THUNK(_CGDisplayWaitForBeamPositionOutsideLines) { c.ret(0); }
 B32_THUNK(_CGGetDisplayTransferByFormula) { c.ret(1000); }  // kCGErrorFailure
 B32_THUNK(_CGSetDisplayTransferByFormula) { c.ret(1000); }
 // CGDataProviderRef CGDataProviderCreateWithURL(CFURLRef)

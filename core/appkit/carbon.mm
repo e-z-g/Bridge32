@@ -1037,6 +1037,28 @@ B32_THUNK(_dec2num) {
     else value = (digits.empty() ? 0 : std::strtod(digits.c_str(), nullptr)) * std::pow(10.0, exponent);
     c.retF64(negative ? -value : value);
 }
+// void dec2str(const decform *, const decimal *, char *out) (fp.h): the decimal record (as dec2num reads it) as text,
+// with decform's style: 1 a count of digits after the point, 0 a count of significant digits in exponent form. The
+// form of the text is printf's ("%.*f", "%.*e"), not checked against SANE's own.
+B32_THUNK(_dec2str) {
+    GuestAddr f = c.args.ptr(), d = c.args.ptr(), out = c.args.ptr();
+    bool fixed = c.mem.read<uint8_t>(f) == 1;
+    int count = std::clamp<int>(c.mem.read<int16_t>(f + 2), 0, 80);
+    bool negative = c.mem.read<uint8_t>(d) != 0;
+    int16_t exponent = c.mem.read<int16_t>(d + 2);
+    uint8_t length = std::min<uint8_t>(c.mem.read<uint8_t>(d + 4), 36);
+    std::string digits(c.mem.ptr<char>(d + 5), length);
+    char text[128];
+    if (!digits.empty() && digits[0] == 'I') std::snprintf(text, sizeof text, "%sINF", negative ? "-" : "");
+    else if (!digits.empty() && digits[0] == 'N') std::snprintf(text, sizeof text, "NAN");
+    else {
+        double value = (digits.empty() ? 0 : std::strtod(digits.c_str(), nullptr)) * std::pow(10.0, exponent);
+        if (negative) value = -value;
+        if (fixed) std::snprintf(text, sizeof text, "%.*f", count, value);
+        else std::snprintf(text, sizeof text, "%.*e", std::max(count - 1, 0), value);
+    }
+    if (out) c.mem.writeArray<char>(out, text, std::strlen(text) + 1);
+}
 // UniversalProcPtr GetToolTrapAddress(UInt16 trap), GetOSTrapAddress(UInt16), NGetTrapAddress(UInt16, TrapType):
 // a program compares a trap's address with _Unimplemented's (0xA89F) to see whether the trap is there. Every trap is
 // "there" here (its address made from its number), but _Unimplemented's own.
@@ -1686,6 +1708,15 @@ B32_THUNK(_GetIntlResourceTable) {
     if (lengthOut) c.mem.write<uint32_t>(lengthOut, length);
     c.ret(0);
 }
+// SInt16 LMGetKeyThresh(void) and LMGetKeyRepThresh(void) (LowMem.h): the ticks before a held key repeats and
+// between repeats, from today's settings (NSEvent's keyRepeatDelay and keyRepeatInterval, in seconds).
+B32_THUNK(_LMGetKeyThresh) { c.ret(uint32_t(int32_t(int16_t(lround(NSEvent.keyRepeatDelay * 60))))); }
+B32_THUNK(_LMGetKeyRepThresh) { c.ret(uint32_t(int32_t(int16_t(lround(NSEvent.keyRepeatInterval * 60))))); }
+// OSStatus HIImageViewSetImage(HIViewRef, CGImageRef): no image views are made here (HIImageViewCreate isn't
+// served), so there is nothing to show it in; accepted.
+B32_THUNK(_HIImageViewSetImage) { c.ret(0); }
+// ScriptCode GetApplicationScript(void): smRoman (0), the script everything here is in.
+B32_THUNK(_GetApplicationScript) { c.ret(0); }
 B32_THUNK(_GetScriptManagerVariable) {
     constexpr int16_t kKCHRCache = 38;
     c.ret(int16_t(c.args.u32()) == kKCHRCache ? keyboardLayoutToken(c) : 0);

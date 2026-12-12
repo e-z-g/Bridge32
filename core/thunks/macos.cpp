@@ -256,6 +256,9 @@ B32_THUNK(_raise) {
 B32_THUNK(_fegetenv) { c.ret(0); }
 B32_THUNK(_fesetenv) { c.ret(0); }
 B32_THUNK(_fesetround) { c.ret(0); }
+// int fetestexcept(int excepts): the guest's floating-point exception flags aren't kept (fegetenv and fesetenv above
+// do nothing), so none is reported raised.
+B32_THUNK(_fetestexcept) { c.ret(0); }
 B32_THUNK(_fegetround) { c.ret(0); }
 
 // --- processes --------------------------------------------------------------------------
@@ -782,6 +785,9 @@ B32_THUNK(_libiconv_open) { thunk__iconv_open(c); }
 B32_THUNK(_libiconv_close) { thunk__iconv_close(c); }
 B32_THUNK(_libiconv) { thunk__iconv(c); }
 B32_THUNK(_locale_charset) { c.ret(c.rt.internString("UTF-8")); }
+// void libiconv_set_relocation_prefix(const char *orig_prefix, const char *curr_prefix): where GNU libiconv's data
+// moved to; the host's iconv has no data files to find.
+B32_THUNK(_libiconv_set_relocation_prefix) {}
 
 // --- kqueue: struct kevent has a 32-bit ident and udata in the guest -------------------
 
@@ -1810,10 +1816,13 @@ B32_THUNK(_BitAnd) {
 }
 // short Random(void): QuickDraw's generator (randSeed times 16807 modulo 2^31 - 1), its low 16 bits as a signed
 // number, -32768 turned into 0.
+namespace {
+std::mutex randomLock;
+uint64_t randomSeed = 1;
+}  // namespace
 B32_THUNK(_Random) {
-    static std::mutex lock;
-    static uint64_t seed = 1;
-    std::lock_guard guard(lock);
+    std::lock_guard guard(randomLock);
+    uint64_t &seed = randomSeed;
     seed = seed * 16807 % 2147483647;
     int16_t value = int16_t(seed & 0xFFFF);
     c.ret(uint32_t(int32_t(value == -32768 ? 0 : value)));
@@ -2098,4 +2107,43 @@ B32_THUNK(_PrimeTimeTask) {
     c.mem.write<uint16_t>(task + 4, uint16_t(c.mem.read<uint16_t>(task + 4) | 0x8000));
     primeTime(c, task, count);
     c.ret(0);
+}
+
+#if !defined(B32_GUEST_PPC)
+// OSErr GetSharedLibrary(ConstStr63Param name, CFragArchitecture, CFragLoadOptions, CFragConnectionID *, Ptr *mainAddr,
+// Str255 errMessage) (CodeFragments.h) in an i386 program: an Intel Mac had no Code Fragment Manager fragments to
+// connect to, so cfragNoLibraryErr (-2804), which callers take as "not installed". (A PowerPC program's connects to
+// Bridge32's fragments: core/thunks/cfm.cpp.)
+B32_THUNK(_GetSharedLibrary) {
+    GuestAddr namePtr = c.args.ptr();
+    c.args.u32();
+    c.args.u32();
+    GuestAddr connectionOut = c.args.ptr(), mainOut = c.args.ptr(), message = c.args.ptr();
+    std::string name = namePtr ? std::string(c.mem.ptr<char>(namePtr + 1), c.mem.read<uint8_t>(namePtr)) : std::string();
+    log("GetSharedLibrary(%s): no fragments in an i386 program", name.c_str());
+    if (connectionOut) c.mem.write<uint32_t>(connectionOut, 0);
+    if (mainOut) c.mem.write<uint32_t>(mainOut, 0);
+    if (message) c.mem.write<uint8_t>(message, 0);
+    c.ret(uint32_t(int32_t(-2804)));
+}
+#endif
+
+// long LMGetRndSeed(void) and void LMSetRndSeed(long) (LowMem.h): QuickDraw's randSeed, which Random() steps.
+B32_THUNK(_LMGetRndSeed) {
+    std::lock_guard guard(randomLock);
+    c.ret(uint32_t(randomSeed));
+}
+B32_THUNK(_LMSetRndSeed) {
+    uint32_t seed = c.args.u32();
+    std::lock_guard guard(randomLock);
+    randomSeed = seed;
+}
+
+// DNSServiceErrorType DNSServiceBrowse(DNSServiceRef *, DNSServiceFlags, uint32_t interface, const char *regtype,
+// const char *domain, DNSServiceBrowseReply, void *context) (dns_sd.h): Bonjour isn't offered to guests, so
+// kDNSServiceErr_Unsupported (-65544) and no service; a game's local network play finds no one.
+B32_THUNK(_DNSServiceBrowse) {
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(int32_t(-65544)));
 }
