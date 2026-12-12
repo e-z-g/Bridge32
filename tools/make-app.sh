@@ -162,6 +162,13 @@ if [ -d "$input/Contents" ]; then
         mkdir -p "$out/Contents/B32Guest/FinderInfo/$(dirname "$relative")"
         xattr -px com.apple.FinderInfo "$guest/Contents/$relative" | xxd -r -p > "$out/Contents/B32Guest/FinderInfo/$relative"
     done
+    # The guest's own code signatures come off the copy: Bridge32 runs that code itself and needs none, and macOS
+    # moves a bundle holding code signed with a certificate since revoked to the Trash as malware (Celestial
+    # Mechanica's Flash Player projector, 11 Dec 2026). A Mac App Store app's own check looks at the original
+    # (B32OriginalApp, above).
+    find "$out/Contents/B32Guest" -type f -perm -u+x -size -256M 2>/dev/null | while IFS= read -r file; do
+        case "$(file -b "$file")" in *Mach-O*) codesign --remove-signature "$file" 2>/dev/null || true ;; esac
+    done
     fi
     # codesign refuses a bundle with extended attributes, which old apps have.
     xattr -crs "$out"  # -s: on links themselves (a Steam copy's dangling data link: DEFCON)

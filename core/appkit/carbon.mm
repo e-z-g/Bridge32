@@ -821,9 +821,24 @@ B32_THUNK(_NewTSMDocument) {
     if (out) c.mem.write<uint32_t>(out, next++);
     c.ret(0);
 }
-B32_THUNK(_ActivateTSMDocument) { c.ret(0); }
-B32_THUNK(_DeactivateTSMDocument) { c.ret(0); }
-B32_THUNK(_DeleteTSMDocument) { c.ret(0); }
+// The document last activated is the active one, until it is deactivated or deleted. TSMDocumentID
+// TSMGetActiveDocument(void): Flash Player's projector asks (Celestial Mechanica).
+namespace {
+uint32_t activeTSMDocument = 0;
+}
+B32_THUNK(_ActivateTSMDocument) {
+    activeTSMDocument = c.args.u32();
+    c.ret(0);
+}
+B32_THUNK(_DeactivateTSMDocument) {
+    if (c.args.u32() == activeTSMDocument) activeTSMDocument = 0;
+    c.ret(0);
+}
+B32_THUNK(_DeleteTSMDocument) {
+    if (c.args.u32() == activeTSMDocument) activeTSMDocument = 0;
+    c.ret(0);
+}
+B32_THUNK(_TSMGetActiveDocument) { c.ret(activeTSMDocument); }
 B32_THUNK(_FixTSMDocument) { c.ret(0); }
 B32_THUNK(_UseInputWindow) { c.ret(0); }
 // UInt32 GetCaretTime(void): the insertion point's blink, in ticks (half a second).
