@@ -3469,6 +3469,8 @@ B32_THUNK(_Draw1Control) {
     GuestAddr handle = c.args.ptr();
     if (!controlOf(handle)) b32::appkit::classicDrawControl(c, handle);
 }
+// void DrawControlInCurrentPort(ControlRef): as Draw1Control, the control's port being the current one here.
+B32_THUNK(_DrawControlInCurrentPort) { thunk__Draw1Control(c); }
 B32_THUNK(_SetControlAction) {
     CControl *control = controlOf(c.args.ptr());
     GuestAddr action = c.args.ptr();
@@ -3518,7 +3520,13 @@ B32_IDENTITY_UPP(_NewEventHandlerUPP)
 B32_IDENTITY_UPP(_NewWindowDefUPP)
 B32_IDENTITY_UPP(_NewAEEventHandlerUPP)
 B32_IDENTITY_UPP(_NewAEIdleUPP)
-B32_IDENTITY_UPP(_NewControlUserPaneKeyDownUPP)  // Python 2.6's Carbon module (Ren'Py games)  // Python 2.6's _AE module makes one on import (Ren'Py games)
+B32_IDENTITY_UPP(_NewControlUserPaneKeyDownUPP)
+B32_IDENTITY_UPP(_NewControlUserPaneFocusUPP)
+B32_IDENTITY_UPP(_NewControlUserPaneHitTestUPP)
+B32_IDENTITY_UPP(_NewControlUserPaneIdleUPP)
+B32_IDENTITY_UPP(_NewControlUserPaneTrackingUPP)
+B32_IDENTITY_UPP(_NewNavPreviewUPP)
+B32_IDENTITY_UPP(_NewNavObjectFilterUPP)  // Python 2.6's Carbon module (Ren'Py games)  // Python 2.6's _AE module makes one on import (Ren'Py games)
 B32_IDENTITY_UPP(_NewDataBrowserItemDataUPP)
 B32_IDENTITY_UPP(_NewDataBrowserItemNotificationUPP)
 B32_IDENTITY_UPP(_NewDataBrowserDrawItemUPP)
@@ -3587,6 +3595,12 @@ B32_THUNK(_CopyControlTitleAsCFString) {
     if (out) c.mem.write<uint32_t>(out, bridge(c).toGuest([(title ?: @"") copy]));
     c.ret(0);
 }
+// WindowAttributes GetAvailableWindowAttributes(WindowClass): every attribute; the ones a window here can't have are
+// left out when it is made.
+B32_THUNK(_GetAvailableWindowAttributes) {
+    c.args.u32();
+    c.ret(0xFFFFFFFFu);
+}
 // OSErr GetControlFeatures(ControlRef, UInt32 *): no features are reported (no embedding, focus or data tags as a
 // control definition would declare them); noErr for a control made here.
 B32_THUNK(_GetControlFeatures) {
@@ -3597,6 +3611,17 @@ B32_THUNK(_GetControlFeatures) {
 }
 // OSStatus DrawThemeFocusRect(const Rect *, Boolean hasFocus): the focus ring isn't drawn here.
 B32_THUNK(_DrawThemeFocusRect) { c.ret(0); }
+// OSStatus DrawThemeListBoxFrame(const Rect *, ThemeDrawState): not drawn, as the focus ring above (Pyramid Tease).
+B32_THUNK(_DrawThemeListBoxFrame) { c.ret(0); }
+// OSStatus CopyThemeIdentifier(CFStringRef *): Aqua in the system's accent, blue or graphite (Appearance.h's
+// kThemeAppearanceAquaBlue and AquaGraphite; Qt 4 asks: Scrabble3D, QtMutatris).
+B32_THUNK(_CopyThemeIdentifier) {
+    GuestAddr out = c.args.ptr();
+    NSString *name = NSColor.currentControlTint == NSGraphiteControlTint ? @"com.apple.theme.appearance.aqua.graphite"
+                                                                         : @"com.apple.theme.appearance.aqua.blue";
+    if (out) c.mem.write<uint32_t>(out, c.rt.bridge().toGuest([name copy]));
+    c.ret(0);
+}
 // OSStatus SetControlTitleWithCFString(ControlRef, CFStringRef): the view's title, or a classic control's Pascal
 // title (Mac Roman, at most 255 bytes) drawn again.
 B32_THUNK(_SetControlTitleWithCFString) {

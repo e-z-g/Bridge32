@@ -229,7 +229,7 @@ NSDictionary *attributesFor(const TextStyle &style) {
 
 // A layout's text from `offset` for `length` characters (ATSUI's "from the beginning" and "to the end"
 // included), as CoreText lays it out with the runs' styles.
-CTLineRef copyLine(Call &c, const Layout &layout, uint32_t offset, uint32_t length, uint32_t *start = nullptr) {
+NSAttributedString *layoutText(Call &c, const Layout &layout, uint32_t offset, uint32_t length, uint32_t *start = nullptr) {
     uint32_t first = offset == kFromTextBeginning ? layout.offset : offset;
     uint32_t end = layout.offset + layout.length;
     if (first < layout.offset || first > end) first = layout.offset;
@@ -249,7 +249,10 @@ CTLineRef copyLine(Call &c, const Layout &layout, uint32_t offset, uint32_t leng
         TextStyle plain;
         [text setAttributes:attributesFor(plain) range:NSMakeRange(0, count)];
     }
-    return CTLineCreateWithAttributedString((CFAttributedStringRef)text);
+    return text;
+}
+CTLineRef copyLine(Call &c, const Layout &layout, uint32_t offset, uint32_t length, uint32_t *start = nullptr) {
+    return CTLineCreateWithAttributedString((CFAttributedStringRef)layoutText(c, layout, offset, length, start));
 }
 
 double fixed(uint32_t value) { return int32_t(value) / 65536.0; }
@@ -905,6 +908,43 @@ B32_THUNK(_ATSUSetTabArray) {
     std::lock_guard guard(atsuiLock);
     c.ret(layouts.count(handle) ? uint32_t(kNoErr) : uint32_t(kInvalidLayoutStatus));
 }
+// OSStatus ATSUBreakLine(ATSUTextLayout, UniCharArrayOffset lineStart, ATSUTextMeasurement width (Fixed),
+// Boolean useAsSoftLineBreak, UniCharArrayOffset *lineBreak): where CoreText would end a line of that width starting
+// there (CTTypesetterSuggestLineBreak, at a word's end where it can). Soft line breaks aren't kept here, so the flag
+// changes nothing; noErr whether or not the break fell inside a word.
+B32_THUNK(_ATSUBreakLine) {
+    uint32_t handle = c.args.u32(), lineStart = c.args.u32(), width = c.args.u32();
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    uint32_t start = 0;
+    NSAttributedString *text = layoutText(c, it->second, lineStart, kToTextEnd, &start);
+    CFIndex count = 0;
+    if (text.length) {
+        CTTypesetterRef setter = CTTypesetterCreateWithAttributedString((CFAttributedStringRef)text);
+        count = CTTypesetterSuggestLineBreak(setter, 0, std::max(fixed(width), 1.0));
+        CFRelease(setter);
+    }
+    if (out) c.mem.write<uint32_t>(out, start + uint32_t(count));
+    c.ret(uint32_t(kNoErr));
+}
+// OSStatus ATSUTextInserted(ATSUTextLayout, UniCharArrayOffset, UniCharCount): the layout's text is that much
+// longer.
+B32_THUNK(_ATSUTextInserted) {
+    uint32_t handle = c.args.u32();
+    c.args.u32();
+    uint32_t count = c.args.u32();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    it->second.length += count;
+    c.ret(uint32_t(kNoErr));
+}
+// OSStatus ATSUSetFontFallbacks(ItemCount, const ATSUFontID[], ATSUFontFallbackMethod): CoreText's own fallbacks are
+// used; accepted.
+B32_THUNK(_ATSUSetFontFallbacks) { c.ret(uint32_t(kNoErr)); }
 // OSStatus ATSUTextMoved(ATSUTextLayout, ConstUniCharArrayPtr newLocation): the same text, now at another address.
 B32_THUNK(_ATSUTextMoved) {
     uint32_t handle = c.args.u32();
@@ -1340,6 +1380,38 @@ B32_THUNK(_ATSUGetUnjustifiedBounds) {
     if (ascentOut) c.mem.write<uint32_t>(ascentOut, toFixed(ascent));
     if (descentOut) c.mem.write<uint32_t>(descentOut, toFixed(descent));
     c.ret(kNoErr);
+}
+// OSStatus ATSUGetGlyphBounds(ATSUTextLayout, ATSUTextMeasurement x, y, UniCharArrayOffset start, UniCharCount
+//     length, UInt16 typeOfBounds, ItemCount maximum, ATSTrapezoid bounds[], ItemCount *actual): one trapezoid (a
+// rectangle: the layout is one line, left to right) for the characters, from the line's ascent above (x, y) to its
+// descent below, in QuickDraw's coordinates (down from the top), as Fixed points. The type of bounds (caret,
+// device or fractional origins) changes nothing here; the pen's location as the base point is taken as (0, 0).
+B32_THUNK(_ATSUGetGlyphBounds) {
+    uint32_t handle = c.args.u32(), xArg = c.args.u32(), yArg = c.args.u32(), start = c.args.u32(), length = c.args.u32();
+    c.args.u32();
+    uint32_t maximum = c.args.u32();
+    GuestAddr out = c.args.ptr(), actual = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    const Layout &layout = it->second;
+    uint32_t end = layout.offset + layout.length;
+    uint32_t first = start == kFromTextBeginning ? layout.offset : std::clamp(start, layout.offset, end);
+    uint32_t last = length == kToTextEnd ? end : std::min(end, first + length);
+    CTLineRef line = copyLine(c, layout, kFromTextBeginning, kToTextEnd);
+    CGFloat ascent = 0, descent = 0, leading = 0;
+    CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+    double left = CTLineGetOffsetForStringIndex(line, first - layout.offset, nullptr);
+    double right = CTLineGetOffsetForStringIndex(line, last - layout.offset, nullptr);
+    CFRelease(line);
+    double x = xArg == kUsePenLocation ? 0 : fixed(xArg), y = yArg == kUsePenLocation ? 0 : fixed(yArg);
+    auto toFixed = [](double v) { return uint32_t(int32_t(std::lround(v * 65536.0))); };
+    // FixedPoint is {x, y}; the corners upper left, upper right, lower right, lower left.
+    uint32_t top = toFixed(y - ascent), bottom = toFixed(y + descent), l = toFixed(x + left), r = toFixed(x + right);
+    uint32_t trapezoid[8] = {l, top, r, top, r, bottom, l, bottom};
+    if (out && maximum) c.mem.writeArray<uint32_t>(out, trapezoid, 8);
+    if (actual) c.mem.write<uint32_t>(actual, 1);
+    c.ret(uint32_t(kNoErr));
 }
 // OSStatus ATSUCopyAttributes(ATSUStyle source, ATSUStyle destination): every attribute the source has set.
 B32_THUNK(_ATSUCopyAttributes) {

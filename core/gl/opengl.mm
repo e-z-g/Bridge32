@@ -646,7 +646,10 @@ B32_C_FUNCTIONS(kExtensionNames, library);
 B32_C_FUNCTIONS(kCGL, library);
 
 // Methods handing out a context or pixel format as a raw pointer.
-B32_OVERRIDE("CGLContextObj") { o.c.ret(hostHandle([(NSOpenGLContext *)o.receiver CGLContextObj])); }
+// The same record as CGLGetCurrentContext's (agl.mm): Boxer's -[BXGLRenderingView prepareOpenGL] calls GL through
+// CGLMacro.h on [[self openGLContext] CGLContextObj], and read address 1, the bare handle (Earthworm Jim 2, Savage
+// Empire, Martian Dreams). CGL's calls take the record as they take the handle (cglFromGuest).
+B32_OVERRIDE("CGLContextObj") { o.c.ret(b32::appkit::guestCGLRecord(o.c, (NSOpenGLContext *)o.receiver)); }
 B32_OVERRIDE("CGLPixelFormatObj") { o.c.ret(hostHandle([(NSOpenGLPixelFormat *)o.receiver CGLPixelFormatObj])); }
 
 // -[NSOpenGLPixelFormat initWithAttributes:]: the list is read in the guest's byte order (the host would read a
@@ -918,6 +921,9 @@ void snapshotIfAsked() {
     std::vector<uint8_t> flipped(size_t(w) * h * 3);
     // What is presented is the window's own framebuffer, whatever the game has bound (Super Crate Box presents with
     // its offscreen one still bound).
+    // The read buffer is the game's again afterwards, as the binding and the alignment are.
+    GLint readBuffer = GL_BACK;
+    glGetIntegerv(GL_READ_BUFFER, &readBuffer);
     if (binding) glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glReadBuffer(GL_BACK);
     GLint alignment = 4;
@@ -926,6 +932,7 @@ void snapshotIfAsked() {
     glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, flipped.data());
     glPixelStorei(GL_PACK_ALIGNMENT, alignment);
     if (binding) glBindFramebuffer(GL_FRAMEBUFFER, GLuint(binding));
+    glReadBuffer(GLenum(readBuffer));
     for (int y = 0; y < h; y++) std::memcpy(rep.bitmapData + y * w * 3, flipped.data() + (h - 1 - y) * w * 3, size_t(w) * 3);
     [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(path) atomically:YES];
     [rep release];

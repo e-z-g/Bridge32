@@ -9,6 +9,7 @@
 
 @class NSView;
 @class NSWindow;
+@class NSOpenGLContext;
 typedef struct _CGLContextObject *CGLContextObj;
 
 #include <vector>
@@ -112,6 +113,9 @@ void pumpForPresent();
 // host's, and the other way.
 CGLContextObj cglFromGuest(uint32_t handle);
 uint32_t guestCGLHandle(CGLContextObj context);
+// The guest's CGLContextObj for an NSOpenGLContext: a record with CGLMacro.h's rend and dispatch table, made the first
+// time it is asked for (agl.mm).
+uint32_t guestCGLRecord(Call &c, NSOpenGLContext *context);
 
 // The current resource chain's resource of that type and id, as its file holds it (for a big-endian guest, not the
 // host's byte-swapped copy of Apple's own types): false if there is none.

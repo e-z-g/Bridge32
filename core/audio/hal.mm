@@ -494,6 +494,9 @@ B32_THUNK(_AudioStreamSetProperty) {
     c.ret(uint32_t(kUnknownProperty));
 }
 // OSStatus AudioDeviceSetProperty(device, when, channel, isInput, id, size, const void *data)
+namespace {
+void setDeviceProperty(Call &c, uint32_t property, GuestAddr data);
+}  // namespace
 B32_THUNK(_AudioDeviceSetProperty) {
     uint32_t id = c.args.u32();
     c.args.ptr();
@@ -506,6 +509,10 @@ B32_THUNK(_AudioDeviceSetProperty) {
         c.ret(uint32_t(kBadDevice));
         return;
     }
+    setDeviceProperty(c, property, data);
+}
+namespace {
+void setDeviceProperty(Call &c, uint32_t property, GuestAddr data) {
     std::lock_guard guard(device.lock);
     switch (property) {
     case kAudioDevicePropertyNominalSampleRate: device.rate = c.mem.read<Float64>(data); break;
@@ -523,6 +530,29 @@ B32_THUNK(_AudioDeviceSetProperty) {
     }
     c.ret(0);
 }
+}  // namespace
+// OSStatus AudioObjectSetPropertyData(AudioObjectID, const AudioObjectPropertyAddress *, UInt32 qualifierSize,
+// const void *qualifier, UInt32 dataSize, const void *data): the system object's as AudioHardwareSetProperty, the
+// device's as AudioDeviceSetProperty (SDL 1.2.14 and later set the device's buffer size so: Rainbow Space Donkey
+// Escape, A Song In The Void, Wall Jump Time Sphincter Box Set).
+B32_THUNK(_AudioObjectSetPropertyData) {
+    uint32_t object = c.args.u32();
+    GuestAddr address = c.args.ptr();
+    c.args.u32(), c.args.ptr(), c.args.u32();
+    GuestAddr data = c.args.ptr();
+    uint32_t selector = address ? c.mem.read<uint32_t>(address) : 0;
+    if (object == kAudioObjectSystemObject) {
+        if (selector == 'hogr' || selector == 'rnlp') return c.ret(0);
+        logUnknown(selector);
+        return c.ret(uint32_t(kUnknownProperty));
+    }
+    if (object != kDevice) return c.ret(uint32_t(kBadDevice));
+    setDeviceProperty(c, selector, data);
+}
+// OSStatus AudioObjectAddPropertyListener(AudioObjectID, address, listener, client) and Remove: the one device never
+// changes (above).
+B32_THUNK(_AudioObjectAddPropertyListener) { c.ret(0); }
+B32_THUNK(_AudioObjectRemovePropertyListener) { c.ret(0); }
 
 // OSStatus AudioDeviceAddIOProc(device, proc, client)
 B32_THUNK(_AudioDeviceAddIOProc) {

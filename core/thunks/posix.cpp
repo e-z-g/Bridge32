@@ -636,6 +636,12 @@ B32_THUNK(_closedir) {
 B32_THUNK(_getenv) {
     const char *name = c.mem.cstr(c.args.ptr());
     const char *value = ::getenv(name);
+    // LANG and LC_*: none, as for a program the Finder started on Mac OS X 10.4 to 10.6, whose environment had no
+    // locale. The libstdc++ of the time (its generic locale model) takes no name but "C" for std::locale(""), and
+    // throws "_S_create_c_locale name not valid" at today's LANG=en_US.UTF-8 (BlobVaders and other Niall Moody
+    // games). B32_KEEP_LANG=1 passes them on.
+    static const bool keepLang = ::getenv("B32_KEEP_LANG") != nullptr;
+    if (!keepLang && (!std::strcmp(name, "LANG") || !std::strncmp(name, "LC_", 3))) value = nullptr;
     // B32_TRACE_GETENV=1 logs every variable the guest asks for and what it gets.
     static const bool trace = ::getenv("B32_TRACE_GETENV") != nullptr;
     if (trace) log("getenv(%s) -> %s", name, value ? value : "(none)");
@@ -1281,6 +1287,33 @@ B32_THUNK(_wcsrtombs) {
     }
     std::vector<char> out(len + 1);
     size_t n = ::wcsrtombs(out.data(), &p, len, &state);
+    if (n != size_t(-1)) c.mem.copyIn(dst, out.data(), std::min<size_t>(len, p ? n : n + 1));
+    c.mem.write<uint32_t>(srcp, p ? src + GuestAddr((p - wide.c_str()) * 4) : 0);
+    c.ret(uint32_t(n));
+}
+// size_t wcsnrtombs(char *dst, const wchar_t **src, size_t nwc, size_t len, mbstate_t *): as wcsrtombs, of at most
+// nwc wide characters (4 bytes on both sides). The state isn't carried between calls, as for wcsrtombs above.
+B32_THUNK(_wcsnrtombs) {
+    GuestAddr dst = c.args.ptr(), srcp = c.args.ptr();
+    uint32_t nwc = c.args.u32(), len = c.args.u32();
+    c.args.ptr();
+    GuestAddr src = c.mem.read<uint32_t>(srcp);
+    std::wstring wide;
+    bool ended = false;
+    for (uint32_t i = 0; i < nwc; i++) {
+        uint32_t ch = c.mem.read<uint32_t>(src + 4 * i);
+        if (!ch) {
+            ended = true;
+            break;
+        }
+        wide.push_back(wchar_t(ch));
+    }
+    size_t count = wide.size() + (ended ? 1 : 0);
+    const wchar_t *p = wide.c_str();
+    mbstate_t state{};
+    if (!dst) return c.ret(uint32_t(::wcsnrtombs(nullptr, &p, count, 0, &state)));
+    std::vector<char> out(len + 1);
+    size_t n = ::wcsnrtombs(out.data(), &p, count, len, &state);
     if (n != size_t(-1)) c.mem.copyIn(dst, out.data(), std::min<size_t>(len, p ? n : n + 1));
     c.mem.write<uint32_t>(srcp, p ? src + GuestAddr((p - wide.c_str()) * 4) : 0);
     c.ret(uint32_t(n));

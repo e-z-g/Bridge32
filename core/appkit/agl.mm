@@ -466,15 +466,21 @@ int cglParameterCount(CGLContextParameter p) {
 // A context an NSOpenGLContext made gets a record too, the first time the guest asks for it here: a program that
 // draws through CGLMacro.h reads cgl_ctx->rend and cgl_ctx->disp from what this returns (Outnumbered's draw_game,
 // whose NSOpenGLContext's context had been a bare handle, read at address 6).
+uint32_t b32::appkit::guestCGLRecord(Call &c, NSOpenGLContext *context) {
+    CGLContextObj cgl = context.CGLContextObj;
+    if (!cgl) return 0;
+    if (!recordOfCGL.count(cgl)) {
+        GuestAddr record = aglContextRecord(c, context);
+        cglRecords[record] = cgl;
+        recordOfCGL[cgl] = record;
+    }
+    return recordOfCGL[cgl];
+}
 B32_THUNK(_CGLGetCurrentContext) {
     CGLContextObj current = CGLGetCurrentContext();
     if (current && !recordOfCGL.count(current)) {
         NSOpenGLContext *context = NSOpenGLContext.currentContext;
-        if (context && context.CGLContextObj == current) {
-            GuestAddr record = aglContextRecord(c, context);
-            cglRecords[record] = current;
-            recordOfCGL[current] = record;
-        }
+        if (context && context.CGLContextObj == current) b32::appkit::guestCGLRecord(c, context);
     }
     c.ret(b32::appkit::guestCGLHandle(current));
 }
@@ -484,6 +490,19 @@ B32_THUNK(_CGLSetCurrentContext) {
 }
 B32_THUNK(_CGLLockContext) { c.ret(uint32_t(CGLLockContext(cglContext(c)))); }
 B32_THUNK(_CGLUnlockContext) { c.ret(uint32_t(CGLUnlockContext(cglContext(c)))); }
+// CGLContextObj CGLRetainContext(CGLContextObj), void CGLReleaseContext(CGLContextObj), CGLError
+// CGLUpdateContext(CGLContextObj), CGLClearDrawable(CGLContextObj): on the context behind a record as behind a handle
+// (Boxer retains the record its NSOpenGLContext's CGLContextObj gave). Retain answers what it was given.
+B32_THUNK(_CGLRetainContext) {
+    uint32_t handle = c.args.u32();
+    if (CGLContextObj context = b32::appkit::cglFromGuest(handle)) CGLRetainContext(context);
+    c.ret(handle);
+}
+B32_THUNK(_CGLReleaseContext) {
+    if (CGLContextObj context = cglContext(c)) CGLReleaseContext(context);
+}
+B32_THUNK(_CGLUpdateContext) { c.ret(uint32_t(CGLUpdateContext(cglContext(c)))); }
+B32_THUNK(_CGLClearDrawable) { c.ret(uint32_t(CGLClearDrawable(cglContext(c)))); }
 // CGLError CGLGetVirtualScreen(CGLContextObj, GLint *screen)
 B32_THUNK(_CGLGetVirtualScreen) {
     CGLContextObj context = cglContext(c);

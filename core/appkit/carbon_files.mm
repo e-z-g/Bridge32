@@ -1328,6 +1328,20 @@ B32_THUNK(_FSResolveAliasFile) {
     if (wasAliased) c.mem.write<uint8_t>(wasAliased, 0);
     c.ret(found ? 0u : uint32_t(kFnfErr));
 }
+// OSStatus FNSubscribeByPath(const UInt8 *directoryPath, FNSubscriptionUPP, void *refcon, OptionBits,
+// FNSubscriptionRef *): taken, with a subscription of its own, though its callback is never called: no folder's
+// changes are reported here (Boxer watches its drives' folders: Earthworm Jim 2). OSStatus FNUnsubscribe(ref).
+B32_THUNK(_FNSubscribeByPath) {
+    c.args.ptr(), c.args.ptr(), c.args.ptr(), c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, c.heap.calloc(1, 4));
+    c.ret(0);
+}
+B32_THUNK(_FNUnsubscribe) {
+    if (GuestAddr subscription = c.args.ptr()) c.heap.free(subscription);
+    c.ret(0);
+}
+
 // OSErr FSIsAliasFile(const FSRef *, Boolean *aliasFileFlag, Boolean *folderFlag): never an alias, as above.
 B32_THUNK(_FSIsAliasFile) {
     GuestAddr ref = c.args.ptr(), aliasFlag = c.args.ptr(), folderFlag = c.args.ptr();

@@ -681,6 +681,14 @@ B32_OVERRIDE_WHEN_SUPER(isWindowInstance, "initWithContentRect:styleMask:backing
     NSBackingStoreType backing = NSBackingStoreType(o.args.u32());
     BOOL defer = (o.args.u32() & 0xff) != 0;
     using Init = id (*)(id, SEL, NSRect, NSWindowStyleMask, NSBackingStoreType, BOOL);
+    // The guest's NSApp, if it is still nil though the application exists: PyObjC calls +sharedApplication's
+    // implementation directly, past the overrides that set it, and SDL 1.2 then sent its event poll to nil, so its
+    // window was never shown (Ren'Py's games). A program makes its window before it asks for events.
+    auto fillNSApp = [&o] {
+        GuestAddr variable = o.bridge.runtime().dataSymbol("_NSApp");
+        if (variable && NSApp && !o.bridge.runtime().mem().read<uint32_t>(variable)) updateNSApp(o.bridge);
+    };
+    fillNSApp();
     // On the main thread, which today's AppKit insists on: Allegro 4's Mac port runs the game, which makes its
     // window, on a thread of its own (Pyjamarama).
     __block id result = nil;
@@ -691,6 +699,7 @@ B32_OVERRIDE_WHEN_SUPER(isWindowInstance, "initWithContentRect:styleMask:backing
         result = superClass ? ((Init)class_getMethodImplementation(superClass, sel))(receiver, sel, rect, style, backing, defer)
                             : [(NSWindow *)receiver initWithContentRect:rect styleMask:style backing:backing defer:defer];
     });
+    fillNSApp();  // AppKit may have made the application during the window's init
     // B32_TRACE_WINDOWS=1: each later change of the window's size, with the guest code it came from.
     if (getenv("B32_TRACE_WINDOWS") && result)
         [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidResizeNotification object:result queue:nil
@@ -1029,7 +1038,8 @@ B32_OVERRIDE_WHEN_SUPER(isWindow, "setLevel:") {
     else
         window.level = level;
 }
-B32_OVERRIDE_WHEN(isWindowWhenWindowed, "toggleFullScreen:") { log("B32_WINDOWED: -toggleFullScreen: left out"); }
+// A guest subclass's [super toggleFullScreen:] too (Boxer's window: Earthworm Jim 2).
+B32_OVERRIDE_WHEN_SUPER(isWindowWhenWindowed, "toggleFullScreen:") { log("B32_WINDOWED: -toggleFullScreen: left out"); }
 B32_OVERRIDE_WHEN(isViewWhenWindowed, "enterFullScreenMode:withOptions:") {
     log("B32_WINDOWED: -enterFullScreenMode:withOptions: answered NO");
     o.c.ret(0);

@@ -1187,6 +1187,20 @@ B32_THUNK(_SetCPixel) {
     putRaw(s, h, v, valueOf(s, rgbOf(rgb)));
     if (s.window) b32::appkit::showCarbonWindowPort(c.rt, port);
 }
+// void GetCPixel(short h, short v, RGBColor *): the colour of a pixel of the current port; black outside it.
+B32_THUNK(_GetCPixel) {
+    int h = int16_t(c.args.u32()), v = int16_t(c.args.u32());
+    GuestAddr color = c.args.ptr();
+    if (!color) return;
+    Surface s;
+    uint32_t rgb = 0;
+    if (surfaceForPort(c.rt, b32::appkit::currentQuickDrawPort(), s) && v >= s.top && v < s.bottom && h >= s.left &&
+        h < s.right)
+        rgb = rgbOfValue(s, getRaw(s, h, v));
+    c.mem.write<uint16_t>(color, uint16_t(((rgb >> 16) & 0xFF) * 0x101));
+    c.mem.write<uint16_t>(color + 2, uint16_t(((rgb >> 8) & 0xFF) * 0x101));
+    c.mem.write<uint16_t>(color + 4, uint16_t((rgb & 0xFF) * 0x101));
+}
 B32_THUNK(_PaintRect) { drawShape(c, Verb::Paint, Shape::Rect, readRect(c.mem, c.args.ptr())); }
 B32_THUNK(_FrameRect) { drawShape(c, Verb::Frame, Shape::Rect, readRect(c.mem, c.args.ptr())); }
 B32_THUNK(_EraseRect) { drawShape(c, Verb::Erase, Shape::Rect, readRect(c.mem, c.args.ptr())); }

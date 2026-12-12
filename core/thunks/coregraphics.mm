@@ -714,6 +714,36 @@ B32_THUNK(_CGDataProviderCreateWithData) {
     c.ret(c.rt.bridge().toGuest((id)CGDataProviderCreateWithData(nullptr, c.mem.ptr<void>(data), size, nullptr)));
 }
 
+// CGDataProviderRef CGDataProviderCreate(void *info, const CGDataProviderCallbacks *) (10.4: getBytes, skipBytes,
+// rewind, releaseProvider): a sequential provider, read to its end here through the guest's getBytes into host data
+// (rewound first if it has nothing left), after which its release callback is called (every byte is taken by then). At most 256 MB.
+B32_THUNK(_CGDataProviderCreate) {
+    GuestAddr info = c.args.ptr(), callbacks = c.args.ptr();
+    if (!callbacks) return c.ret(0);
+    GuestAddr getBytes = c.mem.read<uint32_t>(callbacks), rewind = c.mem.read<uint32_t>(callbacks + 8);
+    GuestAddr release = c.mem.read<uint32_t>(callbacks + 12);
+    NSMutableData *data = [NSMutableData data];
+    constexpr uint32_t kChunk = 65536;
+    GuestAddr buffer = c.heap.alloc(kChunk, 16);
+    // A stream found at its end is rewound and read again: SDL_image's ImageIO loader tries one format after
+    // another over the same SDL_RWops, each through a new provider, and gave every one after the first nothing
+    // (Rainbow Space Donkey Escape and other Niall Moody games: "failed assertion `it != images.end()'").
+    for (int pass = 0; pass < 2 && getBytes && !data.length; pass++) {
+        if (pass) {
+            if (!rewind) break;
+            c.cpu.call(rewind, {info});
+        }
+        while (data.length < (256u << 20)) {
+            uint32_t got = uint32_t(c.cpu.call(getBytes, {info, buffer, kChunk}));
+            if (!got || got > kChunk) break;
+            [data appendBytes:c.mem.ptr<void>(buffer) length:got];
+        }
+    }
+    c.heap.free(buffer);
+    if (release) c.cpu.call(release, {info});
+    c.ret(c.rt.bridge().toGuest((id)CGDataProviderCreateWithCFData((CFDataRef)data)));
+}
+
 // bool CGFontGetGlyphAdvances(CGFontRef, const CGGlyph glyphs[], size_t count, int advances[]):
 // 16-bit glyphs in, 32-bit advances out, in the guest's byte order.
 B32_THUNK(_CGFontGetGlyphAdvances) {

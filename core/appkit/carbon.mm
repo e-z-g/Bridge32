@@ -1708,6 +1708,35 @@ B32_THUNK(_GetIntlResourceTable) {
     if (lengthOut) c.mem.write<uint32_t>(lengthOut, length);
     c.ret(0);
 }
+// void LMSetKeyThresh(SInt16) and LMSetKeyRepThresh(SInt16): the system's key repeat isn't changed by a program here.
+B32_THUNK(_LMSetKeyThresh) { c.args.u32(); }
+B32_THUNK(_LMSetKeyRepThresh) { c.args.u32(); }
+// OSStatus LSSetExtensionHiddenForRef(const FSRef *, Boolean hide): the file's name is left as it shows.
+B32_THUNK(_LSSetExtensionHiddenForRef) { c.ret(0); }
+// CMError CMGetProfileByAVID(CMDisplayIDType, CMProfileRef *): ColorSync's profile objects are gone from macOS, so
+// none: cmProfileNotFound (-176), and a NULL profile.
+B32_THUNK(_CMGetProfileByAVID) {
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(int32_t(-176)));
+}
+// OSStatus MIDIClientCreate(CFStringRef, MIDINotifyProc, void *, MIDIClientRef *): no CoreMIDI for guests:
+// kMIDIServerStartErr (-10839) and no client. DOSBox builds (Nam, Earthworm Jim 2, two Worlds of Ultima) go on
+// without MIDI out.
+B32_THUNK(_MIDIClientCreate) {
+    c.args.ptr();
+    c.args.ptr();
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(int32_t(-10839)));
+}
+// CMError CMCloseProfile(CMProfileRef): none is ever opened here (CMGetProfileByAVID).
+B32_THUNK(_CMCloseProfile) { c.ret(0); }
+// OSStatus MIDIClientDispose(MIDIClientRef): none is made (MIDIClientCreate above); DOSBox disposes of the one it
+// asked for even so.
+B32_THUNK(_MIDIClientDispose) { c.ret(0); }
 // SInt16 LMGetKeyThresh(void) and LMGetKeyRepThresh(void) (LowMem.h): the ticks before a held key repeats and
 // between repeats, from today's settings (NSEvent's keyRepeatDelay and keyRepeatInterval, in seconds).
 B32_THUNK(_LMGetKeyThresh) { c.ret(uint32_t(int32_t(int16_t(lround(NSEvent.keyRepeatDelay * 60))))); }
