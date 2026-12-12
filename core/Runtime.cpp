@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <exception>
 #include <mach/mach_time.h>
 #include <chrono>
@@ -1078,6 +1079,95 @@ int Runtime::run(const std::vector<std::string> &argv, const std::vector<std::st
         log("SBCL runtime: page protection off (enable_page_protection at 0x%08x, write_protect_generation_pages %s)",
             flag->second, marking != image_.locals.end() ? "returns at once" : "not found");
     }
+#endif
+#if !defined(B32_GUEST_PPC)
+    // B32_TEST_RECEIPT_PASS=1, for development test runs only (bridge32_one.py sets it; Universal Mac Opener, the
+    // launcher and exported apps never do: the maintainer's choice, 12 December 2026): a Mac App Store program's
+    // receipt check is made to pass in memory, the file untouched. Most checks end in exit(173) behind a call to a
+    // function that returns a bool: "call V; test al,al; j(n)e ...; movl $173,(%esp)". Each such V is made to return
+    // the answer that skips the exit (mov al,1 / xor eax,eax; ret). Unity 4's player calls its ValidateReceipt as
+    // "cmpb $0,N(%eax); je; call V; test al,al; je fail", with the exit further off (tools/mac/unity_mas_unlock.py).
+    if (const char *e = getenv("B32_TEST_RECEIPT_PASS"); e && *e && *e != '0')
+        if (const Section *text = image_.section("__TEXT", "__text"); text && text->size > 16) {
+            const uint8_t *code = mem_->ptr<uint8_t>(text->addr);
+            uint32_t size = text->size;
+            std::set<GuestAddr> done;
+            int jumpsKept = 0;
+            auto patch = [&](uint32_t callAt, bool answer, const char *form) {
+                int32_t rel;
+                std::memcpy(&rel, code + callAt + 1, 4);
+                GuestAddr target = text->addr + callAt + 5 + uint32_t(rel);
+                if (target < text->addr || target >= text->addr + size - 3 || !done.insert(target).second) return;
+                static const uint8_t yes[] = {0xB0, 0x01, 0xC3}, no[] = {0x31, 0xC0, 0xC3};
+                std::memcpy(mem_->ptr<uint8_t>(target), answer ? yes : no, 3);
+                log("B32_TEST_RECEIPT_PASS: 0x%08x (called from 0x%08x, %s) now returns %d", target,
+                    text->addr + callAt, form, answer ? 1 : 0);
+            };
+            static const uint8_t store173[] = {0xC7, 0x04, 0x24, 0xAD, 0x00, 0x00, 0x00};
+            for (uint32_t s = 16; s + sizeof store173 <= size; s++) {
+                if (std::memcmp(code + s, store173, sizeof store173)) continue;
+                bool found = false;
+                for (uint32_t q = s >= 48 ? s - 48 : 0; q + 7 < s; q++) {
+                    if (code[q] != 0xE8) continue;
+                    // Unity 3.5's unoptimised form: call V; mov cl,al; cmp cl,0; sete cl; ... then the store.
+                    if (q + 13 <= s && !std::memcmp(code + q + 5, "\x88\xc1\x80\xf9\x00\x0f\x94\xc1", 8)) {
+                        patch(q, true, "sete");
+                        found = true;
+                        break;
+                    }
+                    // test al,al, or test eax,eax (Velvet Assassin).
+                    if ((code[q + 5] != 0x84 && code[q + 5] != 0x85) || code[q + 6] != 0xC0) continue;
+                    uint32_t j = q + 7, after, jEnd;
+                    bool jumpIfTrue;
+                    if (code[j] == 0x75 || code[j] == 0x74) {
+                        jumpIfTrue = code[j] == 0x75, jEnd = j + 2, after = jEnd + uint32_t(int8_t(code[j + 1]));
+                    } else if (code[j] == 0x0F && (code[j + 1] == 0x85 || code[j + 1] == 0x84)) {
+                        int32_t rel;
+                        std::memcpy(&rel, code + j + 2, 4);
+                        jumpIfTrue = code[j + 1] == 0x85, jEnd = j + 6, after = jEnd + uint32_t(rel);
+                    } else {
+                        continue;
+                    }
+                    // A jump that lands between itself and the store reaches the exit when taken; one anywhere else
+                    // (past the store, or back: DoodleDrops' "jne ok" goes back 0xEB bytes) skips it.
+                    bool jumpSkips = after < jEnd || after > s;
+                    patch(q, jumpSkips == jumpIfTrue, jumpIfTrue ? "jne" : "je");
+                    found = true;
+                    break;
+                }
+                // The exit as a block of its own after a ret or jmp, reached only by jumps (The Incident, QuadBreak,
+                // Velvet Assassin, Armado): the conditional jumps up to 16 KB before it that land on it never jump.
+                bool ownBlock = code[s - 1] == 0xC3 || code[s - 5] == 0xE9 || code[s - 2] == 0xEB;
+                if (found || !ownBlock) continue;
+                for (uint32_t k = s >= 16384 ? s - 16384 : 0; k + 2 <= s; k++) {
+                    uint32_t length = 0;
+                    if (code[k] >= 0x70 && code[k] <= 0x7F && k + 2 + uint32_t(int8_t(code[k + 1])) == s) {
+                        length = 2;
+                    } else if (k + 6 <= s && code[k] == 0x0F && code[k + 1] >= 0x80 && code[k + 1] <= 0x8F) {
+                        int32_t rel;
+                        std::memcpy(&rel, code + k + 2, 4);
+                        if (k + 6 + uint32_t(rel) == s) length = 6;
+                    }
+                    if (!length) continue;
+                    // Bytes that look like a jump inside a call's or jump's rel32 are not one (Velvet Assassin's
+                    // "call" at 0x200070f5 held such bytes at 0x200070f7 and was broken by the first version).
+                    bool inside = false;
+                    for (uint32_t back = 1; back <= 4 && back <= k; back++)
+                        if (code[k - back] == 0xE8 || code[k - back] == 0xE9) inside = true;
+                    if (inside) continue;
+                    std::memset(mem_->ptr<uint8_t>(text->addr + k), 0x90, length);
+                    jumpsKept++;
+                    log("B32_TEST_RECEIPT_PASS: the jump at 0x%08x to the exit(173) at 0x%08x never jumps",
+                        text->addr + k, text->addr + s);
+                }
+            }
+            for (uint32_t i = 0; i + 22 <= size; i++)
+                if (code[i] == 0x80 && code[i + 1] == 0xB8 && !std::memcmp(code + i + 4, "\x00\x00\x00\x74", 4) &&
+                    code[i + 9] == 0xE8 && code[i + 14] == 0x84 && code[i + 15] == 0xC0 && code[i + 16] == 0x0F &&
+                    code[i + 17] == 0x84)
+                    patch(i + 9, true, "Unity 4");
+            if (done.empty() && !jumpsKept) log("B32_TEST_RECEIPT_PASS: no receipt check of a known form found");
+        }
 #endif
     // B32_POKE=address=value,...: words written into guest memory before the program starts (a runtime's debug
     // switches: SBCL's gencgc_verbose).

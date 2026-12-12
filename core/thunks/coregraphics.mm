@@ -235,6 +235,34 @@ B32_THUNK(_CGContextDrawImage) {
     CGRect r = rect(c);
     CGContextDrawImage(ctx, r, ref<CGImageRef>(c));
 }
+// CGLayer (10.4u CGLayer.h): the calls that pass a size, point or rectangle by value, which the forwarded table
+// leaves out. Imported by 53 to 59 programs of the census; two of the triage stopped on CGLayerCreateWithContext.
+// CGLayerRef CGLayerCreateWithContext(CGContextRef, CGSize, CFDictionaryRef auxiliaryInfo)
+B32_THUNK(_CGLayerCreateWithContext) {
+    auto ctx = ref<CGContextRef>(c);
+    CGFloat w = cgs(c), h = cgs(c);
+    auto info = ref<CFDictionaryRef>(c);
+    c.ret(c.rt.bridge().toGuest((id)CGLayerCreateWithContext(ctx, CGSizeMake(w, h), info)));
+}
+// CGSize CGLayerGetSize(CGLayerRef)
+B32_THUNK(_CGLayerGetSize) {
+    StructResult out(c, 8);
+    CGSize size = CGLayerGetSize(ref<CGLayerRef>(c));
+    c.mem.write<float>(out, float(size.width));
+    c.mem.write<float>(out + 4, float(size.height));
+}
+// void CGContextDrawLayerInRect(CGContextRef, CGRect, CGLayerRef)
+B32_THUNK(_CGContextDrawLayerInRect) {
+    auto ctx = ref<CGContextRef>(c);
+    CGRect r = rect(c);
+    CGContextDrawLayerInRect(ctx, r, ref<CGLayerRef>(c));
+}
+// void CGContextDrawLayerAtPoint(CGContextRef, CGPoint, CGLayerRef)
+B32_THUNK(_CGContextDrawLayerAtPoint) {
+    auto ctx = ref<CGContextRef>(c);
+    CGPoint at = point(c);
+    CGContextDrawLayerAtPoint(ctx, at, ref<CGLayerRef>(c));
+}
 B32_THUNK(_CGContextSetStrokeColorSpace) {
     auto ctx = ref<CGContextRef>(c);
     CGContextSetStrokeColorSpace(ctx, ref<CGColorSpaceRef>(c));

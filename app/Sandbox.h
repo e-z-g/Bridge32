@@ -5,8 +5,9 @@
 //
 // Signals: only to this process and its children. Files: written, made, renamed or deleted only in the folder the
 // app is in (the test copy), the user's Library (not its folders of the user's own data, nor LaunchAgents and the
-// like), the temporary folders and /dev, and the folders in B32_SANDBOX_WRITE (colon-separated). Everything else is
-// read-only; reading isn't limited.
+// like), ~/Documents and the hidden items at the top of the home folder (not the shell's, ssh's, git's, Claude's and
+// the like), the temporary folders and /dev, and the folders in B32_SANDBOX_WRITE (colon-separated). Everything else
+// is read-only; reading isn't limited.
 #pragma once
 
 #import <Foundation/Foundation.h>
@@ -31,6 +32,18 @@ inline std::string sandboxQuote(NSString *path) {
         out += ch;
     }
     return out + "\"";
+}
+
+// A path as a sandbox regular expression's literal text.
+inline std::string sandboxRegexQuote(NSString *path) {
+    char real[PATH_MAX];
+    std::string p = realpath(path.fileSystemRepresentation, real) ? real : path.fileSystemRepresentation;
+    std::string out;
+    for (char ch : p) {
+        if (std::string("\\^$.|?*+()[]{}\"").find(ch) != std::string::npos) out += '\\';
+        out += ch;
+    }
+    return out;
 }
 
 inline void enterSandbox(NSString *bundlePath) {
@@ -65,6 +78,24 @@ inline void enterSandbox(NSString *bundlePath) {
                              @"Passes", @"Shortcuts", @"Developer", @"Sharing", @"Suggestions", @"Reminders",
                              @"Services", @"Application Support/AddressBook", @"Application Support/com.apple.TCC"])
         profile += "\n      (subpath " + sandboxQuote([library stringByAppendingPathComponent:kept]) + ")";
+    profile += ")))";
+    // ~/Documents and the hidden files and folders at the top of the home folder, where many ports keep their
+    // settings and saves (~/.goonies.cfg, ~/.roadfighter/, ~/Documents/UserConfig.sav: nine programs of the triage
+    // exited for want of them), but not those that hold the user's shell, keys, tools or Claude's own (the
+    // maintainer's choice, 12 December 2026).
+    profile += "\n  (subpath " + sandboxQuote([home stringByAppendingPathComponent:@"Documents"]) + ")";
+    profile += "\n  (require-all (regex #\"^" + sandboxRegexQuote(home) + "/\\.[^/]+\")\n    (require-not (require-any";
+    for (NSString *kept in @[@".ssh", @".gnupg", @".config", @".local", @".claude", @".claude.json", @".zshrc",
+                             @".zprofile", @".zshenv", @".zlogin", @".zlogout", @".zsh_history", @".zsh_sessions",
+                             @".bashrc", @".bash_profile", @".bash_login", @".bash_logout", @".bash_history",
+                             @".bash_sessions", @".profile", @".inputrc", @".gitconfig", @".git-credentials",
+                             @".gitignore_global", @".netrc", @".aws", @".azure", @".kube", @".docker", @".npmrc",
+                             @".npm", @".yarnrc", @".cargo", @".rustup", @".pyenv", @".nvm", @".gem", @".bundle",
+                             @".m2", @".gradle", @".vscode", @".cursor", @".oh-my-zsh", @".terminfo", @".lldbinit",
+                             @".gdbinit", @".vimrc", @".vim", @".viminfo", @".emacs", @".emacs.d", @".tmux.conf",
+                             @".hgrc", @".pypirc", @".condarc", @".Trash", @".CFUserTextEncoding", @".cups",
+                             @".lesshst", @".python_history", @".node_repl_history", @".wget-hsts"])
+        profile += "\n      (subpath " + sandboxQuote([home stringByAppendingPathComponent:kept]) + ")";
     profile += ")))";
     profile += ")\n";
 
