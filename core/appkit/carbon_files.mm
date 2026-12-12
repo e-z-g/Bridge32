@@ -1926,11 +1926,26 @@ B32_THUNK(_ResolveAlias) {
 // OSErr NewAlias(const FSSpec *fromFile, const FSSpec *target, AliasHandle *): a version 2 record (see ResolveAlias)
 // that names the target and holds its POSIX path (tag 18), its relative levels unknown (0xFFFF), so ResolveAlias
 // finds it by the path. Big-endian, as the record is on disk.
+void newAlias(Call &c, const std::string &path, GuestAddr out);
 B32_THUNK(_NewAlias) {
     c.args.ptr();
     std::string path = specPath(c, c.args.ptr());
     GuestAddr out = c.args.ptr();
     if (!out) return c.ret(uint32_t(kParamErr));
+    newAlias(c, path, out);
+    c.ret(0);
+}
+// OSErr FSNewAlias(const FSRef *fromFile, const FSRef *target, AliasHandle *): the same record, from an FSRef.
+B32_THUNK(_FSNewAlias) {
+    c.args.ptr();
+    GuestAddr target = c.args.ptr(), out = c.args.ptr();
+    char path[PATH_MAX];
+    if (!out || !target) return c.ret(uint32_t(kParamErr));
+    if (FSRefMakePath(fsRef(c, target), reinterpret_cast<uint8_t *>(path), sizeof path) != noErr) return c.ret(uint32_t(kFnfErr));
+    newAlias(c, path, out);
+    c.ret(0);
+}
+void newAlias(Call &c, const std::string &path, GuestAddr out) {
     std::string name = path.substr(path.find_last_of('/') + 1);
     uint32_t pathLength = uint32_t(path.size()), size = 150 + 4 + pathLength + (pathLength & 1) + 4;
     std::vector<uint8_t> record(size, 0);
@@ -1949,6 +1964,35 @@ B32_THUNK(_NewAlias) {
     GuestAddr handle = newGuestHandle(c, size);
     c.mem.copyIn(c.mem.read<uint32_t>(handle), record.data(), size);
     c.mem.write<uint32_t>(out, handle);
+}
+// OSStatus FSPathCopyObjectSync(const char *source, const char *destinationFolder, CFStringRef name, char **target,
+// OptionBits) (10.4u Files.h): a copy of the file or folder into the folder, under the name given or its own,
+// replacing one there only with kFSFileOperationOverwrite (1); the target's path in memory the caller frees
+// (Pac the Man X).
+B32_THUNK(_FSPathCopyObjectSync) {
+    GuestAddr source = c.args.ptr(), folder = c.args.ptr();
+    NSString *name = (NSString *)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr targetOut = c.args.ptr();
+    uint32_t options = c.args.u32();
+    if (!source || !folder) return c.ret(uint32_t(kParamErr));
+    NSString *from = [NSString stringWithUTF8String:c.mem.cstr(source)];
+    NSString *into = [NSString stringWithUTF8String:c.mem.cstr(folder)];
+    if (![name isKindOfClass:[NSString class]]) name = from.lastPathComponent;
+    NSString *to = [into stringByAppendingPathComponent:name];
+    NSFileManager *files = NSFileManager.defaultManager;
+    if (![files fileExistsAtPath:from]) return c.ret(uint32_t(kFnfErr));
+    if ([files fileExistsAtPath:to]) {
+        if (!(options & 1)) return c.ret(uint32_t(-48));  // dupFNErr
+        [files removeItemAtPath:to error:nil];
+    }
+    if (![files copyItemAtPath:from toPath:to error:nil]) return c.ret(uint32_t(-36));  // ioErr
+    if (targetOut) {
+        const char *path = to.fileSystemRepresentation;
+        uint32_t length = uint32_t(strlen(path)) + 1;
+        GuestAddr copy = c.heap.calloc(1, length);
+        c.mem.copyIn(copy, path, length);
+        c.mem.write<uint32_t>(targetOut, copy);
+    }
     c.ret(0);
 }
 // ResFileRefNum FSOpenResFile(const FSRef *, SInt8 permission)

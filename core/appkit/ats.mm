@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -189,6 +190,7 @@ struct Layout {
     GuestAddr context = 0;  // kATSUCGContextTag: a CGContext to draw into, in its own coordinates, not the port
     GuestAddr overrideUPP = 0;  // kATSULayoutOperationOverrideTag's callback and the operations it is for
     uint32_t overrideSelector = 0;
+    std::set<uint32_t> softBreaks;  // ATSUSetSoftLineBreak's, ATSUBreakLine's and ATSUBatchBreakLines's
 };
 std::mutex atsuiLock;
 std::unordered_map<uint32_t, TextStyle> styles;
@@ -479,6 +481,26 @@ B32_THUNK(_ATSFontFamilyFindFromQuickDrawName) {
     NSString *name = [[[NSString alloc] initWithBytes:bytes.data() length:length encoding:NSMacOSRomanStringEncoding] autorelease];
     std::lock_guard guard(fontsLock);
     c.ret(name ? findFamily(name) : 0);
+}
+// OSStatus ATSUFontCount(ItemCount *) and ATSUGetFontIDs(ATSUFontID ids[], ItemCount size, ItemCount *count) (10.4u
+// ATSUnicodeFonts.h): every installed face, by the numbers the other font calls take.
+B32_THUNK(_ATSUFontCount) {
+    GuestAddr out = c.args.ptr();
+    std::lock_guard guard(fontsLock);
+    addAllFonts();
+    if (out) c.mem.write<uint32_t>(out, uint32_t(fonts.size()));
+    c.ret(0);
+}
+B32_THUNK(_ATSUGetFontIDs) {
+    GuestAddr out = c.args.ptr();
+    uint32_t size = c.args.u32();
+    GuestAddr countOut = c.args.ptr();
+    std::lock_guard guard(fontsLock);
+    addAllFonts();
+    uint32_t count = std::min(size, uint32_t(fonts.size()));
+    for (uint32_t i = 0; out && i < count; i++) c.mem.write<uint32_t>(out + i * 4, kFirstFont + i);
+    if (countOut) c.mem.write<uint32_t>(countOut, uint32_t(fonts.size()));
+    c.ret(0);
 }
 // OSStatus ATSFontIteratorRelease(ATSFontIterator *)
 B32_THUNK(_ATSFontIteratorRelease) {
@@ -1035,22 +1057,98 @@ B32_THUNK(_ATSUSetTabArray) {
 // Boolean useAsSoftLineBreak, UniCharArrayOffset *lineBreak): where CoreText would end a line of that width starting
 // there (CTTypesetterSuggestLineBreak, at a word's end where it can). Soft line breaks aren't kept here, so the flag
 // changes nothing; noErr whether or not the break fell inside a word.
-B32_THUNK(_ATSUBreakLine) {
-    uint32_t handle = c.args.u32(), lineStart = c.args.u32(), width = c.args.u32();
-    c.args.u32();
-    GuestAddr out = c.args.ptr();
-    std::lock_guard guard(atsuiLock);
-    auto it = layouts.find(handle);
-    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+namespace {
+// Where the line that starts at lineStart ends for a width (Fixed), as the text's offset; the end of the layout's
+// text when the rest fits.
+uint32_t lineBreak(Call &c, const Layout &layout, uint32_t lineStart, uint32_t width) {
     uint32_t start = 0;
-    NSAttributedString *text = layoutText(c, it->second, lineStart, kToTextEnd, &start);
+    NSAttributedString *text = layoutText(c, layout, lineStart, kToTextEnd, &start);
     CFIndex count = 0;
     if (text.length) {
         CTTypesetterRef setter = CTTypesetterCreateWithAttributedString((CFAttributedStringRef)text);
         count = CTTypesetterSuggestLineBreak(setter, 0, std::max(fixed(width), 1.0));
         CFRelease(setter);
     }
-    if (out) c.mem.write<uint32_t>(out, start + uint32_t(count));
+    return start + uint32_t(count);
+}
+// A range's first offset and its end, the constants for the whole text resolved.
+std::pair<uint32_t, uint32_t> textRange(const Layout &layout, uint32_t start, uint32_t length) {
+    uint32_t end = layout.offset + layout.length;
+    uint32_t first = start == kFromTextBeginning ? layout.offset : std::clamp(start, layout.offset, end);
+    uint32_t last = length == kToTextEnd ? end : std::min(end, first + length);
+    return {first, last};
+}
+}  // namespace
+// OSStatus ATSUBreakLine(ATSUTextLayout, UniCharArrayOffset lineStart, ATSUTextMeasurement width, Boolean
+// useAsSoftLineBreak, UniCharArrayOffset *lineBreak): a break before the end of the text is kept as a soft
+// break when asked.
+B32_THUNK(_ATSUBreakLine) {
+    uint32_t handle = c.args.u32(), lineStart = c.args.u32(), width = c.args.u32();
+    bool keep = c.args.u32() & 0xff;
+    GuestAddr out = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    Layout &layout = it->second;
+    uint32_t at = lineBreak(c, layout, lineStart, width);
+    if (keep && at < layout.offset + layout.length) layout.softBreaks.insert(at);
+    if (out) c.mem.write<uint32_t>(out, at);
+    c.ret(uint32_t(kNoErr));
+}
+// The soft breaks (10.4u ATSUnicodeDrawing.h): ATSUBatchBreakLines(layout, start, length, ATSUTextMeasurement
+// width, ItemCount *count) breaks the range into lines of that width and keeps the breaks; ATSUSetSoftLineBreak
+// (layout, offset), ATSUClearSoftLineBreaks(layout, start, length), and ATSUGetSoftLineBreaks(layout, start,
+// length, ItemCount maximum, UniCharArrayOffset breaks[], ItemCount *count), which gives the count with no array.
+B32_THUNK(_ATSUBatchBreakLines) {
+    uint32_t handle = c.args.u32(), start = c.args.u32(), length = c.args.u32(), width = c.args.u32();
+    GuestAddr countOut = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    Layout &layout = it->second;
+    auto [first, last] = textRange(layout, start, length);
+    uint32_t count = 0;
+    for (uint32_t at = first; at < last;) {
+        uint32_t next = lineBreak(c, layout, at, width);
+        if (next <= at) next = at + 1;
+        if (next >= last) break;
+        layout.softBreaks.insert(next);
+        count++;
+        at = next;
+    }
+    if (countOut) c.mem.write<uint32_t>(countOut, count);
+    c.ret(uint32_t(kNoErr));
+}
+B32_THUNK(_ATSUSetSoftLineBreak) {
+    uint32_t handle = c.args.u32(), at = c.args.u32();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    it->second.softBreaks.insert(at);
+    c.ret(uint32_t(kNoErr));
+}
+B32_THUNK(_ATSUClearSoftLineBreaks) {
+    uint32_t handle = c.args.u32(), start = c.args.u32(), length = c.args.u32();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    Layout &layout = it->second;
+    auto [first, last] = textRange(layout, start, length);
+    layout.softBreaks.erase(layout.softBreaks.lower_bound(first), layout.softBreaks.upper_bound(last));
+    c.ret(uint32_t(kNoErr));
+}
+B32_THUNK(_ATSUGetSoftLineBreaks) {
+    uint32_t handle = c.args.u32(), start = c.args.u32(), length = c.args.u32(), maximum = c.args.u32();
+    GuestAddr out = c.args.ptr(), countOut = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    Layout &layout = it->second;
+    auto [first, last] = textRange(layout, start, length);
+    uint32_t count = 0;
+    for (auto b = layout.softBreaks.lower_bound(first); b != layout.softBreaks.end() && *b <= last; ++b, count++)
+        if (out && count < maximum) c.mem.write<uint32_t>(out + count * 4, *b);
+    if (countOut) c.mem.write<uint32_t>(countOut, out ? std::min(count, maximum) : count);
     c.ret(uint32_t(kNoErr));
 }
 // OSStatus ATSUTextInserted(ATSUTextLayout, UniCharArrayOffset, UniCharCount): the layout's text is that much

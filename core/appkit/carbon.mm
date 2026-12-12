@@ -1473,6 +1473,66 @@ B32_THUNK(_LongSecondsToDate) {
                                 int16_t(t.tm_yday / 7 + 1), int16_t(t.tm_hour >= 12), 0, 0, 0};
     c.mem.writeArray<int16_t>(c.args.ptr(), fields, 14);
 }
+// void LongDateToSeconds(const LongDateRec *, LongDateTime *): the record LongSecondsToDate writes (era, year, month,
+// day, hour, minute, second as shorts), back to 64-bit seconds since 1904, local as the record is.
+B32_THUNK(_LongDateToSeconds) {
+    GuestAddr in = c.args.ptr(), out = c.args.ptr();
+    struct tm t = {};
+    t.tm_year = c.mem.read<int16_t>(in + 2) - 1900;
+    t.tm_mon = c.mem.read<int16_t>(in + 4) - 1;
+    t.tm_mday = c.mem.read<int16_t>(in + 6);
+    t.tm_hour = c.mem.read<int16_t>(in + 8);
+    t.tm_min = c.mem.read<int16_t>(in + 10);
+    t.tm_sec = c.mem.read<int16_t>(in + 12);
+    if (out) c.mem.write<int64_t>(out, int64_t(timegm(&t)) + kSecondsFrom1904To1970);
+}
+// NumVersion SndSoundManagerVersion(void): 3.6 final, the highest Sound Manager version the 10.4u Sound.h names ("in
+// SoundLib 3.6 and later"). A NumVersion is four bytes, returned in eax; read as one 32-bit value it is major,
+// minor-and-bug, stage, unreleased revision from the top (MacTypes.h). Argonaut - 2149 stopped on it.
+B32_THUNK(_SndSoundManagerVersion) { c.ret(0x03608000); }
+// UInt32 NavLibraryVersion(void): 2.0 final in the same form, the highest NavigationLib version Navigation.h names
+// (Picture Puzzle stopped on it).
+B32_THUNK(_NavLibraryVersion) { c.ret(0x02008000); }
+// CFStringRef CSCopyUserName(Boolean useShortName) (10.4u OSUtils.h): the account's short or full name, retained.
+B32_THUNK(_CSCopyUserName) {
+    bool shortName = c.args.u32() & 0xff;
+    c.ret(c.rt.bridge().toGuest([(shortName ? NSUserName() : NSFullUserName()) copy]));
+}
+// void DateString(long seconds, DateForm, Str255, Handle intl) and LongDateString(const LongDateTime *, DateForm,
+// Str255, Handle intl): the date in the Mac's own format for shortDate (0), longDate (1) and abbrevDate (2)
+// (DateTimeUtils.h), as NSDateFormatter's short, full and medium styles, Mac Roman; the international resource
+// is not read (Blixx).
+namespace {
+void writeDateString(Call &c, int64_t seconds, uint32_t form, GuestAddr out) {
+    if (!out) return;
+    NSDateFormatter *f = [[[NSDateFormatter alloc] init] autorelease];
+    f.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];  // the count is local already
+    f.timeStyle = NSDateFormatterNoStyle;
+    f.dateStyle = form == 1 ? NSDateFormatterFullStyle : form == 2 ? NSDateFormatterMediumStyle : NSDateFormatterShortStyle;
+    NSString *text = [f stringFromDate:[NSDate dateWithTimeIntervalSince1970:double(seconds - kSecondsFrom1904To1970)]];
+    NSData *bytes = [text dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
+    uint8_t length = uint8_t(std::min<NSUInteger>(bytes.length, 255));
+    c.mem.write<uint8_t>(out, length);
+    c.mem.copyIn(out + 1, bytes.bytes, length);
+}
+}  // namespace
+B32_THUNK(_DateString) {
+    uint32_t seconds = c.args.u32(), form = c.args.u32() & 0xff;
+    GuestAddr out = c.args.ptr();
+    c.args.ptr();
+    writeDateString(c, seconds, form, out);
+}
+B32_THUNK(_LongDateString) {
+    GuestAddr in = c.args.ptr();
+    uint32_t form = c.args.u32() & 0xff;
+    GuestAddr out = c.args.ptr();
+    c.args.ptr();
+    writeDateString(c, in ? c.mem.read<int64_t>(in) : 0, form, out);
+}
+// TextEncodingBase GetTextEncodingBase(TextEncoding): the low 16 bits, as CreateTextEncoding packs them (Super GHOST).
+B32_THUNK(_GetTextEncodingBase) { c.ret(c.args.u32() & 0xffff); }
+// long SetCurrentA5(void): 68k's application globals register, which has no meaning here; 0 (Argonaut - 2149).
+B32_THUNK(_SetCurrentA5) { c.ret(0); }
 // void ReadLocation(MachineLocation *): latitude and longitude (not known: 0), then the offset from GMT in
 // seconds in the low three bytes, under a byte that is 0x80 during daylight saving time.
 B32_THUNK(_ReadLocation) {

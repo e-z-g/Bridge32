@@ -345,6 +345,17 @@ B32_THUNK(_GetMovieIndTrack) {
     int32_t index = c.args.i32();
     c.ret((playerOf(movie) || pictureOf(movie)) && index == 1 ? movie + 8 : 0);
 }
+// Track GetMovieIndTrackType(Movie, long index, OSType trackType, long flags): the one track, when it is the sound's
+// and 'soun' is asked for, or the picture's and 'vide' (flags, which say whether the type is a media type or a
+// characteristic, are not told apart).
+B32_THUNK(_GetMovieIndTrackType) {
+    GuestAddr movie = c.args.ptr();
+    int32_t index = c.args.i32();
+    uint32_t type = c.args.u32();
+    c.args.u32();
+    bool has = (type == 'soun' && playerOf(movie)) || (type == 'vide' && pictureOf(movie));
+    c.ret(has && index == 1 ? movie + 8 : 0);
+}
 // Fixed GetMoviePreferredRate(Movie): normal speed.
 B32_THUNK(_GetMoviePreferredRate) {
     c.args.ptr();
@@ -393,6 +404,14 @@ B32_THUNK(_SetMovieVolume) {
     AVAudioPlayer *player = playerOf(c.args.ptr());
     int16_t volume = int16_t(c.args.u32());
     if (player) player.volume = std::max(0.0f, std::min(1.0f, volume / 256.0f));
+}
+// void SetTrackVolume(Track, short volume): the movie's one track is the movie (GetMovieIndTrack gives movie + 8), so
+// its sound's volume, 0x100 full (Rats and Spears).
+B32_THUNK(_SetTrackVolume) {
+    GuestAddr track = c.args.ptr();
+    int16_t volume = int16_t(c.args.u32());
+    if (AVAudioPlayer *player = track > 8 ? playerOf(track - 8) : nil)
+        player.volume = std::max(0.0f, std::min(1.0f, volume / 256.0f));
 }
 B32_THUNK(_StartMovie) {
     GuestAddr movie = c.args.ptr();

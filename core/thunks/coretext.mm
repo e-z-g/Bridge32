@@ -57,6 +57,15 @@ B32_THUNK(_CTFontCreateWithName) {
     bool has = transformAt(c, c.args.ptr(), t);
     c.ret(guest(c, CTFontCreateWithName(name, size, has ? &t : nullptr)));
 }
+// CTFontRef CTFontCreateWithFontDescriptor(CTFontDescriptorRef, CGFloat size, const CGAffineTransform *) (Scrabble3D,
+// Algodoo)
+B32_THUNK(_CTFontCreateWithFontDescriptor) {
+    auto descriptor = ref<CTFontDescriptorRef>(c);
+    CGFloat size = cgf(c);
+    CGAffineTransform t;
+    bool has = transformAt(c, c.args.ptr(), t);
+    c.ret(guest(c, descriptor ? CTFontCreateWithFontDescriptor(descriptor, size, has ? &t : nullptr) : nullptr));
+}
 // CTFontRef CTFontCreateCopyWithAttributes(CTFontRef, CGFloat size, const CGAffineTransform *,
 //     CTFontDescriptorRef)
 B32_THUNK(_CTFontCreateCopyWithAttributes) {
@@ -101,6 +110,14 @@ B32_THUNK(_CTFontCopyFamilyName) { c.ret(guest(c, CTFontCopyFamilyName(ref<CTFon
 B32_THUNK(_CTFontGetGraphicsFont) {
     CGFontRef graphics = CTFontCopyGraphicsFont(ref<CTFontRef>(c), nullptr);
     c.ret(guest(c, graphics ? (CFTypeRef)CFAutorelease(graphics) : nullptr));
+}
+// CFDictionaryRef CTFontCopyTraits(CTFontRef) (10.5; Algodoo): the traits dictionary, its values CFNumbers.
+B32_THUNK(_CTFontCopyTraits) { c.ret(guest(c, CTFontCopyTraits(ref<CTFontRef>(c)))); }
+// CTFontDescriptorRef CTFontDescriptorCreateWithNameAndSize(CFStringRef, CGFloat)
+B32_THUNK(_CTFontDescriptorCreateWithNameAndSize) {
+    auto name = ref<CFStringRef>(c);
+    CGFloat size = cgf(c);
+    c.ret(guest(c, name ? CTFontDescriptorCreateWithNameAndSize(name, size) : nullptr));
 }
 B32_THUNK(_CTFontGetSize) { c.retF32(float(CTFontGetSize(ref<CTFontRef>(c)))); }
 B32_THUNK(_CTFontGetAscent) { c.retF32(float(CTFontGetAscent(ref<CTFontRef>(c)))); }

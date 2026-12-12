@@ -97,6 +97,24 @@ inline void enterSandbox(NSString *bundlePath) {
                              @".lesshst", @".python_history", @".node_repl_history", @".wget-hsts"])
         profile += "\n      (subpath " + sandboxQuote([home stringByAppendingPathComponent:kept]) + ")";
     profile += ")))";
+    // The folders a program that follows the XDG layout makes for itself in ~/.config, ~/.local/share and
+    // ~/.local/state (X-Moto: ~/.local/share/xmoto), and those three folders where they are missing, but none of the
+    // entries other tools made there.
+    // Those made by a sandboxed program before, listed by Bridge32's mkdir (core/thunks/posix.cpp), stay open.
+    NSString *madeList = [home stringByAppendingPathComponent:@"Library/Application Support/Bridge32/xdg-folders.txt"];
+    NSSet<NSString *> *made = [NSSet setWithArray:[[NSString stringWithContentsOfFile:madeList encoding:NSUTF8StringEncoding
+                                                                                 error:nil] ?: @"" componentsSeparatedByString:@"\n"]];
+    for (NSString *xdg in @[@".config", @".local/share", @".local/state"]) {
+        NSString *dir = [home stringByAppendingPathComponent:xdg];
+        for (NSString *made = dir; made.length > home.length; made = made.stringByDeletingLastPathComponent)
+            if (![NSFileManager.defaultManager fileExistsAtPath:made]) profile += "\n  (literal " + sandboxQuote(made) + ")";
+        profile += "\n  (require-all (regex #\"^" + sandboxRegexQuote(dir) + "/[^/]+\")\n    (require-not (require-any";
+        profile += "\n      (literal \"/\")";  // require-any needs one filter
+        for (NSString *entry in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil])
+            if (![made containsObject:[xdg stringByAppendingPathComponent:entry]])
+                profile += "\n      (subpath " + sandboxQuote([dir stringByAppendingPathComponent:entry]) + ")";
+        profile += ")))";
+    }
     profile += ")\n";
 
     char *error = nullptr;

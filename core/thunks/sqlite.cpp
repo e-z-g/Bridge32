@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -186,6 +187,49 @@ B32_THUNK(_sqlite3_bind_blob) {
     c.ret(uint32_t(rc));
 }
 
+// void *sqlite3_trace(sqlite3 *, void (*xTrace)(void *, const char *), void *arg) (10.5 sqlite3.h): the guest's
+// function is called with each statement's text, copied into guest memory for the call; the previous arg is
+// returned (X-Moto sets one).
+namespace {
+struct Trace {
+    GuestAddr function = 0, arg = 0;
+    Runtime *rt = nullptr;
+};
+std::unordered_map<sqlite3 *, Trace> traces;
+void traceStatement(void *data, const char *sql) {
+    auto *db = static_cast<sqlite3 *>(data);
+    Trace t;
+    {
+        std::lock_guard guard(lock);
+        auto it = traces.find(db);
+        if (it == traces.end()) return;
+        t = it->second;
+    }
+    if (!t.function || !sql) return;
+    GuestHeap &heap = t.rt->heap();
+    uint32_t length = uint32_t(std::strlen(sql) + 1);
+    GuestAddr copy = heap.alloc(length);
+    t.rt->mem().copyIn(copy, sql, length);
+    Runtime::threadCpu().call(t.function, {t.arg, copy});
+    heap.free(copy);
+}
+}  // namespace
+B32_THUNK(_sqlite3_trace) {
+    sqlite3 *db = object<sqlite3>(c.args.u32());
+    GuestAddr function = c.args.ptr(), arg = c.args.ptr();
+    GuestAddr previous = 0;
+    {
+        std::lock_guard guard(lock);
+        previous = traces[db].arg;
+        if (function) traces[db] = {function, arg, &c.rt};
+        else traces.erase(db);
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (db) sqlite3_trace(db, function ? traceStatement : nullptr, db);
+#pragma clang diagnostic pop
+    c.ret(previous);
+}
 // int sqlite3_exec(sqlite3 *, const char *sql, int (*callback)(void *, int, char **, char **),
 //                  void *arg, char **errmsg): each row's strings are copied into
 // guest memory for the guest callback.
@@ -266,16 +310,122 @@ B32_THUNK(_sqlite3_next_stmt) {
     c.ret(next ? handleFor(next) : 0);
 }
 
-// Guest SQL functions aren't bridged: registering one reports success, and
-// queries that call it fail.
-// int sqlite3_create_function(sqlite3 *, const char *name, int nArg, int encoding, void *,
-//     void (*xFunc)(...), void (*xStep)(...), void (*xFinal)(...))
-B32_THUNK(_sqlite3_create_function) {
-    c.args.u32();
-    log("sqlite3_create_function(%s): guest SQL functions aren't supported", c.mem.cstr(c.args.ptr()));
-    c.ret(SQLITE_OK);
+// Guest SQL functions (X-Moto registers its own): sqlite3_create_function(sqlite3 *, const char *name, int nArg,
+// int encoding, void *userData, xFunc, xStep, xFinal). A scalar function (xFunc) is called through a host function
+// with the context and the argument values as handles, which sqlite3_value_* and sqlite3_result_* take; text read
+// from a value is copied into guest memory that lasts until the function returns. Aggregates (xStep, xFinal) are
+// not bridged: registering one reports success and a query that uses it fails.
+namespace {
+struct GuestFunction {
+    Runtime *rt;
+    GuestAddr function, userData;
+};
+thread_local std::vector<GuestAddr> *valueText = nullptr;  // the copies made during the guest function running now
+void callGuestFunction(sqlite3_context *context, int count, sqlite3_value **values) {
+    auto *f = static_cast<GuestFunction *>(sqlite3_user_data(context));
+    Runtime &rt = *f->rt;
+    GuestAddr array = rt.heap().calloc(uint32_t(std::max(count, 1)), 4);
+    for (int i = 0; i < count; i++) rt.mem().write<uint32_t>(array + uint32_t(i) * 4, hostHandle(values[i]));
+    std::vector<GuestAddr> copies, *outer = valueText;
+    valueText = &copies;
+    Runtime::threadCpu().call(f->function, {hostHandle(context), uint32_t(count), array});
+    valueText = outer;
+    for (GuestAddr g : copies) rt.heap().free(g);
+    for (int i = 0; i < count; i++) forgetHostHandle(values[i]);
+    forgetHostHandle(context);
+    rt.heap().free(array);
 }
-B32_THUNK(_sqlite3_user_data) { c.ret(0); }
+}  // namespace
+B32_THUNK(_sqlite3_create_function) {
+    sqlite3 *db = object<sqlite3>(c.args.u32());
+    std::string name = c.mem.cstr(c.args.ptr());
+    int count = c.args.i32(), encoding = c.args.i32();
+    GuestAddr userData = c.args.ptr(), function = c.args.ptr(), step = c.args.ptr(), final = c.args.ptr();
+    if (!function) {
+        if (step || final) log("sqlite3_create_function(%s): guest aggregate functions aren't supported", name.c_str());
+        else sqlite3_create_function(db, name.c_str(), count, encoding, nullptr, nullptr, nullptr, nullptr);
+        return c.ret(SQLITE_OK);
+    }
+    auto *f = new GuestFunction{&c.rt, function, userData};
+    c.ret(uint32_t(sqlite3_create_function_v2(db, name.c_str(), count, encoding, f, callGuestFunction, nullptr, nullptr,
+                                              [](void *p) { delete static_cast<GuestFunction *>(p); })));
+}
+// void *sqlite3_user_data(sqlite3_context *): the guest's own pointer.
+B32_THUNK(_sqlite3_user_data) {
+    auto *context = object<sqlite3_context>(c.args.u32());
+    auto *f = context ? static_cast<GuestFunction *>(sqlite3_user_data(context)) : nullptr;
+    c.ret(f ? f->userData : 0);
+}
+// const unsigned char *sqlite3_value_text(sqlite3_value *)
+B32_THUNK(_sqlite3_value_text) {
+    auto *value = object<sqlite3_value>(c.args.u32());
+    const unsigned char *text = value ? sqlite3_value_text(value) : nullptr;
+    if (!text) return c.ret(0);
+    uint32_t length = uint32_t(std::strlen(reinterpret_cast<const char *>(text)) + 1);
+    GuestAddr copy = c.heap.alloc(length);
+    c.mem.copyIn(copy, text, length);
+    if (valueText) valueText->push_back(copy);
+    c.ret(copy);
+}
+// void sqlite3_result_text(sqlite3_context *, const char *, int n, void (*destructor)(void *)): SQLite takes a copy;
+// a guest destructor runs at once.
+B32_THUNK(_sqlite3_result_text) {
+    auto *context = object<sqlite3_context>(c.args.u32());
+    GuestAddr text = c.args.ptr();
+    int n = c.args.i32();
+    GuestAddr destructor = c.args.ptr();
+    if (!context) return;
+    if (!text) sqlite3_result_null(context);
+    else sqlite3_result_text(context, c.mem.ptr<char>(text), n, SQLITE_TRANSIENT);
+    if (destructor && destructor != 0xffffffff) c.cpu.call(destructor, {text});
+}
+// int sqlite3_get_table(sqlite3 *, const char *sql, char ***result, int *rows, int *columns, char **errmsg) and
+// sqlite3_free_table(char **): the table copied into one guest block, the column count before the pointers, the
+// strings after them.
+B32_THUNK(_sqlite3_get_table) {
+    sqlite3 *db = object<sqlite3>(c.args.u32());
+    const char *sql = c.mem.cstr(c.args.ptr());
+    GuestAddr resultOut = c.args.ptr(), rowsOut = c.args.ptr(), columnsOut = c.args.ptr(), errmsgOut = c.args.ptr();
+    char **table = nullptr, *errmsg = nullptr;
+    int rows = 0, columns = 0;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    int rc = sqlite3_get_table(db, sql, &table, &rows, &columns, errmsgOut ? &errmsg : nullptr);
+#pragma clang diagnostic pop
+    GuestAddr guest = 0;
+    if (table) {
+        uint32_t cells = uint32_t((rows + 1) * columns), bytes = 4 + cells * 4;
+        for (uint32_t i = 0; i < cells; i++) if (table[i]) bytes += uint32_t(std::strlen(table[i]) + 1);
+        GuestAddr block = c.heap.calloc(1, bytes);
+        guest = block + 4;
+        uint32_t text = guest + cells * 4;
+        for (uint32_t i = 0; i < cells; i++) {
+            if (!table[i]) continue;
+            uint32_t length = uint32_t(std::strlen(table[i]) + 1);
+            c.mem.copyIn(text, table[i], length);
+            c.mem.write<uint32_t>(guest + i * 4, text);
+            text += length;
+        }
+        sqlite3_free_table(table);
+    }
+    if (resultOut) c.mem.write<uint32_t>(resultOut, guest);
+    if (rowsOut) c.mem.write<int32_t>(rowsOut, rows);
+    if (columnsOut) c.mem.write<int32_t>(columnsOut, columns);
+    if (errmsgOut) {
+        GuestAddr copy = 0;
+        if (errmsg) {
+            copy = c.heap.alloc(uint32_t(std::strlen(errmsg) + 1));
+            c.mem.copyIn(copy, errmsg, std::strlen(errmsg) + 1);
+            sqlite3_free(errmsg);
+        }
+        c.mem.write<uint32_t>(errmsgOut, copy);
+    }
+    c.ret(uint32_t(rc));
+}
+B32_THUNK(_sqlite3_free_table) {
+    GuestAddr table = c.args.ptr();
+    if (table) c.heap.free(table - 4);
+}
 
 B32_THUNK(_sqlite3_errmsg) {
     sqlite3 *db = object<sqlite3>(c.args.u32());
@@ -292,6 +442,10 @@ constexpr CFunction kSqlite[] = {
     {"sqlite3_changes", "i:h"}, {"sqlite3_errcode", "i:h"},
     {"sqlite3_bind_parameter_count", "i:h"}, {"sqlite3_bind_parameter_index", "i:hp"},
     {"sqlite3_busy_timeout", "i:hi"}, {"sqlite3_data_count", "i:h"}, {"sqlite3_threadsafe", "i:"},
+    // A guest SQL function's values and result (see sqlite3_create_function).
+    {"sqlite3_value_int", "i:h"}, {"sqlite3_value_double", "d:h"}, {"sqlite3_value_int64", "q:h"},
+    {"sqlite3_value_type", "i:h"}, {"sqlite3_value_bytes", "i:h"}, {"sqlite3_result_int", "v:hi"},
+    {"sqlite3_result_double", "v:hd"}, {"sqlite3_result_int64", "v:hq"}, {"sqlite3_result_null", "v:h"},
 };
 }  // namespace
 

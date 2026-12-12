@@ -139,6 +139,21 @@ std::string appFolderFor(const Runtime &rt, const char *path) {
     std::string app = folder.substr(0, folder.size() - guestDir.size());
     return app.substr(0, app.rfind('/'));
 }
+// A relative path that climbs two folders or more from the program's own folder in a wrapped app, climbed as from
+// the Contents/MacOS folder the program was built to be in: B32Guest is the one level more. SDL 1.2's SDLMain changes
+// into its program's folder and then into "../../../" to reach the folder that holds the app (toycars, FIDRIS), and
+// reached the app itself. One level up stays B32Guest, which holds the program's Frameworks.
+std::string climbFromContents(const Runtime &rt, const char *path) {
+    static const std::string guestDir = "/Contents/B32Guest/MacOS";
+    if (std::strncmp(path, "../..", 5) || (path[5] && path[5] != '/')) return {};
+    const std::string &image = rt.image().path;
+    std::string folder = image.substr(0, image.rfind('/'));
+    if (folder.size() < guestDir.size() || folder.compare(folder.size() - guestDir.size(), guestDir.size(), guestDir)) return {};
+    char here[PATH_MAX], own[PATH_MAX];
+    if (!::getcwd(here, sizeof here) || !realpath(folder.c_str(), own) || std::strcmp(here, own)) return {};
+    std::string app = folder.substr(0, folder.size() - guestDir.size());
+    return app + "/Contents/MacOS/" + path;
+}
 }  // namespace
 B32_THUNK(_chdir) {
     const char *path = c.mem.cstr(c.args.ptr());
@@ -147,14 +162,49 @@ B32_THUNK(_chdir) {
         log("chdir(%s): to the folder that holds the app, %s", path, appFolder.c_str());
         path = appFolder.c_str();
     }
+    std::string climbed = climbFromContents(c.rt, path);
+    if (!climbed.empty()) {
+        log("chdir(%s): climbed from Contents/MacOS, %s", path, climbed.c_str());
+        path = climbed.c_str();
+    }
     int rc = ::chdir(path), error = errno;
     B32_FILE_LOG("chdir(%s) = %d", path, rc);
     errno = error;
     retErrno(c, rc);
 }
+namespace {
+// A folder a sandboxed program makes for itself directly in ~/.config, ~/.local/share or ~/.local/state, listed in
+// ~/Library/Application Support/Bridge32/xdg-folders.txt ("<folder>/<name>" a line), where the sandbox's next
+// run reads it: those folders stay open to programs, the ones other tools made stay closed (app/Sandbox.h).
+void noteXdgFolder(const char *path) {
+    if (!getenv("B32_SANDBOX_ENTERED")) return;
+    const char *home = getenv("HOME");
+    if (!home) return;
+    std::filesystem::path made(path);
+    std::error_code error;
+    if (made.is_relative()) made = std::filesystem::current_path(error) / made;
+    made = made.lexically_normal();
+    if (made.filename().empty()) made = made.parent_path();
+    std::string parent = std::filesystem::weakly_canonical(made.parent_path(), error).string();
+    for (const char *xdg : {".config", ".local/share", ".local/state"}) {
+        std::string dir = std::filesystem::weakly_canonical(std::filesystem::path(home) / xdg, error).string();
+        if (parent != dir) continue;
+        std::filesystem::path list = std::filesystem::path(home) / "Library/Application Support/Bridge32";
+        std::filesystem::create_directories(list, error);
+        if (FILE *f = std::fopen((list / "xdg-folders.txt").c_str(), "a")) {
+            std::fprintf(f, "%s/%s\n", xdg, made.filename().c_str());
+            std::fclose(f);
+        }
+        log("mkdir(%s): a folder of the program's own in ~/%s, listed for the sandbox's next runs", path, xdg);
+    }
+}
+}  // namespace
 B32_THUNK(_mkdir) {
     const char *path = c.mem.cstr(c.args.ptr());
-    retErrno(c, ::mkdir(path, mode_t(c.args.u32())));
+    int rc = ::mkdir(path, mode_t(c.args.u32())), error = errno;
+    if (rc == 0) noteXdgFolder(path);
+    errno = error;
+    retErrno(c, rc);
 }
 B32_THUNK(_chmod) {
     const char *path = c.mem.cstr(c.args.ptr());
@@ -1522,6 +1572,8 @@ B32_THUNK(_ftruncate) {
     c.ret(uint32_t(::ftruncate(fd, off_t(c.args.u64()))));
 }
 B32_THUNK(_fsync) { c.ret(uint32_t(::fsync(c.args.i32()))); }
+// int fchdir(int fd): the guest's descriptors are the host's (toycars returns to a folder it opened).
+B32_THUNK(_fchdir) { retErrno(c, ::fchdir(c.args.i32())); }
 B32_THUNK(_fchmod) {
     int fd = c.args.i32();
     c.ret(uint32_t(::fchmod(fd, mode_t(c.args.u32()))));

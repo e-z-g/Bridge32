@@ -2152,6 +2152,11 @@ B32_THUNK(_SetWindowProxyCreatorAndType) {
     c.args.u32();
     c.ret(0);
 }
+// OSStatus RemoveWindowProxy(WindowRef): nothing to remove.
+B32_THUNK(_RemoveWindowProxy) {
+    c.args.ptr();
+    c.ret(0);
+}
 B32_THUNK(_SetWindowModified) {
     c.args.ptr();
     c.args.u32();
@@ -2168,6 +2173,114 @@ B32_THUNK(_GetWindowBounds) {
     c.args.u32();
     GuestAddr out = c.args.ptr();
     if (w) writeRect(c, out, globalBounds(w));
+    c.ret(0);
+}
+// OSStatus ConstrainWindowToScreen(WindowRef, WindowRegionCode, WindowConstrainOptions, const Rect *screen, Rect
+// *outStructure): the window stays where it is (AppKit keeps it on a screen); the structure bounds written are its
+// own (Second Life).
+B32_THUNK(_ConstrainWindowToScreen) {
+    CWindow *w = windowOf(c.args.ptr());
+    c.args.u32();
+    c.args.u32();
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (w && out) writeRect(c, out, globalBounds(w));
+    c.ret(0);
+}
+// OSStatus HIWindowGetAvailablePositioningBounds(CGDirectDisplayID, HICoordinateSpace, HIRect *) (10.5): the
+// screen's room for windows (below the menu bar, beside the Dock), in global points whichever space is asked
+// (AlterAeon).
+namespace {
+NSRect availableBounds();  // below, with the zoom states
+void writeHIRect(Call &c, GuestAddr out, NSRect r);  // below
+}  // namespace
+B32_THUNK(_HIWindowGetAvailablePositioningBounds) {
+    c.args.u32();
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (out) writeHIRect(c, out, availableBounds());
+    c.ret(0);
+}
+// void HIPointConvert(HIPoint *, HICoordinateSpace from, void *fromObject, HICoordinateSpace to, void *toObject)
+// (10.4u HIGeometry.h): global points (kHICoordSpace72DPIGlobal 1; kHICoordSpaceScreenPixel 2 taken the same),
+// a window's (3: from its corner, which here is its content's) and a view's (4: through AppKit's own conversion to
+// the window's flipped content view). Destination Insemination.
+namespace {
+NSPoint pointToGlobal(NSPoint p, uint32_t space, GuestAddr object) {
+    if (space == 4) {
+        CControl *control = controlOf(object);
+        if (!control || !control->view || !control->window) return p;
+        __block NSPoint inContent;
+        NSView *view = (NSView *)control->view;
+        NSView *content = control->window->content;
+        runOnMainThread(^{ inContent = [view convertPoint:p toView:content]; });
+        p = inContent, space = 3, object = control->window->handle;
+    }
+    if (space == 3)
+        if (CWindow *w = windowOf(object)) {
+            NSRect r = globalBounds(w);
+            return NSMakePoint(r.origin.x + p.x, r.origin.y + p.y);
+        }
+    return p;
+}
+NSPoint pointFromGlobal(NSPoint p, uint32_t space, GuestAddr object) {
+    CControl *control = space == 4 ? controlOf(object) : nullptr;
+    CWindow *w = space == 3 ? windowOf(object) : control ? control->window : nullptr;
+    if (!w) return p;
+    NSRect r = globalBounds(w);
+    p = NSMakePoint(p.x - r.origin.x, p.y - r.origin.y);
+    if (control && control->view) {
+        __block NSPoint inView;
+        NSView *view = (NSView *)control->view;
+        NSView *content = w->content;
+        runOnMainThread(^{ inView = [view convertPoint:p fromView:content]; });
+        p = inView;
+    }
+    return p;
+}
+}  // namespace
+// OSStatus HIViewConvertPoint(HIPoint *, HIViewRef from, HIViewRef to): through the window's content view, by
+// AppKit's own conversion; a NULL view is the window's coordinates (here its content's) (Plort).
+B32_THUNK(_HIViewConvertPoint) {
+    GuestAddr point = c.args.ptr();
+    CControl *from = controlOf(c.args.ptr()), *to = controlOf(c.args.ptr());
+    CWindow *w = from ? from->window : to ? to->window : nullptr;
+    if (!point || !w) return c.ret(point ? 0 : uint32_t(-50));
+    NSPoint p = NSMakePoint(c.mem.read<float>(point), c.mem.read<float>(point + 4));
+    NSView *content = w->content, *fromView = from ? (NSView *)from->view : nil, *toView = to ? (NSView *)to->view : nil;
+    __block NSPoint result = p;
+    runOnMainThread(^{
+        NSPoint inContent = fromView ? [fromView convertPoint:p toView:content] : p;
+        result = toView ? [toView convertPoint:inContent fromView:content] : inContent;
+    });
+    c.mem.write<float>(point, float(result.x));
+    c.mem.write<float>(point + 4, float(result.y));
+    c.ret(0);
+}
+// OSStatus HIGrowBoxViewSetTransparent(HIViewRef, Boolean): no grow box is drawn here (Jetbot).
+B32_THUNK(_HIGrowBoxViewSetTransparent) {
+    c.args.ptr();
+    c.args.u32();
+    c.ret(0);
+}
+B32_THUNK(_HIPointConvert) {
+    GuestAddr point = c.args.ptr();
+    uint32_t from = c.args.u32();
+    GuestAddr fromObject = c.args.ptr();
+    uint32_t to = c.args.u32();
+    GuestAddr toObject = c.args.ptr();
+    if (!point) return;
+    NSPoint p = NSMakePoint(c.mem.read<float>(point), c.mem.read<float>(point + 4));
+    p = pointFromGlobal(pointToGlobal(p, from, fromObject), to, toObject);
+    c.mem.write<float>(point, float(p.x));
+    c.mem.write<float>(point + 4, float(p.y));
+}
+// OSStatus HIWindowFlush(HIWindowRef) (10.5): what is drawn in the window's port is shown, as QDFlushPortBuffer does
+// (the window is its port here; StoneLoops).
+void showViewPortIfAny(Runtime &rt, GuestAddr port);  // quickdraw.mm
+B32_THUNK(_HIWindowFlush) {
+    GuestAddr window = c.args.ptr();
+    showViewPortIfAny(c.rt, window);
     c.ret(0);
 }
 // Rect *GetWindowUserState(WindowRef, Rect *), GetWindowStandardState(...), and their Set calls: the frames a zoom
@@ -2744,6 +2857,18 @@ B32_THUNK(_AEInstallEventHandler) {
 B32_THUNK(_AERemoveEventHandler) {
     uint32_t cls = c.args.u32(), id = c.args.u32();
     appleEventHandlers.erase({cls, id});
+    c.ret(0);
+}
+// OSErr AEGetEventHandler(AEEventClass, AEEventID, AEEventHandlerUPP *, long *refcon, Boolean isSysHandler): the
+// handler AEInstallEventHandler kept, else errAEHandlerNotFound (-1717, MacErrors.h); there is no system table.
+B32_THUNK(_AEGetEventHandler) {
+    uint32_t cls = c.args.u32(), id = c.args.u32();
+    GuestAddr handlerOut = c.args.ptr(), refconOut = c.args.ptr();
+    bool system = c.args.u32() & 0xff;
+    auto it = appleEventHandlers.find({cls, id});
+    if (system || it == appleEventHandlers.end()) return c.ret(uint32_t(-1717));
+    if (handlerOut) c.mem.write<uint32_t>(handlerOut, it->second.first);
+    if (refconOut) c.mem.write<uint32_t>(refconOut, it->second.second);
     c.ret(0);
 }
 // The launch's high-level event, once, for WaitNextEvent and GetNextEvent to hand out before anything else when the
@@ -3357,6 +3482,29 @@ B32_THUNK(_GetControlID) {
     }
     c.ret(0);
 }
+// OSStatus SetControlID(ControlRef, const ControlID *): signature and id, as GetControlID reads them.
+B32_THUNK(_SetControlID) {
+    CControl *control = controlOf(c.args.ptr());
+    GuestAddr in = c.args.ptr();
+    if (control && in) {
+        control->signature = c.mem.read<uint32_t>(in);
+        control->identifier = c.mem.read<int32_t>(in + 4);
+    }
+    c.ret(control ? 0 : uint32_t(-30584));  // errUnknownControl
+}
+// OSStatus SetControlDragTrackingEnabled(ControlRef, Boolean): accepted, as for the window.
+B32_THUNK(_SetControlDragTrackingEnabled) {
+    c.args.ptr();
+    c.args.u32();
+    c.ret(0);
+}
+// OSStatus SetAutomaticControlDragTrackingEnabledForWindow(WindowRef, Boolean): accepted; controls here take no
+// drags.
+B32_THUNK(_SetAutomaticControlDragTrackingEnabledForWindow) {
+    c.args.ptr();
+    c.args.u32();
+    c.ret(0);
+}
 B32_THUNK(_GetControlCommandID) {
     GuestAddr handle = c.args.ptr();
     CControl *control = controlOf(handle);
@@ -3626,6 +3774,12 @@ B32_THUNK(_GetControlFeatures) {
 }
 // OSStatus DrawThemeFocusRect(const Rect *, Boolean hasFocus): the focus ring isn't drawn here.
 B32_THUNK(_DrawThemeFocusRect) { c.ret(0); }
+// OSStatus DrawThemeEditTextFrame(const Rect *, ThemeDrawState): the frame isn't drawn here, as the focus ring.
+B32_THUNK(_DrawThemeEditTextFrame) {
+    c.args.ptr();
+    c.args.u32();
+    c.ret(0);
+}
 // OSStatus GetThemeButtonBackgroundBounds(const Rect *bounds, ThemeButtonKind, const ThemeButtonDrawInfo *, Rect *out):
 // the bounds given; no button draws outside its rectangle here (Here Comes Launchman).
 B32_THUNK(_GetThemeButtonBackgroundBounds) {
@@ -3728,6 +3882,33 @@ B32_THUNK(_CreateScrollingTextBoxControl) {
         w->controls.push_back(control);
         c.mem.write<uint32_t>(out, control->handle);
     }
+    c.ret(0);
+}
+// OSStatus CreateUserPaneControl(WindowRef, const Rect *, UInt32 features, ControlRef *): a pane as a nib's, drawn by
+// the program through its draw procedure or the window's pixels (iXiangQi, AlterAeon).
+B32_THUNK(_CreateUserPaneControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    if (!w || !rect) return c.ret(uint32_t(-50));
+    NSRect bounds = readRect(c, rect);
+    auto *control = new CControl{};
+    control->handle = newHandle(c);
+    control->target = makeTarget(c, w->target);
+    control->window = w;
+    control->kind = Kind::Pane;
+    __block NSView *view = nil;
+    runOnMainThread(^{
+        view = [[NSView alloc] initWithFrame:bounds];
+        [w->content addSubview:view];
+    });
+    control->view = view;
+    controlByView[control->view] = control;
+    controls[control->handle] = control;
+    w->controls.push_back(control);
+    if (out) c.mem.write<uint32_t>(out, control->handle);
     c.ret(0);
 }
 // OSStatus ClearKeyboardFocus(WindowRef) / AdvanceKeyboardFocus(WindowRef): to the window itself,
@@ -4036,6 +4217,18 @@ B32_THUNK(_AppendMenuItemTextWithCFString) {
         [menu->menu addItem:item];
         if (out) c.mem.write<uint16_t>(out, uint16_t(menu->menu.numberOfItems));
     }
+    c.ret(0);
+}
+// OSStatus AppendMenuItemText(MenuRef, ConstStr255Param): an enabled item with the text shown as it is, no
+// metacharacters read (the 10.5 Menu Manager reference), Mac Roman.
+B32_THUNK(_AppendMenuItemText) {
+    CMenu *menu = menuOf(c.args.ptr());
+    GuestAddr text = c.args.ptr();
+    if (!menu) return c.ret(uint32_t(-5620));  // menuNotFoundErr
+    NSString *title = text ? [[[NSString alloc] initWithBytes:c.mem.ptr<char>(text + 1) length:c.mem.read<uint8_t>(text)
+                                                     encoding:NSMacOSRomanStringEncoding] autorelease] : @"";
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title ?: @"" action:nil keyEquivalent:@""];
+    [menu->menu addItem:item];
     c.ret(0);
 }
 // OSStatus InsertMenuItemTextWithCFString(MenuRef, CFStringRef, MenuItemIndex after (0 at the top), MenuItemAttributes,
@@ -4394,6 +4587,41 @@ B32_THUNK(_SetMenuItemCommandID) {
     uint32_t command = c.args.u32();
     if (item) item.tag = NSInteger(command);
     c.ret(item ? 0 : uint32_t(-5604));  // menuItemNotFoundErr
+}
+// OSErr SetMenuItemRefCon(MenuRef, MenuItemIndex, UInt32) and GetMenuItemRefCon(MenuRef, MenuItemIndex, UInt32 *): the
+// value kept as the item's represented object.
+B32_THUNK(_SetMenuItemRefCon) {
+    NSMenuItem *item = itemArg(c);
+    uint32_t refCon = c.args.u32();
+    if (item) item.representedObject = @(refCon);
+    c.ret(item ? 0 : uint32_t(-5604));  // menuItemNotFoundErr
+}
+B32_THUNK(_GetMenuItemRefCon) {
+    NSMenuItem *item = itemArg(c);
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, item ? uint32_t([item.representedObject unsignedIntValue]) : 0);
+    c.ret(item ? 0 : uint32_t(-5604));
+}
+// OSErr GetMenuItemTextEncoding(MenuRef, MenuItemIndex, TextEncoding *): Mac Roman (0), the encoding the Pascal-string
+// calls here use.
+B32_THUNK(_GetMenuItemTextEncoding) {
+    NSMenuItem *item = itemArg(c);
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(item ? 0 : uint32_t(-5604));
+}
+// OSStatus GetMenuTrackingData(MenuRef, MenuTrackingData *): menuNotFoundErr (MacErrors.h), which Menus.h gives when
+// the menu is not open: the program's menus are shown by AppKit and are never tracked as Carbon's.
+B32_THUNK(_GetMenuTrackingData) {
+    c.args.ptr();
+    c.args.ptr();
+    c.ret(uint32_t(-5620));
+}
+// void SetMenuID(MenuRef, MenuID): into the MenuInfo record, where GetMenuID reads it.
+B32_THUNK(_SetMenuID) {
+    GuestAddr h = c.args.ptr();
+    int16_t id = int16_t(c.args.u32());
+    if (GuestAddr record = h ? c.mem.read<uint32_t>(h) : 0) c.mem.write<int16_t>(record, id);
 }
 // OSStatus SetMenuItemModifiers(MenuRef, MenuItemIndex, UInt8): kMenuShiftModifier 1, kMenuOptionModifier 2,
 // kMenuControlModifier 4, kMenuNoCommandModifier 8 (Menus.h), as the key equivalent's modifiers.
@@ -5495,6 +5723,8 @@ B32_THUNK(_SetMouseCoalescingEnabled) {
     c.ret(0);
 }
 B32_THUNK(_SetThemeCursor) { c.ret(0); }
+// EventQueueRef GetCurrentEventQueue(): the same one queue.
+B32_THUNK(_GetCurrentEventQueue) { c.ret(1); }
 // EventQueueRef GetMainEventQueue(): the one queue.
 B32_THUNK(_GetMainEventQueue) { c.ret(1); }
 // OSStatus PostEventToQueue(queue, event, priority): the queue keeps its own reference and the event reaches

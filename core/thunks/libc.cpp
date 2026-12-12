@@ -478,6 +478,15 @@ B32_THUNK(_memcmp) {
 
 // --- math.h (doubles travel in core register pairs on iOS armv7) -----------
 
+// double_t randomx(double_t *x) (10.4u fp.h; double_t is double for i386's SSE): x becomes (7^5 * x) mod (2^31 - 1),
+// and is returned (Super GHOST).
+B32_THUNK(_randomx) {
+    GuestAddr x = c.args.ptr();
+    if (!x) return c.retF64(0);
+    double next = std::fmod(16807.0 * c.mem.read<double>(x), 2147483647.0);
+    c.mem.write<double>(x, next);
+    c.retF64(next);
+}
 B32_THUNK(_sqrt) { c.retF64(std::sqrt(c.args.f64())); }
 B32_THUNK(_sin) { c.retF64(std::sin(c.args.f64())); }
 B32_THUNK(_cos) { c.retF64(std::cos(c.args.f64())); }

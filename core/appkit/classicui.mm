@@ -1564,3 +1564,5 @@ B32_THUNK(_NewTEClickLoopUPP) { c.ret(c.args.ptr()); }
 // short GetSysFont(void), GetDefFontSize(void): the system font (0) at 12 points.
 B32_THUNK(_GetSysFont) { c.ret(0); }
 B32_THUNK(_GetDefFontSize) { c.ret(12); }
+// short GetAppFont(void): applFont (1, Fonts.h).
+B32_THUNK(_GetAppFont) { c.ret(1); }
