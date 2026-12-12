@@ -1214,6 +1214,17 @@ UnicodeMapping guestMapping(Call &c, GuestAddr info) {
 }
 std::map<GuestAddr, TextToUnicodeInfo> hostToUnicode;
 std::map<GuestAddr, UnicodeToTextInfo> hostFromUnicode;
+// The guest's converter for CreateTextToUnicodeInfoByEncoding and CreateUnicodeToTextInfoByEncoding (10.4u
+// UnicodeConverter.h; pOnd, A House In California, Killing Time stopped on them): the host's own ByEncoding call
+// makes the host converter at once, which side of Unicode it picks being the host's to say; the guest's copy holds the
+// encoding with Unicode's meta-value (kTextEncodingUnicodeDefault, TextCommon.h) and the latest mapping.
+GuestAddr byEncodingInfo(Call &c, TextEncoding encoding) {
+    GuestAddr info = c.heap.calloc(1, 12);
+    c.mem.write<uint32_t>(info, kTextEncodingUnicodeDefault);
+    c.mem.write<uint32_t>(info + 4, encoding);
+    c.mem.write<uint32_t>(info + 8, uint32_t(kUnicodeUseLatestMapping));
+    return info;
+}
 // The arguments after the source both calls share: flags, offsets in and out, output size, read and written counts.
 struct ConvertArgs {
     uint32_t flags, offsetCount;
@@ -1247,6 +1258,30 @@ void finishConvert(Call &c, ConvertArgs &a, ByteCount read, ByteCount written, I
             c.mem.write<uint32_t>(a.outOffsets + uint32_t(i) * 4, uint32_t(a.outOffsetsHost[i]));
 }
 } // namespace
+// OSStatus CreateTextToUnicodeInfoByEncoding(TextEncoding, TextToUnicodeInfo *)
+B32_THUNK(_CreateTextToUnicodeInfoByEncoding) {
+    TextEncoding encoding = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (!out) return c.ret(uint32_t(int32_t(-50)));
+    TextToUnicodeInfo host = nullptr;
+    if (OSStatus err = CreateTextToUnicodeInfoByEncoding(encoding, &host)) return c.ret(uint32_t(err));
+    GuestAddr info = byEncodingInfo(c, encoding);
+    hostToUnicode[info] = host;
+    c.mem.write<uint32_t>(out, info);
+    c.ret(0);
+}
+// OSStatus CreateUnicodeToTextInfoByEncoding(TextEncoding, UnicodeToTextInfo *)
+B32_THUNK(_CreateUnicodeToTextInfoByEncoding) {
+    TextEncoding encoding = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (!out) return c.ret(uint32_t(int32_t(-50)));
+    UnicodeToTextInfo host = nullptr;
+    if (OSStatus err = CreateUnicodeToTextInfoByEncoding(encoding, &host)) return c.ret(uint32_t(err));
+    GuestAddr info = byEncodingInfo(c, encoding);
+    hostFromUnicode[info] = host;
+    c.mem.write<uint32_t>(out, info);
+    c.ret(0);
+}
 // OSStatus ConvertFromTextToUnicode(TextToUnicodeInfo, ByteCount, ConstLogicalAddress, OptionBits, ItemCount,
 // const ByteOffset[], ItemCount *, ByteOffset[], ByteCount, ByteCount *, ByteCount *, UniChar[]).
 B32_THUNK(_ConvertFromTextToUnicode) {

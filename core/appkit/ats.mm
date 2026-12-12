@@ -357,6 +357,129 @@ B32_THUNK(_ATSFontIteratorNext) {
     it->second++;
     c.ret(0);
 }
+// OSStatus ATSFontFamilyApplyFunction(ATSFontFamilyApplierFunction, void *refCon) and
+// ATSFontApplyFunction(ATSFontApplierFunction, void *refCon) (10.4u ATSFont.h): the guest's function for each family or
+// face, with the lock let go while it runs; a function that answers other than noErr ends the walk, its answer
+// returned (A House In California and pOnd list the families at start).
+B32_THUNK(_ATSFontFamilyApplyFunction) {
+    GuestAddr function = c.args.ptr(), refCon = c.args.ptr();
+    size_t count;
+    {
+        std::lock_guard guard(fontsLock);
+        addAllFonts();
+        count = families.size();
+    }
+    for (size_t i = 0; function && i < count; i++)
+        if (uint32_t status = uint32_t(Runtime::threadCpu().call(function, {kFirstFamily + uint32_t(i), refCon})))
+            return c.ret(status);
+    c.ret(0);
+}
+B32_THUNK(_ATSFontApplyFunction) {
+    GuestAddr function = c.args.ptr(), refCon = c.args.ptr();
+    size_t count;
+    {
+        std::lock_guard guard(fontsLock);
+        addAllFonts();
+        count = fonts.size();
+    }
+    for (size_t i = 0; function && i < count; i++)
+        if (uint32_t status = uint32_t(Runtime::threadCpu().call(function, {kFirstFont + uint32_t(i), refCon})))
+            return c.ret(status);
+    c.ret(0);
+}
+// The family iterator (10.4u ATSFont.h), as the face one: ATSFontFamilyIteratorCreate and Reset(context, filter,
+// refCon, options, ATSFontFamilyIterator *), Next(iterator, ATSFontFamilyRef *), Release(ATSFontFamilyIterator *).
+// The filter is not applied.
+std::unordered_map<uint32_t, size_t> familyIterators;
+B32_THUNK(_ATSFontFamilyIteratorCreate) {
+    c.args.u32();
+    c.args.ptr();
+    c.args.ptr();
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    std::lock_guard guard(fontsLock);
+    addAllFonts();
+    uint32_t handle = nextIterator++;
+    familyIterators[handle] = 0;
+    if (out) c.mem.write<uint32_t>(out, handle);
+    c.ret(0);
+}
+B32_THUNK(_ATSFontFamilyIteratorReset) {
+    c.args.u32();
+    c.args.ptr();
+    c.args.ptr();
+    c.args.u32();
+    GuestAddr io = c.args.ptr();
+    std::lock_guard guard(fontsLock);
+    if (!io) return c.ret(uint32_t(kParamErr));
+    uint32_t handle = c.mem.read<uint32_t>(io);
+    if (!familyIterators.count(handle)) {
+        handle = nextIterator++;
+        c.mem.write<uint32_t>(io, handle);
+    }
+    familyIterators[handle] = 0;
+    c.ret(0);
+}
+B32_THUNK(_ATSFontFamilyIteratorNext) {
+    uint32_t handle = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    std::lock_guard guard(fontsLock);
+    auto it = familyIterators.find(handle);
+    if (it == familyIterators.end()) return c.ret(uint32_t(kParamErr));
+    if (it->second >= families.size()) return c.ret(uint32_t(kATSIterationCompleted));
+    if (out) c.mem.write<uint32_t>(out, kFirstFamily + uint32_t(it->second));
+    it->second++;
+    c.ret(0);
+}
+B32_THUNK(_ATSFontFamilyIteratorRelease) {
+    GuestAddr in = c.args.ptr();
+    std::lock_guard guard(fontsLock);
+    if (in) familyIterators.erase(c.mem.read<uint32_t>(in));
+    c.ret(0);
+}
+// OSStatus ATSFontFamilyGetName(ATSFontFamilyRef, ATSOptionFlags, CFStringRef *): the family's name, retained.
+B32_THUNK(_ATSFontFamilyGetName) {
+    uint32_t family = c.args.u32();
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    std::lock_guard guard(fontsLock);
+    if (!isFamily(family)) return c.ret(uint32_t(kInvalidFamilyStatus));
+    const std::string &name = families[family - kFirstFamily];
+    if (out) c.mem.write<uint32_t>(out, c.rt.bridge().toGuest([[NSString alloc] initWithUTF8String:name.c_str()]));
+    c.ret(0);
+}
+// TextEncoding ATSFontFamilyGetEncoding(ATSFontFamilyRef): Mac Roman (0) for every family, the families being
+// Bridge32's own numbers for today's fonts.
+B32_THUNK(_ATSFontFamilyGetEncoding) {
+    c.args.u32();
+    c.ret(0);
+}
+// OSStatus ATSFontFamilyGetQuickDrawName(ATSFontFamilyRef, Str255): the name as a Pascal string in Mac Roman,
+// with '?' for what Mac Roman lacks.
+B32_THUNK(_ATSFontFamilyGetQuickDrawName) {
+    uint32_t family = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    std::lock_guard guard(fontsLock);
+    if (!isFamily(family)) return c.ret(uint32_t(kInvalidFamilyStatus));
+    if (!out) return c.ret(uint32_t(kParamErr));
+    NSString *name = [NSString stringWithUTF8String:families[family - kFirstFamily].c_str()] ?: @"";
+    NSData *roman = [name dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
+    uint8_t length = uint8_t(std::min<NSUInteger>(roman.length, 255));
+    c.mem.write<uint8_t>(out, length);
+    for (uint8_t i = 0; i < length; i++) c.mem.write<uint8_t>(out + 1 + i, ((const uint8_t *)roman.bytes)[i]);
+    c.ret(0);
+}
+// ATSFontFamilyRef ATSFontFamilyFindFromQuickDrawName(ConstStr255Param): 0 when there is none.
+B32_THUNK(_ATSFontFamilyFindFromQuickDrawName) {
+    GuestAddr in = c.args.ptr();
+    if (!in) return c.ret(0);
+    uint8_t length = c.mem.read<uint8_t>(in);
+    std::string bytes(length, '\0');
+    for (uint8_t i = 0; i < length; i++) bytes[i] = char(c.mem.read<uint8_t>(in + 1 + i));
+    NSString *name = [[[NSString alloc] initWithBytes:bytes.data() length:length encoding:NSMacOSRomanStringEncoding] autorelease];
+    std::lock_guard guard(fontsLock);
+    c.ret(name ? findFamily(name) : 0);
+}
 // OSStatus ATSFontIteratorRelease(ATSFontIterator *)
 B32_THUNK(_ATSFontIteratorRelease) {
     GuestAddr in = c.args.ptr();
@@ -1376,7 +1499,12 @@ B32_THUNK(_ATSUDrawText) {
 // OSStatus ATSUGetUnjustifiedBounds(ATSUTextLayout, UniCharArrayOffset lineStart, UniCharCount lineLength,
 //     ATSUTextMeasurement *before, *after, *ascent, *descent): the line's typographic extent before justification,
 // as Fixed: from 0 to its width, and the font's ascent and descent (Lazarus measures its labels with it).
-B32_THUNK(_ATSUGetUnjustifiedBounds) {
+// OSStatus ATSUMeasureText (deprecated in 10.3, 10.4u ATSUnicodeDrawing.h) takes the same arguments and is
+// served the same way (pOnd).
+static void unjustifiedBounds(Call &c);
+B32_THUNK(_ATSUGetUnjustifiedBounds) { unjustifiedBounds(c); }
+B32_THUNK(_ATSUMeasureText) { unjustifiedBounds(c); }
+static void unjustifiedBounds(Call &c) {
     uint32_t handle = c.args.u32(), offset = c.args.u32(), length = c.args.u32();
     GuestAddr before = c.args.ptr(), after = c.args.ptr(), ascentOut = c.args.ptr(), descentOut = c.args.ptr();
     std::lock_guard guard(atsuiLock);

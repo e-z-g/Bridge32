@@ -48,6 +48,17 @@ constexpr CFunction kOpenAL[] = {
     {"alEnable", "v:i"}, {"alDisable", "v:i"}, {"alGetString", "s:i"}, {"alGetInteger", "i:i"}, {"alGetFloat", "f:i"},
     {"alIsExtensionPresent", "B:p"}, {"alcIsExtensionPresent", "B:hp"}, {"alGetEnumValue", "i:p"},
     {"alGetBufferi", "v:uip"}, {"alGetBufferf", "v:uip"}, {"alcGetEnumValue", "i:hp"},
+    // The rest of OpenAL 1.1 (10.4u al.h and alc.h) the census finds missing: listener, source and buffer getters and
+    // setters (alGetListener3f stopped LawnMowerKids, alListener3i Hurrican), the state queries, and capture.
+    {"alListener3i", "v:iiii"}, {"alListeneriv", "v:ip"}, {"alGetListener3f", "v:ippp"}, {"alGetListeneri", "v:ip"},
+    {"alGetListener3i", "v:ippp"}, {"alGetListeneriv", "v:ip"}, {"alGetSource3f", "v:uippp"},
+    {"alGetSource3i", "v:uippp"}, {"alSourceRewindv", "v:ip"}, {"alBufferf", "v:uif"}, {"alBuffer3f", "v:uifff"},
+    {"alBufferfv", "v:uip"}, {"alBufferi", "v:uii"}, {"alBuffer3i", "v:uiiii"}, {"alBufferiv", "v:uip"},
+    {"alGetBuffer3f", "v:uippp"}, {"alGetBuffer3i", "v:uippp"}, {"alGetBufferfv", "v:uip"}, {"alGetBufferiv", "v:uip"},
+    {"alGetBoolean", "B:i"}, {"alGetBooleanv", "v:ip"}, {"alGetDouble", "d:i"}, {"alGetDoublev", "v:ip"},
+    {"alGetFloatv", "v:ip"}, {"alGetIntegerv", "v:ip"}, {"alIsEnabled", "B:i"},
+    {"alcCaptureOpenDevice", "h:puii"}, {"alcCaptureCloseDevice", "B:h"}, {"alcCaptureStart", "v:h"},
+    {"alcCaptureStop", "v:h"}, {"alcCaptureSamples", "v:hpi"},
 };
 
 B32_C_FUNCTIONS(kOpenAL, openAL);
