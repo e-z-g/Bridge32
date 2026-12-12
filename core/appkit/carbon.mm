@@ -2584,3 +2584,17 @@ B32_THUNK(_GetIconRef) {
     c.ret(uint32_t(int32_t(-2582)));  // noSuchIconErr
 }
 B32_THUNK(_ReleaseIconRef) { c.ret(0); }
+// OSErr SetIconFamilyData(IconFamilyHandle, OSType, Handle), RegisterIconRefFromIconFamily(OSType creator, OSType type,
+// IconFamilyHandle, IconRef *) and AcquireIconRef(IconRef): icons aren't served (above), so an icon family is taken
+// and nothing kept, and the IconRef handed back is NULL, which the calls that take one accept here (Qt 4 makes its
+// windows' and the application's icons so).
+B32_THUNK(_SetIconFamilyData) { c.ret(0); }
+B32_THUNK(_RegisterIconRefFromIconFamily) {
+    c.args.u32();
+    c.args.u32();
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(0);
+}
+B32_THUNK(_AcquireIconRef) { c.ret(0); }

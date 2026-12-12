@@ -61,7 +61,8 @@ const bool traceFiles = getenv("B32_TRACE_FILES") != nullptr;
     } while (0)
 
 B32_THUNK(_open) {
-    const char *path = c.mem.cstr(c.args.ptr());
+    std::string hostName = hfsName(c.mem.cstr(c.args.ptr()));
+    const char *path = hostName.c_str();
     int flags = c.args.i32();
     int mode = c.args.i32();
     int fd = ::open(path, flags, mode);
@@ -73,7 +74,8 @@ B32_THUNK(_open) {
 
 // int creat(const char *path, mode_t mode): open(path, O_CREAT | O_TRUNC | O_WRONLY, mode) (Chuzzle's demo).
 B32_THUNK(_creat) {
-    const char *path = c.mem.cstr(c.args.ptr());
+    std::string hostName = hfsName(c.mem.cstr(c.args.ptr()));
+    const char *path = hostName.c_str();
     int mode = c.args.i32();
     int fd = ::open(path, O_CREAT | O_TRUNC | O_WRONLY, mode);
     int error = errno;
@@ -98,9 +100,44 @@ B32_THUNK(_fcntl) {
     retErrno(c, ::fcntl(fd, cmd, c.args.i32()));
 }
 
+namespace b32 {
+std::string hfsName(const char *path) {
+    const unsigned char *p = reinterpret_cast<const unsigned char *>(path);
+    size_t n = std::strlen(path);
+    auto validAt = [&](size_t i) -> size_t {  // the length of a valid UTF-8 sequence at i, else 0
+        unsigned char b = p[i];
+        if (b < 0x80) return 1;
+        size_t len = b >= 0xC2 && b <= 0xDF ? 2 : b >= 0xE0 && b <= 0xEF ? 3 : b >= 0xF0 && b <= 0xF4 ? 4 : 0;
+        if (!len || i + len > n) return 0;
+        for (size_t k = 1; k < len; k++)
+            if ((p[i + k] & 0xC0) != 0x80) return 0;
+        if (b == 0xE0 && p[i + 1] < 0xA0) return 0;  // overlong
+        if (b == 0xED && p[i + 1] >= 0xA0) return 0;  // surrogates
+        if (b == 0xF0 && p[i + 1] < 0x90) return 0;  // overlong
+        if (b == 0xF4 && p[i + 1] >= 0x90) return 0;  // past U+10FFFF
+        return len;
+    };
+    std::string out;
+    out.reserve(n);
+    for (size_t i = 0; i < n;) {
+        size_t len = validAt(i);
+        if (len) {
+            out.append(path + i, len);
+            i += len;
+        } else {
+            char hex[4];
+            std::snprintf(hex, sizeof hex, "%%%02X", p[i]);
+            out += hex;
+            i++;
+        }
+    }
+    return out;
+}
+}  // namespace b32
 #define B32_PATH_CALL(symbol, call)                       \
     B32_THUNK(symbol) {                                   \
-        const char *path = c.mem.cstr(c.args.ptr());      \
+        std::string hostName = hfsName(c.mem.cstr(c.args.ptr())); \
+        const char *path = hostName.c_str();              \
         retErrno(c, call);                                \
     }
 B32_PATH_CALL(_unlink, ::unlink(path))
@@ -200,26 +237,30 @@ void noteXdgFolder(const char *path) {
 }
 }  // namespace
 B32_THUNK(_mkdir) {
-    const char *path = c.mem.cstr(c.args.ptr());
+    std::string hostName = hfsName(c.mem.cstr(c.args.ptr()));
+    const char *path = hostName.c_str();
     int rc = ::mkdir(path, mode_t(c.args.u32())), error = errno;
     if (rc == 0) noteXdgFolder(path);
     errno = error;
     retErrno(c, rc);
 }
 B32_THUNK(_chmod) {
-    const char *path = c.mem.cstr(c.args.ptr());
+    std::string hostName = hfsName(c.mem.cstr(c.args.ptr()));
+    const char *path = hostName.c_str();
     retErrno(c, ::chmod(path, mode_t(c.args.u32())));
 }
 B32_THUNK(_rename) {
-    const char *from = c.mem.cstr(c.args.ptr());
-    retErrno(c, std::rename(from, c.mem.cstr(c.args.ptr())));
+    std::string from = hfsName(c.mem.cstr(c.args.ptr()));
+    retErrno(c, std::rename(from.c_str(), hfsName(c.mem.cstr(c.args.ptr())).c_str()));
 }
 B32_THUNK(_truncate) {
-    const char *path = c.mem.cstr(c.args.ptr());
+    std::string hostName = hfsName(c.mem.cstr(c.args.ptr()));
+    const char *path = hostName.c_str();
     retErrno(c, ::truncate(path, off_t(c.args.u64())));
 }
 B32_THUNK(_access) {
-    const char *path = c.mem.cstr(c.args.ptr());
+    std::string hostName = hfsName(c.mem.cstr(c.args.ptr()));
+    const char *path = hostName.c_str();
     int mode = c.args.i32();
     int r = ::access(path, mode);
     B32_FILE_LOG("access(%s, %d) = %d", path, mode, r);
@@ -286,7 +327,8 @@ void writeStat(GuestMemory &mem, GuestAddr out, const struct stat &st) {
 
 namespace {
 void statPath(Call &c, int (*host)(const char *, struct stat *), bool inode64) {
-    const char *path = c.mem.cstr(c.args.ptr());
+    std::string hostName = hfsName(c.mem.cstr(c.args.ptr()));
+    const char *path = hostName.c_str();
     GuestAddr out = c.args.ptr();
     struct stat st;
     int rc = host(path, &st), error = errno;
@@ -356,7 +398,8 @@ std::unordered_map<GuestAddr, GuestDir> dirs;
 }  // namespace
 
 B32_THUNK(_opendir) {
-    const char *path = c.mem.cstr(c.args.ptr());
+    std::string hostName = hfsName(c.mem.cstr(c.args.ptr()));
+    const char *path = hostName.c_str();
     DIR *d = ::opendir(path);
     B32_FILE_LOG("opendir(%s) = %p", path, (void *)d);
     if (!d) {
@@ -1465,7 +1508,8 @@ B32_THUNK(_difftime) {
 
 // int utime(const char *, const struct utimbuf *): { time_t actime, modtime } of 32-bit words.
 B32_THUNK(_utime) {
-    const char *path = c.mem.cstr(c.args.ptr());
+    std::string hostName = hfsName(c.mem.cstr(c.args.ptr()));
+    const char *path = hostName.c_str();
     GuestAddr times = c.args.ptr();
     struct utimbuf host = {};
     if (times) host = {c.mem.read<int32_t>(times), c.mem.read<int32_t>(times + 4)};
@@ -1613,7 +1657,8 @@ bool readTimes(Call &c, GuestAddr times, struct timeval out[2]) {
 }  // namespace
 
 B32_THUNK(_utimes) {
-    const char *path = c.mem.cstr(c.args.ptr());
+    std::string hostName = hfsName(c.mem.cstr(c.args.ptr()));
+    const char *path = hostName.c_str();
     struct timeval times[2];
     c.ret(uint32_t(::utimes(path, readTimes(c, c.args.ptr(), times) ? times : nullptr)));
 }

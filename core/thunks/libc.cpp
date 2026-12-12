@@ -704,7 +704,8 @@ B32_DATA(___stdoutp, 4) { standardStream(rt, addr, stdout); }
 B32_DATA(___stderrp, 4) { standardStream(rt, addr, stderr); }
 
 B32_THUNK(_fopen) {
-    const char *path = c.mem.cstr(c.args.ptr());
+    std::string hostName = hfsName(c.mem.cstr(c.args.ptr()));
+    const char *path = hostName.c_str();
     const char *mode = c.mem.cstr(c.args.ptr());
     FILE *f = std::fopen(path, mode);
     // The guest reads errno after a failed fopen: c-ares (linked into Plobb!'s libcurl) takes ENOENT for

@@ -1176,6 +1176,47 @@ void qdFontMetrics(Call &c, int &ascent, int &descent, int &leading) {
 // void PaintRect(const Rect *), FrameRect, EraseRect, InvertRect, FillRect(const Rect *, const Pattern *)
 // void SetCPixel(short h, short v, const RGBColor *): one pixel of the current port set to the colour (the nearest
 // the port has), inside its clip; the port's own colours are left as they are (Bubble Trouble).
+// OSStatus QDRegionToRects(RgnHandle, QDRegionParseDirection, RegionToRectsUPP proc, void *data): the region as
+// rectangles, each band's spans from the top, to proc(message, rgn, const Rect *, data) (QuickdrawAPI.h): message
+// kQDRegionToRectsMsgInit (1), then kQDRegionToRectsMsgParse (2) for each rectangle, then kQDRegionToRectsMsgTerminate
+// (3), the first two with the region's bounds. A procedure that answers other than noErr ends it with its answer. The
+// direction isn't followed. Qt 4 reads every Carbon region so; the missing call left all of them empty, and its
+// QGLWidget's buffer rectangle 0 x 0 (QtMutatris).
+B32_THUNK(_QDRegionToRects) {
+    GuestAddr rgn = c.args.ptr();
+    c.args.i32();
+    GuestAddr proc = c.args.ptr(), data = c.args.ptr();
+    if (!rgn || !proc) return c.ret(uint32_t(-50));
+    Region r = readRegion(c.mem, rgn);
+    GuestAddr rect = c.heap.calloc(1, 8);
+    auto send = [&](uint32_t message, int top, int left, int bottom, int right) -> int32_t {
+        c.mem.write<int16_t>(rect, int16_t(top));
+        c.mem.write<int16_t>(rect + 2, int16_t(left));
+        c.mem.write<int16_t>(rect + 4, int16_t(bottom));
+        c.mem.write<int16_t>(rect + 6, int16_t(right));
+        return int32_t(c.cpu.call(proc, {message, rgn, rect, data}));
+    };
+    int32_t result = send(1, r.top, r.left, r.bottom, r.right);
+    if (result == 0 && !r.empty()) {
+        if (r.rect || r.rows.empty()) {
+            result = send(2, r.top, r.left, r.bottom, r.right);
+        } else {
+            std::vector<int> active;
+            for (size_t i = 0; i < r.rows.size() && result == 0; i++) {
+                std::vector<int> next;
+                std::set_symmetric_difference(active.begin(), active.end(), r.rows[i].second.begin(), r.rows[i].second.end(),
+                                              std::back_inserter(next));
+                active = next;
+                int y0 = r.rows[i].first, y1 = i + 1 < r.rows.size() ? r.rows[i + 1].first : r.bottom;
+                for (size_t k = 0; k + 1 < active.size() && result == 0 && y1 > y0; k += 2)
+                    result = send(2, y0, active[k], y1, active[k + 1]);
+            }
+        }
+    }
+    if (result == 0) result = send(3, r.top, r.left, r.bottom, r.right);
+    c.heap.free(rect);
+    c.ret(uint32_t(result));
+}
 B32_THUNK(_SetCPixel) {
     int h = int16_t(c.args.u32()), v = int16_t(c.args.u32());
     GuestAddr color = c.args.ptr();

@@ -221,6 +221,10 @@ private:
 
 // Stores the host's errno in the calling guest thread's errno (libsystem.cpp).
 void setGuestErrno(Call &c, int value);
+// A guest's file path as HFS+ took it: unchanged when it is UTF-8, else each byte outside a valid sequence written as
+// %XX (as HFS+ stores such a name; APFS refuses it with EILSEQ). Game Maker 7's Mac runner names its temporary files
+// after a game's sounds in Latin-1 ("hög" as 0xF6), and quit when the first couldn't be made.
+std::string hfsName(const char *path);
 // Returns a libc call's result to the guest, with the guest's errno set from the host's when it is
 // negative (a failure).
 void retErrno(Call &c, long result);

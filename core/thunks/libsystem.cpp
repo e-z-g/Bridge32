@@ -374,10 +374,16 @@ B32_THUNK(_sigaction) {
 
 // --- file descriptors -----------------------------------------------------------------------
 
+// B32_TRACE_WRITES=N: what the program writes to descriptors N and above, logged as text (a program's own log file
+// in a folder the run can't reach: Game Maker's runner writes YoYo70.log in the temporary folder).
 B32_THUNK(_write) {
     int fd = c.args.i32();
     GuestAddr buf = c.args.ptr();
-    retErrno(c, ::write(fd, c.mem.ptr<void>(buf), c.args.u32()));
+    uint32_t size = c.args.u32();
+    static const char *traceFrom = getenv("B32_TRACE_WRITES");
+    if (traceFrom && fd >= std::atoi(traceFrom))
+        log("write(%d): %.*s", fd, int(std::min<uint32_t>(size, 2000)), c.mem.ptr<char>(buf));
+    retErrno(c, ::write(fd, c.mem.ptr<void>(buf), size));
 }
 B32_THUNK(_read) {
     int fd = c.args.i32();

@@ -5,6 +5,7 @@
 // Hand-written for now; most of these will come from the signature database.
 
 #include "core/Log.h"
+#include "core/appkit/Carbon.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
 #include "core/thunks/CTable.h"
@@ -40,12 +41,18 @@ CGPoint point(Call &c) {
 
 // --- CoreFoundation memory management -------------------------------------------------
 
+// A Carbon window, view or menu (an HIObject, a CF type on a Mac) is left as it is: its life is DisposeWindow's and the
+// like here. Qt 4 retains its desktop window (QWidgetPrivate::create_sys: QtMutatris).
+__attribute__((weak)) bool b32::appkit::isCarbonObject(uint32_t) { return false; }
 B32_THUNK(_CFRetain) {
     GuestAddr obj = c.args.ptr();
-    CFRetain((CFTypeRef)c.rt.bridge().toHost(obj));
+    if (!b32::appkit::isCarbonObject(obj)) CFRetain((CFTypeRef)c.rt.bridge().toHost(obj));
     c.ret(obj);
 }
-B32_THUNK(_CFRelease) { CFRelease((CFTypeRef)c.rt.bridge().toHost(c.args.ptr())); }
+B32_THUNK(_CFRelease) {
+    GuestAddr obj = c.args.ptr();
+    if (!b32::appkit::isCarbonObject(obj)) CFRelease((CFTypeRef)c.rt.bridge().toHost(obj));
+}
 
 // --- CGContext ----------------------------------------------------------------------
 
@@ -1059,6 +1066,8 @@ B32_THUNK(_Long2Fix) {
     c.ret(uint32_t(v > 32767 ? 0x7fffffff : v < -32768 ? int32_t(0x80000000) : v * 65536));
 }
 B32_THUNK(_Fix2Long) { c.ret(uint32_t((int32_t(c.args.u32()) + 0x8000) >> 16)); }
+// short FixRound(Fixed): to the nearest integer, halves up, as Fix2Long rounds.
+B32_THUNK(_FixRound) { c.ret(uint32_t(int16_t((int32_t(c.args.u32()) + 0x8000) >> 16))); }
 B32_THUNK(_CGShadingRelease) { CGShadingRelease(ref<CGShadingRef>(c)); }
 // CGFunctionRef CGFunctionCreate(void *info, size_t domainDimension, const CGFloat *domain, size_t rangeDimension,
 // const CGFloat *range, const CGFunctionCallbacks *callbacks): a host CGFunction whose evaluate calls the guest's

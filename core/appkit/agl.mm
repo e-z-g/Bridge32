@@ -36,7 +36,7 @@ constexpr int32_t kNone = 0, kAllRenderers = 1, kRGBA = 4, kDouble = 5, kStereo 
                   kAlphaSize = 11, kDepthSize = 12, kStencilSize = 13, kAccumRed = 14, kFullscreen = 54, kAccelerated = 73,
                   kNoRecovery = 72, kPixelSizeAlias = 50, kRendererID = 70, kSampleBuffers = 55, kSamples = 56;
 
-constexpr int32_t kSwapInterval = 222, kBufferRect = 203, kSwapRect = 200;
+constexpr int32_t kSwapInterval = 222, kBufferRect = 202, kSwapRect = 200;  // agl.h (203 is AGL_SWAP_LIMIT)
 constexpr int32_t kDescAccelerated = 73, kDescVideoMemory = 120, kDescTextureMemory = 121, kDescRendererID = 70, kDescFullscreen = 54,
                   kDescBufferModes = 100, kDescColorModes = 103, kDescDepthModes = 105;
 
@@ -178,8 +178,11 @@ uint32_t choosePixelFormat(Call &c, GuestAddr attribs) {
             out.push_back(NSOpenGLPFASamples);
             out.push_back(value());
             break;
-        // Attributes with a value that doesn't matter here.
-        case 8: case 9: case 10: case kAccumRed: case 15: case 16: case 17: case kRendererID: value(); break;
+        // Attributes with a value that doesn't matter here (agl.h): AGL_LEVEL, AGL_AUX_BUFFERS, the colour and
+        // accumulation sizes, AGL_RENDERER_ID, AGL_VIRTUAL_SCREEN, AGL_DISPLAY_MASK. Read as an attribute, AGL_LEVEL's 0
+        // ended the list: Qt 4's QGLWidget lists it before AGL_DOUBLEBUFFER, which was lost, and its single-buffered
+        // context never showed a frame (QtMutatris).
+        case 3: case 7: case 8: case 9: case 10: case kAccumRed: case 15: case 16: case 17: case kRendererID: case 82: case 84: value(); break;
         default: break;
         }
     }
@@ -278,6 +281,51 @@ B32_THUNK(_aglGetCurrentContext) { c.ret(currentHandle); }
 // The port each context draws in, for aglGetDrawable: a game that detaches its context for a moment puts back
 // what that answered.
 std::unordered_map<uint32_t, GuestAddr> drawables;
+// AGL_BUFFER_RECT: a part of the window's content the context draws in, { left, bottom, width, height } from the
+// content's bottom left corner (Technical Q&A 1222), on when set and enabled. On a Mac the surface lay over the window's
+// content; here it is a view of its own over the content view's others, and the context draws in the whole content
+// view only without one. Qt 4's QGLWidget draws so in a window full of Qt's own views, which covered it (QtMutatris).
+struct BufferRect {
+    GLint rect[4] = {0, 0, 0, 0};
+    bool set = false, enabled = false;
+    NSView *view = nil;  // the view made for it
+};
+std::unordered_map<uint32_t, BufferRect> bufferRects;
+// The context's view from its drawable and buffer rectangle.
+void placeContext(uint32_t handle) {
+    NSOpenGLContext *context = contextOf(handle);
+    auto port = drawables.find(handle);
+    if (!context || port == drawables.end()) return;
+    NSView *content = b32::appkit::carbonViewForPort(port->second);
+    if (!content) return;
+    BufferRect &b = bufferRects[handle];
+    bool own = b.set && b.enabled && b.rect[2] > 0 && b.rect[3] > 0;
+    NSRect r = NSMakeRect(b.rect[0], b.rect[1], b.rect[2], b.rect[3]);
+    __block NSView *target = content;
+    NSView *existing = b.view;
+    b32::appkit::onMainThread(^{
+        if (own) {
+            NSView *view = existing ?: [[NSView alloc] initWithFrame:NSZeroRect];
+            CGFloat height = content.bounds.size.height;
+            CGFloat y = content.isFlipped ? height - r.origin.y - r.size.height : r.origin.y;
+            view.frame = NSMakeRect(r.origin.x, y, r.size.width, r.size.height);
+            if (view.superview != content || content.subviews.lastObject != view) {
+                [view removeFromSuperview];
+                [content addSubview:view];  // over the content's other views
+            }
+            target = view;
+        } else if (existing) {
+            [existing removeFromSuperview];
+        }
+        if (context.view != target) {
+            b32::appkit::markOpenGLView(context.view, false);
+            context.view = target;
+        }
+        [context update];
+    });
+    b.view = own ? target : nil;
+    b32::appkit::markOpenGLView(target, true);
+}
 B32_THUNK(_aglSetDrawable) {
     uint32_t handle = c.args.u32();
     NSOpenGLContext *context = contextOf(handle);
@@ -286,10 +334,11 @@ B32_THUNK(_aglSetDrawable) {
         b32::appkit::markOpenGLView(context.view, false);
         [context clearDrawable];
         drawables.erase(handle);
-    } else if (NSView *view = b32::appkit::carbonViewForPort(port)) {
-        context.view = view;
-        b32::appkit::markOpenGLView(view, true);
+        if (NSView *view = bufferRects[handle].view) b32::appkit::onMainThread(^{ [view removeFromSuperview]; });
+        bufferRects[handle].view = nil;
+    } else if (b32::appkit::carbonViewForPort(port)) {
         drawables[handle] = port;
+        placeContext(handle);
     }
     c.ret(1);
 }
@@ -331,16 +380,36 @@ B32_THUNK(_aglUpdateContext) {
     c.ret(1);
 }
 B32_THUNK(_aglSwapBuffers) {
+    uint32_t swapHandle = c.args.u32();
     b32::gl::snapshotPresented();
-    [contextOf(c.args.u32()) flushBuffer];
+    [contextOf(swapHandle) flushBuffer];
     b32::gl::retinaAfterPresent();
     b32::appkit::pumpForPresent();
 }
 // GLboolean aglEnable(ctx, pname) and aglDisable: the AGL_BUFFER_RECT and AGL_SWAP_RECT switches, which a
 // context in its own view has no use for; aglIsEnabled says off.
-B32_THUNK(_aglEnable) { c.ret(1); }
-B32_THUNK(_aglDisable) { c.ret(1); }
-B32_THUNK(_aglIsEnabled) { c.ret(0); }
+B32_THUNK(_aglEnable) {
+    uint32_t handle = c.args.u32();
+    if (c.args.i32() == kBufferRect) {
+        bufferRects[handle].enabled = true;
+        placeContext(handle);
+    }
+    c.ret(1);
+}
+B32_THUNK(_aglDisable) {
+    uint32_t handle = c.args.u32();
+    if (c.args.i32() == kBufferRect) {
+        bufferRects[handle].enabled = false;
+        placeContext(handle);
+    }
+    c.ret(1);
+}
+B32_THUNK(_aglIsEnabled) {
+    uint32_t handle = c.args.u32();
+    int32_t name = c.args.i32();
+    auto it = bufferRects.find(handle);
+    c.ret(name == kBufferRect && it != bufferRects.end() && it->second.enabled ? 1 : 0);
+}
 // const GLubyte *aglErrorString(GLenum)
 B32_THUNK(_aglErrorString) { c.ret(c.rt.internString(c.args.u32() ? "AGL error" : "no error")); }
 // GLboolean aglGetCGLContext(AGLContext, void **): the host context behind it, as the CGL calls take it.
@@ -352,14 +421,20 @@ B32_THUNK(_aglGetCGLContext) {
 }
 // GLboolean aglSetInteger(ctx, pname, const GLint *params)
 B32_THUNK(_aglSetInteger) {
-    NSOpenGLContext *context = contextOf(c.args.u32());
+    uint32_t handle = c.args.u32();
+    NSOpenGLContext *context = contextOf(handle);
     int32_t name = c.args.i32();
     GuestAddr params = c.args.ptr();
     if (name == kSwapInterval && params) {
         GLint interval = c.mem.read<int32_t>(params);
         [context setValues:&interval forParameter:NSOpenGLContextParameterSwapInterval];
     }
-    (void)kBufferRect;
+    if (name == kBufferRect && params) {
+        BufferRect &b = bufferRects[handle];
+        for (int i = 0; i < 4; i++) b.rect[i] = c.mem.read<int32_t>(params + uint32_t(i) * 4);
+        b.set = true;
+        placeContext(handle);
+    }
     (void)kSwapRect;
     c.ret(1);
 }

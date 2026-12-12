@@ -114,6 +114,9 @@ void pumpForPresent();
 CGLContextObj cglFromGuest(uint32_t handle);
 // The folder of the guest program's own file (Contents/MacOS, or B32Guest/MacOS in an older wrapper).
 std::string guestProgramFolder();
+// Whether a handle is a Carbon window, control (HIView) or menu made here: on a Mac each is a CF type (an HIObject),
+// which programs retain and release with CFRetain and CFRelease.
+bool isCarbonObject(uint32_t handle);
 uint32_t guestCGLHandle(CGLContextObj context);
 // The guest's CGLContextObj for an NSOpenGLContext: a record with CGLMacro.h's rend and dispatch table, made the first
 // time it is asked for (agl.mm).

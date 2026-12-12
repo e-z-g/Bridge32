@@ -14,6 +14,7 @@
 #include "core/thunks/CTable.h"
 
 #import <AppKit/AppKit.h>
+#include <objc/runtime.h>
 
 #include <atomic>
 #include <cstring>
@@ -90,6 +91,9 @@ struct CControl {
     CMenu *menu;
     GuestAddr drawProc;  // a user pane's drawing procedure (SetControlData's kControlUserPaneDrawProcTag)
     NSView *label = nil;  // a dialog's popup's title, or its tab control's frame: hidden and shown with the control
+    bool ownClass = false;    // made by HIObjectCreate from the program's own class: drawn by its handlers
+    std::string hiClass;      // that class's ID
+    bool drawQueued = false;  // marked to be drawn (HIViewSetNeedsDisplay), its draw waiting on the main run loop
 };
 struct CWindow {
     GuestAddr handle, target;
@@ -104,6 +108,7 @@ struct CWindow {
     bool panesOnly = false;
     uint32_t windowClass = 6;  // CreateNewWindow's WindowClass (MacWindows.h; 6 kDocumentWindowClass), for GetWindowClass
     bool standardHandler = false;  // kWindowStandardHandlerAttribute (1 << 25): the system answers its updates
+    bool compositing = false;      // kWindowCompositingAttribute (1 << 19), or a nib's compositing window
     NSRect hostFrame = NSZeroRect;  // the frame when last seen to move (windowDidMove:)
     bool userMoved = false;         // dragged by its title bar since the picture was last shown
     // In full screen (B32_WINDOWED's title bar's button): the frame it had before, where the program still sees it.
@@ -1680,6 +1685,7 @@ B32_THUNK(_CreateWindowFromNib) {
     ns.title = childText(e, @"title") ?: @"";
     CWindow *window = registerWindow(c, ns);
     bool compositing = [[childText(e, @"compositing") uppercaseString] isEqualToString:@"TRUE"];
+    window->compositing = compositing;
     if (NSXMLElement *root = child(e, @"rootControl")) addSubviews(c, doc, resolve(doc, root), window, NSZeroPoint, compositing);
     for (CControl *control : window->controls)
         if (control->kind != Kind::Pane && control->kind != Kind::Image) window->panesOnly = true;
@@ -1817,6 +1823,7 @@ B32_THUNK(_CreateNewWindow) {
     CWindow *window = registerWindow(c, makeNSWindow(rect, style));
     window->windowClass = windowClass;
     window->standardHandler = attributes & (1u << 25);
+    window->compositing = attributes & (1u << 19);
     c.mem.write<uint32_t>(out, window->handle);
     c.ret(0);
 }
@@ -2248,7 +2255,10 @@ NSPoint pointFromGlobal(NSPoint p, uint32_t space, GuestAddr object) {
 }
 }  // namespace
 // OSStatus HIViewConvertPoint(HIPoint *, HIViewRef from, HIViewRef to): through the window's content view, by
-// AppKit's own conversion; a NULL view is the window's coordinates (here its content's) (Plort).
+// AppKit's own conversion; a NULL view is the window's coordinates: its content's (Plort), and in a compositing
+// window its root view's, which starts at the top of the title bar. HIView.h says only "window-relative"; the title
+// bar is added because Qt 4 takes its GL widget's AGL buffer rectangle as the frame's height less this point's y and
+// the widget's height, which comes out right only so (QtMutatris).
 B32_THUNK(_HIViewConvertPoint) {
     GuestAddr point = c.args.ptr();
     CControl *from = controlOf(c.args.ptr()), *to = controlOf(c.args.ptr());
@@ -2256,10 +2266,13 @@ B32_THUNK(_HIViewConvertPoint) {
     if (!point || !w) return c.ret(point ? 0 : uint32_t(-50));
     NSPoint p = NSMakePoint(c.mem.read<float>(point), c.mem.read<float>(point + 4));
     NSView *content = w->content, *fromView = from ? (NSView *)from->view : nil, *toView = to ? (NSView *)to->view : nil;
+    NSWindow *ns = w->window;
+    bool compositing = w->compositing;
     __block NSPoint result = p;
     runOnMainThread(^{
-        NSPoint inContent = fromView ? [fromView convertPoint:p toView:content] : p;
-        result = toView ? [toView convertPoint:inContent fromView:content] : inContent;
+        CGFloat bar = compositing ? ns.frame.size.height - [ns contentRectForFrameRect:ns.frame].size.height : 0;
+        NSPoint inContent = fromView ? [fromView convertPoint:p toView:content] : NSMakePoint(p.x, p.y - bar);
+        result = toView ? [toView convertPoint:inContent fromView:content] : NSMakePoint(inContent.x, inContent.y + bar);
     });
     c.mem.write<float>(point, float(result.x));
     c.mem.write<float>(point + 4, float(result.y));
@@ -2347,11 +2360,37 @@ B32_THUNK(_HIViewSetZOrder) {
     });
     c.ret(0);
 }
+namespace {
+void drawViewWithContext(Call &c, CControl *control);
+void subtree(CControl *top, std::vector<CControl *> &out);
+// A view of the program's own class marked to be drawn is drawn by its handlers, with the views in it, when the main
+// run loop next comes round, as HIToolbox drew a compositing window's invalid views from its event loop: Qt 4's
+// Carbon widgets mark their views (HIViewSetNeedsDisplayInRegion) and draw only on the kEventControlDraw that
+// follows, never calling HIViewRender (QtMutatris). Marks before the draw make one draw.
+void queueOwnDraw(CControl *control) {
+    if (!control->ownClass || control->drawQueued) return;
+    control->drawQueued = true;
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+        control->drawQueued = false;
+        if (!control->window || [(NSView *)control->view isHidden]) return;
+        Runtime &rt = b32::objc::Bridge::shared()->runtime();
+        Cpu &cpu = Runtime::threadCpu();
+        Call c{rt, cpu, rt.mem(), rt.heap(), Args(cpu), "kEventControlDraw"};
+        std::vector<CControl *> views;
+        subtree(control, views);
+        for (CControl *v : views)
+            if (![(NSView *)v->view isHidden]) drawViewWithContext(c, v);
+        showWindowPixels(rt, control->window);
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+}  // namespace
 // OSStatus HIViewSetNeedsDisplayInShape(HIViewRef, HIShapeRef, Boolean): the whole view, as InRegion.
 B32_THUNK(_HIViewSetNeedsDisplayInShape) {
     CControl *control = controlOf(c.args.ptr());
     c.args.ptr();
     bool needs = c.args.u32() & 0xff;
+    if (control && needs) queueOwnDraw(control);
     if (control && needs) runOnMainThread(^{ ((NSView *)control->view).needsDisplay = YES; });
     c.ret(control ? 0 : uint32_t(kControlNotFound));
 }
@@ -2492,6 +2531,10 @@ B32_THUNK(_GetWindowGreatestAreaDevice) {
     c.ret(0);
 }
 // void MoveWindow(WindowRef, short h, short v, Boolean front): the content's top left to (h, v) on the screen.
+namespace {
+void sendBoundsChanged(Call &c, CWindow *w, NSRect before);
+NSRect sendBoundsChanging(Call &c, CWindow *w, NSRect before, NSRect proposed);
+}
 B32_THUNK(_MoveWindow) {
     GuestAddr handle = c.args.ptr();
     int h = int16_t(c.args.u32()), v = int16_t(c.args.u32());
@@ -2516,6 +2559,9 @@ B32_THUNK(_SizeWindow) {
     c.args.u32();
     CWindow *w = windowOf(handle);
     if (!w || width <= 0 || height <= 0) return;
+    NSRect before = globalBounds(w);
+    NSRect wanted = sendBoundsChanging(c, w, before, NSMakeRect(before.origin.x, before.origin.y, width, height));
+    width = int(wanted.size.width), height = int(wanted.size.height);
     runOnMainThread(^{
         NSRect content = [w->window contentRectForFrameRect:w->window.frame];
         CGFloat top = NSMaxY(content);
@@ -2526,6 +2572,7 @@ B32_THUNK(_SizeWindow) {
         programMoving = false;
     });
     b32::appkit::syncWindowPort(c.rt, handle);
+    sendBoundsChanged(c, w, before);
 }
 // long GrowWindow(WindowRef, Point start, const Rect *sizeConstraints): answers 0, the window not resized, which the
 // Window Manager answers when the pointer comes back where it started (Worms Reloaded calls it for a click its
@@ -2594,6 +2641,49 @@ B32_THUNK(_AEDisposeDesc) {
 }
 namespace {
 void setWindowBoundsNow(Call &c, CWindow *w, NSRect rect);
+// kEventWindowBoundsChanged (27) to the window's handlers after the program changed its bounds, as Carbon sent it from
+// SetWindowBounds and SizeWindow (CarbonEvents.h): the attributes (size changed 1 << 2, origin changed 1 << 3) and the
+// content's bounds before (as both the original and the previous ones) and after, in global coordinates. Qt 4 stores
+// a top-level widget's new geometry only from this event; without it a window it sized before showing went back to
+// Qt's default size when shown (QtMutatris). Not sent from a handler of the event itself.
+//
+// kEventWindowBoundsChanging (26) goes before the change with the proposed bounds, which a handler may alter in
+// kEventParamCurrentBounds; Carbon sent it for every change from 10.1 on. Qt 4 takes its geometry from this one on
+// 10.4 and later, and ignores 27 there.
+bool sendingBounds = false;
+NSRect sendBoundsEvent(Call &c, CWindow *w, uint32_t kind, NSRect before, NSRect after) {
+    uint32_t attributes = (NSEqualSizes(before.size, after.size) ? 0u : 1u << 2) | (NSEqualPoints(before.origin, after.origin) ? 0u : 1u << 3);
+    if (!attributes || sendingBounds) return after;
+    auto rect = [](NSRect r, int16_t out[4]) {
+        int16_t v[4] = {int16_t(r.origin.y), int16_t(r.origin.x), int16_t(NSMaxY(r)), int16_t(NSMaxX(r))};
+        for (int i = 0; i < 4; i++) out[i] = GuestMemory::inGuestOrder(v[i]);
+    };
+    int16_t was[4], now[4];
+    rect(before, was);
+    rect(after, now);
+    GuestAddr event = makeEvent(c.rt, kClassWindow, kind);
+    setParam<uint32_t>(event, kDirectObject, w->handle);
+    setParam<uint32_t>(event, fourCC("attr"), attributes);
+    setParamBytes(event, fourCC("orct"), was, sizeof was);
+    setParamBytes(event, fourCC("prct"), was, sizeof was);
+    setParamBytes(event, fourCC("crct"), now, sizeof now);
+    sendingBounds = true;
+    int32_t result = dispatchTo(event, w->target);
+    sendingBounds = false;
+    NSRect chosen = after;
+    auto &params = events[event]->params;
+    auto it = params.find(fourCC("crct"));
+    if (kind == 26 && result == 0 && it != params.end() && it->second.size() >= 8) {
+        int16_t v[4];
+        std::memcpy(v, it->second.data(), sizeof v);
+        for (int16_t &x : v) x = GuestMemory::inGuestOrder(x);
+        if (v[2] > v[0] && v[3] > v[1]) chosen = NSMakeRect(v[1], v[0], v[3] - v[1], v[2] - v[0]);
+    }
+    releaseEvent(c.rt, event);
+    return chosen;
+}
+NSRect sendBoundsChanging(Call &c, CWindow *w, NSRect before, NSRect proposed) { return sendBoundsEvent(c, w, 26, before, proposed); }
+void sendBoundsChanged(Call &c, CWindow *w, NSRect before) { sendBoundsEvent(c, w, 27, before, globalBounds(w)); }
 }
 B32_THUNK(_SetWindowBounds) {
     CWindow *w = windowOf(c.args.ptr());
@@ -2610,18 +2700,21 @@ void setWindowBoundsNow(Call &c, CWindow *w, NSRect rect) {
     // 0 x 0 and nothing showed.
     if (rect.size.width <= 0 || rect.size.height <= 0) return c.ret(0);
     if (w) {
+        rect = sendBoundsChanging(c, w, globalBounds(w), rect);
         NSPoint corner = guestToCocoa(rect.origin.x, NSMaxY(rect));
         NSRect cocoa = NSMakeRect(corner.x, corner.y, rect.size.width, rect.size.height);
         // On the main thread, as the other window calls are: Jetbot sizes its window from its loading thread while
         // holding a mutex its main thread waits for, and AppKit, asked on the loading thread, waited for the main
         // thread too. A main thread waiting for a guest mutex does posted work meanwhile (pthread.cpp).
         NSWindow *ns = w->window;
+        NSRect before = globalBounds(w);
         runOnMainThread(^{
             programMoving = true;
             [ns setFrame:[ns frameRectForContentRect:cocoa] display:YES];
             programMoving = false;
         });
         b32::appkit::syncWindowPort(c.rt, w->handle);  // the port follows
+        sendBoundsChanged(c, w, before);
     }
     c.ret(0);
 }
@@ -2881,6 +2974,38 @@ B32_THUNK(_RemoveControlProperty) {
     uint32_t creator = c.args.u32(), tag = c.args.u32();
     c.ret(controlProperties.erase({control, creator, tag}) ? 0 : uint32_t(int32_t(-30715)));
 }
+// void *GetNativeWindowFromWindowRef(WindowRef) and CGSSetWindowAlpha(CGSConnectionID, CGSWindowID, float), private
+// calls in no SDK header: Qt 4's setWindowOpacity_sys passes the first's answer to the second as the window server's
+// window number, so the window's number is given and the alpha set on the window of that number.
+B32_THUNK(_GetNativeWindowFromWindowRef) {
+    CWindow *w = windowOf(c.args.ptr());
+    __block NSInteger number = 0;
+    if (w) {
+        NSWindow *ns = w->window;
+        runOnMainThread(^{ number = ns.windowNumber; });
+    }
+    c.ret(uint32_t(number));
+}
+B32_THUNK(_CGSSetWindowAlpha) {
+    c.args.u32();
+    NSInteger number = NSInteger(c.args.u32());
+    float alpha = c.args.f32();
+    runOnMainThread(^{ [NSApp windowWithWindowNumber:number].alphaValue = alpha; });
+    c.ret(0);
+}
+// OSStatus HIWindowChangeAvailability(WindowRef, set, clear): which Spaces and Exposé show the window (MacWindows.h)
+// is the window server's here; ReshapeCustomWindow(WindowRef): a custom window definition's shape, which no window
+// here has; SetWindowToolbar(WindowRef, HIToolbarRef) and ShowHideWindowToolbar(WindowRef, Boolean, Boolean): no
+// toolbars here; SetWindowProxyIcon(WindowRef, IconRef): no proxy icon in the title bar. Each succeeds and changes
+// nothing (Qt 4 calls them for every top-level window).
+B32_THUNK(_HIWindowChangeAvailability) { c.ret(windowOf(c.args.ptr()) ? 0 : uint32_t(int32_t(-5600))); }
+B32_THUNK(_ReshapeCustomWindow) { c.ret(windowOf(c.args.ptr()) ? 0 : uint32_t(int32_t(-5600))); }
+B32_THUNK(_SetWindowToolbar) { c.ret(windowOf(c.args.ptr()) ? 0 : uint32_t(int32_t(-5600))); }
+B32_THUNK(_ShowHideWindowToolbar) { c.ret(windowOf(c.args.ptr()) ? 0 : uint32_t(int32_t(-5600))); }
+B32_THUNK(_SetWindowProxyIcon) { c.ret(windowOf(c.args.ptr()) ? 0 : uint32_t(int32_t(-5600))); }
+// MenuRef GetApplicationDockTileMenu(void): NULL, no menu of the program's in the Dock (SetApplicationDockTileMenu
+// keeps none either).
+B32_THUNK(_GetApplicationDockTileMenu) { c.ret(0); }
 // OSStatus SetWindowAlpha(WindowRef, CGFloat), GetWindowAlpha(WindowRef, CGFloat *): the NSWindow's alphaValue.
 B32_THUNK(_SetWindowAlpha) {
     CWindow *w = windowOf(c.args.ptr());
@@ -3597,6 +3722,7 @@ B32_THUNK(_HIViewSetNeedsDisplay) {
         if (needs) b32::appkit::classicDrawControl(c, handle);
         return c.ret(0);
     }
+    if (control && needs) queueOwnDraw(control);
     if (control) runOnMainThread(^{ ((NSView *)control->view).needsDisplay = YES; });
     c.ret(control ? 0 : uint32_t(kControlNotFound));
 }
@@ -3605,6 +3731,7 @@ B32_THUNK(_HIViewSetNeedsDisplayInRect) {
     CControl *control = controlOf(c.args.ptr());
     c.args.ptr();
     bool needs = c.args.u32() & 0xff;
+    if (control && needs) queueOwnDraw(control);
     if (control && needs) runOnMainThread(^{ ((NSView *)control->view).needsDisplay = YES; });
     c.ret(control ? 0 : uint32_t(kControlNotFound));
 }
@@ -3630,6 +3757,7 @@ B32_THUNK(_HIViewSetNeedsDisplayInRegion) {
     c.args.ptr();
     bool needs = c.args.u32() & 0xff;
     CControl *control = controlOf(handle);
+    if (control && needs) queueOwnDraw(control);
     if (control && needs) runOnMainThread(^{ ((NSView *)control->view).needsDisplay = YES; });
     c.ret(control ? 0 : uint32_t(kControlNotFound));
 }
@@ -4140,7 +4268,21 @@ B32_THUNK(_GetControlData) {
     uint32_t size = c.args.u32();
     GuestAddr out = c.args.ptr(), actual = c.args.ptr();
     constexpr uint32_t kCFStringTag = fourCC("cfst"), kTextTag = fourCC("text");
-    NSString *text = control && [control->view isKindOfClass:[NSTextField class]] ? ((NSTextField *)control->view).stringValue : nil;
+    // A text field's text, or an HITextView's (Lazarus's memo asks its HITextView for kControlEditTextCFStringTag).
+    __block NSString *text = nil;
+    if (control) {
+        id view = control->view;
+        runOnMainThread(^{
+            if ([view isKindOfClass:[NSTextField class]]) text = [((NSTextField *)view).stringValue copy];
+            else if ([view isKindOfClass:[NSTextView class]]) text = [((NSTextView *)view).string copy];
+        });
+    }
+    // The text asked of a control with none is errDataNotSupported (MacErrors.h), with nothing written: noErr left the
+    // program's CFString unset, and Keyboard Drumset Fucking Werewolf's runner (Lazarus) then read a stack address as one.
+    if (!text && (tag == kCFStringTag || tag == kTextTag)) {
+        if (actual) c.mem.write<uint32_t>(actual, 0);
+        return c.ret(uint32_t(-30581));
+    }
     if (text && tag == kCFStringTag) {
         c.mem.write<uint32_t>(out, bridge(c).toGuest([text copy]));
         if (actual) c.mem.write<uint32_t>(actual, 4);
@@ -4316,6 +4458,9 @@ B32_THUNK(_HIViewGetFocusPart) {
 
 // --- menus --------------------------------------------------------------------------------
 
+bool b32::appkit::isCarbonObject(uint32_t handle) {
+    return controls.count(handle) || windows.count(handle) || menus.count(handle);
+}
 namespace {
 CMenu *menuOf(GuestAddr handle) {
     auto it = menus.find(handle);
@@ -4463,6 +4608,24 @@ CMenu *appMenu(Runtime &rt) {
     for (auto &[handle, menu] : menus)
         if (menu->menu == item.menu) {
             uint32_t index = uint32_t([item.menu indexOfItem:item] + 1);
+            // An item with a command ID is sent to the program as kEventCommandProcess first, from the menu
+            // (kHICommandFromMenu, 1): Qt 4 runs its menu items' actions from that event alone (QtMutatris). A command
+            // no handler takes is the Menu Manager's choice as before.
+            if (uint32_t command = uint32_t(item.tag); command && applicationTarget) {
+                GuestAddr event = makeEvent(runtime(), kClassCommand, kCommandProcess);
+                uint8_t hc[16] = {};
+                const uint32_t attributesGuest = GuestMemory::inGuestOrder(1u), commandGuest = GuestMemory::inGuestOrder(command),
+                               menuGuest = GuestMemory::inGuestOrder(handle);
+                const uint16_t itemGuest = GuestMemory::inGuestOrder(uint16_t(index));
+                std::memcpy(hc, &attributesGuest, 4);
+                std::memcpy(hc + 4, &commandGuest, 4);
+                std::memcpy(hc + 8, &menuGuest, 4);
+                std::memcpy(hc + 12, &itemGuest, 2);
+                setParamBytes(event, kDirectObject, hc, sizeof hc);
+                int32_t result = dispatchTo(event, applicationTarget);
+                releaseEvent(runtime(), event);
+                if (result != kEventNotHandled) return;
+            }
             pendingMenuChoice = uint32_t(uint16_t(menuIdOf(handle))) << 16 | (index & 0xFFFF);
             // WaitNextEvent may be waiting for the next AppKit event, which a choice made inside AppKit's menu isn't:
             // one of the application's own is posted to end the wait, and the program's next call gets the choice.
@@ -5129,6 +5292,169 @@ B32_THUNK(_RemoveMenuItemProperty) {
     std::lock_guard guard(menuPropertiesLock);
     c.ret(menuProperties.erase({menu, item, creator, tag}) ? 0 : uint32_t(-5603));
 }
+// --- the root menu and hierarchical menus (Qt 4's menu bar, QtMutatris) ---------------------------------------------
+// A menu item's hierarchical menu (SetMenuItemHierarchicalMenu) is its NSMenuItem's submenu, and its handle is kept on
+// the item, since the menu bar takes a submenu away from an item to show it. SetRootMenu makes the root menu's items'
+// hierarchical menus the menu bar's, in order.
+namespace {
+char kHierarchicalKey;
+GuestAddr rootMenu = 0;
+GuestAddr hierarchicalOf(NSMenuItem *item) {
+    NSNumber *handle = item ? objc_getAssociatedObject(item, &kHierarchicalKey) : nil;
+    return handle ? GuestAddr(handle.unsignedIntValue) : 0;
+}
+void setHierarchical(NSMenuItem *item, CMenu *submenu) {
+    objc_setAssociatedObject(item, &kHierarchicalKey, submenu ? @(submenu->handle) : nil, OBJC_ASSOCIATION_RETAIN);
+    if (!submenu) {
+        item.submenu = nil;
+        return;
+    }
+    if (NSMenu *owner = submenu->menu.supermenu)  // a menu is one item's submenu at a time
+        for (NSMenuItem *other in owner.itemArray)
+            if (other.submenu == submenu->menu) other.submenu = nil;
+    item.submenu = submenu->menu;
+}
+void showRootMenu(Call &c) {
+    CMenu *root = menuOf(rootMenu);
+    if (!root) return;
+    menuBar.clear();
+    for (NSMenuItem *item in root->menu.itemArray)
+        if (GuestAddr handle = hierarchicalOf(item); handle && !item.hidden) menuBar.push_back(handle);
+    showMenuBar();
+}
+// The item with a command ID in a menu or its hierarchical menus, or (a NULL menu) the root menu's and then any menu's:
+// its menu and 1-based index.
+bool findCommand(GuestAddr handle, uint32_t command, GuestAddr &menuOut, int &indexOut, int depth = 0) {
+    if (!command || depth > 8) return false;
+    if (!handle) {
+        if (rootMenu && findCommand(rootMenu, command, menuOut, indexOut)) return true;
+        for (auto &[h, menu] : menus)
+            if (findCommand(h, command, menuOut, indexOut, 8)) return true;
+        return false;
+    }
+    CMenu *menu = menuOf(handle);
+    if (!menu) return false;
+    NSArray<NSMenuItem *> *items = menu->menu.itemArray;
+    for (NSUInteger i = 0; i < items.count; i++)
+        if (uint32_t(items[i].tag) == command) return menuOut = handle, indexOut = int(i) + 1, true;
+    for (NSMenuItem *item in items)
+        if (GuestAddr sub = hierarchicalOf(item); sub && findCommand(sub, command, menuOut, indexOut, depth + 1)) return true;
+    return false;
+}
+}  // namespace
+// OSStatus SetRootMenu(MenuRef)
+B32_THUNK(_SetRootMenu) {
+    GuestAddr handle = c.args.ptr();
+    if (!menuOf(handle)) return c.ret(uint32_t(-50));
+    rootMenu = handle;
+    showRootMenu(c);
+    c.ret(0);
+}
+// OSStatus SetMenuItemHierarchicalMenu(MenuRef, MenuItemIndex, MenuRef or NULL)
+B32_THUNK(_SetMenuItemHierarchicalMenu) {
+    GuestAddr handle = c.args.ptr();
+    NSMenuItem *item = itemOf(menuOf(handle), c.args.i32() & 0xffff);
+    GuestAddr sub = c.args.ptr();
+    if (!item) return c.ret(uint32_t(-5604));
+    setHierarchical(item, menuOf(sub));
+    if (handle == rootMenu) showRootMenu(c);
+    c.ret(0);
+}
+// OSStatus GetMenuItemHierarchicalMenu(MenuRef, MenuItemIndex, MenuRef *)
+B32_THUNK(_GetMenuItemHierarchicalMenu) {
+    NSMenuItem *item = itemArg(c);
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, hierarchicalOf(item));
+    c.ret(item ? 0 : uint32_t(-5604));
+}
+// OSStatus ChangeMenuAttributes(MenuRef, MenuAttributes set, clear): none of them (Menus.h: exclude the mark column,
+// no auto-disable, condense separators...) changes a menu here.
+B32_THUNK(_ChangeMenuAttributes) { c.ret(menuOf(c.args.ptr()) ? 0 : uint32_t(-50)); }
+// OSStatus GetMenuItemAttributes(MenuRef, MenuItemIndex, MenuItemAttributes *): disabled (bit 0), hidden (5) and
+// separator (6), the ones ChangeMenuItemAttributes keeps.
+B32_THUNK(_GetMenuItemAttributes) {
+    NSMenuItem *item = itemArg(c);
+    GuestAddr out = c.args.ptr();
+    uint32_t attributes = item ? (item.enabled ? 0u : 1u) | (item.hidden ? 1u << 5 : 0u) | (item.separatorItem ? 1u << 6 : 0u) : 0u;
+    if (out) c.mem.write<uint32_t>(out, attributes);
+    c.ret(item ? 0 : uint32_t(-5604));
+}
+// OSStatus SetMenuItemData(MenuRef, MenuItemID, Boolean isCommandID, const MenuItemDataRec *): the parts whichData
+// (a UInt64, Menus.h) names that a menu item here has: the text (a Pascal string, or a CFString), the mark, the command
+// key and its modifiers, enabled, the command ID, the hierarchical menu, the attributes and the refcon. Offsets as an
+// i386 build lays the record out (tools/apple-docs/i386layout.py).
+B32_THUNK(_SetMenuItemData) {
+    GuestAddr handle = c.args.ptr();
+    uint32_t itemId = c.args.u32();
+    bool isCommand = c.args.u32() & 0xff;
+    GuestAddr data = c.args.ptr();
+    GuestAddr owner = handle;
+    int index = int(itemId & 0xffff);
+    if (isCommand && !findCommand(handle, itemId, owner, index)) return c.ret(uint32_t(-5604));
+    NSMenuItem *item = itemOf(menuOf(owner), index);
+    if (!item || !data) return c.ret(item ? uint32_t(-50) : uint32_t(-5604));
+    uint64_t which = c.mem.read<uint32_t>(data) | uint64_t(c.mem.read<uint32_t>(data + 4)) << 32;
+    if (which & (1u << 0)) {
+        if (GuestAddr text = c.mem.read<uint32_t>(data + 8)) {
+            NSString *title = [[[NSString alloc] initWithBytes:c.mem.ptr<uint8_t>(text + 1) length:c.mem.read<uint8_t>(text)
+                                                      encoding:NSMacOSRomanStringEncoding] autorelease];
+            item.title = title ?: @"";
+        }
+    }
+    if (which & (1u << 17)) {
+        id text = c.rt.bridge().toHost(c.mem.read<uint32_t>(data + 66));
+        if ([text isKindOfClass:[NSString class]]) item.title = text;
+    }
+    if (which & (1u << 1)) item.state = c.mem.read<uint16_t>(data + 12) ? NSControlStateValueOn : NSControlStateValueOff;
+    if (which & (1u << 2)) {
+        uint16_t key = c.mem.read<uint16_t>(data + 14);
+        item.keyEquivalent = key > 0x20 && key < 0x7F ? [NSString stringWithFormat:@"%c", tolower(key)] : @"";
+    }
+    if (which & (1u << 4)) item.keyEquivalentModifierMask = menuModifiers(uint8_t(c.mem.read<uint32_t>(data + 20)));
+    if (which & (1u << 6)) item.enabled = c.mem.read<uint8_t>(data + 25) != 0;
+    if (which & (1u << 10)) item.tag = NSInteger(c.mem.read<uint32_t>(data + 40));
+    if (which & (1u << 13)) setHierarchical(item, menuOf(c.mem.read<uint32_t>(data + 50)));
+    if (which & (1u << 15)) item.representedObject = @(c.mem.read<uint32_t>(data + 58));
+    if (which & (1u << 16)) {
+        uint32_t attributes = c.mem.read<uint32_t>(data + 62);
+        item.enabled = !(attributes & 1);
+        item.hidden = (attributes & (1u << 5)) != 0;
+    }
+    if (owner == rootMenu) showRootMenu(c);
+    c.ret(0);
+}
+// OSStatus SetMenuCommandProperty(MenuRef, MenuCommand, creator, tag, ByteCount, const void *) and
+// GetMenuCommandProperty(MenuRef, MenuCommand, creator, tag, ByteCount, ByteCount *, void *): the property of the item
+// with that command (in the menu or its hierarchical menus; a NULL menu, any), kept as SetMenuItemProperty keeps it.
+// Qt 4 finds a menu item's QAction so when the item is chosen.
+B32_THUNK(_SetMenuCommandProperty) {
+    GuestAddr handle = c.args.ptr();
+    uint32_t command = c.args.u32(), creator = c.args.u32(), tag = c.args.u32(), size = c.args.u32();
+    GuestAddr data = c.args.ptr();
+    GuestAddr owner = 0;
+    int index = 0;
+    if (!findCommand(handle, command, owner, index)) return c.ret(uint32_t(-5604));
+    std::vector<uint8_t> bytes(size);
+    if (size && data) std::memcpy(bytes.data(), c.mem.ptr<uint8_t>(data), size);
+    std::lock_guard guard(menuPropertiesLock);
+    menuProperties[{owner, index, creator, tag}] = std::move(bytes);
+    c.ret(0);
+}
+B32_THUNK(_GetMenuCommandProperty) {
+    GuestAddr handle = c.args.ptr();
+    uint32_t command = c.args.u32(), creator = c.args.u32(), tag = c.args.u32(), size = c.args.u32();
+    GuestAddr actual = c.args.ptr(), out = c.args.ptr();
+    GuestAddr owner = 0;
+    int index = 0;
+    if (!findCommand(handle, command, owner, index)) return c.ret(uint32_t(-5604));
+    std::lock_guard guard(menuPropertiesLock);
+    auto it = menuProperties.find({owner, index, creator, tag});
+    if (it == menuProperties.end()) return c.ret(uint32_t(-5603));
+    uint32_t n = std::min<uint32_t>(size, uint32_t(it->second.size()));
+    if (out && n) c.mem.copyIn(out, it->second.data(), n);
+    if (actual) c.mem.write<uint32_t>(actual, uint32_t(it->second.size()));
+    c.ret(0);
+}
 // OSErr SetMenuItemIconHandle(MenuRef, MenuItemIndex, UInt8 type, Handle): no icons in the menus here.
 B32_THUNK(_SetMenuItemIconHandle) { c.ret(0); }
 // void DisableScreenUpdates(void), EnableScreenUpdates(void): the window server's own updates aren't held.
@@ -5140,6 +5466,15 @@ B32_THUNK(_GetWindowClass) {
     GuestAddr out = c.args.ptr();
     if (out) c.mem.write<uint32_t>(out, w ? w->windowClass : 6);
     c.ret(w ? 0 : uint32_t(-5600));
+}
+// OSStatus HIWindowChangeClass(WindowRef, WindowClass): the class GetWindowClass gives from then on; the AppKit window
+// keeps its look and level (Qt 4 changes its windows' class after making them: QtMutatris).
+B32_THUNK(_HIWindowChangeClass) {
+    CWindow *w = windowOf(c.args.ptr());
+    uint32_t windowClass = c.args.u32();
+    if (!w) return c.ret(uint32_t(-5600));  // errInvalidWindowRef
+    w->windowClass = windowClass;
+    c.ret(0);
 }
 // Boolean IsWindowLatentVisible(WindowRef, WindowLatentVisibility *): whether it is on screen; no latent state (0).
 B32_THUNK(_IsWindowLatentVisible) {
@@ -6089,6 +6424,8 @@ B32_THUNK(_SetMouseCoalescingEnabled) {
     c.ret(0);
 }
 B32_THUNK(_SetThemeCursor) { c.ret(0); }
+// OSStatus SetAnimatedThemeCursor(ThemeCursor, UInt32 animationStep): as SetThemeCursor, which here changes nothing.
+B32_THUNK(_SetAnimatedThemeCursor) { c.ret(0); }
 // EventQueueRef GetCurrentEventQueue(): the same one queue.
 B32_THUNK(_GetCurrentEventQueue) { c.ret(1); }
 // EventQueueRef GetMainEventQueue(): the one queue.
@@ -7237,6 +7574,8 @@ B32_THUNK(_HIObjectCreate) {
     control->handle = newHandle(c);
     control->target = makeTarget(c, 0);
     control->kind = Kind::Pane;
+    control->ownClass = true;
+    control->hiClass = name;
     __block NSView *view = nil;
     runOnMainThread(^{ view = [[B32HIObjectView alloc] initWithFrame:NSZeroRect]; });
     control->view = view;
@@ -7274,6 +7613,21 @@ B32_THUNK(_HIObjectCreate) {
     if (out) c.mem.write<uint32_t>(out, control->handle);
     c.ret(0);
 }
+// Boolean HIObjectIsOfClass(HIObjectRef, CFStringRef classID): whether the object's class is that one or comes from it
+// (the registered base classes, then HIView's own "com.apple.hiview" for every view). Qt 4 tells its own widgets'
+// views from others' so; the missing call's 0 said none was Qt's (QtMutatris).
+B32_THUNK(_HIObjectIsOfClass) {
+    CControl *control = controlOf(c.args.ptr());
+    std::string wanted = cfText(c, c.args.ptr());
+    if (!control) return c.ret(0);
+    std::string name = control->hiClass;
+    for (int depth = 0; !name.empty() && depth < 16; depth++) {
+        if (name == wanted) return c.ret(1);
+        auto found = hiClasses.find(name);
+        name = found == hiClasses.end() ? std::string() : found->second->base;
+    }
+    c.ret(wanted == "com.apple.hiview" ? 1u : 0u);
+}
 // EventTargetRef HIObjectGetEventTarget(HIObjectRef)
 B32_THUNK(_HIObjectGetEventTarget) {
     CControl *control = controlOf(c.args.ptr());
@@ -7281,32 +7635,52 @@ B32_THUNK(_HIObjectGetEventTarget) {
 }
 // OSStatus HIViewAddSubview(HIViewRef parent, HIViewRef child): the child's view in the parent's, its window the
 // parent's, and its events going on to the parent.
+namespace {
+// A view and the views in it, by AppKit's view tree (controlByView): the controls whose window goes with the view's.
+void viewTree(CControl *top, std::vector<CControl *> &out) {
+    out.push_back(top);
+    __block std::vector<NSView *> children;
+    NSView *view = top->view;
+    runOnMainThread(^{
+        for (NSView *child in view.subviews) children.push_back(child);
+    });
+    for (NSView *child : children)
+        if (auto it = controlByView.find((__bridge void *)child); it != controlByView.end() && it->second != top)
+            viewTree(it->second, out);
+}
+}  // namespace
 B32_THUNK(_HIViewAddSubview) {
     CControl *parent = controlOf(c.args.ptr()), *child = controlOf(c.args.ptr());
     if (!parent || !child || !parent->view || !child->view) return c.ret(uint32_t(kControlNotFound));
     if (auto it = targets.find(child->target); it != targets.end()) it->second->parent = parent->target;
-    if (child->window && child->window != parent->window) std::erase(child->window->controls, child);
-    if (parent->window && child->window != parent->window) parent->window->controls.push_back(child);
-    CWindow *before = child->window;
     if (getenv("B32_TRACE_WINDOWS"))
         log("HIViewAddSubview(0x%08x window %p, 0x%08x window %p)", parent->handle, parent->window, child->handle, child->window);
-    child->window = parent->window;
     NSView *into = parent->view, *view = child->view;
     runOnMainThread(^{
         [view removeFromSuperview];
         [into addSubview:view];
     });
-    // kEventControlOwningWindowChanged (159) to the child when its window changes, as HIToolbox sends it: the
-    // control, its window before ('coow') and now ('ccow'). Jetbot makes its game's Cocoa view on it. Only the
-    // child's own handlers: in HIToolbox the view's class answers it, and Jetbot's handler, which reads only the two
-    // windows, took the event of the HICocoaView it had just put in its view as its own, and made it again for ever.
-    if (before != child->window) {
+    // The child and every view in it take the parent's window: Qt 4 builds a widget's views before its window has
+    // them, and the views inside kept no window (QtMutatris's, never drawn).
+    std::vector<CControl *> moved;
+    viewTree(child, moved);
+    for (CControl *v : moved) {
+        CWindow *before = v->window;
+        if (before == parent->window) continue;
+        if (before) std::erase(before->controls, v);
+        if (parent->window) parent->window->controls.push_back(v);
+        v->window = parent->window;
+        // kEventControlOwningWindowChanged (159) to each view whose window changes, as HIToolbox sends it: the view,
+        // its window before ('coow') and now ('ccow'). Jetbot makes its game's Cocoa view on it. Only the view's
+        // own handlers: in HIToolbox the view's class answers it, and Jetbot's handler, which reads only the two
+        // windows, took the event of the HICocoaView it had just put in its view as its own, and made it again for
+        // ever.
         GuestAddr event = makeEvent(c.rt, kClassControl, 159);
-        setParam<uint32_t>(event, kDirectObject, child->handle);
+        setParam<uint32_t>(event, kDirectObject, v->handle);
         setParam<uint32_t>(event, 'attr', 0);
         setParam<uint32_t>(event, 'coow', before ? before->handle : 0);
-        setParam<uint32_t>(event, 'ccow', child->window ? child->window->handle : 0);
-        dispatchTo(event, child->target, false);
+        setParam<uint32_t>(event, 'ccow', v->window ? v->window->handle : 0);
+        dispatchTo(event, v->target, false);
         releaseEvent(c.rt, event);
     }
     c.ret(0);

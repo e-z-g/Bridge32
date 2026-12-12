@@ -186,6 +186,7 @@ struct Layout {
     uint32_t offset = 0, length = 0;
     std::vector<Run> runs;
     GuestAddr records = 0;  // the glyph records ATSUDirectGetLayoutDataArrayPtrFromTextLayout hands out
+    uint32_t refCon = 0;    // ATSUSetTextLayoutRefCon's
     uint32_t recordCapacity = 0;
     GuestAddr context = 0;  // kATSUCGContextTag: a CGContext to draw into, in its own coordinates, not the port
     GuestAddr overrideUPP = 0;  // kATSULayoutOperationOverrideTag's callback and the operations it is for
@@ -357,6 +358,35 @@ B32_THUNK(_ATSFontIteratorNext) {
     }
     if (out) c.mem.write<uint32_t>(out, kFirstFont + uint32_t(it->second));
     it->second++;
+    c.ret(0);
+}
+// OSStatus FMCreateFontIterator(const FMFilter *, void *refCon, OptionBits, FMFontIterator *), FMGetNextFont(
+// FMFontIterator *, FMFont *), FMDisposeFontIterator(FMFontIterator *): the Font Manager's walk over the faces, whose
+// numbers are ATS's here. FMFontIterator is 16 words the caller owns (ATSTypes.h); the position is kept in the first.
+// The filter isn't applied. Qt 4 lists the fonts so (QtMutatris).
+B32_THUNK(_FMCreateFontIterator) {
+    c.args.ptr();
+    c.args.ptr();
+    c.args.u32();
+    GuestAddr iterator = c.args.ptr();
+    if (!iterator) return c.ret(uint32_t(kParamErr));
+    std::lock_guard guard(fontsLock);
+    addAllFonts();
+    std::memset(c.mem.ptr<uint8_t>(iterator), 0, 64);
+    c.ret(0);
+}
+B32_THUNK(_FMGetNextFont) {
+    GuestAddr iterator = c.args.ptr(), out = c.args.ptr();
+    if (!iterator) return c.ret(uint32_t(kParamErr));
+    std::lock_guard guard(fontsLock);
+    uint32_t position = c.mem.read<uint32_t>(iterator);
+    if (position >= fonts.size()) return c.ret(uint32_t(kATSIterationCompleted));  // kFMIterationCompleted, also -980
+    if (out) c.mem.write<uint32_t>(out, kFirstFont + position);
+    c.mem.write<uint32_t>(iterator, position + 1);
+    c.ret(0);
+}
+B32_THUNK(_FMDisposeFontIterator) {
+    c.args.ptr();
     c.ret(0);
 }
 // OSStatus ATSFontFamilyApplyFunction(ATSFontFamilyApplierFunction, void *refCon) and
@@ -847,6 +877,40 @@ B32_THUNK(_ATSUSetAttributes) {
     c.ret(uint32_t(status));
 }
 
+// OSStatus ATSUGetAttribute(ATSUStyle, ATSUAttributeTag, ByteCount expected, ATSUAttributeValuePtr out, ByteCount
+// *actual): the attributes ATSUSetAttributes keeps (font, size, bold, italic, underline, colour), with their defaults
+// when never set; any other tag is kATSUNotSetErr (-8801, MacErrors.h) and nothing written. Qt 4 reads a style's font
+// and size so (QFontEngineMac).
+B32_THUNK(_ATSUGetAttribute) {
+    uint32_t handle = c.args.u32(), tag = c.args.u32(), expected = c.args.u32();
+    GuestAddr out = c.args.ptr(), actual = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = styles.find(handle);
+    if (it == styles.end()) return c.ret(uint32_t(kInvalidStyleStatus));
+    const TextStyle &style = it->second;
+    uint8_t bytes[8] = {};
+    uint32_t size = 0;
+    auto word = [&](uint32_t v) { v = GuestMemory::inGuestOrder(v); std::memcpy(bytes, &v, 4); size = 4; };
+    switch (tag) {
+    case 261: word(style.font); break;
+    case 262: word(uint32_t(int32_t(std::lround(style.size * 65536)))); break;
+    case 256: bytes[0] = style.bold, size = 1; break;
+    case 257: bytes[0] = style.italic, size = 1; break;
+    case 258: bytes[0] = style.underline, size = 1; break;
+    case 263: {
+        const uint16_t rgb[3] = {GuestMemory::inGuestOrder(style.color.red), GuestMemory::inGuestOrder(style.color.green),
+                                 GuestMemory::inGuestOrder(style.color.blue)};
+        std::memcpy(bytes, rgb, 6);
+        size = 6;
+        break;
+    }
+    default: return c.ret(uint32_t(int32_t(-8801)));
+    }
+    if (out) c.mem.copyIn(out, bytes, std::min(size, expected));
+    if (actual) c.mem.write<uint32_t>(actual, size);
+    c.ret(kNoErr);
+}
+
 // --- ATSUI: layouts -------------------------------------------------------------------------------------------
 
 // OSStatus ATSUCreateTextLayout(ATSUTextLayout *), ATSUDisposeTextLayout(ATSUTextLayout)
@@ -868,6 +932,32 @@ B32_THUNK(_ATSUDisposeTextLayout) {
     }
     if (it->second.records) c.heap.free(it->second.records);
     layouts.erase(it);
+    c.ret(kNoErr);
+}
+// OSStatus ATSUClearLayoutCache(ATSUTextLayout, UniCharArrayOffset lineStart): nothing is cached between calls here;
+// each measure and draw lays the text out again.
+B32_THUNK(_ATSUClearLayoutCache) {
+    uint32_t handle = c.args.u32();
+    std::lock_guard guard(atsuiLock);
+    c.ret(layouts.count(handle) ? uint32_t(kNoErr) : uint32_t(kInvalidLayoutStatus));
+}
+// OSStatus ATSUSetTextLayoutRefCon(ATSUTextLayout, URefCon) and ATSUGetTextLayoutRefCon(ATSUTextLayout, URefCon *):
+// a value kept with the layout for the program (Qt 4 sets it on every layout it draws with).
+B32_THUNK(_ATSUSetTextLayoutRefCon) {
+    uint32_t handle = c.args.u32(), refCon = c.args.u32();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    it->second.refCon = refCon;
+    c.ret(kNoErr);
+}
+B32_THUNK(_ATSUGetTextLayoutRefCon) {
+    uint32_t handle = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    if (out) c.mem.write<uint32_t>(out, it->second.refCon);
     c.ret(kNoErr);
 }
 // OSStatus ATSUSetTextPointerLocation(ATSUTextLayout, ConstUniCharArrayPtr text, UniCharArrayOffset offset,
@@ -1010,7 +1100,7 @@ B32_THUNK(_ATSUGetLayoutControl) {
         return c.ret(kNoErr);
     }
     if (actual) c.mem.write<uint32_t>(actual, size);
-    c.ret(uint32_t(-8794));  // kATSUNotSetErr
+    c.ret(uint32_t(-8801));  // kATSUNotSetErr (MacErrors.h; it was given as -8794, kATSUFontsNotMatched)
 }
 // OSStatus ATSUGetRunStyle(ATSUTextLayout, UniCharArrayOffset, ATSUStyle *, UniCharArrayOffset *runStart,
 // UniCharCount *runLength): the last run set over the character. A layout with none is given a plain one over all
@@ -1238,7 +1328,7 @@ B32_THUNK(_ATSUGetLineControl) {
         return;
     }
     if ((tag != 8 && tag != 9) || size < 4 || !value) {
-        c.ret(uint32_t(-8794));  // kATSUNotSetErr
+        c.ret(uint32_t(-8801));  // kATSUNotSetErr (MacErrors.h; it was given as -8794, kATSUFontsNotMatched)
         return;
     }
     TextStyle style;
@@ -1328,6 +1418,29 @@ B32_THUNK(_ATSUFindFontName) {
     c.ret(kNoErr);
 }
 
+// A layout's kATSULayoutOperationOverrideTag callback for the post-layout adjustment (0x20, ATSUnicodeTypes.h), as
+// ATSUI calls it while it lays the text out: (selector, line, the layout's refcon, NULL, status *), the line being
+// the layout here (ATSUDirectGetLayoutDataArrayPtrFromLineRef). Qt 4 reads every string's glyphs and advances there,
+// finding its own record through the refcon, and measured the same text again and again while no call came
+// (QtMutatris); pyglet reads the advance (gw0rp).
+namespace {
+void runPostLayout(Call &c, uint32_t handle) {
+    GuestAddr upp = 0;
+    uint32_t selector = 0, refCon = 0;
+    {
+        std::lock_guard guard(atsuiLock);
+        auto it = layouts.find(handle);
+        if (it == layouts.end()) return;
+        upp = it->second.overrideUPP;
+        selector = it->second.overrideSelector;
+        refCon = it->second.refCon;
+    }
+    if (!upp || !(selector & 0x20)) return;
+    GuestAddr status = c.heap.calloc(1, 4);
+    c.cpu.call(upp, {0x20u, handle, refCon, 0u, status});
+    c.heap.free(status);
+}
+}  // namespace
 // OSStatus ATSUMeasureTextImage(ATSUTextLayout, UniCharArrayOffset, UniCharCount, ATSUTextMeasurement x,
 //                               ATSUTextMeasurement y, Rect *): the ink's bounds drawn at (x, y), in QuickDraw's
 // coordinates (down from the top), rounded out to whole pixels. Nothing to ink is an empty rect.
@@ -1335,6 +1448,7 @@ B32_THUNK(_ATSUMeasureTextImage) {
     uint32_t handle = c.args.u32(), offset = c.args.u32(), length = c.args.u32();
     double x = fixed(c.args.u32()), y = fixed(c.args.u32());
     GuestAddr out = c.args.ptr();
+    runPostLayout(c, handle);
     std::lock_guard guard(atsuiLock);
     auto it = layouts.find(handle);
     if (it == layouts.end()) {
@@ -1502,21 +1616,12 @@ B32_THUNK(_ATSUDrawText) {
     uint32_t handle = c.args.u32(), offset = c.args.u32(), length = c.args.u32(), xArg = c.args.u32(), yArg = c.args.u32();
     // A layout given a CGContext draws there, at (x, y) in its coordinates, after its post-layout callback (the
     // guest's; pyglet reads the advance from the glyph records there) has run.
-    GuestAddr cgContext = 0, upp = 0;
-    uint32_t selector = 0;
+    GuestAddr cgContext = 0;
     {
         std::lock_guard guard(atsuiLock);
-        if (auto it = layouts.find(handle); it != layouts.end()) {
-            cgContext = it->second.context;
-            upp = it->second.overrideUPP;
-            selector = it->second.overrideSelector;
-        }
+        if (auto it = layouts.find(handle); it != layouts.end()) cgContext = it->second.context;
     }
-    if (upp && (selector & 0x20)) {
-        GuestAddr status = c.heap.calloc(1, 4);
-        c.cpu.call(upp, {0x20u, handle, 0u, 0u, status});
-        c.heap.free(status);
-    }
+    runPostLayout(c, handle);
     if (cgContext) {
         auto context = (CGContextRef)c.rt.bridge().toHost(cgContext);
         CTLineRef line = nullptr;
