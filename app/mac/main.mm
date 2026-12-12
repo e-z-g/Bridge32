@@ -94,14 +94,14 @@ static void chooseLayoutFor(const char *executable) {
 
 // The guest libraries (GCC's libstdc++, OpenSSL and the like, i386 builds the host lacks): the folders B32_GUEST_LIBS
 // names, one or several separated by colons; else those an app exported to run on its own carries in
-// Contents/B32GuestLibs (lib and i386, as in the opener's GuestLibs folder).
+// Contents/B32GuestLibs (lib, i386, x11 and frameworks, as in the opener's GuestLibs folder).
 static void addGuestLibraries(b32::Runtime &rt) {
     if (const char *dirs = getenv("B32_GUEST_LIBS")) {
         for (NSString *dir in [@(dirs) componentsSeparatedByString:@":"]) if (dir.length) rt.addGuestLibraryDir(dir.fileSystemRepresentation);
         return;
     }
     NSString *carried = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents/B32GuestLibs"];
-    for (NSString *sub in @[@"lib", @"i386"]) {
+    for (NSString *sub in @[@"lib", @"i386", @"x11", @"frameworks"]) {
         NSString *dir = [carried stringByAppendingPathComponent:sub];
         BOOL isDir = NO;
         if ([NSFileManager.defaultManager fileExistsAtPath:dir isDirectory:&isDir] && isDir)

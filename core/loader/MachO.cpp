@@ -401,7 +401,7 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
         if (!(sym.n_type & N_EXT)) {
             // SBCL's gencgc write-protects its core's pages at start whatever enable_page_protection says
             // (Runtime::run makes it return at once).
-            static const char *const kWantedLocals[] = {"_write_protect_generation_pages"};
+            static const char *const kWantedLocals[] = {"_write_protect_generation_pages", "___glutDefaultDisplay"};
             const char *name = reinterpret_cast<const char *>(slice + symtab.stroff + sym.n_un.n_strx);
             for (const char *wanted : kWantedLocals)
                 if (std::strcmp(name, wanted) == 0) image.locals.emplace(name, sym.n_value + slide);

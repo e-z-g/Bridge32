@@ -21,6 +21,7 @@
 #import <CoreVideo/CoreVideo.h>
 
 #include <algorithm>
+#include <unistd.h>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -195,6 +196,12 @@ int32_t openMovie(Call &c, const std::string &path, bool allowPicture, GuestAddr
 }  // namespace
 
 B32_THUNK(_EnterMovies) { c.ret(0); }
+// void QTMLYieldCPUTime(long milliSeconds, unsigned long flags) (10.4u QTML.h): gives up the processor for that
+// long; Snood 4 calls it in its loop. Capped at a tenth of a second.
+B32_THUNK(_QTMLYieldCPUTime) {
+    int32_t ms = c.args.i32();
+    if (ms > 0) usleep(useconds_t(std::min(ms, 100)) * 1000);
+}
 // void ExitMovies(void): nothing to end (Director's projector calls it as it quits: Subway Scramble).
 B32_THUNK(_ExitMovies) {}
 

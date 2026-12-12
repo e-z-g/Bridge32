@@ -15,6 +15,10 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
+#include <fcntl.h>
+#include <cctype>
+#include <string_view>
 #if defined(B32_GUEST_PPC)
 #include "core/arch/ppc/PowerCpu.h"
 #endif
@@ -476,7 +480,67 @@ void Runtime::loadLinkedLibraries(const std::vector<std::string> &dylibs, const 
     } pop{rpathStack_};
     for (const auto &d : dylibs) {
         if (d.rfind("/System/Library/Frameworks/", 0) == 0) {
-            loadHostLibrary(d);
+            // A system framework whose i386 build is in a guest library folder (Name.framework/... there) runs as
+            // guest code instead: High Sierra's GLUT, which has the whole API (fonts, shapes, menus, game mode) where
+            // core/appkit/glut.mm has the 21 calls one game made. Its exports come before the thunks (resolve).
+            std::string base = d.substr(d.rfind('/') + 1), copy;
+            if (size_t framework = d.rfind("/" + base + ".framework/"); framework != std::string::npos)
+                for (const auto &dir : guestLibraryDirs_)
+                    if (access((dir + "/" + d.substr(framework + 1)).c_str(), R_OK) == 0) {
+                        copy = dir + "/" + d.substr(framework + 1);
+                        break;
+                    }
+            // Only for a program that names one of the framework's calls Bridge32 has no thunk for (its symbols begin
+            // with the framework's name in small letters: _glut...): International Snooker 2012, which glut.mm was
+            // written for, stops under High Sierra's GLUT ("redisplay needed for window 1, but no display callback":
+            // the window is drawn before glutMainLoop here), while kiki, which calls glutSolidCube, runs on it.
+            if (!copy.empty()) {
+                std::string prefix = "_" + base;
+                for (char &ch : prefix) ch = char(std::tolower((unsigned char)ch));
+                bool wanted = false;
+                if (int fd = open(loader.c_str(), O_RDONLY); fd >= 0) {
+                    struct stat st {};
+                    if (fstat(fd, &st) == 0 && st.st_size > 0) {
+                        void *map = mmap(nullptr, size_t(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+                        if (map != MAP_FAILED) {
+                            std::string_view bytes(static_cast<const char *>(map), size_t(st.st_size));
+                            for (size_t at = bytes.find(prefix); at != std::string_view::npos && !wanted;
+                                 at = bytes.find(prefix, at + 1)) {
+                                size_t end = at + 1;
+                                while (end < bytes.size() && std::isalnum((unsigned char)bytes[end])) end++;
+                                if (end < bytes.size() && bytes[end] == 0 && at > 0 && bytes[at - 1] == 0 &&
+                                    !ThunkRegistry::find(std::string(bytes.substr(at, end - at)))) {
+                                    wanted = true;
+                                    log("%s: %s has no thunk, so the guest's build is used",
+                                        d.c_str(), std::string(bytes.substr(at, end - at)).c_str());
+                                }
+                            }
+                            munmap(map, size_t(st.st_size));
+                        }
+                    }
+                    close(fd);
+                }
+                if (!wanted) copy.clear();
+            }
+            if (copy.empty()) {
+                loadHostLibrary(d);
+                continue;
+            }
+            if (librariesSeen_.count(d)) continue;
+            librariesSeen_[d] = true;
+            if (!librariesByPath_.count(copy)) {
+                log("%s: the guest's build, %s", d.c_str(), copy.c_str());
+                loadHostLibrary(d);  // its classes' host side, as for any framework the guest links
+                size_t index = loadGuestLibrary(copy);
+                // GLUT's stand-in display callback, until the program sets its own, stops the program ("redisplay
+                // needed for window 1, but no display callback"). The window is drawn during glutCreateWindow here,
+                // before the program has called glutDisplayFunc (Crack Attack, Snood 4), where a Mac draws it from
+                // the main loop: that early drawing is skipped.
+                if (auto stand = libraries_[index].locals.find("___glutDefaultDisplay"); stand != libraries_[index].locals.end()) {
+                    mem_->write<uint8_t>(stand->second, 0xC3);  // ret
+                    log("GLUT: __glutDefaultDisplay at 0x%08x returns at once", stand->second);
+                }
+            }
             continue;
         }
         // libSystem is the host's, but a guest build of its unwinder, where one is in the guest library
