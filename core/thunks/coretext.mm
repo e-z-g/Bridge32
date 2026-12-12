@@ -94,6 +94,8 @@ B32_THUNK(_CTFontDescriptorCopyAttribute) {
     c.ret(guest(c, descriptor && attribute ? CTFontDescriptorCopyAttribute(descriptor, attribute) : nullptr));
 }
 B32_THUNK(_CTFontCopyFullName) { c.ret(guest(c, CTFontCopyFullName(ref<CTFontRef>(c)))); }
+// CFStringRef CTFontCopyFamilyName(CTFontRef) (10.5; Scrabble3D)
+B32_THUNK(_CTFontCopyFamilyName) { c.ret(guest(c, CTFontCopyFamilyName(ref<CTFontRef>(c)))); }
 // CGFontRef CTFontGetGraphicsFont(CTFontRef): Tiger's and Leopard's name for what is now
 // CTFontCopyGraphicsFont(font, NULL); the font is the font's own, not a copy the caller owns.
 B32_THUNK(_CTFontGetGraphicsFont) {

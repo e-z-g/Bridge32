@@ -450,6 +450,20 @@ B32_OVERRIDE_WHEN_SUPER(isApplicationClass, "sharedApplication") {
     o.c.ret(o.bridge.toGuest(application));
 }
 
+// -[NSApplication terminate:] sent by the guest: AppKit's own, with the guest's views left undrawn while it runs
+// (guestTerminateDepth, Dispatch.mm). If it returns, the quit was cancelled, and they are drawn again.
+namespace {
+bool isApplication(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSApplication class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN_SUPER(isApplication, "terminate:") {
+    id sender = o.bridge.toHost(o.args.u32());
+    Class lookup = o.superClass ? o.superClass : object_getClass(o.receiver);
+    auto terminate = (void (*)(id, SEL, id))class_getMethodImplementation(lookup, o.sel);
+    b32::objc::guestTerminateDepth++;
+    terminate(o.receiver, o.sel, sender);
+    b32::objc::guestTerminateDepth--;
+}
+
 // B32_ASSUME_ACTIVE=1: the application says it is active though another one is in front. A program started
 // for a test without taking the screen stays inactive, and a Unity player then pauses itself (it asks
 // isActive on every tick and draws nothing).

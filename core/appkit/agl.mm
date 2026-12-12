@@ -406,6 +406,16 @@ B32_THUNK(_CGLChoosePixelFormat) {
     if (count) c.mem.write<int32_t>(count, n);
     c.ret(uint32_t(error));
 }
+// CGLPixelFormatObj CGLRetainPixelFormat(CGLPixelFormatObj) and void CGLReleasePixelFormat(CGLPixelFormatObj) (10.5):
+// on the host's pixel format behind the handle; retain answers the handle it was given (Snowball).
+B32_THUNK(_CGLRetainPixelFormat) {
+    uint32_t handle = c.args.u32();
+    if (handle) CGLRetainPixelFormat((CGLPixelFormatObj)hostPointer(handle));
+    c.ret(handle);
+}
+B32_THUNK(_CGLReleasePixelFormat) {
+    if (uint32_t handle = c.args.u32()) CGLReleasePixelFormat((CGLPixelFormatObj)hostPointer(handle));
+}
 B32_THUNK(_CGLDestroyPixelFormat) {
     uint32_t handle = c.args.u32();
     if (handle) CGLDestroyPixelFormat((CGLPixelFormatObj)hostPointer(handle));

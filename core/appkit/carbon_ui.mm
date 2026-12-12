@@ -1417,7 +1417,15 @@ NSView *carbonFullScreenView(int &width, int &height) {
         // A Cocoa program's own window, key when its full-screen context is made (Avernum 6 orders it front and then
         // calls CGLSetFullScreen): on a Mac of the time it lay under the picture and stayed key and main. Here it is
         // drawn clear and kept so, or the program finds its window isn't main any more and waits as if put away.
-        NSWindow *under = NSApp.keyWindow;
+        NSWindow *under = NSApp.keyWindow ?: NSApp.mainWindow;
+        // None key or main yet (Sam & Max Season 3 goes full screen from its view's first -prepareOpenGL, before its
+        // window is made key): the frontmost one shown, which otherwise stayed over or beside the picture.
+        if (!under)
+            for (NSWindow *w in NSApp.orderedWindows)
+                if (w.visible && ![w isKindOfClass:[NSPanel class]]) {
+                    under = w;
+                    break;
+                }
         for (auto &[handle, w] : windows)
             if (w->window == under) under = nil;  // a Carbon window: ShowWindow's clearIfUnderFullScreen takes it
         bool windowed = getenv("B32_WINDOWED") || [[NSBundle.mainBundle objectForInfoDictionaryKey:@"B32Windowed"] boolValue];
@@ -2490,6 +2498,13 @@ B32_THUNK(_CreateCustomControl) {
 }
 B32_THUNK(_GetMenuEventTarget) { c.ret(appTarget(c)); }
 B32_THUNK(_GetApplicationEventTarget) { c.ret(appTarget(c)); }
+// EventTargetRef GetEventMonitorTarget(void): a target of its own, which no event reaches: events while another
+// application is in front aren't watched here (Qt 4 installs a handler on it: QtMutatris).
+B32_THUNK(_GetEventMonitorTarget) {
+    static GuestAddr monitor = 0;
+    if (!monitor) monitor = makeTarget(c, 0);
+    c.ret(monitor);
+}
 B32_THUNK(_GetUserFocusEventTarget) { c.ret(appTarget(c)); }
 B32_THUNK(_GetEventDispatcherTarget) {
     if (!dispatcherTarget) dispatcherTarget = makeTarget(c, appTarget(c));
@@ -3611,6 +3626,15 @@ B32_THUNK(_GetControlFeatures) {
 }
 // OSStatus DrawThemeFocusRect(const Rect *, Boolean hasFocus): the focus ring isn't drawn here.
 B32_THUNK(_DrawThemeFocusRect) { c.ret(0); }
+// OSStatus GetThemeButtonBackgroundBounds(const Rect *bounds, ThemeButtonKind, const ThemeButtonDrawInfo *, Rect *out):
+// the bounds given; no button draws outside its rectangle here (Here Comes Launchman).
+B32_THUNK(_GetThemeButtonBackgroundBounds) {
+    GuestAddr in = c.args.ptr();
+    c.args.u32(), c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (in && out) c.mem.writeArray<int16_t>(out, c.mem.readArray<int16_t>(in, 4).data(), 4);
+    c.ret(0);
+}
 // OSStatus DrawThemeListBoxFrame(const Rect *, ThemeDrawState): not drawn, as the focus ring above (Pyramid Tease).
 B32_THUNK(_DrawThemeListBoxFrame) { c.ret(0); }
 // OSStatus CopyThemeIdentifier(CFStringRef *): Aqua in the system's accent, blue or graphite (Appearance.h's
@@ -5410,6 +5434,21 @@ B32_THUNK(_DisposeMenuBar) {
 // Navigation Services ahead; a program that finds them through a weak import is told they are loaded (the Flash
 // Player 10 projector: Spectre).
 B32_THUNK(_NavLoad) { c.ret(0); }
+// OSStatus NavGetDefaultDialogCreationOptions(NavDialogCreationOptions *): version 0, kNavDefaultNavDlogOptions (0xE4),
+// location (-1, -1) (Navigation.h: "Specify (-1, -1) to use the default"), no strings, kWindowModalityAppModal (2),
+// no parent. The structure is 66 bytes packed to 2 (the 10.4u SDK's i386 layout, tools/apple-docs/i386layout.py):
+// flags at 2, location at 6, modality at 42 (Picture Puzzle).
+B32_THUNK(_NavGetDefaultDialogCreationOptions) {
+    GuestAddr out = c.args.ptr();
+    if (!out) return c.ret(uint32_t(-50));
+    std::vector<uint8_t> zero(66, 0);
+    c.mem.writeArray<uint8_t>(out, zero.data(), zero.size());
+    c.mem.write<uint32_t>(out + 2, 0xE4);
+    c.mem.write<int16_t>(out + 6, -1);
+    c.mem.write<int16_t>(out + 8, -1);
+    c.mem.write<uint32_t>(out + 42, 2);
+    c.ret(0);
+}
 B32_THUNK(_NavUnload) { c.ret(0); }
 B32_THUNK(_SetMenuBar) {
     GuestAddr handle = c.args.ptr();

@@ -217,6 +217,8 @@ OverrideRegistry::OverrideRegistry(std::initializer_list<const char *> selectors
 
 namespace b32::objc {
 
+int guestTerminateDepth = 0;
+
 struct HostCall {
     Signature sig;
     ffi_cif cif;
@@ -949,6 +951,57 @@ void trampolineEntry(ffi_cif *cif, void *ret, void **args, void *user) {
                 [receiver release];
             });
             return;
+        }
+    }
+    // A guest view's -drawRect: while the guest's -[NSApplication terminate:] runs is left out: AppKit waits there
+    // for the saved window state, running the run loop, which draws the windows. Sam & Max Season 3's -[MyOpenGLView
+    // drawRect:] runs the game until it quits and then calls terminate: itself, so each draw there began the game
+    // again and asked to quit again, and the program never quit (the maintainer, 11 Dec 2026).
+    if (guestTerminateDepth > 0 && pthread_main_np() && t->call->sig.ret.code == 'v' &&
+        std::strcmp(bridge.selName(t->sel), "drawRect:") == 0)
+        return;
+    // A guest OpenGL view's first -prepareOpenGL, which AppKit calls inside its display pass, runs just after the
+    // pass instead, from the main run loop; the view's -drawRect:, -reshape and -update that come while it waits go
+    // after it, in order. Sam & Max Season 3's -[MyOpenGLView prepareOpenGL] sends DoGLFullScreen, whose
+    // FullScreenMessageLoop is the game's own loop and never returns: inside the pass AppKit's transaction stayed
+    // open, so none of its windows reached the window server, and nothing was seen (the maintainer, 11 Dec 2026).
+    // What the deferred call does itself runs as it comes.
+    static thread_local int deferredDepth = 0;
+    if (deferredDepth == 0 && pthread_main_np() && t->call->sig.ret.code == 'v') {
+        const char *name = bridge.selName(t->sel);
+        bool prepare = std::strcmp(name, "prepareOpenGL") == 0;
+        bool draw = std::strcmp(name, "drawRect:") == 0;
+        bool follows = draw || std::strcmp(name, "reshape") == 0 || std::strcmp(name, "update") == 0;
+        static Class openGLView = objc_getClass("NSOpenGLView");
+        id view = *static_cast<id *>(args[0]);
+        if ((prepare || follows) && openGLView && [view isKindOfClass:openGLView]) {
+            static NSHashTable *prepared = [[NSHashTable weakObjectsHashTable] retain];
+            static NSHashTable *waiting = [[NSHashTable weakObjectsHashTable] retain];
+            bool defer = false;
+            if (prepare && ![prepared containsObject:view]) {
+                [prepared addObject:view];
+                [waiting addObject:view];
+                defer = true;
+            } else if (follows && [waiting containsObject:view]) {
+                defer = true;
+            }
+            if (defer) {
+                NSRect rect = draw ? *static_cast<NSRect *>(args[2]) : NSZeroRect;
+                SEL sel = sel_registerName(name);
+                [view retain];
+                CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+                    if (prepare) [waiting removeObject:view];
+                    deferredDepth++;
+                    if (draw)
+                        reinterpret_cast<void (*)(id, SEL, NSRect)>(objc_msgSend)(view, sel, rect);
+                    else
+                        reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(view, sel);
+                    deferredDepth--;
+                    [view release];
+                });
+                CFRunLoopWakeUp(CFRunLoopGetMain());
+                return;
+            }
         }
     }
     Runtime &rt = bridge.runtime();

@@ -942,6 +942,18 @@ B32_THUNK(_ATSUTextInserted) {
     it->second.length += count;
     c.ret(uint32_t(kNoErr));
 }
+// OSStatus ATSUTextDeleted(ATSUTextLayout, UniCharArrayOffset start, UniCharCount length): the text's length shrinks
+// by the count, as ATSUTextInserted grows it (Spell-O-Gram, TickerType).
+B32_THUNK(_ATSUTextDeleted) {
+    uint32_t handle = c.args.u32();
+    c.args.u32();
+    uint32_t count = c.args.u32();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    it->second.length -= std::min(count, it->second.length);
+    c.ret(uint32_t(kNoErr));
+}
 // OSStatus ATSUSetFontFallbacks(ItemCount, const ATSUFontID[], ATSUFontFallbackMethod): CoreText's own fallbacks are
 // used; accepted.
 B32_THUNK(_ATSUSetFontFallbacks) { c.ret(uint32_t(kNoErr)); }

@@ -140,12 +140,14 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
                       // them (which sprite draws bind Robokill's floor texture, 10 December 2026).
                       // The value may instead be learnt as the program runs: index:@pc:word takes it from stack word
                       // `word` each time `pc` (one of the traced addresses, always logged) is reached, as an object's
-                      // address is taken from the call that hands it over.
+                      // address is taken from the call that hands it over; `word*` takes the word that stack word
+                      // points to (an object passed by reference, as Telltale's Ptr<> is).
                       struct Filter {
                           int index = -1;
                           std::atomic<uint32_t> value{0};
                           uint64_t learnAt = 0;
                           int learnWord = 0;
+                          bool learnThrough = false;
                       };
                       static Filter only;
                       static std::once_flag parsed;
@@ -157,7 +159,10 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
                           if (colon[1] == '@') {
                               char *end = nullptr;
                               only.learnAt = std::strtoull(colon + 2, &end, 0);
-                              if (end && *end == ':') only.learnWord = std::atoi(end + 1);
+                              if (end && *end == ':') {
+                                  only.learnWord = std::atoi(end + 1);
+                                  only.learnThrough = std::strchr(end + 1, '*') != nullptr;
+                              }
                           } else {
                               only.value = uint32_t(std::strtoul(colon + 1, nullptr, 0));
                           }
@@ -166,7 +171,9 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
                           uint32_t esp = 0, word = 0;
                           uc_reg_read(uc, UC_X86_REG_ESP, &esp);
                           if (only.learnAt && address == only.learnAt) {
-                              if (uc_mem_read(uc, esp + 4 * only.learnWord, &word, 4) == UC_ERR_OK) only.value = word;
+                              if (uc_mem_read(uc, esp + 4 * only.learnWord, &word, 4) == UC_ERR_OK &&
+                                  (!only.learnThrough || uc_mem_read(uc, word, &word, 4) == UC_ERR_OK))
+                                  only.value = word;
                           } else if (uc_mem_read(uc, esp + 4 * only.index, &word, 4) != UC_ERR_OK || !only.value ||
                                      word != only.value) {
                               return;
@@ -361,7 +368,8 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
               "tbgen hook");
     }
     // B32_PEEK=addr,addr,...: each time the guest reaches one of these addresses, log eip, esp, ebp, eax, ecx,
-    // edx and the sixteen words below ebp (a function's locals), to see when a value goes wrong.
+    // edx and the words below ebp (a function's locals), to see when a value goes wrong: sixteen, or as many as
+    // B32_PEEK_WORDS gives (up to 64).
     if (const char *peek = getenv("B32_PEEK")) {
         for (const char *p = peek; *p;) {
             char *end = nullptr;
@@ -374,7 +382,11 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
                       int ids[6] = {UC_X86_REG_ESP, UC_X86_REG_EBP, UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_ESI};
                       for (int i = 0; i < 6; i++) uc_reg_read(uc, ids[i], &r[i]);
                       std::string words;
-                      for (int i = 16; i >= 1; i--) {
+                      static const int count = [] {
+                          const char *v = getenv("B32_PEEK_WORDS");
+                          return v ? std::clamp(atoi(v), 1, 64) : 16;
+                      }();
+                      for (int i = count; i >= 1; i--) {
                           uint32_t a = r[1] - 4 * i;
                           char text[24];
                           std::snprintf(text, sizeof text, " -%x:%08x", 4 * i, cpu->mem().isMapped(a) ? cpu->mem().read<uint32_t>(a) : 0);

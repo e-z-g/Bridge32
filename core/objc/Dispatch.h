@@ -82,4 +82,8 @@ struct OverrideRegistry {
     static ::b32::objc::OverrideRegistry B32_OVERRIDE_CONCAT(fn, _registry)({__VA_ARGS__}, fn, condition, true); \
     static void fn(::b32::objc::OverrideCall &o)
 
+// How deep the guest is in -[NSApplication terminate:] (core/appkit/appkit.mm). AppKit runs the run loop there and
+// draws windows; a guest view's -drawRect: is not sent on meanwhile (Dispatch.mm's trampolineEntry).
+extern int guestTerminateDepth;
+
 }  // namespace b32::objc
