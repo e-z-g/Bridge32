@@ -187,8 +187,8 @@ void releaseEvent(Runtime &rt, GuestAddr handle) {
     if (it != events.end() && --it->second->references <= 0) freeEvent(rt, handle);
 }
 
-// Runs the guest's handlers for an event at `target`, then up its chain.
-int32_t dispatchTo(GuestAddr handle, GuestAddr target) {
+// Runs the guest's handlers for an event at `target`, then up its chain (or only `target`'s, with `chain` false).
+int32_t dispatchTo(GuestAddr handle, GuestAddr target, bool chain = true) {
     CEvent *event = events[handle];
     Cpu &cpu = Runtime::threadCpu();
     for (GuestAddr t = target; t;) {
@@ -202,6 +202,7 @@ int32_t dispatchTo(GuestAddr handle, GuestAddr target) {
                     if (result != kEventNotHandled) return result;
                     break;
                 }
+        if (!chain) break;
         t = found->second->parent;
     }
     return kEventNotHandled;
@@ -2611,9 +2612,15 @@ void setWindowBoundsNow(Call &c, CWindow *w, NSRect rect) {
     if (w) {
         NSPoint corner = guestToCocoa(rect.origin.x, NSMaxY(rect));
         NSRect cocoa = NSMakeRect(corner.x, corner.y, rect.size.width, rect.size.height);
-        programMoving = true;
-        [w->window setFrame:[w->window frameRectForContentRect:cocoa] display:YES];
-        programMoving = false;
+        // On the main thread, as the other window calls are: Jetbot sizes its window from its loading thread while
+        // holding a mutex its main thread waits for, and AppKit, asked on the loading thread, waited for the main
+        // thread too. A main thread waiting for a guest mutex does posted work meanwhile (pthread.cpp).
+        NSWindow *ns = w->window;
+        runOnMainThread(^{
+            programMoving = true;
+            [ns setFrame:[ns frameRectForContentRect:cocoa] display:YES];
+            programMoving = false;
+        });
         b32::appkit::syncWindowPort(c.rt, w->handle);  // the port follows
     }
     c.ret(0);
@@ -7280,12 +7287,28 @@ B32_THUNK(_HIViewAddSubview) {
     if (auto it = targets.find(child->target); it != targets.end()) it->second->parent = parent->target;
     if (child->window && child->window != parent->window) std::erase(child->window->controls, child);
     if (parent->window && child->window != parent->window) parent->window->controls.push_back(child);
+    CWindow *before = child->window;
+    if (getenv("B32_TRACE_WINDOWS"))
+        log("HIViewAddSubview(0x%08x window %p, 0x%08x window %p)", parent->handle, parent->window, child->handle, child->window);
     child->window = parent->window;
     NSView *into = parent->view, *view = child->view;
     runOnMainThread(^{
         [view removeFromSuperview];
         [into addSubview:view];
     });
+    // kEventControlOwningWindowChanged (159) to the child when its window changes, as HIToolbox sends it: the
+    // control, its window before ('coow') and now ('ccow'). Jetbot makes its game's Cocoa view on it. Only the
+    // child's own handlers: in HIToolbox the view's class answers it, and Jetbot's handler, which reads only the two
+    // windows, took the event of the HICocoaView it had just put in its view as its own, and made it again for ever.
+    if (before != child->window) {
+        GuestAddr event = makeEvent(c.rt, kClassControl, 159);
+        setParam<uint32_t>(event, kDirectObject, child->handle);
+        setParam<uint32_t>(event, 'attr', 0);
+        setParam<uint32_t>(event, 'coow', before ? before->handle : 0);
+        setParam<uint32_t>(event, 'ccow', child->window ? child->window->handle : 0);
+        dispatchTo(event, child->target, false);
+        releaseEvent(c.rt, event);
+    }
     c.ret(0);
 }
 // OSStatus HIViewRemoveFromSuperview(HIViewRef)
@@ -7339,6 +7362,50 @@ NSRange txnRange(NSTextView *view, uint32_t start, uint32_t end) {
 constexpr int32_t kTXNInvalidTXNObjectErr = -22009;  // MacTextEditor.h
 }  // namespace
 
+// OSStatus HICocoaViewCreate(NSView *, OptionBits, HIViewRef *out) (HICocoaView.h, 10.5): an HIView that holds a
+// Cocoa view, here a container view with the program's view in it, sized with it. HICocoaViewSetView(HIViewRef,
+// NSView *) puts another in its place (nil empties it), HICocoaViewGetView gives the one in it. Jetbot draws its game
+// in its own NSView so held in its Carbon window; the missing call left its view 0.
+namespace {
+std::unordered_map<GuestAddr, GuestAddr> cocoaViewOf;  // HIViewRef -> the program's NSView
+void holdCocoaView(CControl *control, GuestAddr guestView) {
+    cocoaViewOf[control->handle] = guestView;
+    NSView *container = control->view;
+    NSView *inner = guestView ? (NSView *)b32::objc::Bridge::shared()->toHost(guestView) : nil;
+    runOnMainThread(^{
+        for (NSView *old in [container.subviews copy]) [old removeFromSuperview];
+        if (!inner) return;
+        inner.frame = container.bounds;
+        inner.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [container addSubview:inner];
+    });
+}
+}  // namespace
+B32_THUNK(_HICocoaViewCreate) {
+    GuestAddr guestView = c.args.ptr();
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    __block NSRect frame = NSZeroRect;
+    if (guestView) {
+        NSView *inner = (NSView *)c.rt.bridge().toHost(guestView);
+        runOnMainThread(^{ frame = inner.frame; });
+    }
+    CControl *control = newLooseControl(c, ^NSView * { return [[B32HIObjectView alloc] initWithFrame:frame]; });
+    holdCocoaView(control, guestView);
+    if (out) c.mem.write<uint32_t>(out, control->handle);
+    c.ret(0);
+}
+B32_THUNK(_HICocoaViewSetView) {
+    CControl *control = controlOf(c.args.ptr());
+    GuestAddr guestView = c.args.ptr();
+    if (!control) return c.ret(uint32_t(kControlNotFound));
+    holdCocoaView(control, guestView);
+    c.ret(0);
+}
+B32_THUNK(_HICocoaViewGetView) {
+    auto it = cocoaViewOf.find(c.args.ptr());
+    c.ret(it == cocoaViewOf.end() ? 0 : it->second);
+}
 // OSStatus HITextViewCreate(const HIRect *bounds, OptionBits, TXNFrameOptions, HIViewRef *out): an NSTextView, its
 // MLTE object HITextViewGetTXNObject's.
 B32_THUNK(_HITextViewCreate) {

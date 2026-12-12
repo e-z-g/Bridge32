@@ -179,6 +179,13 @@ int main(int argc, char **argv) {
         }
         NSString *guest = [bundle.bundlePath stringByAppendingPathComponent:@"Contents/B32Guest"];
         NSString *path = [[guest stringByAppendingPathComponent:@"MacOS"] stringByAppendingPathComponent:executable];
+        // Started from its link in Contents/MacOS when the wrapper has one (tools/make-app.sh, since 12 December
+        // 2026): the program's path is then the one it has on a Mac, which every report of it follows (argv[0],
+        // _NSGetExecutablePath, the bundle's executable, the Process Manager's file). An older wrapper has none.
+        NSString *macPath = [bundle.bundlePath stringByAppendingPathComponent:[@"Contents/MacOS" stringByAppendingPathComponent:executable]];
+        if ([[NSFileManager.defaultManager attributesOfItemAtPath:macPath error:nil].fileType isEqualToString:NSFileTypeSymbolicLink] &&
+            [NSFileManager.defaultManager fileExistsAtPath:macPath])
+            path = macPath;
 
         // Launched from Finder there's no terminal: log to a file, unless
         // B32_LOG_TO_STDERR is set.
@@ -217,7 +224,8 @@ int main(int argc, char **argv) {
                 rt.addGuestLibraryDir(full.fileSystemRepresentation);
         }
         // A launcher script usually cd's there first.
-        if ([[bundle objectForInfoDictionaryKey:@"B32GuestChdir"] boolValue]) chdir(macos.fileSystemRepresentation);
+        if ([[bundle objectForInfoDictionaryKey:@"B32GuestChdir"] boolValue])
+            chdir(path.stringByDeletingLastPathComponent.fileSystemRepresentation);
         // B32_GUEST_CWD=Resources (the bundle's Resources folder) or a path: the folder the guest starts in, for a
         // test of a program that opens its data by relative paths.
         if (const char *cwd = getenv("B32_GUEST_CWD"))

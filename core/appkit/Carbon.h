@@ -112,6 +112,8 @@ void pumpForPresent();
 // A guest's CGLContextObj (a context record CGLCreateContext made, an AGL context's record, or a host handle) as the
 // host's, and the other way.
 CGLContextObj cglFromGuest(uint32_t handle);
+// The folder of the guest program's own file (Contents/MacOS, or B32Guest/MacOS in an older wrapper).
+std::string guestProgramFolder();
 uint32_t guestCGLHandle(CGLContextObj context);
 // The guest's CGLContextObj for an NSOpenGLContext: a record with CGLMacro.h's rend and dispatch table, made the first
 // time it is asked for (agl.mm).

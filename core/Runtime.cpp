@@ -887,6 +887,10 @@ const PefFragment *Runtime::pefLibrary(const std::string &name) {
             std::string file = dir + "/" + e->d_name;
             if (e->d_name[0] == '.' || !PefLoader::isPef(file)) continue;
             std::string forks = dir.substr(0, dir.rfind('/')) + "/Forks/" + dir.substr(dir.rfind('/') + 1) + "/" + e->d_name;
+            // The program run from its link in the wrapper's Contents/MacOS: its fork copies are still B32Guest's.
+            static const std::string macos = "/Contents/MacOS";
+            if (dir.size() > macos.size() && dir.compare(dir.size() - macos.size(), macos.size(), macos) == 0)
+                forks = dir.substr(0, dir.size() - 6) + "/B32Guest/Forks/MacOS/" + e->d_name;
             for (const std::string &fork : {forks, file + "/..namedfork/rsrc"})
                 for (const PefLoader::Member &member : PefLoader::fragmentMembers(fork))
                     if (member.name == name && member.usage != 1 && found.file.empty()) found = {file, member.offset, member.length};

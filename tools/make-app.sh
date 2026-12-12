@@ -170,6 +170,21 @@ if [ -d "$input/Contents" ]; then
         case "$(file -b "$file")" in *Mach-O*) codesign --remove-signature "$file" 2>/dev/null || true ;; esac
     done
     fi
+    # The program's own files are found in Contents/MacOS too, beside the shell's executable, linked: Bridge32 starts
+    # the program from there (app/mac/main.mm), so it sees the path it has on a Mac. Programs that take their folder
+    # from their own path (StepMania's three folders up, Jetbot's ".app/Contents/MacOS" test) reach the bundle's
+    # folder and Resources as they would there. A name that is the shell's own executable's is left out (the program
+    # then runs from B32Guest/MacOS, as before). Made after signing, as the other links.
+    mac_links() {
+        shell_exec=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$out/Contents/Info.plist" 2>/dev/null)
+        for file in "$out/Contents/B32Guest/MacOS"/*; do
+            { [ -e "$file" ] || [ -L "$file" ]; } || continue
+            name=$(basename "$file")
+            [ "$name" = "$shell_exec" ] && continue
+            { [ -e "$out/Contents/MacOS/$name" ] || [ -L "$out/Contents/MacOS/$name" ]; } && continue
+            ln -s "../B32Guest/MacOS/$name" "$out/Contents/MacOS/$name"
+        done
+    }
     # codesign refuses a bundle with extended attributes, which old apps have.
     xattr -crs "$out"  # -s: on links themselves (a Steam copy's dangling data link: DEFCON)
     codesign --force --sign - "$out"
@@ -206,6 +221,7 @@ if [ -d "$input/Contents" ]; then
         for item in "$g"/*; do
             [ "$(basename "$item")" = Contents ] || ln -s "$item" "$out/$(basename "$item")"
         done
+        mac_links
         /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$out"
         echo "$out"
         exit 0
@@ -213,6 +229,7 @@ if [ -d "$input/Contents" ]; then
     # The guest's Frameworks are found through the bundle too (an Adobe AIR app's launcher looks for its runtime at
     # [NSBundle mainBundle]'s Frameworks/Adobe AIR.framework: Osada); after signing, which would check the code in it.
     [ -d "$out/Contents/B32Guest/Frameworks" ] && [ ! -e "$out/Contents/Frameworks" ] && ln -s B32Guest/Frameworks "$out/Contents/Frameworks"
+    mac_links
     # Folders at the bundle's top level, beside Contents (dim3 games keep theirs in Foo.app/Data), go to the
     # same place, after signing, since codesign refuses a bundle root holding anything but Contents. The
     # seal doesn't cover them, which only matters to Gatekeeper for a quarantined copy.

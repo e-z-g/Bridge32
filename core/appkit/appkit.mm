@@ -563,7 +563,7 @@ NSString *guestExecutablePath(id receiver) {
     if (object_isClass(receiver) || receiver != NSBundle.mainBundle) return nil;
     NSString *name = NSBundle.mainBundle.infoDictionary[@"B32GuestExecutable"];
     if (!name) return nil;
-    return [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:[@"Contents/B32Guest/MacOS" stringByAppendingPathComponent:name]];
+    return [@(b32::appkit::guestProgramFolder().c_str()) stringByAppendingPathComponent:name];
 }
 bool isWrappedMainBundle(id receiver) { return guestExecutablePath(receiver) != nil; }
 }  // namespace

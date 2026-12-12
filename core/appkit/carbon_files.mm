@@ -31,6 +31,15 @@
 
 using namespace b32;
 
+// The folder of the program's own file: Contents/MacOS in a wrapper whose program runs from its link there
+// (tools/make-app.sh since 12 December 2026), Contents/B32Guest/MacOS in an older one.
+std::string b32::appkit::guestProgramFolder() {
+    const std::string &path = b32::objc::Bridge::shared()->runtime().image().path;
+    if (size_t slash = path.rfind('/'); slash != std::string::npos && slash > 0) return path.substr(0, slash);
+    return [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents/B32Guest/MacOS"].fileSystemRepresentation;
+}
+
+
 namespace {
 constexpr int32_t kNoErr = 0, kFnfErr = -43, kDirNFErr = -120, kEofErr = -39, kParamErr = -50, kDupFNErr = -48, kIoErr = -36;
 constexpr int16_t kVolume = -1;
@@ -139,9 +148,7 @@ std::string specFilePath(Call &c, GuestAddr spec) { return specPath(c, spec); }
 // sfFlags 78, sfIsFolder 80, sfIsVolume 81; 88 bytes. With B32_AUTO_OK (a test run with no one at the screen) the
 // save is answered with the default name in the program's own folder, and an open is cancelled.
 namespace {
-std::string programFolder() {
-    return [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents/B32Guest/MacOS"].fileSystemRepresentation;
-}
+std::string programFolder() { return b32::appkit::guestProgramFolder(); }
 std::string forkPath(const std::string &path);
 std::string forkOwner(const std::string &path);
 // A file's 32 bytes of Finder info (type, creator, flags...): its own, else, for a file of the wrapped program, the
@@ -318,7 +325,7 @@ std::string volumeRoot(const std::string &name) {
     for (const Volume &v : mountedVolumes())
         if (v.name == name && v.mount != "/") return v.mount;
     NSString *bundle = NSBundle.mainBundle.bundlePath;
-    for (NSString *dir in @[[bundle stringByAppendingPathComponent:@"Contents/B32Guest/MacOS"], bundle.stringByDeletingLastPathComponent]) {
+    for (NSString *dir in @[@(b32::appkit::guestProgramFolder().c_str()), bundle.stringByDeletingLastPathComponent]) {
         std::string candidate = std::string(dir.fileSystemRepresentation) + "/" + name;
         if (isDirectory(candidate)) return candidate;
     }
@@ -434,9 +441,9 @@ bool defaultDirSet = false;
 
 // Before a program sets a default directory, Mac OS X's is the folder of a bundled program's executable
 // (Contents/MacOS), which programs reach their Resources from as "::Resources" (Nanosaur 2). Here that is
-// the wrapped bundle's B32Guest/MacOS.
+// the wrapped bundle's Contents/MacOS, where the program's link is (or B32Guest/MacOS, in an older wrapper).
 int32_t programFolderId() {
-    std::string folder = std::string(NSBundle.mainBundle.bundlePath.fileSystemRepresentation) + "/Contents/B32Guest/MacOS";
+    std::string folder = b32::appkit::guestProgramFolder();
     return isDirectory(folder) ? idForPath(folder) : kRootDir;
 }
 
@@ -963,9 +970,21 @@ B32_THUNK(_FSpSetFInfo) {
     c.ret(rc == 0 ? 0 : uint32_t(errnoStatus()));
 }
 // OSErr FSpMakeFSRef(spec, FSRef *)
+namespace {
+// An FSRef for a file an FSSpec names. A link in the program's own folder (the wrapper's Contents/MacOS links to the
+// program's files, tools/make-app.sh) gets a ref to the link, not to what it leads to, so that FSRefMakePath gives
+// back the path the program has on a Mac: Jetbot takes its folder from the Process Manager's file of itself, and goes
+// to ../Resources only when that folder ends in ".app/Contents/MacOS". Any other path is followed, as before.
+OSStatus refForSpecPath(const std::string &path, FSRef *ref) {
+    struct stat st {};
+    if (parentOf(path) == b32::appkit::guestProgramFolder() && ::lstat(path.c_str(), &st) == 0 && S_ISLNK(st.st_mode))
+        return FSPathMakeRefWithOptions(reinterpret_cast<const UInt8 *>(path.c_str()), kFSPathMakeRefDoNotFollowLeafSymlink, ref, nullptr);
+    return FSPathMakeRef(reinterpret_cast<const UInt8 *>(path.c_str()), ref, nullptr);
+}
+}  // namespace
 B32_THUNK(_FSpMakeFSRef) {
     std::string path = specPath(c, c.args.ptr());
-    c.ret(uint32_t(int32_t(FSPathMakeRef(reinterpret_cast<const UInt8 *>(path.c_str()), fsRef(c, c.args.ptr()), nullptr))));
+    c.ret(uint32_t(int32_t(refForSpecPath(path, fsRef(c, c.args.ptr())))));
 }
 // OSErr PBMakeFSRefSync(FSRefParam *): FSMakeFSRef in a parameter block (68k-aligned): ioResult at 16,
 // ioNamePtr 18, ioVRefNum 22, ioDirID 48, newRef 60.
@@ -976,7 +995,7 @@ B32_THUNK(_PBMakeFSRefSync) {
     std::string path = namePtr ? resolve(dir, pascalString(c, namePtr)) : pathForId(dir);
     GuestAddr out = c.mem.read<uint32_t>(pb + 60);
     int32_t result = !exists(path) ? kFnfErr
-                     : int32_t(FSPathMakeRef(reinterpret_cast<const UInt8 *>(path.c_str()), out ? fsRef(c, out) : nullptr, nullptr));
+                     : int32_t(refForSpecPath(path, out ? fsRef(c, out) : nullptr));
     c.mem.write<int16_t>(pb + 16, int16_t(result));
     c.ret(uint32_t(result));
 }
@@ -1671,9 +1690,11 @@ std::string forkOwner(const std::string &path) {
     NSString *full = @(path.c_str());
     if (![full hasPrefix:forks]) return path;
     NSString *relative = [full substringFromIndex:forks.length];
+    // The program's files by their links in Contents/MacOS first, where the program runs from (tools/make-app.sh).
+    NSString *own = [contents stringByAppendingPathComponent:relative];
+    if ([relative hasPrefix:@"MacOS/"] && [NSFileManager.defaultManager fileExistsAtPath:own]) return own.fileSystemRepresentation;
     NSString *guest = [[contents stringByAppendingPathComponent:@"B32Guest"] stringByAppendingPathComponent:relative];
     if ([NSFileManager.defaultManager fileExistsAtPath:guest]) return guest.fileSystemRepresentation;
-    NSString *own = [contents stringByAppendingPathComponent:relative];
     return [NSFileManager.defaultManager fileExistsAtPath:own] ? own.fileSystemRepresentation : path;
 }
 

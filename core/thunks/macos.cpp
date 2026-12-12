@@ -42,6 +42,7 @@
 #include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <dirent.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -509,6 +510,34 @@ B32_THUNK(__NSGetEnviron) {
 // plain i386 struct statfs (272 bytes; see libsystem.cpp's _statfs). Disc
 // volumes (images included) are read-only, as a disc mounts: a disc check
 // looks for the flag.
+namespace {
+// One mounted volume as the guest's plain struct statfs at e (272 bytes, zeroed by the caller).
+void writeStatfs(Call &c, GuestAddr e, const struct statfs &m, const std::vector<discs::Volume> &discs) {
+    c.mem.write<int32_t>(e + 4, int32_t(m.f_bsize));
+    c.mem.write<int32_t>(e + 8, int32_t(m.f_iosize));
+    const uint64_t counts[] = {m.f_blocks, m.f_bfree, m.f_bavail, m.f_files, m.f_ffree};
+    for (int k = 0; k < 5; k++) c.mem.write<int32_t>(e + 12 + uint32_t(k) * 4, int32_t(std::min<uint64_t>(counts[k], INT32_MAX)));
+    c.mem.write<int32_t>(e + 32, m.f_fsid.val[0]);
+    c.mem.write<int32_t>(e + 36, m.f_fsid.val[1]);
+    c.mem.write<uint32_t>(e + 40, m.f_owner);
+    c.mem.write<int16_t>(e + 46, int16_t(m.f_type));
+    c.mem.write<int32_t>(e + 48, int32_t(m.f_flags));
+#if defined(B32_GUEST_BIG_ENDIAN)
+    // A PowerPC program ran on Mac OS X 10.6 at the latest, years before APFS: an APFS volume is "hfs" to it, as
+    // its volumes were then (OmniDiskSweeper 1.x counts only "hfs" and "ufs" as local drives, the rest as network).
+    strlcpy(c.mem.ptr<char>(e + 60), std::strcmp(m.f_fstypename, "apfs") == 0 ? "hfs" : m.f_fstypename, 15);
+#else
+    strlcpy(c.mem.ptr<char>(e + 60), m.f_fstypename, 15);
+#endif
+    strlcpy(c.mem.ptr<char>(e + 75), m.f_mntonname, 90);
+    strlcpy(c.mem.ptr<char>(e + 165), m.f_mntfromname, 90);
+    for (const discs::Volume &d : discs)
+        if (d.mount == m.f_mntonname) {
+            c.mem.write<int32_t>(e + 48, int32_t(m.f_flags) | MNT_RDONLY);
+            break;
+        }
+}
+}  // namespace
 B32_THUNK(_getmntinfo) {
     GuestAddr out = c.args.ptr();
     int flags = c.args.i32();
@@ -516,35 +545,112 @@ B32_THUNK(_getmntinfo) {
     int count = ::getmntinfo(&mounts, flags);
     std::vector<discs::Volume> discs = discs::mounted();
     GuestAddr list = c.heap.calloc(uint32_t(std::max(count, 1)), 272);
-    for (int i = 0; i < count; i++) {
-        GuestAddr e = list + uint32_t(i) * 272;
-        const struct statfs &m = mounts[i];
-        c.mem.write<int32_t>(e + 4, int32_t(m.f_bsize));
-        c.mem.write<int32_t>(e + 8, int32_t(m.f_iosize));
-        const uint64_t counts[] = {m.f_blocks, m.f_bfree, m.f_bavail, m.f_files, m.f_ffree};
-        for (int k = 0; k < 5; k++) c.mem.write<int32_t>(e + 12 + uint32_t(k) * 4, int32_t(std::min<uint64_t>(counts[k], INT32_MAX)));
-        c.mem.write<int32_t>(e + 32, m.f_fsid.val[0]);
-        c.mem.write<int32_t>(e + 36, m.f_fsid.val[1]);
-        c.mem.write<uint32_t>(e + 40, m.f_owner);
-        c.mem.write<int16_t>(e + 46, int16_t(m.f_type));
-        c.mem.write<int32_t>(e + 48, int32_t(m.f_flags));
-#if defined(B32_GUEST_BIG_ENDIAN)
-        // A PowerPC program ran on Mac OS X 10.6 at the latest, years before APFS: an APFS volume is "hfs" to it, as
-        // its volumes were then (OmniDiskSweeper 1.x counts only "hfs" and "ufs" as local drives, the rest as network).
-        strlcpy(c.mem.ptr<char>(e + 60), std::strcmp(m.f_fstypename, "apfs") == 0 ? "hfs" : m.f_fstypename, 15);
-#else
-        strlcpy(c.mem.ptr<char>(e + 60), m.f_fstypename, 15);
-#endif
-        strlcpy(c.mem.ptr<char>(e + 75), m.f_mntonname, 90);
-        strlcpy(c.mem.ptr<char>(e + 165), m.f_mntfromname, 90);
-        for (const discs::Volume &d : discs)
-            if (d.mount == m.f_mntonname) {
-                c.mem.write<int32_t>(e + 48, int32_t(m.f_flags) | MNT_RDONLY);
-                break;
-            }
-    }
+    for (int i = 0; i < count; i++) writeStatfs(c, list + uint32_t(i) * 272, mounts[i], discs);
     c.mem.write<uint32_t>(out, list);
     c.ret(uint32_t(count));
+}
+// int getdirentries(int fd, char *buf, int nbytes, long *basep): the directory's entries as 10.4's records, a
+// struct dirent packed to 4 (sys/dirent.h): d_ino (32 bits) 0, d_reclen 4, d_type 6, d_namlen 7, the name from 8,
+// null-terminated and padded to 4 bytes. Read through a duplicate of the descriptor with fdopendir, kept with the
+// directory's device and inode, so that a descriptor number used again for another directory starts afresh; an
+// entry that doesn't fit is given next time. 0 at the end (Jetbot lists its data folders so).
+namespace {
+struct DirentReader {
+    DIR *dir = nullptr;
+    dev_t device = 0;
+    ino_t inode = 0;
+    long position = 0;
+    bool pending = false;
+    struct dirent held {};
+};
+std::mutex direntLock;
+std::unordered_map<int, DirentReader> direntReaders;
+}  // namespace
+B32_THUNK(_getdirentries) {
+    int fd = c.args.i32();
+    GuestAddr buf = c.args.ptr();
+    int32_t nbytes = c.args.i32();
+    GuestAddr basep = c.args.ptr();
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) return retErrno(c, -1);
+    if (!S_ISDIR(st.st_mode)) {
+        setGuestErrno(c, EINVAL);
+        return c.ret(uint32_t(-1));
+    }
+    std::lock_guard guard(direntLock);
+    DirentReader &r = direntReaders[fd];
+    if (!r.dir || r.device != st.st_dev || r.inode != st.st_ino) {
+        if (r.dir) closedir(r.dir);
+        r = DirentReader{};
+        int copy = ::dup(fd);
+        if (copy < 0 || !(r.dir = fdopendir(copy))) {
+            if (copy >= 0) ::close(copy);
+            direntReaders.erase(fd);
+            return retErrno(c, -1);
+        }
+        rewinddir(r.dir);
+        r.device = st.st_dev;
+        r.inode = st.st_ino;
+    }
+    if (basep) c.mem.write<int32_t>(basep, int32_t(r.position));
+    uint32_t used = 0;
+    while (true) {
+        if (!r.pending) {
+            struct dirent *e = readdir(r.dir);
+            if (!e) break;
+            r.held = *e;
+            r.pending = true;
+        }
+        uint32_t nameLength = uint32_t(std::min<size_t>(strlen(r.held.d_name), 255));
+        uint32_t length = (8 + nameLength + 1 + 3) & ~3u;
+        if (used + length > uint32_t(std::max(nbytes, 0))) break;
+        GuestAddr e = buf + used;
+        std::memset(c.mem.ptr<uint8_t>(e), 0, length);
+        c.mem.write<uint32_t>(e, uint32_t(r.held.d_ino));
+        c.mem.write<uint16_t>(e + 4, uint16_t(length));
+        c.mem.write<uint8_t>(e + 6, r.held.d_type);
+        c.mem.write<uint8_t>(e + 7, uint8_t(nameLength));
+        std::memcpy(c.mem.ptr<char>(e + 8), r.held.d_name, nameLength);
+        used += length;
+        r.position++;
+        r.pending = false;
+    }
+    if (used == 0 && r.pending) {  // one entry larger than the whole buffer
+        setGuestErrno(c, EINVAL);
+        return c.ret(uint32_t(-1));
+    }
+    c.ret(used);
+}
+// int getfsstat(struct statfs *buf, int bufsize, int flags): the number of mounted volumes with no buffer, else as
+// many as fit written, as getmntinfo writes them (StepMania's memory-card thread asks for the count first, and
+// allocated 272 times the -1 the stub gave).
+B32_THUNK(_getfsstat) {
+    GuestAddr buf = c.args.ptr();
+    int32_t bufsize = c.args.i32();
+    int flags = c.args.i32();
+    int count = ::getfsstat(nullptr, 0, flags);
+    if (count < 0) return retErrno(c, count);
+    if (!buf) return c.ret(uint32_t(count));
+    std::vector<struct statfs> mounts(size_t(count) + 4);
+    count = ::getfsstat(mounts.data(), int(mounts.size() * sizeof(struct statfs)), flags);
+    if (count < 0) return retErrno(c, count);
+    std::vector<discs::Volume> discs = discs::mounted();
+    int room = std::max(bufsize, 0) / 272, n = std::min(count, room);
+    for (int i = 0; i < n; i++) {
+        std::memset(c.mem.ptr<uint8_t>(buf + uint32_t(i) * 272), 0, 272);
+        writeStatfs(c, buf + uint32_t(i) * 272, mounts[size_t(i)], discs);
+    }
+    c.ret(uint32_t(n));
+}
+// int fstatfs(int fd, struct statfs *): the open file's volume, as getmntinfo writes it.
+B32_THUNK(_fstatfs) {
+    int fd = c.args.i32();
+    GuestAddr out = c.args.ptr();
+    struct statfs m;
+    if (::fstatfs(fd, &m) != 0) return retErrno(c, -1);
+    std::memset(c.mem.ptr<uint8_t>(out), 0, 272);
+    writeStatfs(c, out, m, discs::mounted());
+    c.ret(0);
 }
 
 // --- things Boehm's collector asks about the image --------------------------------------

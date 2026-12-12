@@ -87,7 +87,14 @@ GuestAddr GuestHeap::allocLocked(uint32_t size, uint32_t align, uint32_t keep) {
     GuestAddr aligned = roundUp(top_, align);
     if (uint64_t(aligned) + size > layout::kHeapEnd) {
         Cpu *cpu = Runtime::currentCpu();
-        fatal("guest heap exhausted (%u bytes, from 0x%08x)", size, cpu ? cpu->returnAddress() : 0);
+        std::string frames;
+        if (cpu)
+            for (uint32_t ret : cpu->frameChain(10)) {
+                char text[16];
+                std::snprintf(text, sizeof text, " %08x", ret);
+                frames += text;
+            }
+        fatal("guest heap exhausted (%u bytes, from 0x%08x; frames%s)", size, cpu ? cpu->returnAddress() : 0, frames.c_str());
     }
     if (aligned > top_) insertFree(top_, aligned - top_);
     top_ = aligned + size;

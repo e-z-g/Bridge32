@@ -1625,6 +1625,7 @@ B32_THUNK(_futimes) {
 
 // File system details (struct statfs differs between the ABIs) aren't
 // offered; callers fall back to statvfs, which is converted.
+#if !defined(B32_GUEST_MAC)  // the Mac's are in macos.cpp
 B32_THUNK(_fstatfs) {
     setGuestErrno(c, ENOTSUP);
     c.ret(uint32_t(-1));
@@ -1633,6 +1634,7 @@ B32_THUNK(_getfsstat) {
     setGuestErrno(c, ENOTSUP);
     c.ret(uint32_t(-1));
 }
+#endif
 B32_THUNK(_fsctl) {
     setGuestErrno(c, ENOTSUP);
     c.ret(uint32_t(-1));
