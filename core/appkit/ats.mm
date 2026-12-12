@@ -555,6 +555,24 @@ B32_THUNK(_ATSFontFindFromPostScriptName) {
     std::lock_guard guard(fontsLock);
     c.ret(findFont(name));
 }
+// ATSFontRef CTFontGetPlatformFont(CTFontRef, CTFontDescriptorRef *attributes): the font number of the font's face
+// (added to the list when new); no attributes (Scrabble3D, Algodoo).
+B32_THUNK(_CTFontGetPlatformFont) {
+    auto font = (CTFontRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr attributes = c.args.ptr();
+    if (attributes) c.mem.write<uint32_t>(attributes, 0);
+    if (!font || CFGetTypeID(font) != CTFontGetTypeID()) return c.ret(0);
+    CTFontDescriptorRef descriptor = CTFontCopyFontDescriptor(font);
+    std::lock_guard guard(fontsLock);
+    uint32_t number = descriptor ? addFont(descriptor) : 0;
+    if (descriptor) CFRelease(descriptor);
+    c.ret(number);
+}
+// OSStatus ATSUIdle(ATSUTextLayout): nothing waits for idle time here (Super GHOST).
+B32_THUNK(_ATSUIdle) {
+    c.args.ptr();
+    c.ret(0);
+}
 // ATSFontFamilyRef ATSFontFamilyFindFromName(CFStringRef name, ATSOptionFlags)
 B32_THUNK(_ATSFontFamilyFindFromName) {
     NSString *name = (NSString *)c.rt.bridge().toHost(c.args.ptr());

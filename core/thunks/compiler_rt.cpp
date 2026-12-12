@@ -46,6 +46,9 @@ B32_THUNK(___umodsi3) {
     uint32_t a = c.args.u32();
     c.ret(modulo(a, c.args.u32()));
 }
+// int __popcountsi2(int32_t), __popcountdi2(int64_t): the bits set (Algodoo)
+B32_THUNK(___popcountsi2) { c.ret(uint32_t(__builtin_popcount(c.args.u32()))); }
+B32_THUNK(___popcountdi2) { c.ret(uint32_t(__builtin_popcountll(c.args.u64()))); }
 B32_THUNK(___divdi3) {
     int64_t a = int64_t(c.args.u64());
     c.ret64(uint64_t(divide(a, int64_t(c.args.u64()))));

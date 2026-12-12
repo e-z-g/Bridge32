@@ -64,6 +64,7 @@ void onMainThreadRethrowing(void (^work)(void)) {
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <map>
 #include <set>
 
 #import <Foundation/Foundation.h>
@@ -702,6 +703,18 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
     // zone, so a guest that asks an object for its zone gets that.
     if (r.code == '^' && r.pointee && r.pointee->isStruct() && r.pointee->name == "_NSZone") {
         c.ret(0);
+        return;
+    }
+    // NSPrintInfo's Core Printing objects (PMPrintSession, PMPageFormat, PMPrintSettings) are host pointers; the
+    // guest gets one of the print tokens the PM calls make here, kept per print info and object (Scrabble3D's Qt 4).
+    if (r.code == '^' && [recv isKindOfClass:objc_getClass("NSPrintInfo")] &&
+        (!strcmp(name, "PMPrintSession") || !strcmp(name, "PMPageFormat") || !strcmp(name, "PMPrintSettings"))) {
+        static std::mutex lock;
+        static std::map<std::pair<void *, std::string>, GuestAddr> tokens;
+        std::lock_guard guard(lock);
+        GuestAddr &token = tokens[{(void *)recv, name}];
+        if (!token) token = rt_.heap().calloc(1, 16);
+        c.ret(token);
         return;
     }
     if (r.code == '^' && !isCFRef(r)) {

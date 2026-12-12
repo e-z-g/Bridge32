@@ -1592,6 +1592,11 @@ B32_THUNK(_symlink) {
     const char *target = c.mem.cstr(c.args.ptr());
     c.ret(uint32_t(::symlink(target, c.mem.cstr(c.args.ptr()))));
 }
+// int link(const char *existing, const char *new) (Algodoo)
+B32_THUNK(_link) {
+    const char *existing = c.mem.cstr(c.args.ptr());
+    retErrno(c, ::link(existing, c.mem.cstr(c.args.ptr())));
+}
 // char *mkdtemp(char *template): fills in the guest's template in place.
 B32_THUNK(_mkdtemp) {
     GuestAddr path = c.args.ptr();

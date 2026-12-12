@@ -561,7 +561,6 @@ B32_MACH_FAILS(_exception_raise_state)
 B32_MACH_FAILS(_exception_raise_state_identity)
 B32_MACH_FAILS(_task_info)
 B32_MACH_FAILS(_mach_make_memory_entry_64)
-B32_MACH_FAILS(_vm_map)
 // Mirrored mappings (TPCircularBuffer's ring buffers) can't be made in guest
 // memory; the callers give up on the buffer.
 B32_MACH_FAILS(_vm_remap)
@@ -600,7 +599,7 @@ B32_THUNK(_mach_error_string) { c.ret(c.rt.internString(::mach_error_string(c.ar
 // stop the world with task_threads, thread_suspend and thread_get_state. The
 // ports are the host threads' own, as mach_thread_self returns them.
 
-static GuestAddr vmAllocate(Call &c, uint32_t size);
+static GuestAddr vmAllocate(Call &c, uint32_t size, uint32_t alignment = 4096);
 static Cpu *guestThread(uint32_t port) { return Cpu::forThread(port); }
 
 // kern_return_t task_threads(task_t, thread_act_array_t *list, mach_msg_type_number_t *count):
@@ -749,9 +748,9 @@ namespace {
 std::mutex vmLock;
 std::unordered_map<GuestAddr, GuestAddr> vmBlocks;  // aligned address -> heap allocation
 }  // namespace
-static GuestAddr vmAllocate(Call &c, uint32_t size) {
-    GuestAddr raw = c.heap.calloc(1, size + 4096);
-    GuestAddr aligned = (raw + 4095) & ~4095u;
+static GuestAddr vmAllocate(Call &c, uint32_t size, uint32_t alignment) {
+    GuestAddr raw = c.heap.calloc(1, size + alignment);
+    GuestAddr aligned = (raw + alignment - 1) & ~(alignment - 1);
     std::lock_guard guard(vmLock);
     vmBlocks[aligned] = raw;
     return aligned;
@@ -760,6 +759,21 @@ B32_THUNK(_vm_allocate) {
     c.args.u32();
     GuestAddr out = c.args.ptr();
     c.mem.write<uint32_t>(out, vmAllocate(c, c.args.u32()));
+    c.ret(KERN_SUCCESS);
+}
+// kern_return_t vm_map(vm_map_t, vm_address_t *address, vm_size_t, vm_address_t mask, int flags,
+//     mem_entry_name_port_t object, vm_offset_t, boolean_t copy, vm_prot_t cur, vm_prot_t max, vm_inherit_t): new
+// zeroed memory anywhere (VM_FLAGS_ANYWHERE, no memory object), on the boundary the mask asks, as vm_allocate's
+// (JavaScriptCore's 256 KB heap blocks, QtWebKit in Algodoo). A fixed address or a memory object fails as before.
+B32_THUNK(_vm_map) {
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    uint32_t size = c.args.u32(), mask = c.args.u32();
+    int flags = c.args.i32();
+    uint32_t object = c.args.u32();
+    uint32_t alignment = std::max(mask + 1, 4096u);
+    if (!(flags & 1) || object || !out || !size || (alignment & (alignment - 1))) return c.ret(KERN_FAILURE);
+    c.mem.write<uint32_t>(out, vmAllocate(c, size, alignment));
     c.ret(KERN_SUCCESS);
 }
 // kern_return_t map_fd(int fd, vm_offset_t offset, vm_offset_t *va, boolean_t findspace, vm_size_t size):

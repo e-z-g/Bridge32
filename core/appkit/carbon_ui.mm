@@ -3241,6 +3241,15 @@ B32_THUNK(_PMGetPageFormatPaper) {
     c.ret(0);
 }
 B32_THUNK(_PMPrinterGetName) { c.args.ptr(); c.ret(bridge(c).toGuest(@"No printer")); }
+// OSStatus PMPrinterGetPrinterResolutionCount(PMPrinter, UInt32 *), PMPrinterGetIndexedPrinterResolution(PMPrinter,
+// UInt32 index, PMResolution *): the printer here is no printer, with no hardware resolutions (an index is
+// kPMValueOutOfRange, -30877, PMDefinitions.h) (Scrabble3D's Qt 4).
+B32_THUNK(_PMPrinterGetPrinterResolutionCount) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(0);
+}
+B32_THUNK(_PMPrinterGetIndexedPrinterResolution) { c.ret(uint32_t(-30877)); }
 B32_THUNK(_PMPaperGetName) {
     c.args.ptr();
     if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, bridge(c).toGuest(@"US Letter"));

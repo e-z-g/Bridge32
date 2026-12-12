@@ -412,6 +412,11 @@ B32_THUNK(_malloc_create_zone) { c.ret(defaultZone(c)); }
 B32_THUNK(_malloc_zone_from_ptr) { c.ret(defaultZone(c)); }
 B32_THUNK(_malloc_destroy_zone) {}
 B32_THUNK(_malloc_set_zone_name) {}
+// void malloc_zone_register(malloc_zone_t *), malloc_zone_unregister(malloc_zone_t *): a zone of the guest's own
+// (QtWebKit's FastMalloc describing its heap, Algodoo) isn't listed: malloc_zone_from_ptr still answers the default
+// zone, as for every pointer.
+B32_THUNK(_malloc_zone_register) { c.args.ptr(); }
+B32_THUNK(_malloc_zone_unregister) { c.args.ptr(); }
 B32_THUNK(_malloc_zone_malloc) {
     c.args.ptr();
     c.ret(c.heap.alloc(c.args.u32()));

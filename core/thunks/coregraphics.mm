@@ -583,6 +583,61 @@ B32_THUNK(_CGContextConcatCTM) {
     auto ctx = ref<CGContextRef>(c);
     CGContextConcatCTM(ctx, transform(c));
 }
+// CGPatternRef CGPatternCreate(void *info, CGRect bounds, CGAffineTransform, CGFloat xStep, CGFloat yStep,
+//     CGPatternTiling, bool isColored, const CGPatternCallbacks *): the guest's callbacks (version, drawPattern,
+// releaseInfo: 12 bytes) run for the host's pattern, drawPattern given the host context's guest handle (Scrabble3D's
+// Qt 4 brushes).
+namespace {
+struct GuestPattern {
+    GuestAddr info, draw, release;
+};
+std::mutex patternLock;
+std::unordered_map<CGPatternRef, bool> patternColored;
+}  // namespace
+B32_THUNK(_CGPatternCreate) {
+    GuestAddr info = c.args.ptr();
+    CGRect bounds = rect(c);
+    CGAffineTransform matrix = transform(c);
+    CGFloat xStep = cgf(c), yStep = cgf(c);
+    auto tiling = CGPatternTiling(c.args.u32());
+    bool colored = (c.args.u32() & 0xFF) != 0;
+    GuestAddr callbacks = c.args.ptr();
+    auto *g = new GuestPattern{info, callbacks ? c.mem.read<uint32_t>(callbacks + 4) : 0,
+                               callbacks ? c.mem.read<uint32_t>(callbacks + 8) : 0};
+    static const CGPatternCallbacks hostCallbacks = {
+        0,
+        [](void *p, CGContextRef ctx) {
+            auto *g = static_cast<GuestPattern *>(p);
+            if (g->draw) Runtime::threadCpu().call(g->draw, {g->info, objc::Bridge::shared()->toGuest((id)ctx)});
+        },
+        [](void *p) {
+            auto *g = static_cast<GuestPattern *>(p);
+            if (g->release) Runtime::threadCpu().call(g->release, {g->info});
+            delete g;
+        },
+    };
+    CGPatternRef pattern = CGPatternCreate(g, bounds, matrix, xStep, yStep, tiling, colored, &hostCallbacks);
+    if (pattern) {
+        std::lock_guard guard(patternLock);
+        patternColored[pattern] = colored;
+    }
+    c.ret(c.rt.bridge().toGuest((id)pattern));
+}
+// void CGContextSetFillPattern(CGContextRef, CGPatternRef, const CGFloat components[]): a coloured pattern's
+// components are its alpha alone; an uncoloured one's are the base space's and alpha, up to five read (CMYK).
+B32_THUNK(_CGContextSetFillPattern) {
+    auto ctx = ref<CGContextRef>(c);
+    auto pattern = ref<CGPatternRef>(c);
+    GuestAddr in = c.args.ptr();
+    if (!ctx || !pattern || !in) return;
+    bool colored = true;
+    {
+        std::lock_guard guard(patternLock);
+        if (auto it = patternColored.find(pattern); it != patternColored.end()) colored = it->second;
+    }
+    std::vector<CGFloat> values = components(c, in, colored ? 1 : 5);
+    CGContextSetFillPattern(ctx, pattern, values.data());
+}
 B32_THUNK(_CGContextRotateCTM) {
     auto ctx = ref<CGContextRef>(c);
     CGContextRotateCTM(ctx, cgf(c));
@@ -943,6 +998,21 @@ B32_THUNK(_CGContextShowGlyphsAtPoint) {
     std::vector<CGGlyph> hostGlyphs = c.mem.readArray<CGGlyph>(glyphs, count);
     showGlyphsAt(ctx, x, y, hostGlyphs.data(), count);
 }
+// void CGContextShowGlyphsWithAdvances(CGContextRef, const CGGlyph[], const CGSize advances[], size_t count): the
+// host's own, the guest's CGSize two floats (Scrabble3D, Algodoo).
+B32_THUNK(_CGContextShowGlyphsWithAdvances) {
+    auto ctx = ref<CGContextRef>(c);
+    GuestAddr glyphs = c.args.ptr(), advancesIn = c.args.ptr();
+    size_t count = c.args.u32();
+    std::vector<CGGlyph> hostGlyphs = c.mem.readArray<CGGlyph>(glyphs, count);
+    std::vector<CGSize> advances(count);
+    for (size_t i = 0; i < count; i++)
+        advances[i] = CGSizeMake(c.mem.read<float>(advancesIn + uint32_t(i) * 8), c.mem.read<float>(advancesIn + uint32_t(i) * 8 + 4));
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CGContextShowGlyphsWithAdvances(ctx, hostGlyphs.data(), advances.data(), count);
+#pragma clang diagnostic pop
+}
 // void CGContextShowGlyphs(CGContextRef, const CGGlyph glyphs[], size_t count): from the text
 // position, which moves past them.
 B32_THUNK(_CGContextShowGlyphs) {
@@ -1279,6 +1349,37 @@ void writeRectTo(Call &c, GuestAddr out, CGRect r) {
 B32_THUNK(_CGContextGetCTM) {
     StructResult out(c, 24);
     writeTransform(c, out, CGContextGetCTM(ref<CGContextRef>(c)));
+}
+// CGAffineTransform CGContextGetTextMatrix(CGContextRef), returned through the hidden pointer as GetCTM (Scrabble3D,
+// Algodoo)
+B32_THUNK(_CGContextGetTextMatrix) {
+    StructResult out(c, 24);
+    writeTransform(c, out, CGContextGetTextMatrix(ref<CGContextRef>(c)));
+}
+// void CGPathApply(CGPathRef, void *info, CGPathApplierFunction): the guest's function for each element, given a
+// CGPathElement (type, then a pointer to its points as float pairs) in guest memory.
+B32_THUNK(_CGPathApply) {
+    auto path = ref<CGPathRef>(c);
+    struct Apply {
+        Runtime *rt;
+        GuestAddr info, function, element;
+    } apply{&c.rt, c.args.ptr(), c.args.ptr(), 0};
+    if (!path || !apply.function) return;
+    apply.element = c.heap.calloc(1, 8 + 3 * 8);
+    CGPathApply(path, &apply, [](void *data, const CGPathElement *element) {
+        auto *a = static_cast<Apply *>(data);
+        int count = element->type == kCGPathElementAddCurveToPoint ? 3 : element->type == kCGPathElementAddQuadCurveToPoint ? 2
+                    : element->type == kCGPathElementCloseSubpath ? 0 : 1;
+        GuestAddr points = a->element + 8;
+        a->rt->mem().write<int32_t>(a->element, int32_t(element->type));
+        a->rt->mem().write<uint32_t>(a->element + 4, points);
+        for (int i = 0; i < count; i++) {
+            a->rt->mem().write<float>(points + uint32_t(i) * 8, float(element->points[i].x));
+            a->rt->mem().write<float>(points + uint32_t(i) * 8 + 4, float(element->points[i].y));
+        }
+        Runtime::threadCpu().call(a->function, {a->info, a->element});
+    });
+    c.heap.free(apply.element);
 }
 B32_THUNK(_CGContextGetClipBoundingBox) {
     StructResult out(c, 16);

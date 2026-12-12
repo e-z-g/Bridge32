@@ -76,6 +76,16 @@ B32_THUNK(_CTFontCreateCopyWithAttributes) {
     auto descriptor = ref<CTFontDescriptorRef>(c);
     c.ret(guest(c, CTFontCreateCopyWithAttributes(font, size, has ? &t : nullptr, descriptor)));
 }
+// CTFontRef CTFontCreateCopyWithSymbolicTraits(CTFontRef, CGFloat size, const CGAffineTransform *,
+// CTFontSymbolicTraits value, CTFontSymbolicTraits mask) (Scrabble3D, Algodoo)
+B32_THUNK(_CTFontCreateCopyWithSymbolicTraits) {
+    auto font = ref<CTFontRef>(c);
+    CGFloat size = cgf(c);
+    CGAffineTransform t;
+    bool has = transformAt(c, c.args.ptr(), t);
+    uint32_t value = c.args.u32(), mask = c.args.u32();
+    c.ret(guest(c, font ? CTFontCreateCopyWithSymbolicTraits(font, size, has ? &t : nullptr, value, mask) : nullptr));
+}
 // CTFontRef CTFontCreateUIFontForLanguage(CTFontUIFontType, CGFloat size, CFStringRef language)
 B32_THUNK(_CTFontCreateUIFontForLanguage) {
     auto type = CTFontUIFontType(c.args.u32());
@@ -119,7 +129,52 @@ B32_THUNK(_CTFontDescriptorCreateWithNameAndSize) {
     CGFloat size = cgf(c);
     c.ret(guest(c, name ? CTFontDescriptorCreateWithNameAndSize(name, size) : nullptr));
 }
+// CTFontSymbolicTraits CTFontGetSymbolicTraits(CTFontRef) and CFDataRef CTFontCopyTable(CTFontRef, CTFontTableTag,
+// CTFontTableOptions) (Scrabble3D, Algodoo)
+B32_THUNK(_CTFontGetSymbolicTraits) {
+    auto font = ref<CTFontRef>(c);
+    c.ret(font ? uint32_t(CTFontGetSymbolicTraits(font)) : 0);
+}
+B32_THUNK(_CTFontCopyTable) {
+    auto font = ref<CTFontRef>(c);
+    uint32_t tag = c.args.u32(), options = c.args.u32();
+    c.ret(guest(c, font ? CTFontCopyTable(font, tag, options) : nullptr));
+}
 B32_THUNK(_CTFontGetSize) { c.retF32(float(CTFontGetSize(ref<CTFontRef>(c)))); }
+B32_THUNK(_CTFontGetXHeight) { c.retF32(float(CTFontGetXHeight(ref<CTFontRef>(c)))); }
+// double CTFontGetAdvancesForGlyphs(CTFontRef, CTFontOrientation, const CGGlyph *, CGSize *advances, CFIndex count):
+// the guest's CGSize is two floats.
+B32_THUNK(_CTFontGetAdvancesForGlyphs) {
+    auto font = ref<CTFontRef>(c);
+    auto orientation = CTFontOrientation(c.args.u32());
+    GuestAddr glyphsIn = c.args.ptr(), advancesOut = c.args.ptr();
+    int32_t count = c.args.i32();
+    if (!font || count < 0 || !glyphsIn) return c.retF64(0);
+    std::vector<CGGlyph> glyphs(static_cast<size_t>(count));
+    for (int32_t i = 0; i < count; i++) glyphs[size_t(i)] = c.mem.read<uint16_t>(glyphsIn + uint32_t(i) * 2);
+    std::vector<CGSize> advances(static_cast<size_t>(count));
+    double total = CTFontGetAdvancesForGlyphs(font, orientation, glyphs.data(), advancesOut ? advances.data() : nullptr, count);
+    for (int32_t i = 0; advancesOut && i < count; i++) {
+        c.mem.write<float>(advancesOut + uint32_t(i) * 8, float(advances[size_t(i)].width));
+        c.mem.write<float>(advancesOut + uint32_t(i) * 8 + 4, float(advances[size_t(i)].height));
+    }
+    c.retF64(total);
+}
+// CGPathRef CTFontCreatePathForGlyph(CTFontRef, CGGlyph, const CGAffineTransform *)
+B32_THUNK(_CTFontCreatePathForGlyph) {
+    auto font = ref<CTFontRef>(c);
+    CGGlyph glyph = CGGlyph(c.args.u32());
+    CGAffineTransform t;
+    bool has = transformAt(c, c.args.ptr(), t);
+    c.ret(guest(c, font ? CTFontCreatePathForGlyph(font, glyph, has ? &t : nullptr) : nullptr));
+}
+// CTFontRef CTFontCreateForString(CTFontRef, CFStringRef, CFRange): the face that draws the string's range
+B32_THUNK(_CTFontCreateForString) {
+    auto font = ref<CTFontRef>(c);
+    auto string = ref<CFStringRef>(c);
+    CFRange r = range(c);
+    c.ret(guest(c, font && string ? CTFontCreateForString(font, string, r) : nullptr));
+}
 B32_THUNK(_CTFontGetAscent) { c.retF32(float(CTFontGetAscent(ref<CTFontRef>(c)))); }
 B32_THUNK(_CTFontGetLeading) { c.retF32(float(CTFontGetLeading(ref<CTFontRef>(c)))); }
 B32_THUNK(_CTFontGetDescent) { c.retF32(float(CTFontGetDescent(ref<CTFontRef>(c)))); }
@@ -372,13 +427,31 @@ B32_THUNK(_CTRunGetAttributes) { c.ret(guest(c, CTRunGetAttributes(ref<CTRunRef>
 // CTRunGetGlyphs/CTRunGetPositions instead, as the API allows.
 B32_THUNK(_CTRunGetGlyphsPtr) { c.ret(0); }
 B32_THUNK(_CTRunGetPositionsPtr) { c.ret(0); }
+// CTRunStatus CTRunGetStatus(CTRunRef); const CFIndex *CTRunGetStringIndicesPtr(CTRunRef): NULL, which the header
+// allows, so the caller copies them with CTRunGetStringIndices(CTRunRef, CFRange, CFIndex buffer[]), 32-bit in the
+// guest; a range of length 0 is to the run's end (Scrabble3D, Algodoo).
+B32_THUNK(_CTRunGetStatus) { c.ret(uint32_t(CTRunGetStatus(ref<CTRunRef>(c)))); }
+B32_THUNK(_CTRunGetStringIndicesPtr) { c.ret(0); }
+B32_THUNK(_CTRunGetStringIndices) {
+    auto run = ref<CTRunRef>(c);
+    CFRange r = range(c);
+    GuestAddr out = c.args.ptr();
+    if (!run || !out) return;
+    CFIndex count = r.length ? r.length : CTRunGetGlyphCount(run) - r.location;
+    std::vector<CFIndex> indices(size_t(std::max<CFIndex>(count, 0)));
+    CTRunGetStringIndices(run, CFRangeMake(r.location, CFIndex(indices.size())), indices.data());
+    for (size_t i = 0; i < indices.size(); i++) c.mem.write<int32_t>(out + uint32_t(i) * 4, int32_t(indices[i]));
+}
 // void CTRunGetGlyphs(CTRunRef, CFRange, CGGlyph buffer[]): 16-bit glyphs on both sides.
 B32_THUNK(_CTRunGetGlyphs) {
     auto run = ref<CTRunRef>(c);
     CFRange r = range(c);
     GuestAddr out = c.args.ptr();
-    std::vector<CGGlyph> glyphs(size_t(std::max<CFIndex>(r.length, 0)));
-    CTRunGetGlyphs(run, r, glyphs.data());
+    // A range of length 0 is to the run's end (CTRun.h), as Qt 4 asks (Algodoo's text was boxes and stray letters).
+    CFIndex count = r.length ? r.length : (run ? CTRunGetGlyphCount(run) - r.location : 0);
+    if (count <= 0 || !out) return;
+    std::vector<CGGlyph> glyphs(static_cast<size_t>(count));
+    CTRunGetGlyphs(run, CFRangeMake(r.location, count), glyphs.data());
     c.mem.writeArray<CGGlyph>(out, glyphs.data(), glyphs.size());
 }
 // void CTRunGetPositions(CTRunRef, CFRange, CGPoint buffer[])
@@ -435,6 +508,12 @@ B32_THUNK(_CTRunDraw) {
 }
 B32_THUNK(_CTTypesetterCreateWithAttributedString) {
     c.ret(guest(c, CTTypesetterCreateWithAttributedString(ref<CFAttributedStringRef>(c))));
+}
+// CTLineRef CTTypesetterCreateLine(CTTypesetterRef, CFRange) (Scrabble3D, Algodoo)
+B32_THUNK(_CTTypesetterCreateLine) {
+    auto typesetter = ref<CTTypesetterRef>(c);
+    CFRange r = range(c);
+    c.ret(guest(c, typesetter ? CTTypesetterCreateLine(typesetter, r) : nullptr));
 }
 // CFIndex CTTypesetterSuggestLineBreak(CTTypesetterRef, CFIndex start, double width)
 B32_THUNK(_CTTypesetterSuggestLineBreak) {

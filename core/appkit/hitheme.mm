@@ -208,6 +208,70 @@ B32_THUNK(_HIThemeDrawBackground) {
     c.ret(uint32_t(HIThemeDrawBackground(&bounds, &b, ctx, orientation)));
 }
 
+// OSStatus HIThemeGetButtonContentBounds(const HIRect *, const HIThemeButtonDrawInfo *, HIRect *out) and
+// HIThemeGetButtonBackgroundBounds: the host's, from the same draw info as HIThemeDrawButton (Scrabble3D's Qt 4).
+namespace {
+HIThemeButtonDrawInfo buttonInfo(Call &c, GuestAddr info) {
+    HIThemeButtonDrawInfo b{};
+    b.version = c.mem.read<uint32_t>(info) ? 1 : 0;
+    b.state = c.mem.read<uint32_t>(info + 4);
+    b.kind = c.mem.read<uint16_t>(info + 8);
+    b.value = c.mem.read<uint16_t>(info + 10);
+    b.adornment = c.mem.read<uint16_t>(info + 12);
+    if (b.version == 1) b.animation.frame.index = c.mem.read<uint32_t>(info + 14);
+    return b;
+}
+}  // namespace
+B32_THUNK(_HIThemeGetButtonContentBounds) {
+    CGRect bounds = guestRect(c, c.args.ptr());
+    GuestAddr info = c.args.ptr(), out = c.args.ptr();
+    if (!info || !out) return c.ret(uint32_t(-50));
+    HIThemeButtonDrawInfo b = buttonInfo(c, info);
+    CGRect r = CGRectZero;
+    OSStatus status = HIThemeGetButtonContentBounds(&bounds, &b, &r);
+    putRect(c, out, r);
+    c.ret(uint32_t(status));
+}
+B32_THUNK(_HIThemeGetButtonBackgroundBounds) {
+    CGRect bounds = guestRect(c, c.args.ptr());
+    GuestAddr info = c.args.ptr(), out = c.args.ptr();
+    if (!info || !out) return c.ret(uint32_t(-50));
+    HIThemeButtonDrawInfo b = buttonInfo(c, info);
+    CGRect r = CGRectZero;
+    OSStatus status = HIThemeGetButtonBackgroundBounds(&bounds, &b, &r);
+    putRect(c, out, r);
+    c.ret(uint32_t(status));
+}
+// OSStatus HIThemeGetGrowBoxBounds(const HIPoint *origin, const HIThemeGrowBoxDrawInfo *, HIRect *out):
+// HIThemeGrowBoxDrawInfo on i386 is version 0, state 4, kind 8, direction 12 (UInt16), size 14; 18 bytes
+// (i386layout.py, 10.6 SDK).
+B32_THUNK(_HIThemeGetGrowBoxBounds) {
+    GuestAddr origin = c.args.ptr(), info = c.args.ptr(), out = c.args.ptr();
+    if (!origin || !info || !out) return c.ret(uint32_t(-50));
+    CGPoint at = CGPointMake(c.mem.read<float>(origin), c.mem.read<float>(origin + 4));
+    HIThemeGrowBoxDrawInfo g{};
+    g.state = c.mem.read<uint32_t>(info + 4);
+    g.kind = c.mem.read<uint32_t>(info + 8);
+    g.direction = c.mem.read<uint16_t>(info + 12);
+    g.size = c.mem.read<uint32_t>(info + 14);
+    CGRect r = CGRectZero;
+    OSStatus status = HIThemeGetGrowBoxBounds(&at, &g, &r);
+    putRect(c, out, r);
+    c.ret(uint32_t(status));
+}
+// OSStatus HIThemeDrawMenuBackground(const HIRect *, const HIThemeMenuDrawInfo *, CGContextRef, HIThemeOrientation):
+// HIThemeMenuDrawInfo's menuType at 4 (UInt16) on i386.
+B32_THUNK(_HIThemeDrawMenuBackground) {
+    CGRect bounds = guestRect(c, c.args.ptr());
+    GuestAddr info = c.args.ptr();
+    CGContextRef ctx = context(c, c.args.ptr());
+    HIThemeOrientation orientation = c.args.u32();
+    if (!info || !ctx) return c.ret(uint32_t(-50));
+    HIThemeMenuDrawInfo m{};
+    m.menuType = c.mem.read<uint16_t>(info + 4);
+    c.ret(uint32_t(HIThemeDrawMenuBackground(&bounds, &m, ctx, orientation)));
+}
+
 // OSStatus GetThemeTextColor(ThemeTextColor, SInt16 depth, Boolean colorDevice, RGBColor *) and
 // GetThemeBrushAsColor(ThemeBrush, SInt16, Boolean, RGBColor *): the host's answer, an RGBColor (three UInt16s).
 // In the host's 64-bit HIToolbox but left out of its headers; the prototypes are the 10.4u SDK's (Appearance.h).

@@ -1389,6 +1389,107 @@ B32_THUNK(_CopyPascalStringToC) {
     std::memmove(c.mem.ptr<uint8_t>(to), c.mem.ptr<uint8_t>(from + 1), length);
     c.mem.write<uint8_t>(to + length, 0);
 }
+// The Scrap Manager (Scrap.h): one scrap, ScrapRef 1. What the program puts is kept in this process and not given to
+// the Mac's clipboard (a test run never changes the clipboard); a text flavour the program has not put ('TEXT' in Mac
+// Roman, 'utxt' in UTF-16) is read from the Mac's clipboard. A missing flavour is noTypeErr (-102, MacErrors.h).
+namespace {
+std::mutex scrapLock;
+std::map<uint32_t, std::vector<uint8_t>> scrapFlavors;
+bool scrapFlavor(uint32_t type, std::vector<uint8_t> &out) {
+    {
+        std::lock_guard guard(scrapLock);
+        if (auto it = scrapFlavors.find(type); it != scrapFlavors.end()) return out = it->second, true;
+    }
+    if (type != 'TEXT' && type != 'utxt') return false;
+    // Read on the calling thread: the guest's main thread is the host's, so waiting for the main queue from another
+    // guest thread could wait for ever.
+    NSString *text = [[NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString] copy];
+    if (!text) return false;
+    NSData *bytes = [text dataUsingEncoding:type == 'TEXT' ? NSMacOSRomanStringEncoding : NSUTF16LittleEndianStringEncoding
+                       allowLossyConversion:YES];
+    [text release];
+    out.assign(static_cast<const uint8_t *>(bytes.bytes), static_cast<const uint8_t *>(bytes.bytes) + bytes.length);
+    return true;
+}
+}  // namespace
+B32_THUNK(_GetCurrentScrap) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 1);
+    c.ret(0);
+}
+B32_THUNK(_ClearCurrentScrap) {
+    std::lock_guard guard(scrapLock);
+    scrapFlavors.clear();
+    c.ret(0);
+}
+// OSStatus ClearScrap(ScrapRef *)
+B32_THUNK(_ClearScrap) { thunk__ClearCurrentScrap(c); }
+// OSStatus GetScrapFlavorFlags(ScrapRef, ScrapFlavorType, ScrapFlavorFlags *), GetScrapFlavorSize(ScrapRef,
+// ScrapFlavorType, Size *), GetScrapFlavorData(ScrapRef, ScrapFlavorType, Size *byteCount, void *): the data cut to
+// the count given, the count written back.
+B32_THUNK(_GetScrapFlavorFlags) {
+    c.args.u32();
+    uint32_t type = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    std::vector<uint8_t> data;
+    if (!scrapFlavor(type, data)) return c.ret(uint32_t(-102));
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(0);
+}
+B32_THUNK(_GetScrapFlavorSize) {
+    c.args.u32();
+    uint32_t type = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    std::vector<uint8_t> data;
+    if (!scrapFlavor(type, data)) return c.ret(uint32_t(-102));
+    if (out) c.mem.write<int32_t>(out, int32_t(data.size()));
+    c.ret(0);
+}
+B32_THUNK(_GetScrapFlavorData) {
+    c.args.u32();
+    uint32_t type = c.args.u32();
+    GuestAddr count = c.args.ptr(), dst = c.args.ptr();
+    std::vector<uint8_t> data;
+    if (!scrapFlavor(type, data)) return c.ret(uint32_t(-102));
+    size_t n = count ? std::min<size_t>(data.size(), size_t(std::max(c.mem.read<int32_t>(count), 0))) : 0;
+    if (dst && n) c.mem.copyIn(dst, data.data(), n);
+    if (count) c.mem.write<int32_t>(count, int32_t(n));
+    c.ret(0);
+}
+// OSStatus PutScrapFlavor(ScrapRef, ScrapFlavorType, ScrapFlavorFlags, Size, const void *)
+B32_THUNK(_PutScrapFlavor) {
+    c.args.u32();
+    uint32_t type = c.args.u32();
+    c.args.u32();
+    int32_t size = c.args.i32();
+    GuestAddr src = c.args.ptr();
+    std::vector<uint8_t> data;
+    if (src && size > 0) data.assign(c.mem.ptr<uint8_t>(src), c.mem.ptr<uint8_t>(src) + size);
+    std::lock_guard guard(scrapLock);
+    scrapFlavors[type] = std::move(data);
+    c.ret(0);
+}
+// OSStatus GetScrapFlavorCount(ScrapRef, UInt32 *), GetScrapFlavorInfoList(ScrapRef, UInt32 *count, ScrapFlavorInfo[])
+// (type and flags, 8 bytes each): the flavours put here.
+B32_THUNK(_GetScrapFlavorCount) {
+    c.args.u32();
+    std::lock_guard guard(scrapLock);
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, uint32_t(scrapFlavors.size()));
+    c.ret(0);
+}
+B32_THUNK(_GetScrapFlavorInfoList) {
+    c.args.u32();
+    GuestAddr count = c.args.ptr(), info = c.args.ptr();
+    std::lock_guard guard(scrapLock);
+    uint32_t room = count ? c.mem.read<uint32_t>(count) : 0, n = 0;
+    for (auto &[type, data] : scrapFlavors) {
+        if (n >= room || !info) break;
+        c.mem.write<uint32_t>(info + n * 8, type);
+        c.mem.write<uint32_t>(info + n * 8 + 4, 0);
+        n++;
+    }
+    if (count) c.mem.write<uint32_t>(count, n);
+    c.ret(0);
+}
 // void UnloadScrap(void), MoreMasterPointers(UInt32): nothing to do here.
 B32_THUNK(_UnloadScrap) { c.ret(0); }
 B32_THUNK(_MoreMasterPointers) { c.args.u32(); }

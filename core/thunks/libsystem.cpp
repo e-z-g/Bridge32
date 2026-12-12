@@ -655,12 +655,10 @@ B32_THUNK(_arc4random_uniform) { c.ret(arc4random_uniform(c.args.u32())); }
 // --- qsort with a guest comparator -------------------------------------------------------------
 
 // void qsort(void *base, size_t nel, size_t width, int (*compar)(const void *, const void *))
-B32_THUNK(_qsort) {
-    GuestAddr base = c.args.ptr();
-    uint32_t count = c.args.u32(), width = c.args.u32();
-    GuestAddr compare = c.args.ptr();
+namespace {
+// Sorts indexes with the guest comparing elements in place, then permutes: a stable sort.
+void sortGuest(Call &c, GuestAddr base, uint32_t count, uint32_t width, GuestAddr compare) {
     if (count < 2) return;
-    // Sort indexes with the guest comparing elements in place, then permute.
     std::vector<uint32_t> order(count);
     for (uint32_t i = 0; i < count; i++) order[i] = i;
     std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
@@ -669,6 +667,37 @@ B32_THUNK(_qsort) {
     std::vector<uint8_t> sorted(size_t(count) * width);
     for (uint32_t i = 0; i < count; i++) std::memcpy(&sorted[i * width], c.mem.ptr<uint8_t>(base + order[i] * width), width);
     c.mem.copyIn(base, sorted.data(), sorted.size());
+}
+}  // namespace
+B32_THUNK(_qsort) {
+    GuestAddr base = c.args.ptr();
+    uint32_t count = c.args.u32(), width = c.args.u32();
+    sortGuest(c, base, count, width, c.args.ptr());
+}
+// int mergesort(void *base, size_t count, size_t width, int (*compare)(const void *, const void *)), and heapsort:
+// the stable sort above; 0, or -1 with EINVAL for a width of 0, or for mergesort one smaller than half a pointer,
+// 2 bytes on i386 (mergesort(3)) (QtWebKit in Algodoo).
+B32_THUNK(_mergesort) {
+    GuestAddr base = c.args.ptr();
+    uint32_t count = c.args.u32(), width = c.args.u32();
+    GuestAddr compare = c.args.ptr();
+    if (width < 2) {
+        setGuestErrno(c, EINVAL);
+        return c.ret(uint32_t(-1));
+    }
+    sortGuest(c, base, count, width, compare);
+    c.ret(0);
+}
+B32_THUNK(_heapsort) {
+    GuestAddr base = c.args.ptr();
+    uint32_t count = c.args.u32(), width = c.args.u32();
+    GuestAddr compare = c.args.ptr();
+    if (!width) {
+        setGuestErrno(c, EINVAL);
+        return c.ret(uint32_t(-1));
+    }
+    sortGuest(c, base, count, width, compare);
+    c.ret(0);
 }
 
 // --- CommonCrypto digests (data and result stay in guest memory) --------------------------------
