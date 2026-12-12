@@ -740,12 +740,22 @@ B32_THUNK(_NXGetAllArchInfos) { c.ret(archTable(c)); }
 namespace {
 std::mutex iconvLock;
 std::unordered_map<uint32_t, iconv_t> iconvs;
+// For a converter from MacRoman: one from ASCII to the same encoding. The host's iconv refuses MacRoman's byte 0x7F
+// (EILSEQ), the only byte of its ASCII half it refuses; that byte is ASCII's DEL, and is converted as ASCII instead
+// (a choice: what the old systems' iconv did with it isn't checked). Gosu turns the forward-delete key's character,
+// 0x7F, into its key name so, and threw std::out_of_range on the empty name (StarFerret, The Eternally Grey).
+std::unordered_map<uint32_t, iconv_t> asciiFallback;
 uint32_t nextIconv = 1;
+bool isMacRoman(const char *name) {
+    return !strcasecmp(name, "MacRoman") || !strcasecmp(name, "MACINTOSH") || !strcasecmp(name, "MAC") ||
+           !strcasecmp(name, "CSMACINTOSH");
+}
 }  // namespace
 
 B32_THUNK(_iconv_open) {
     const char *to = c.mem.cstr(c.args.ptr());
-    iconv_t cd = ::iconv_open(to, c.mem.cstr(c.args.ptr()));
+    const char *from = c.mem.cstr(c.args.ptr());
+    iconv_t cd = ::iconv_open(to, from);
     if (cd == iconv_t(-1)) {
         setGuestErrno(c, errno);
         c.ret(uint32_t(-1));
@@ -754,6 +764,8 @@ B32_THUNK(_iconv_open) {
     std::lock_guard guard(iconvLock);
     uint32_t handle = nextIconv++;
     iconvs[handle] = cd;
+    if (isMacRoman(from))
+        if (iconv_t ascii = ::iconv_open(to, "ASCII"); ascii != iconv_t(-1)) asciiFallback[handle] = ascii;
     c.ret(handle);
 }
 B32_THUNK(_iconv_close) {
@@ -764,15 +776,21 @@ B32_THUNK(_iconv_close) {
         return;
     }
     ::iconv_close(it->second);
+    if (auto ascii = asciiFallback.find(it->first); ascii != asciiFallback.end()) {
+        ::iconv_close(ascii->second);
+        asciiFallback.erase(ascii);
+    }
     iconvs.erase(it);
     c.ret(0);
 }
 // size_t iconv(iconv_t, char **in, size_t *inLeft, char **out, size_t *outLeft)
 B32_THUNK(_iconv) {
-    iconv_t cd;
+    iconv_t cd, ascii = nullptr;
     {
         std::lock_guard guard(iconvLock);
-        cd = iconvs.at(c.args.u32());
+        uint32_t handle = c.args.u32();
+        cd = iconvs.at(handle);
+        if (auto it = asciiFallback.find(handle); it != asciiFallback.end()) ascii = it->second;
     }
     GuestAddr inPtr = c.args.ptr(), inLeftPtr = c.args.ptr(), outPtr = c.args.ptr(), outLeftPtr = c.args.ptr();
     GuestAddr inGuest = inPtr ? c.mem.read<uint32_t>(inPtr) : 0, outGuest = outPtr ? c.mem.read<uint32_t>(outPtr) : 0;
@@ -780,6 +798,14 @@ B32_THUNK(_iconv) {
     char *inStart = in, *outStart = out;
     size_t inLeft = inLeftPtr ? c.mem.read<uint32_t>(inLeftPtr) : 0, outLeft = outLeftPtr ? c.mem.read<uint32_t>(outLeftPtr) : 0;
     size_t result = ::iconv(cd, inPtr ? &in : nullptr, inLeftPtr ? &inLeft : nullptr, outPtr ? &out : nullptr, outLeftPtr ? &outLeft : nullptr);
+    // MacRoman's 0x7F, refused, converted as ASCII and the rest after it (above).
+    while (result == size_t(-1) && errno == EILSEQ && ascii && in && inLeft && *in == 0x7f && out) {
+        char *one = in;
+        size_t oneLeft = 1;
+        if (::iconv(ascii, &one, &oneLeft, &out, &outLeft) == size_t(-1)) break;
+        in++, inLeft--;
+        result = inLeft ? ::iconv(cd, &in, &inLeft, &out, &outLeft) : 0;
+    }
     if (result == size_t(-1)) setGuestErrno(c, errno);
     if (inPtr) c.mem.write<uint32_t>(inPtr, inGuest + uint32_t(in - inStart));
     if (outPtr) c.mem.write<uint32_t>(outPtr, outGuest + uint32_t(out - outStart));

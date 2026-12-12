@@ -2286,12 +2286,16 @@ B32_THUNK(_CFUserNotificationDisplayAlert) {
     c.args.ptr(), c.args.ptr();
     GuestAddr response = c.args.ptr();
     log("alert: %s: %s", header.UTF8String ?: "", message.UTF8String ?: "");
-    NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = header ?: @"";
-    alert.informativeText = message ?: @"";
-    [alert addButtonWithTitle:defaultButton ?: @"OK"];
-    [alert runModal];
-    [alert release];
+    // On the main thread, which AppKit insists on for the alert's window (StepMania shows its errors so from its game
+    // thread).
+    b32::appkit::onMainThread(^{
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = header ?: @"";
+        alert.informativeText = message ?: @"";
+        [alert addButtonWithTitle:defaultButton ?: @"OK"];
+        [alert runModal];
+        [alert release];
+    });
     if (response) c.mem.write<uint32_t>(response, 0);  // kCFUserNotificationDefaultResponse
     c.ret(0);
 }

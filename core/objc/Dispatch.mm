@@ -16,6 +16,7 @@
 #include "core/Runtime.h"
 #if defined(B32_GUEST_PPC) || defined(B32_GUEST_MAC)
 #include "core/appkit/Carbon.h"
+#import <Foundation/Foundation.h>
 #include <pthread.h>
 #include <cstring>
 // The AppKit shell's onMainThread (carbon_ui.mm) replaces this; a build without the shell runs the work here.
@@ -25,6 +26,16 @@ namespace {
 // insists on and Mac OS X 10.4's didn't: Allegro 4 makes, sizes and shows its window from its game thread while the
 // main thread waits for that thread's mutex (Pyjamarama). The main thread does the work there (postMainThreadWork,
 // run while it waits for a guest mutex or semaphore). PowerPC guests always; i386 ones when asked (below). Classes looked up by name, as the build without the AppKit shell doesn't link AppKit.
+// Set once AppKit has refused a call from a guest thread ("...should only be ... on the main thread"): the rule
+// below then holds for the rest of the run without B32_MAIN_THREAD_WINDOWS (StepMania loads its nib from its game
+// thread, Bitworld sizes its window from its Lua thread).
+std::atomic<bool> mainThreadAfterRefusal{false};
+bool refusedOffMainThread(id thrown) {
+    if (pthread_main_np() || ![thrown isKindOfClass:[NSException class]]) return false;
+    NSException *e = thrown;
+    return [e.name isEqualToString:NSInternalInconsistencyException] &&
+           [e.reason rangeOfString:@"main thread" options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
 bool hostCallOnMainThread(id recv, const char *name) {
     // NSApplication's event queue, which today's AppKit serves only on the main thread ("nextEventMatchingMask should
     // only be called from the Main Thread!"): Mark of the Ninja reads its events from its game thread, and got none.
@@ -37,7 +48,7 @@ bool hostCallOnMainThread(id recv, const char *name) {
     // An i386 program only with B32_MAIN_THREAD_WINDOWS=1 (Penny Arcade Adventures sizes its window from another
     // thread, which today's AppKit stops with an exception), until the i386 games that run are checked with it on.
     static const bool wanted = getenv("B32_MAIN_THREAD_WINDOWS") != nullptr;
-    if (!wanted) return false;
+    if (!wanted && !mainThreadAfterRefusal.load()) return false;
 #endif
     static Class windowClass = objc_getClass("NSWindow"), viewClass = objc_getClass("NSView");
     return !pthread_main_np() && windowClass && !object_isClass(recv) &&
@@ -544,9 +555,31 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
             OverrideFn fn = it->second.fn;
             OverrideCall *call = &oc;
             onMainThreadRethrowing(^{ fn(*call); });
-        } else
-#endif
+        } else {
+            @try {
+                it->second.fn(oc);
+            } @catch (id thrown) {
+                // Refused off the main thread: made again there with its arguments read afresh (Bitworld's
+                // -setContentSize:), and the rule kept from now on, as for a plain host call below.
+                if (!refusedOffMainThread(thrown)) @throw;
+                if (!mainThreadAfterRefusal.exchange(true))
+                    log("%c[%s %s] was refused off the main thread (%s); it and windows' and views' calls from guest "
+                        "threads are made on the main thread from now on",
+                        object_isClass(recv) ? '+' : '-', object_getClassName(recv), name,
+                        ((NSException *)thrown).reason.UTF8String);
+                Args again(c.cpu);
+                if (stret) again.ptr();
+                again.u32();
+                again.u32();
+                OverrideCall retry{c, *this, recv, receiver, hsel, name, again, retPtr, superInfo ? superInfo->host : nil};
+                OverrideFn fn = it->second.fn;
+                OverrideCall *call = &retry;
+                onMainThreadRethrowing(^{ fn(*call); });
+            }
+        }
+#else
         it->second.fn(oc);
+#endif
         if (stret) c.cpu.popStructPointer();
         return;
     }
@@ -675,6 +708,33 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
                  result, values.data());
     } @catch (id thrown) {
 #if defined(B32_GUEST_MAC)
+        // AppKit refused the call off the main thread: made again there, and the windows' rule kept from now on.
+        if (refusedOffMainThread(thrown)) {
+            if (!mainThreadAfterRefusal.exchange(true))
+                log("%c[%s %s] was refused off the main thread (%s); it and windows' and views' calls from guest "
+                    "threads are made on the main thread from now on",
+                    object_isClass(recv) ? '+' : '-', object_getClassName(recv), name,
+                    ((NSException *)thrown).reason.UTF8String);
+            ffi_cif *cif = &hc.cif;
+            void (*fn)(void) = direct ? FFI_FN(direct) : superInfo ? FFI_FN(objc_msgSendSuper) : FFI_FN(objc_msgSend);
+            void **argv = values.data();
+            uint8_t *out = result;
+            bool objectResult = hc.sig.ret.code == '@';
+            std::memset(result, 0, sizeof result);
+            @try {
+                onMainThreadRethrowing(^{
+                    ffi_call(cif, fn, out, argv);
+                    if (objectResult) [*reinterpret_cast<id *>(out) retain];
+                });
+                if (objectResult) [*reinterpret_cast<id *>(result) autorelease];
+            } @catch (NSException *again) {
+                log("%c[%s %s] threw %s on the main thread too: %s; returning zero to the guest",
+                    object_isClass(recv) ? '+' : '-', object_getClassName(recv), name, again.name.UTF8String,
+                    again.reason.UTF8String);
+                std::memset(result, 0, sizeof result);
+            }
+            goto afterCall;
+        }
         // Legacy-runtime guests do catch: a @try in the guest code that made
         // this call resumes, and one further out is reached by unwinding.
         ExceptionDelivery delivery = deliverGuestException(c.cpu, toGuest(thrown));
@@ -687,6 +747,9 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
             object_getClassName(recv), name, e.name.UTF8String, e.reason.UTF8String);
         std::memset(result, 0, sizeof result);
     }
+#if defined(B32_GUEST_MAC)
+afterCall:
+#endif
 
     for (const auto &out : outParams) toGuestValue(*out.type, out.host, mem.ptr<uint8_t>(out.guest));
 

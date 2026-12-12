@@ -6,6 +6,7 @@
 #include "core/Runtime.h"
 #include "core/thunks/Format.h"
 #include "core/thunks/CTable.h"
+#include "core/appkit/Carbon.h"
 
 #import <Foundation/Foundation.h>
 #include <cstring>
@@ -1032,7 +1033,17 @@ B32_OVERRIDE_WHEN(tracingFileManager, "fileExistsAtPath:") {
 // give one, -CGLContextObj and -CGLPixelFormatObj, are core/gl/opengl.mm's).
 // Unity 5 players make their context with CGLCreateContext and wrap it so: -initWithCGLContextObj: given the handle as
 // a pointer made a context with no pixel format, and its -setView: crashed the process (PAC-MAN 256).
-B32_OVERRIDE("initWithCGLContextObj:", "initWithCGLPixelFormatObj:") {
+// CGLCreateContext gives the guest a context record rather than a handle (core/appkit/agl.mm), which
+// cglFromGuest turns back into the context as it does a handle (Waterblast Smash, ReignMaker, Cabals: Unity 4).
+// The AppKit shell's agl.mm replaces this; a build without the shell (the PowerPC core) has handles only.
+__attribute__((weak)) CGLContextObj b32::appkit::cglFromGuest(uint32_t handle) {
+    return handle ? (CGLContextObj)b32::hostPointer(handle) : nullptr;
+}
+B32_OVERRIDE("initWithCGLContextObj:") {
+    void *object = b32::appkit::cglFromGuest(o.args.u32());
+    returnObject(o, send(o, object));
+}
+B32_OVERRIDE("initWithCGLPixelFormatObj:") {
     void *object = b32::hostPointer(o.args.u32());
     returnObject(o, send(o, object));
 }
