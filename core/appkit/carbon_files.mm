@@ -2065,6 +2065,23 @@ B32_THUNK(_UseResFile) {
     UseResFile(number);
 }
 B32_THUNK(_CurResFile) { c.ret(uint32_t(int32_t(CurResFile()))); }
+// OSErr GetTopResourceFile(ResFileRefNum *): the host's Resource Manager answers, as for CurResFile (Kill Monty).
+B32_THUNK(_GetTopResourceFile) {
+    GuestAddr out = c.args.ptr();
+    ResFileRefNum top = 0;
+    OSErr err = GetTopResourceFile(&top);
+    if (out) c.mem.write<int16_t>(out, top);
+    c.ret(uint32_t(int32_t(err)));
+}
+// OSErr GetNextResourceFile(ResFileRefNum, ResFileRefNum *next): the host's Resource Manager answers (Kill Monty).
+B32_THUNK(_GetNextResourceFile) {
+    ResFileRefNum current = ResFileRefNum(int16_t(c.args.u32()));
+    GuestAddr out = c.args.ptr();
+    ResFileRefNum next = 0;
+    OSErr err = GetNextResourceFile(current, &next);
+    if (out) c.mem.write<int16_t>(out, next);
+    c.ret(uint32_t(int32_t(err)));
+}
 B32_THUNK(_CloseResFile) {
     ResFileRefNum number = ResFileRefNum(int16_t(c.args.u32()));
     static const bool trace = getenv("B32_TRACE_RESFILES") != nullptr;

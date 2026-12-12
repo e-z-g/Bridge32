@@ -596,6 +596,23 @@ B32_THUNK(_CVDisplayLinkSetOutputCallback) {
     auto *callback = new GuestLinkCallback{function, c.args.ptr()};
     c.ret(uint32_t(CVDisplayLinkSetOutputCallback(link, displayLinkFired, callback)));
 }
+// OSErr DMRegisterExtendedNotifyProc(DMExtendedNotificationUPP, void *userData, unsigned short flags,
+// DMProcessInfoPtr): accepted; display changes are not reported to it (Amju Super Cool Pool).
+B32_THUNK(_DMRegisterExtendedNotifyProc) {
+    c.args.ptr();
+    c.args.ptr();
+    c.args.u32();
+    c.args.ptr();
+    c.ret(0);
+}
+// CGDirectDisplayID CVDisplayLinkGetCurrentCGDisplay(CVDisplayLinkRef) (1112 episode 03)
+B32_THUNK(_CVDisplayLinkGetCurrentCGDisplay) { c.ret(CVDisplayLinkGetCurrentCGDisplay(linkArg(c))); }
+// uint32_t CGShieldingWindowID(CGDirectDisplayID): the host no longer has it; kCGNullWindowID (0), the window
+// Bridge32 shows a captured display in being AppKit's (TurboRacing).
+B32_THUNK(_CGShieldingWindowID) {
+    c.args.u32();
+    c.ret(0);
+}
 B32_THUNK(_CVDisplayLinkSetCurrentCGDisplayFromOpenGLContext) {
     CVDisplayLinkRef link = linkArg(c);
     CGLContextObj context = b32::appkit::cglFromGuest(c.args.u32());
@@ -1667,10 +1684,16 @@ B32_THUNK(_IOCreatePlugInInterfaceForService) {
 }
 B32_THUNK(_IODestroyPlugInInterface) { c.ret(kIOReturnSuccess); }
 
-B32_THUNK(_IOHIDManagerCreate) {
+namespace {
+id hidManager() {
     static id manager = [[NSObject alloc] init];
-    c.ret(bridge(c).toGuest(manager));
+    return manager;
 }
+}  // namespace
+B32_THUNK(_IOHIDManagerCreate) { c.ret(bridge(c).toGuest(hidManager())); }
+// CFTypeID IOHIDManagerGetTypeID(void): the type IOHIDManagerCreate's object has, so a CFGetTypeID test of it
+// passes (Pax Britannica).
+B32_THUNK(_IOHIDManagerGetTypeID) { c.ret(uint32_t(CFGetTypeID((__bridge CFTypeRef)hidManager()))); }
 // CFSetRef IOHIDManagerCopyDevices(IOHIDManagerRef): no devices, an empty set at +1 (Unity 4 and 5 players count
 // it; NULL stopped Expendabros, PAC-MAN 256 and shadowbug).
 B32_THUNK(_IOHIDManagerCopyDevices) {
@@ -1904,6 +1927,15 @@ B32_THUNK(_AbsoluteToDuration) {
     mach_timebase_info(&base);
     uint64_t ticks = c.args.u64();
     c.ret(uint32_t(ticks * base.numer / base.denom / 1000000));
+}
+// Duration AbsoluteDeltaToDuration(AbsoluteTime left, AbsoluteTime right): left less right, as AbsoluteToDuration
+// gives it (milliseconds); 0 when right is the later (Amju Pet Zoo).
+B32_THUNK(_AbsoluteDeltaToDuration) {
+    mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    uint64_t left = c.args.u64(), right = c.args.u64();
+    uint64_t ms = left > right ? (left - right) * base.numer / base.denom / 1000000 : 0;
+    c.ret(uint32_t(std::min<uint64_t>(ms, 0x7fffffff)));
 }
 B32_THUNK(_CFBundleGetValueForInfoDictionaryKey) {
     CFBundleRef bundle = (CFBundleRef)bridge(c).toHost(c.args.ptr());

@@ -127,6 +127,16 @@ B32_THUNK(__dyld_get_image_header) {
     uint32_t i = c.args.u32();
     c.ret(i < c.rt.imageCount() ? c.rt.imageAt(i).base : 0);
 }
+// const struct mach_header *_dyld_get_image_header_containing_address(const void *) (10.5 dyld.h): the image whose
+// range holds the address, else NULL (Lobster Petting).
+B32_THUNK(__dyld_get_image_header_containing_address) {
+    GuestAddr address = c.args.ptr();
+    for (size_t i = 0; i < c.rt.imageCount(); i++) {
+        const auto &image = c.rt.imageAt(i);
+        if (address >= image.base && address < image.end) return c.ret(image.base);
+    }
+    c.ret(0);
+}
 // NSObjectFileImage and NSModule: a bundle loaded by the old calls, from a file or from memory (Steam's CEG stub
 // decrypts its DRM bundle into vm_allocate memory and links it with these). Bridge32's loader reads files, so bytes
 // from memory are written to ~/Library/Application Support/Bridge32/From memory/<checksum>.bundle first. An object

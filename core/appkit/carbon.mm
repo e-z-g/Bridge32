@@ -1533,6 +1533,66 @@ B32_THUNK(_LongDateString) {
 B32_THUNK(_GetTextEncodingBase) { c.ret(c.args.u32() & 0xffff); }
 // long SetCurrentA5(void): 68k's application globals register, which has no meaning here; 0 (Argonaut - 2149).
 B32_THUNK(_SetCurrentA5) { c.ret(0); }
+// void InstallDebugAssertOutputHandler(DebugAssertOutputHandlerUPP): assertion messages are never sent to it
+// (Singleplayer).
+B32_THUNK(_InstallDebugAssertOutputHandler) { c.args.ptr(); }
+// DMExtendedNotificationUPP NewDMExtendedNotificationUPP(proc): the routine itself (Amju Super Cool Pool).
+B32_THUNK(_NewDMExtendedNotificationUPP) { c.ret(c.args.ptr()); }
+// OSStatus LSSetDefaultHandlerForURLScheme(CFStringRef scheme, CFStringRef bundleID): not done, since it changes
+// which program the Mac opens such links with, and noErr returned (Mos Speedrun).
+B32_THUNK(_LSSetDefaultHandlerForURLScheme) {
+    NSString *scheme = (NSString *)c.rt.bridge().toHost(c.args.ptr());
+    c.args.ptr();
+    log("LSSetDefaultHandlerForURLScheme(%s): not done, the Mac's default handler stays", [scheme isKindOfClass:[NSString class]] ? scheme.UTF8String : "?");
+    c.ret(0);
+}
+// int asl_add_log_file(aslclient, int fd): accepted; the program's ASL messages go to Bridge32's own log as before
+// (Christmas Crisis).
+B32_THUNK(_asl_add_log_file) {
+    c.args.ptr();
+    c.args.i32();
+    c.ret(0);
+}
+// The Unicode collator (10.4u UnicodeUtilities.h), the host's: UCCreateCollator(LocaleRef, LocaleOperationVariant,
+// UCCollateOptions, CollatorRef *) with the current locale whatever the guest names (Enigma), UCCompareText(
+// CollatorRef, const UniChar *, UniCharCount, const UniChar *, UniCharCount, Boolean *equivalent, SInt32 *order),
+// UCDisposeCollator(CollatorRef *). The collator is a handle.
+B32_THUNK(_UCCreateCollator) {
+    c.args.ptr();
+    uint32_t variant = c.args.u32(), options = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    CollatorRef collator = nullptr;
+    OSStatus err = UCCreateCollator(nullptr, variant, options, &collator);
+    if (out) c.mem.write<uint32_t>(out, collator ? hostHandle(collator) : 0);
+    c.ret(uint32_t(err));
+}
+B32_THUNK(_UCCompareText) {
+    auto collator = static_cast<CollatorRef>(hostPointer(c.args.u32()));
+    GuestAddr text1 = c.args.ptr();
+    uint32_t length1 = c.args.u32();
+    GuestAddr text2 = c.args.ptr();
+    uint32_t length2 = c.args.u32();
+    GuestAddr equivalentOut = c.args.ptr(), orderOut = c.args.ptr();
+    std::vector<UniChar> a(length1 + 1), b(length2 + 1);
+    for (uint32_t i = 0; i < length1; i++) a[i] = c.mem.read<uint16_t>(text1 + i * 2);
+    for (uint32_t i = 0; i < length2; i++) b[i] = c.mem.read<uint16_t>(text2 + i * 2);
+    Boolean equivalent = false;
+    SInt32 order = 0;
+    OSStatus err = UCCompareText(collator, a.data(), length1, b.data(), length2, &equivalent, &order);
+    if (equivalentOut) c.mem.write<uint8_t>(equivalentOut, equivalent);
+    if (orderOut) c.mem.write<int32_t>(orderOut, order);
+    c.ret(uint32_t(err));
+}
+B32_THUNK(_UCDisposeCollator) {
+    GuestAddr in = c.args.ptr();
+    uint32_t handle = in ? c.mem.read<uint32_t>(in) : 0;
+    if (auto collator = static_cast<CollatorRef>(hostPointer(handle))) {
+        forgetHostHandle(collator);
+        UCDisposeCollator(&collator);
+    }
+    if (in) c.mem.write<uint32_t>(in, 0);
+    c.ret(0);
+}
 // void ReadLocation(MachineLocation *): latitude and longitude (not known: 0), then the offset from GMT in
 // seconds in the low three bytes, under a byte that is 0x80 during daylight saving time.
 B32_THUNK(_ReadLocation) {

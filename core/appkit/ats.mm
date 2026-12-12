@@ -502,6 +502,18 @@ B32_THUNK(_ATSUGetFontIDs) {
     if (countOut) c.mem.write<uint32_t>(countOut, uint32_t(fonts.size()));
     c.ret(0);
 }
+// CGFontRef CGFontCreateWithPlatformFont(void *platformFontReference): the reference points to an ATSFontRef, one of
+// the font numbers here; the face's CGFont, retained (Singleplayer).
+B32_THUNK(_CGFontCreateWithPlatformFont) {
+    GuestAddr reference = c.args.ptr();
+    uint32_t number = reference ? c.mem.read<uint32_t>(reference) : 0;
+    std::lock_guard guard(fontsLock);
+    if (!fontOf(number)) return c.ret(0);
+    CTFontRef face = copyFace(number, 12, false);
+    CGFontRef font = CTFontCopyGraphicsFont(face, nullptr);
+    CFRelease(face);
+    c.ret(c.rt.bridge().toGuest((id)font));
+}
 // OSStatus ATSFontIteratorRelease(ATSFontIterator *)
 B32_THUNK(_ATSFontIteratorRelease) {
     GuestAddr in = c.args.ptr();

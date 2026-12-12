@@ -305,6 +305,19 @@ B32_THUNK(_CGContextStrokeLineSegments) {
 }
 
 B32_THUNK(_CGColorSpaceCreateDeviceRGB) { c.ret(c.rt.bridge().toGuest((id)CGColorSpaceCreateDeviceRGB())); }
+// CGColorSpaceRef CGColorSpaceCreateCalibratedRGB(const CGFloat white[3], black[3], gamma[3], matrix[9]): the guest's
+// CGFloat is a float (Kill Dr Cote).
+B32_THUNK(_CGColorSpaceCreateCalibratedRGB) {
+    GuestAddr in[4] = {c.args.ptr(), c.args.ptr(), c.args.ptr(), c.args.ptr()};
+    const int counts[4] = {3, 3, 3, 9};
+    CGFloat values[4][9] = {};
+    for (int a = 0; a < 4; a++)
+        for (int i = 0; in[a] && i < counts[a]; i++) values[a][i] = c.mem.read<float>(in[a] + uint32_t(i) * 4);
+    if (!in[0]) return c.ret(0);
+    CGColorSpaceRef space = CGColorSpaceCreateCalibratedRGB(values[0], in[1] ? values[1] : nullptr, in[2] ? values[2] : nullptr,
+                                                            in[3] ? values[3] : nullptr);
+    c.ret(c.rt.bridge().toGuest((id)space));
+}
 B32_THUNK(_CGColorSpaceRelease) { CGColorSpaceRelease(ref<CGColorSpaceRef>(c)); }
 B32_THUNK(_CGImageGetWidth) { c.ret(uint32_t(CGImageGetWidth(ref<CGImageRef>(c)))); }
 B32_THUNK(_CGImageGetHeight) { c.ret(uint32_t(CGImageGetHeight(ref<CGImageRef>(c)))); }

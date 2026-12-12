@@ -227,6 +227,64 @@ NSString *hfsFromPOSIX(NSString *posix) {
 }
 }  // namespace
 // CFURLRef CFURLCreateWithFileSystemPath(CFAllocatorRef, CFStringRef, CFURLPathStyle, Boolean isDirectory)
+// Boolean CFCalendarDecomposeAbsoluteTime(CFCalendarRef, CFAbsoluteTime, const char *componentDesc, int *...) and
+// CFCalendarComposeAbsoluteTime(CFCalendarRef, CFAbsoluteTime *, const char *componentDesc, int...) (10.5
+// CFCalendar.h): variadic, so the host's own is called a letter at a time to decompose, and with up to eight values
+// to compose; the letters are the host's to read (SquareBid).
+B32_THUNK(_CFCalendarDecomposeAbsoluteTime) {
+    auto calendar = (__bridge CFCalendarRef)c.rt.bridge().toHost(c.args.ptr());
+    double at = c.args.f64();
+    std::string desc = c.mem.cstr(c.args.ptr());
+    bool ok = calendar != nullptr;
+    for (char letter : desc) {
+        GuestAddr out = c.args.ptr();
+        const char one[2] = {letter, 0};
+        int value = 0;
+        ok = ok && CFCalendarDecomposeAbsoluteTime(calendar, at, one, &value);
+        if (out) c.mem.write<int32_t>(out, value);
+    }
+    c.ret(ok ? 1 : 0);
+}
+B32_THUNK(_CFCalendarComposeAbsoluteTime) {
+    auto calendar = (__bridge CFCalendarRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr atOut = c.args.ptr();
+    std::string desc = c.mem.cstr(c.args.ptr());
+    int v[8] = {};
+    for (size_t i = 0; i < desc.size() && i < 8; i++) v[i] = c.args.i32();
+    CFAbsoluteTime at = 0;
+    const char *d = desc.c_str();
+    Boolean ok = false;
+    if (calendar && desc.size() <= 8) {
+        switch (desc.size()) {
+        case 0: ok = CFCalendarComposeAbsoluteTime(calendar, &at, d); break;
+        case 1: ok = CFCalendarComposeAbsoluteTime(calendar, &at, d, v[0]); break;
+        case 2: ok = CFCalendarComposeAbsoluteTime(calendar, &at, d, v[0], v[1]); break;
+        case 3: ok = CFCalendarComposeAbsoluteTime(calendar, &at, d, v[0], v[1], v[2]); break;
+        case 4: ok = CFCalendarComposeAbsoluteTime(calendar, &at, d, v[0], v[1], v[2], v[3]); break;
+        case 5: ok = CFCalendarComposeAbsoluteTime(calendar, &at, d, v[0], v[1], v[2], v[3], v[4]); break;
+        case 6: ok = CFCalendarComposeAbsoluteTime(calendar, &at, d, v[0], v[1], v[2], v[3], v[4], v[5]); break;
+        case 7: ok = CFCalendarComposeAbsoluteTime(calendar, &at, d, v[0], v[1], v[2], v[3], v[4], v[5], v[6]); break;
+        case 8: ok = CFCalendarComposeAbsoluteTime(calendar, &at, d, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]); break;
+        }
+    }
+    if (atOut && ok) c.mem.write<double>(atOut, at);
+    c.ret(ok ? 1 : 0);
+}
+// CFAbsoluteTime CFGregorianDateGetAbsoluteTime(CFGregorianDate, CFTimeZoneRef) (10.5 CFDate.h): the date passed
+// by value, 16 bytes on i386: year SInt32 at 0, month, day, hour, minute SInt8 at 4 to 7, second double at 8
+// (Christmas Crisis).
+B32_THUNK(_CFGregorianDateGetAbsoluteTime) {
+    CFGregorianDate date;
+    date.year = c.args.i32();
+    uint32_t packed = c.args.u32();
+    date.month = SInt8(packed), date.day = SInt8(packed >> 8), date.hour = SInt8(packed >> 16), date.minute = SInt8(packed >> 24);
+    date.second = c.args.f64();
+    auto zone = (__bridge CFTimeZoneRef)c.rt.bridge().toHost(c.args.ptr());
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    c.retF64(CFGregorianDateGetAbsoluteTime(date, zone));
+#pragma clang diagnostic pop
+}
 B32_THUNK(_CFURLCreateWithFileSystemPath) {
     c.args.ptr();
     NSString *path = (NSString *)bridge(c).toHost(c.args.ptr());

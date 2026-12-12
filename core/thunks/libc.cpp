@@ -995,6 +995,11 @@ B32_THUNK(_putwc) {
     wchar_t ch = wchar_t(c.args.u32());
     c.ret(uint32_t(std::putwc(ch, hostFile(c, c.args.ptr()))));
 }
+// wint_t fputwc(wchar_t, FILE *): as putwc (Gridlock).
+B32_THUNK(_fputwc) {
+    wchar_t ch = wchar_t(c.args.u32());
+    c.ret(uint32_t(std::fputwc(ch, hostFile(c, c.args.ptr()))));
+}
 B32_THUNK(_ungetwc) {
     wint_t ch = c.args.u32();
     c.ret(uint32_t(std::ungetwc(ch, hostFile(c, c.args.ptr()))));

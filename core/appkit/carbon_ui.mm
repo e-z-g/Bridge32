@@ -3290,6 +3290,34 @@ B32_THUNK(_HIViewGetFrame) {
     writeHIRect(c, out, ((NSView *)control->view).frame);
     c.ret(0);
 }
+// OSStatus HIViewGetSubviewHit(HIViewRef, const HIPoint *, Boolean deep, HIViewRef *out): the control under the point
+// (in the view's coordinates), one of its own subviews or, deep, the deepest, by AppKit's hit test; 0 if none
+// (AlterAeon).
+B32_THUNK(_HIViewGetSubviewHit) {
+    CControl *control = controlOf(c.args.ptr());
+    GuestAddr point = c.args.ptr();
+    bool deep = c.args.u32() & 0xff;
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    if (!control || !control->view || !point) return c.ret(control ? 0 : uint32_t(kControlNotFound));
+    NSPoint p = NSMakePoint(c.mem.read<float>(point), c.mem.read<float>(point + 4));
+    NSView *view = (NSView *)control->view;
+    __block NSView *hit = nil;
+    runOnMainThread(^{
+        for (NSView *sub in view.subviews.reverseObjectEnumerator) {
+            NSPoint inSuper = [view convertPoint:p toView:sub.superview];
+            if (sub.hidden || !NSPointInRect(inSuper, sub.frame)) continue;
+            hit = sub;
+            if (deep)
+                for (NSView *deeper = [sub hitTest:inSuper]; deeper && deeper != sub; deeper = deeper.superview)
+                    if (controlByView.count(deeper)) { hit = deeper; break; }
+            break;
+        }
+    });
+    auto it = hit ? controlByView.find(hit) : controlByView.end();
+    if (out && it != controlByView.end()) c.mem.write<uint32_t>(out, it->second->handle);
+    c.ret(0);
+}
 // OSStatus HIViewSetFrame(HIViewRef, const HIRect *), HIViewSetVisible(HIViewRef, Boolean), HIViewSetNeedsDisplay(
 // HIViewRef, Boolean)
 B32_THUNK(_HIViewSetFrame) {
@@ -3934,6 +3962,19 @@ B32_THUNK(_GetKeyboardFocus) {
     auto it = keyboardFocus.find(window);
     if (out) c.mem.write<uint32_t>(out, it == keyboardFocus.end() ? 0 : it->second);
     c.ret(0);
+}
+// Boolean HIViewSubtreeContainsFocus(HIViewRef): whether the control SetKeyboardFocus gave its window is the view or
+// inside it (Plort).
+B32_THUNK(_HIViewSubtreeContainsFocus) {
+    CControl *control = controlOf(c.args.ptr());
+    if (!control || !control->window || !control->view) return c.ret(0);
+    auto it = keyboardFocus.find(control->window->handle);
+    CControl *focus = it == keyboardFocus.end() ? nullptr : controlOf(it->second);
+    if (!focus || !focus->view) return c.ret(0);
+    __block bool inside = false;
+    NSView *view = (NSView *)control->view, *focused = (NSView *)focus->view;
+    runOnMainThread(^{ inside = [focused isDescendantOf:view]; });
+    c.ret(inside ? 1 : 0);
 }
 // OSErr SetKeyboardFocus(WindowRef, ControlRef, ControlFocusPart): a view made first responder; a custom control
 // (CreateCustomControl's) told by kEventControlSetFocusPart (7), the control that had the focus first with no part (0).
@@ -5815,6 +5856,18 @@ B32_THUNK(_GetGlobalMouse) {
     c.mem.write<int16_t>(out, int16_t(p.y));
     c.mem.write<int16_t>(out + 2, int16_t(p.x));
 }
+// OSStatus HIGetMousePosition(HICoordinateSpace, void *object, HIPoint *) (10.5): the mouse in the space asked, as
+// HIPointConvert converts (AlterAeon, Tiles).
+B32_THUNK(_HIGetMousePosition) {
+    uint32_t space = c.args.u32();
+    GuestAddr object = c.args.ptr(), out = c.args.ptr();
+    NSPoint p = pointFromGlobal(guestGlobalMouse(), space, object);
+    if (out) {
+        c.mem.write<float>(out, float(p.x));
+        c.mem.write<float>(out + 4, float(p.y));
+    }
+    c.ret(0);
+}
 B32_THUNK(_GetMouse) {
     GuestAddr out = c.args.ptr();
     NSPoint p = guestGlobalMouse();
@@ -7103,6 +7156,118 @@ B32_THUNK(_CreateBevelButtonControl) {
     if (w) w->controls.push_back(control);
     if (out) c.mem.write<uint32_t>(out, control->handle);
     c.ret(0);
+}
+// OSStatus CreatePushButtonControl(WindowRef, const Rect *, CFStringRef title, ControlRef *out): a push button
+// with the title (Bug Defender).
+B32_THUNK(_CreatePushButtonControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect bounds = rect ? readRect(c, rect) : NSZeroRect;
+    NSString *title = (NSString *)bridge(c).toHost(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    NSString *label = [title isKindOfClass:[NSString class]] ? title : @"";
+    auto *control = new CControl{};
+    control->handle = newHandle(c);
+    control->target = makeTarget(c, w ? w->target : 0);
+    control->window = w;
+    control->kind = Kind::Button;
+    __block NSButton *button = nil;
+    runOnMainThread(^{
+        button = [NSButton buttonWithTitle:label target:responder() action:@selector(fire:)];
+        button.bezelStyle = NSBezelStyleRounded;
+        button.frame = bounds;
+        if (w) [w->content addSubview:button];
+    });
+    control->view = button;
+    controlByView[button] = control;
+    controls[control->handle] = control;
+    if (w) w->controls.push_back(control);
+    if (out) c.mem.write<uint32_t>(out, control->handle);
+    c.ret(0);
+}
+// OSStatus CreatePopupButtonControl(WindowRef, const Rect *, CFStringRef title, MenuID, Boolean variableWidth,
+// SInt16 titleWidth, SInt16 titleJustification, Style titleStyle, ControlRef *out): a popup with the menu of that
+// id (menusById) and the title on its left, as a nib's popup (Bug Defender).
+B32_THUNK(_CreatePopupButtonControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
+    NSString *title = (NSString *)bridge(c).toHost(c.args.ptr());
+    int16_t menuID = int16_t(c.args.u32());
+    c.args.u32();
+    int16_t titleWidth = int16_t(c.args.u32());
+    c.args.u32();
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (![title isKindOfClass:[NSString class]]) title = @"";
+    auto found = menusById.find(menuID);
+    CMenu *menu = found == menusById.end() ? nullptr : menuOf(found->second);
+    auto *control = new CControl{};
+    control->handle = newHandle(c);
+    control->target = makeTarget(c, w ? w->target : 0);
+    control->window = w;
+    control->kind = Kind::Popup;
+    control->menu = menu;
+    control->value = control->minimum = 1;
+    __block NSPopUpButton *popup = nil;
+    __block NSTextField *label = nil;
+    runOnMainThread(^{
+        NSRect popupFrame = frame;
+        if (title.length) {
+            CGFloat width = titleWidth > 0 ? titleWidth
+                : [title sizeWithAttributes:@{NSFontAttributeName : [NSFont systemFontOfSize:NSFont.systemFontSize]}].width + 8;
+            label = makeLabel(title, NSMakeRect(frame.origin.x, frame.origin.y + 2, width, frame.size.height), NO);
+            if (w) [w->content addSubview:label];
+            popupFrame.origin.x += width;
+            popupFrame.size.width -= width;
+        }
+        popup = [[NSPopUpButton alloc] initWithFrame:popupFrame pullsDown:NO];
+        popup.autoenablesItems = NO;
+        if (menu) {
+            popup.menu = menu->menu;
+            for (NSMenuItem *item in menu->menu.itemArray) item.target = nil, item.action = nil;
+        }
+        popup.target = responder();
+        popup.action = @selector(fire:);
+        if (w) [w->content addSubview:popup];
+    });
+    control->view = popup;
+    control->label = label;
+    control->maximum = int32_t(popup.numberOfItems);
+    controlByView[popup] = control;
+    controls[control->handle] = control;
+    if (w) w->controls.push_back(control);
+    if (out) c.mem.write<uint32_t>(out, control->handle);
+    c.ret(0);
+}
+// OSStatus HIWindowChangeAttributes(WindowRef, const int *set, const int *clear) (10.5): lists of attribute numbers
+// ending in 0; accepted, the window's look left as it is (Jetbot).
+B32_THUNK(_HIWindowChangeAttributes) {
+    c.args.ptr();
+    c.args.ptr();
+    c.args.ptr();
+    c.ret(0);
+}
+// OSStatus HIImageViewSetScaleToFit(HIViewRef, Boolean) (StuntPlayground) and HIWindowSetContentBorderThickness(
+// HIWindowRef, const HIContentBorderMetrics *) (Jetbot): accepted; neither changes what is drawn here.
+B32_THUNK(_HIImageViewSetScaleToFit) {
+    c.args.ptr();
+    c.args.u32();
+    c.ret(0);
+}
+B32_THUNK(_HIWindowSetContentBorderThickness) {
+    c.args.ptr();
+    c.args.ptr();
+    c.ret(0);
+}
+// Boolean QDSwapPort(CGrafPtr new, CGrafPtr *old): the current port set, the one before given back; true when it
+// changed (iXiangQi).
+B32_THUNK(_QDSwapPort) {
+    GuestAddr port = c.args.ptr(), old = c.args.ptr();
+    GuestAddr before = currentPort;
+    if (old) c.mem.write<uint32_t>(old, before);
+    b32::appkit::setCurrentPort(c.rt, port);
+    c.ret(port != before ? 1 : 0);
 }
 // OSStatus HIViewSetLayoutInfo(HIViewRef, const HILayoutInfo *), HIViewGetLayoutInfo(HIViewRef, HILayoutInfo *):
 // views here don't lay themselves out; the caller's structure is left as it gave it.

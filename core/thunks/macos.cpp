@@ -258,6 +258,8 @@ B32_THUNK(_fesetenv) { c.ret(0); }
 B32_THUNK(_fesetround) { c.ret(0); }
 // int fetestexcept(int excepts): the guest's floating-point exception flags aren't kept (fegetenv and fesetenv above
 // do nothing), so none is reported raised.
+// int feclearexcept(int): the guest's floating-point flags aren't kept, as fetestexcept reports none (Gridlock).
+B32_THUNK(_feclearexcept) { c.ret(0); }
 B32_THUNK(_fetestexcept) { c.ret(0); }
 B32_THUNK(_fegetround) { c.ret(0); }
 
