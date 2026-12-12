@@ -11,6 +11,7 @@
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
+#include "core/thunks/CTable.h"
 
 #import <AppKit/AppKit.h>
 
@@ -1867,7 +1868,9 @@ B32_THUNK(_SetWTitle) {
     GuestAddr title = c.args.ptr();
     if (!w || !title) return;
     std::string text(c.mem.ptr<char>(title + 1), c.mem.read<uint8_t>(title));
-    w->window.title = [[[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSMacOSRomanStringEncoding] autorelease] ?: @"";
+    NSString *string = [[[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSMacOSRomanStringEncoding] autorelease] ?: @"";
+    NSWindow *ns = w->window;
+    runOnMainThread(^{ ns.title = string; });
 }
 namespace {
 void disposeWindow(Call &c, GuestAddr handle);
@@ -2104,8 +2107,12 @@ B32_THUNK(_GetWRefCon) {
 }
 B32_THUNK(_SetWindowTitleWithCFString) {
     CWindow *w = windowOf(c.args.ptr());
-    NSString *title = object(c);
-    if (w) w->window.title = title ?: @"";
+    NSString *title = [[object(c) copy] autorelease] ?: @"";
+    // On the main thread: AppKit throws when a window's title is set from another (Jetbot sets it from its own thread).
+    if (w) {
+        NSWindow *ns = w->window;
+        runOnMainThread(^{ ns.title = title; });
+    }
     c.ret(0);
 }
 // OSStatus CopyWindowTitleAsCFString(WindowRef, CFStringRef *out): the window's title, a new string the caller releases
@@ -2255,6 +2262,123 @@ B32_THUNK(_HIViewConvertPoint) {
     });
     c.mem.write<float>(point, float(result.x));
     c.mem.write<float>(point + 4, float(result.y));
+    c.ret(0);
+}
+// OSStatus HIViewConvertRect(HIRect *, HIViewRef from, HIViewRef to): as HIViewConvertPoint, the rectangle's
+// corners (Jetbot).
+B32_THUNK(_HIViewConvertRect) {
+    GuestAddr rect = c.args.ptr();
+    CControl *from = controlOf(c.args.ptr()), *to = controlOf(c.args.ptr());
+    CWindow *w = from ? from->window : to ? to->window : nullptr;
+    if (!rect || !w) return c.ret(rect ? 0 : uint32_t(-50));
+    NSRect r = NSMakeRect(c.mem.read<float>(rect), c.mem.read<float>(rect + 4), c.mem.read<float>(rect + 8), c.mem.read<float>(rect + 12));
+    NSView *content = w->content, *fromView = from ? (NSView *)from->view : nil, *toView = to ? (NSView *)to->view : nil;
+    __block NSRect result = r;
+    runOnMainThread(^{
+        NSRect inContent = fromView ? [fromView convertRect:r toView:content] : r;
+        result = toView ? [toView convertRect:inContent fromView:content] : inContent;
+    });
+    c.mem.write<float>(rect, float(result.origin.x));
+    c.mem.write<float>(rect + 4, float(result.origin.y));
+    c.mem.write<float>(rect + 8, float(result.size.width));
+    c.mem.write<float>(rect + 12, float(result.size.height));
+    c.ret(0);
+}
+// OSStatus HIViewSetTextFont(HIViewRef, HIViewPartCode, CTFontRef) (10.5): the font of a view that shows text
+// (Singleplayer).
+B32_THUNK(_HIViewSetTextFont) {
+    CControl *control = controlOf(c.args.ptr());
+    c.args.u32();
+    id font = bridge(c).toHost(c.args.ptr());
+    if (!control) return c.ret(uint32_t(kControlNotFound));
+    id view = control->view;
+    if ([font isKindOfClass:[NSFont class]] && [view respondsToSelector:@selector(setFont:)])
+        runOnMainThread(^{ [view setFont:font]; });
+    c.ret(0);
+}
+// OSStatus HIViewSetTextHorizontalFlush(HIViewRef, HIViewPartCode, HIThemeTextHorizontalFlush): a text field's
+// alignment, left (0), centre (1) or right (2) (HITheme.h); Singleplayer. HIViewSetTextVerticalFlush: accepted.
+B32_THUNK(_HIViewSetTextHorizontalFlush) {
+    CControl *control = controlOf(c.args.ptr());
+    c.args.u32();
+    uint32_t flush = c.args.u32();
+    if (!control) return c.ret(uint32_t(kControlNotFound));
+    id view = control->view;
+    if (flush <= 2 && [view isKindOfClass:[NSTextField class]])
+        runOnMainThread(^{
+            ((NSTextField *)view).alignment = flush == 1 ? NSTextAlignmentCenter : flush == 2 ? NSTextAlignmentRight : NSTextAlignmentLeft;
+        });
+    c.ret(0);
+}
+B32_THUNK(_HIViewSetTextVerticalFlush) {
+    CControl *control = controlOf(c.args.ptr());
+    c.args.u32();
+    c.args.u32();
+    c.ret(control ? 0 : uint32_t(kControlNotFound));
+}
+// Boolean HIViewIsActive(HIViewRef, Boolean *latentActive): whether its window is active, as IsWindowActive.
+B32_THUNK(_HIViewIsActive) {
+    CControl *control = controlOf(c.args.ptr());
+    GuestAddr latent = c.args.ptr();
+    __block bool active = false;
+    if (control && control->window) {
+        NSWindow *ns = control->window->window;
+        runOnMainThread(^{ active = ns.keyWindow || ns.mainWindow; });
+    }
+    if (latent) c.mem.write<uint8_t>(latent, 1);
+    c.ret(active ? 1 : 0);
+}
+// OSStatus HIViewSetZOrder(HIViewRef, HIViewZOrderOp, HIViewRef other) (Jetbot): the view put above (1) or below
+// (2) the other, or all its siblings.
+B32_THUNK(_HIViewSetZOrder) {
+    CControl *control = controlOf(c.args.ptr());
+    uint32_t op = c.args.u32();
+    CControl *other = controlOf(c.args.ptr());
+    if (!control) return c.ret(uint32_t(kControlNotFound));
+    NSView *view = (NSView *)control->view, *relative = other ? (NSView *)other->view : nil;
+    runOnMainThread(^{
+        NSView *parent = view.superview;
+        if (!parent || (relative && relative.superview != parent)) return;
+        [view retain];
+        [view removeFromSuperview];
+        [parent addSubview:view positioned:op == 2 ? NSWindowBelow : NSWindowAbove relativeTo:relative];
+        [view release];
+    });
+    c.ret(0);
+}
+// OSStatus HIViewSetNeedsDisplayInShape(HIViewRef, HIShapeRef, Boolean): the whole view, as InRegion.
+B32_THUNK(_HIViewSetNeedsDisplayInShape) {
+    CControl *control = controlOf(c.args.ptr());
+    c.args.ptr();
+    bool needs = c.args.u32() & 0xff;
+    if (control && needs) runOnMainThread(^{ ((NSView *)control->view).needsDisplay = YES; });
+    c.ret(control ? 0 : uint32_t(kControlNotFound));
+}
+// OSStatus HIViewNewTrackingArea(HIViewRef, HIShapeRef, HIViewTrackingAreaID (UInt64), HIViewTrackingAreaRef *) and
+// HIViewDisposeTrackingArea(HIViewTrackingAreaRef): a number stands for the area; no mouse-entered or -exited
+// events are sent for it.
+B32_THUNK(_HIViewNewTrackingArea) {
+    c.args.ptr();
+    c.args.ptr();
+    c.args.u64();
+    GuestAddr out = c.args.ptr();
+    static uint32_t next = 1;
+    if (out) c.mem.write<uint32_t>(out, next++);
+    c.ret(0);
+}
+B32_THUNK(_HIViewDisposeTrackingArea) {
+    c.args.ptr();
+    c.ret(0);
+}
+// OSStatus HIWindowSetProxyFSRef(WindowRef, const FSRef *): no proxy icon here, as RemoveWindowProxy.
+B32_THUNK(_HIWindowSetProxyFSRef) {
+    c.args.ptr();
+    c.args.ptr();
+    c.ret(0);
+}
+// Boolean IsWindowUpdatePending(WindowRef): false; updates are drawn as they are asked for.
+B32_THUNK(_IsWindowUpdatePending) {
+    c.args.ptr();
     c.ret(0);
 }
 // OSStatus HIGrowBoxViewSetTransparent(HIViewRef, Boolean): no grow box is drawn here (Jetbot).
@@ -3028,19 +3152,66 @@ B32_THUNK(_InstallReceiveHandler) {
     c.args.ptr();
     c.ret(0);
 }
-// CMError CMGetDefaultProfileBySpace(OSType, CMProfileRef *), CMOpenProfile(CMProfileRef *, const CMProfileLocation *):
-// no ColorSync profiles here (cmProfileNotFound, -176).
+// ColorSync's profile objects are gone from macOS; a profile here is a host colour space made from the profile's
+// ICC data, its CMProfileRef the colour space's handle, and CGColorSpaceCreateWithPlatformColorSpace gives the
+// colour space back. wxWidgets 2.8 (Gridlock) opens the generic RGB profile so and draws into bitmaps with
+// nothing when it fails. CMGetDefaultProfileBySpace finds none (cmProfileNotFound, -176), as before.
 B32_THUNK(_CMGetDefaultProfileBySpace) {
     c.args.u32();
     GuestAddr out = c.args.ptr();
     if (out) c.mem.write<uint32_t>(out, 0);
     c.ret(uint32_t(int32_t(-176)));
 }
+namespace {
+void giveProfile(Call &c, GuestAddr out, CGColorSpaceRef space) {
+    if (out) c.mem.write<uint32_t>(out, space ? hostHandle(space) : 0);
+    c.ret(space ? 0 : uint32_t(int32_t(-176)));
+}
+}  // namespace
+// CMError CMOpenProfile(CMProfileRef *, const CMProfileLocation *): a CMProfileLocation (CMApplication.h, pack(2)) is
+// a short locType, then its union at 2: an FSSpec (1), a Handle (2), a path of 256 bytes (5), or a buffer pointer and
+// UInt32 size (6). Pointer (3) and procedure (4) profiles give no size and are not read.
 B32_THUNK(_CMOpenProfile) {
+    GuestAddr out = c.args.ptr(), location = c.args.ptr();
+    NSData *icc = nil;
+    int16_t type = location ? c.mem.read<int16_t>(location) : 0;
+    GuestAddr u = location + 2;
+    if (type == 1) {
+        std::string path = b32::appkit::specFilePath(c, u);
+        icc = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path.c_str()]];
+    } else if (type == 5) {
+        icc = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:c.mem.cstr(u)]];
+    } else if (type == 2) {
+        GuestAddr handle = c.mem.read<uint32_t>(u), block = handle ? c.mem.read<uint32_t>(handle) : 0;
+        if (block) icc = [NSData dataWithBytes:c.mem.ptr<void>(block) length:c.heap.sizeOf(block)];
+    } else if (type == 6) {
+        GuestAddr buffer = c.mem.read<uint32_t>(u);
+        uint32_t size = c.mem.read<uint32_t>(u + 4);
+        if (buffer && size) icc = [NSData dataWithBytes:c.mem.ptr<void>(buffer) length:size];
+    }
+    CGColorSpaceRef space = icc ? CGColorSpaceCreateWithICCData((__bridge CFDataRef)icc) : nullptr;
+    if (!space) log("CMOpenProfile: location type %d not read or not an ICC profile", type);
+    giveProfile(c, out, space);
+}
+// CMError CMGetSystemProfile(CMProfileRef *): the main display's colour space (Jetbot).
+B32_THUNK(_CMGetSystemProfile) {
     GuestAddr out = c.args.ptr();
-    c.args.ptr();
-    if (out) c.mem.write<uint32_t>(out, 0);
-    c.ret(uint32_t(int32_t(-176)));
+    giveProfile(c, out, CGDisplayCopyColorSpace(CGMainDisplayID()));
+}
+// CMError CMCloneProfileRef(CMProfileRef) and CMCloseProfile(CMProfileRef): the colour space retained and released.
+B32_THUNK(_CMCloneProfileRef) {
+    if (void *space = hostPointer(c.args.u32())) CFRetain(space);
+    c.ret(0);
+}
+B32_THUNK(_CMCloseProfile) {
+    if (void *space = hostPointer(c.args.u32())) CFRelease(space);
+    c.ret(0);
+}
+// CGColorSpaceRef CGColorSpaceCreateWithPlatformColorSpace(void *): the profile's colour space, retained.
+B32_THUNK(_CGColorSpaceCreateWithPlatformColorSpace) {
+    void *space = hostPointer(c.args.u32());
+    if (space) CFRetain(space);
+    c.ret(space ? bridge(c).toGuest((id)space) : 0);
 }
 // OSStatus PMSessionValidatePageFormat / PMSessionValidatePrintSettings(PMPrintSession, object, Boolean *changed):
 // nothing to change
@@ -3248,6 +3419,61 @@ B32_THUNK(_HIViewGetRoot) {
     CWindow *w = windowOf(c.args.ptr());
     c.ret(w ? rootViewOf(c, w)->handle : 0);
 }
+// HIViewRef HIViewGetSuperview(HIViewRef): the control whose view holds it, else its window's root view (Singleplayer).
+B32_THUNK(_HIViewGetSuperview) {
+    CControl *control = controlOf(c.args.ptr());
+    if (!control || !control->view) return c.ret(0);
+    __block NSView *parent = nil;
+    NSView *view = (NSView *)control->view;
+    runOnMainThread(^{ parent = view.superview; });
+    for (NSView *v = parent; v; v = v.superview)
+        if (auto it = controlByView.find(v); it != controlByView.end()) return c.ret(it->second->handle);
+    c.ret(control->window ? rootViewOf(c, control->window)->handle : 0);
+}
+// OSStatus GetBestControlRect(ControlRef, Rect *, SInt16 *baseLineOffset): the control at AppKit's fitting size from
+// its place; the baseline from the bottom, by its font (negative) (Singleplayer, AlterAeon).
+B32_THUNK(_GetBestControlRect) {
+    CControl *control = controlOf(c.args.ptr());
+    GuestAddr out = c.args.ptr(), baseline = c.args.ptr();
+    if (!control || !control->view) return c.ret(uint32_t(kControlNotFound));
+    NSView *view = (NSView *)control->view;
+    __block NSRect frame;
+    __block NSSize best;
+    __block CGFloat descender = 0;
+    runOnMainThread(^{
+        frame = view.frame;
+        best = view.fittingSize;
+        if ([view isKindOfClass:[NSControl class]] && ((NSControl *)view).font) descender = ((NSControl *)view).font.descender;
+    });
+    if (best.width <= 0 || best.height <= 0) best = frame.size;
+    if (out) {
+        c.mem.write<int16_t>(out, int16_t(frame.origin.y));
+        c.mem.write<int16_t>(out + 2, int16_t(frame.origin.x));
+        c.mem.write<int16_t>(out + 4, int16_t(frame.origin.y + std::ceil(best.height)));
+        c.mem.write<int16_t>(out + 6, int16_t(frame.origin.x + std::ceil(best.width)));
+    }
+    if (baseline) c.mem.write<int16_t>(baseline, int16_t(std::lround(descender)));
+    c.ret(0);
+}
+// OSStatus HITextViewSetBackgroundColor(HIViewRef, CGColorRef) (AlterAeon): a text view's background, when the view
+// is a text view or holds one.
+B32_THUNK(_HITextViewSetBackgroundColor) {
+    CControl *control = controlOf(c.args.ptr());
+    id color = bridge(c).toHost(c.args.ptr());
+    if (!control) return c.ret(uint32_t(kControlNotFound));
+    NSView *view = (NSView *)control->view;
+    CGColorRef cg = (__bridge CGColorRef)color;
+    if (color && CFGetTypeID(cg) == CGColorGetTypeID()) {
+        NSColor *ns = [NSColor colorWithCGColor:cg];
+        runOnMainThread(^{
+            NSTextView *text = [view isKindOfClass:[NSTextView class]] ? (NSTextView *)view
+                               : [view isKindOfClass:[NSScrollView class]] && [((NSScrollView *)view).documentView isKindOfClass:[NSTextView class]]
+                                   ? (NSTextView *)((NSScrollView *)view).documentView : nil;
+            text.backgroundColor = ns;
+        });
+    }
+    c.ret(0);
+}
 // WindowRef HIViewGetWindow(HIViewRef)
 B32_THUNK(_HIViewGetWindow) {
     CControl *control = controlOf(c.args.ptr());
@@ -3281,6 +3507,19 @@ B32_THUNK(_HIViewGetBounds) {
     GuestAddr out = c.args.ptr();
     if (!control || !control->view) return c.ret(uint32_t(kControlNotFound));
     writeHIRect(c, out, NSMakeRect(0, 0, ((NSView *)control->view).bounds.size.width, ((NSView *)control->view).bounds.size.height));
+    c.ret(0);
+}
+// OSStatus HIViewCopyShape(HIViewRef, HIViewPartCode, HIShapeRef *): the view's bounds as a rectangle, whatever the
+// part (Singleplayer).
+B32_THUNK(_HIViewCopyShape) {
+    CControl *control = controlOf(c.args.ptr());
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (!control || !control->view) return c.ret(uint32_t(kControlNotFound));
+    NSSize size = ((NSView *)control->view).bounds.size;
+    CGRect r = CGRectMake(0, 0, size.width, size.height);
+    HIShapeRef shape = HIShapeCreateWithRect(&r);
+    if (out) c.mem.write<uint32_t>(out, shape ? bridge(c).toGuest((__bridge id)shape) : 0);
     c.ret(0);
 }
 B32_THUNK(_HIViewGetFrame) {
@@ -3566,7 +3805,20 @@ B32_THUNK(_GetControlRegion) {
 B32_THUNK(_GetControlOwner) {
     GuestAddr handle = c.args.ptr();
     CControl *control = controlOf(handle);
-    c.ret(control ? control->window->handle : b32::appkit::classicControlOwner(c, handle));
+    c.ret(control ? (control->window ? control->window->handle : 0) : b32::appkit::classicControlOwner(c, handle));
+}
+// void SetControlViewSize(ControlRef, SInt32) and SInt32 GetControlViewSize(ControlRef): a scroll bar's visible
+// span, kept for the getter; AppKit's scrollers size their own knobs (AlterAeon).
+namespace {
+std::unordered_map<GuestAddr, int32_t> controlViewSizes;
+}  // namespace
+B32_THUNK(_SetControlViewSize) {
+    GuestAddr handle = c.args.ptr();
+    controlViewSizes[handle] = c.args.i32();
+}
+B32_THUNK(_GetControlViewSize) {
+    auto it = controlViewSizes.find(c.args.ptr());
+    c.ret(it == controlViewSizes.end() ? 0 : uint32_t(it->second));
 }
 B32_THUNK(_GetControlValue) {
     getValue(c); 
@@ -3956,6 +4208,7 @@ B32_THUNK(_AutoEmbedControl) { c.ret(0); }
 // OSErr GetKeyboardFocus(WindowRef, ControlRef *): the control SetKeyboardFocus last gave the window, else none (0).
 namespace {
 std::unordered_map<GuestAddr, GuestAddr> keyboardFocus;  // by window
+std::unordered_map<GuestAddr, int16_t> keyboardFocusPart;  // by window: the part SetKeyboardFocus gave
 }  // namespace
 B32_THUNK(_GetKeyboardFocus) {
     GuestAddr window = c.args.ptr(), out = c.args.ptr();
@@ -3989,9 +4242,8 @@ void setFocusPart(Call &c, GuestAddr control, int16_t part) {
     releaseEvent(c.rt, event);
 }
 }  // namespace
-B32_THUNK(_SetKeyboardFocus) {
-    GuestAddr window = c.args.ptr(), handle = c.args.ptr();
-    int16_t part = int16_t(c.args.u32());
+namespace {
+void setKeyboardFocus(Call &c, GuestAddr window, GuestAddr handle, int16_t part) {
     CWindow *w = windowOf(window);
     CControl *control = controlOf(handle);
     if (w && control) [w->window makeFirstResponder:control->view];
@@ -3999,12 +4251,51 @@ B32_THUNK(_SetKeyboardFocus) {
     if (previous && previous != handle) setFocusPart(c, previous, 0);
     if (handle && part) {
         keyboardFocus[window] = handle;
+        keyboardFocusPart[window] = part;
         setFocusPart(c, handle, part);
     } else {
         keyboardFocus.erase(window);
+        keyboardFocusPart.erase(window);
         if (handle) setFocusPart(c, handle, 0);
     }
+}
+}  // namespace
+B32_THUNK(_SetKeyboardFocus) {
+    GuestAddr window = c.args.ptr(), handle = c.args.ptr();
+    int16_t part = int16_t(c.args.u32());
+    setKeyboardFocus(c, window, handle, part);
     c.ret(0);
+}
+
+// OSStatus HIViewSetFocus(HIViewRef, HIViewPartCode, OptionBits): SetKeyboardFocus on the view's window.
+// HIViewGetFocus(WindowRef, HIViewRef *, HIViewPartCode *): GetKeyboardFocus with its part. HIViewGetFocusPart(
+// HIViewRef, HIViewPartCode *): the part when the view has the focus, else kHIViewFocusNoPart (0) (Jetbot).
+B32_THUNK(_HIViewSetFocus) {
+    GuestAddr handle = c.args.ptr();
+    uint32_t part = c.args.u32();
+    c.args.u32();
+    CControl *control = controlOf(handle);
+    if (!control || !control->window) return c.ret(uint32_t(kControlNotFound));
+    setKeyboardFocus(c, control->window->handle, handle, int16_t(part));
+    c.ret(0);
+}
+B32_THUNK(_HIViewGetFocus) {
+    GuestAddr window = c.args.ptr(), viewOut = c.args.ptr(), partOut = c.args.ptr();
+    auto it = keyboardFocus.find(window);
+    if (viewOut) c.mem.write<uint32_t>(viewOut, it == keyboardFocus.end() ? 0 : it->second);
+    if (partOut) c.mem.write<int16_t>(partOut, it == keyboardFocus.end() ? 0 : keyboardFocusPart[window]);
+    c.ret(0);
+}
+B32_THUNK(_HIViewGetFocusPart) {
+    GuestAddr handle = c.args.ptr(), out = c.args.ptr();
+    CControl *control = controlOf(handle);
+    int16_t part = 0;
+    if (control && control->window) {
+        GuestAddr window = control->window->handle;
+        if (auto it = keyboardFocus.find(window); it != keyboardFocus.end() && it->second == handle) part = keyboardFocusPart[window];
+    }
+    if (out) c.mem.write<int16_t>(out, part);
+    c.ret(control ? 0 : uint32_t(kControlNotFound));
 }
 
 // --- menus --------------------------------------------------------------------------------
@@ -4370,6 +4661,24 @@ B32_THUNK(_DisposeMenu) {
     for (auto it = menusById.begin(); it != menusById.end();)
         it = it->second == handle ? menusById.erase(it) : std::next(it);
     menus.erase(handle);
+}
+// OSStatus SetMenuItemKeyGlyph(MenuRef, MenuItemIndex, SInt16 glyph): accepted; the item's key is shown as AppKit
+// draws it (AlterAeon).
+B32_THUNK(_SetMenuItemKeyGlyph) {
+    c.args.ptr();
+    c.args.u32();
+    c.args.u32();
+    c.ret(0);
+}
+// WindowGroupRef GetWindowGroupParent(WindowGroupRef): none; groups are not kept (GetWindowGroup).
+B32_THUNK(_GetWindowGroupParent) {
+    c.args.ptr();
+    c.ret(0);
+}
+// OSStatus ReleaseMenu(MenuRef): menus aren't counted here, so it stays (as a menu RetainMenu was given to).
+B32_THUNK(_ReleaseMenu) {
+    c.args.ptr();
+    c.ret(0);
 }
 // WindowRef GetNextWindow(WindowRef): the one behind it, as GetWindowList's chain has it.
 B32_THUNK(_GetNextWindow) {
@@ -7246,6 +7555,281 @@ B32_THUNK(_HIWindowChangeAttributes) {
     c.args.ptr();
     c.args.ptr();
     c.args.ptr();
+    c.ret(0);
+}
+// The Create...Control calls of the 10.5 SDK's HIButtonViews.h, ControlDefinitions.h, HITabbedView.h and their
+// neighbours: each control an AppKit view in the window's content, as a nib's control of the same kind is made
+// (addSubviews). `make` runs on the main thread.
+namespace {
+CControl *madeControl(Call &c, CWindow *w, Kind kind, NSView * (^make)(void)) {
+    auto *control = new CControl{};
+    control->handle = newHandle(c);
+    control->target = makeTarget(c, w ? w->target : 0);
+    control->window = w;
+    control->kind = kind;
+    control->maximum = 1;
+    __block NSView *view = nil;
+    runOnMainThread(^{
+        view = make();
+        if (w) [w->content addSubview:view];
+    });
+    control->view = view;
+    controlByView[view] = control;
+    controls[control->handle] = control;
+    if (w) w->controls.push_back(control);
+    return control;
+}
+void giveControl(Call &c, GuestAddr out, CControl *control) {
+    if (out) c.mem.write<uint32_t>(out, control->handle);
+    c.ret(0);
+}
+NSString *titleArg(Call &c) {
+    NSString *title = (NSString *)bridge(c).toHost(c.args.ptr());
+    return [title isKindOfClass:[NSString class]] ? title : @"";
+}
+}  // namespace
+// OSStatus CreateStaticTextControl(WindowRef, const Rect *, CFStringRef text, const ControlFontStyleRec *, ControlRef *)
+// (Bug Defender): the style is not read.
+B32_THUNK(_CreateStaticTextControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
+    NSString *text = titleArg(c);
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    giveControl(c, out, madeControl(c, w, Kind::StaticText, ^NSView *{ return makeLabel(text, frame, NO); }));
+}
+// OSStatus CreateEditUnicodeTextControl(WindowRef, const Rect *, CFStringRef text, Boolean isPassword,
+// const ControlFontStyleRec *, ControlRef *): a text field, a secure one for a password.
+B32_THUNK(_CreateEditUnicodeTextControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
+    NSString *text = titleArg(c);
+    bool password = c.args.u32() & 0xff;
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    giveControl(c, out, madeControl(c, w, Kind::EditText, ^NSView *{
+        NSTextField *field = password ? [NSSecureTextField textFieldWithString:text] : [NSTextField textFieldWithString:text];
+        field.frame = frame;
+        return field;
+    }));
+}
+// OSStatus CreateCheckBoxControl(WindowRef, const Rect *, CFStringRef title, SInt32 initialValue, Boolean autoToggle,
+// ControlRef *) and CreateRadioButtonControl(the same): AppKit's buttons toggle themselves either way.
+namespace {
+void createToggle(Call &c, bool radio) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
+    NSString *title = titleArg(c);
+    int32_t value = c.args.i32();
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    CControl *control = madeControl(c, w, Kind::CheckBox, ^NSView *{
+        NSButton *button = radio ? [NSButton radioButtonWithTitle:title target:responder() action:@selector(fire:)]
+                                 : [NSButton checkboxWithTitle:title target:responder() action:@selector(fire:)];
+        button.frame = frame;
+        button.state = value ? NSControlStateValueOn : NSControlStateValueOff;
+        return button;
+    });
+    control->value = value ? 1 : 0;
+    giveControl(c, out, control);
+}
+}  // namespace
+B32_THUNK(_CreateCheckBoxControl) { createToggle(c, false); }
+B32_THUNK(_CreateRadioButtonControl) { createToggle(c, true); }
+// OSStatus CreateDisclosureTriangleControl(WindowRef, const Rect *, ControlDisclosureTriangleOrientation,
+// CFStringRef title, SInt32 initialValue, Boolean drawTitle, Boolean autoToggles, ControlRef *): AppKit's
+// disclosure button, its value 0 or 1 as a check box's.
+B32_THUNK(_CreateDisclosureTriangleControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
+    c.args.u32();
+    NSString *title = titleArg(c);
+    int32_t value = c.args.i32();
+    bool drawTitle = c.args.u32() & 0xff;
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    CControl *control = madeControl(c, w, Kind::CheckBox, ^NSView *{
+        NSButton *button = [NSButton buttonWithTitle:drawTitle ? title : @"" target:responder() action:@selector(fire:)];
+        button.bezelStyle = NSBezelStyleDisclosure;
+        [button setButtonType:NSButtonTypePushOnPushOff];
+        button.frame = frame;
+        button.state = value ? NSControlStateValueOn : NSControlStateValueOff;
+        return button;
+    });
+    control->value = value ? 1 : 0;
+    giveControl(c, out, control);
+}
+// OSStatus CreateGroupBoxControl(WindowRef, const Rect *, CFStringRef title, Boolean primary, ControlRef *) and
+// CreateSeparatorControl(WindowRef, const Rect *, ControlRef *)
+B32_THUNK(_CreateGroupBoxControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
+    NSString *title = titleArg(c);
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    giveControl(c, out, madeControl(c, w, Kind::Box, ^NSView *{
+        NSBox *box = [[[NSBox alloc] initWithFrame:frame] autorelease];
+        box.title = title;
+        box.titlePosition = title.length ? NSAtTop : NSNoTitle;
+        return box;
+    }));
+}
+B32_THUNK(_CreateSeparatorControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
+    GuestAddr out = c.args.ptr();
+    giveControl(c, out, madeControl(c, w, Kind::Separator, ^NSView *{
+        NSBox *line = [[[NSBox alloc] initWithFrame:frame] autorelease];
+        line.boxType = NSBoxSeparator;
+        return line;
+    }));
+}
+// OSStatus CreateProgressBarControl(WindowRef, const Rect *, SInt32 value, SInt32 minimum, SInt32 maximum,
+// Boolean indeterminate, ControlRef *)
+B32_THUNK(_CreateProgressBarControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
+    int32_t value = c.args.i32(), minimum = c.args.i32(), maximum = c.args.i32();
+    bool indeterminate = c.args.u32() & 0xff;
+    GuestAddr out = c.args.ptr();
+    CControl *control = madeControl(c, w, Kind::Bar, ^NSView *{
+        NSProgressIndicator *bar = [[[NSProgressIndicator alloc] initWithFrame:frame] autorelease];
+        bar.indeterminate = indeterminate;
+        bar.minValue = minimum, bar.maxValue = maximum, bar.doubleValue = value;
+        if (indeterminate) [bar startAnimation:nil];
+        return bar;
+    });
+    control->value = value, control->minimum = minimum, control->maximum = maximum;
+    giveControl(c, out, control);
+}
+// OSStatus CreateSliderControl(WindowRef, const Rect *, SInt32 value, SInt32 minimum, SInt32 maximum,
+// ControlSliderOrientation, UInt16 numTickMarks, Boolean liveTracking, ControlActionUPP, ControlRef *): vertical when
+// taller than wide, as a nib's; the action routine is not called.
+B32_THUNK(_CreateSliderControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
+    int32_t value = c.args.i32(), minimum = c.args.i32(), maximum = c.args.i32();
+    c.args.u32();
+    int ticks = int(c.args.u32() & 0xffff);
+    bool live = c.args.u32() & 0xff;
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    CControl *control = madeControl(c, w, Kind::Slider, ^NSView *{
+        NSSlider *slider = [NSSlider sliderWithValue:value minValue:minimum maxValue:maximum target:responder() action:@selector(fire:)];
+        slider.frame = frame;
+        slider.vertical = frame.size.height > frame.size.width;
+        slider.continuous = live;
+        if (ticks > 1) slider.numberOfTickMarks = ticks;
+        return slider;
+    });
+    control->value = value, control->minimum = minimum, control->maximum = maximum;
+    giveControl(c, out, control);
+}
+// OSStatus CreateLittleArrowsControl(WindowRef, const Rect *, SInt32 value, SInt32 minimum, SInt32 maximum,
+// SInt32 increment, ControlRef *)
+B32_THUNK(_CreateLittleArrowsControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
+    int32_t value = c.args.i32(), minimum = c.args.i32(), maximum = c.args.i32(), increment = c.args.i32();
+    GuestAddr out = c.args.ptr();
+    CControl *control = madeControl(c, w, Kind::Arrows, ^NSView *{
+        NSStepper *stepper = [[[NSStepper alloc] initWithFrame:frame] autorelease];
+        stepper.minValue = minimum, stepper.maxValue = maximum, stepper.intValue = value;
+        if (increment > 0) stepper.increment = increment;
+        stepper.target = responder();
+        stepper.action = @selector(fire:);
+        return stepper;
+    });
+    control->value = value, control->minimum = minimum, control->maximum = maximum;
+    giveControl(c, out, control);
+}
+// OSStatus CreateTabsControl(WindowRef, const Rect *, ControlTabSize, ControlTabDirection, UInt16 numTabs,
+// const ControlTabEntry *, ControlRef *): a ControlTabEntry is 10 bytes under HITabbedView.h's pack(2) (icon
+// pointer, name CFStringRef, Boolean enabled). Tabs along the top, a box under them, as a dialog's tab item here.
+B32_THUNK(_CreateTabsControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
+    c.args.u32();
+    c.args.u32();
+    uint32_t count = c.args.u32() & 0xffff;
+    GuestAddr entries = c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (uint32_t i = 0; entries && i < count; i++) {
+        NSString *name = (NSString *)bridge(c).toHost(c.mem.read<uint32_t>(entries + i * 10 + 4));
+        [names addObject:[name isKindOfClass:[NSString class]] ? name : @""];
+    }
+    __block NSBox *box = nil;
+    CControl *control = madeControl(c, w, Kind::Tabs, ^NSView *{
+        box = [[[NSBox alloc] initWithFrame:NSMakeRect(frame.origin.x, frame.origin.y + 11, frame.size.width,
+                                                       std::max<CGFloat>(frame.size.height - 11, 0))] autorelease];
+        box.titlePosition = NSNoTitle;
+        if (w) [w->content addSubview:box];
+        NSSegmentedControl *tabs = [NSSegmentedControl segmentedControlWithLabels:names trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                           target:responder() action:@selector(fire:)];
+        [tabs sizeToFit];
+        NSSize size = tabs.frame.size;
+        tabs.frame = NSMakeRect(NSMidX(frame) - size.width / 2, frame.origin.y, size.width, size.height);
+        if (names.count) tabs.selectedSegment = 0;
+        return tabs;
+    });
+    control->label = box;
+    control->value = control->minimum = 1;
+    control->maximum = int32_t(names.count);
+    giveControl(c, out, control);
+}
+// OSStatus CreatePictureControl(WindowRef, const Rect *, const ControlButtonContentInfo *, Boolean dontTrack,
+// ControlRef *) and CreateIconControl(the same arguments): an image control whose picture or icon is not drawn.
+namespace {
+void createImage(Call &c) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
+    c.args.ptr();
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    giveControl(c, out, madeControl(c, w, Kind::Image, ^NSView *{ return [[[NSView alloc] initWithFrame:frame] autorelease]; }));
+}
+}  // namespace
+B32_THUNK(_CreatePictureControl) { createImage(c); }
+B32_THUNK(_CreateIconControl) { createImage(c); }
+// OSStatus CreateRoundButtonControl(WindowRef, const Rect *, ControlRoundButtonSize, ControlButtonContentInfo *,
+// ControlRef *): a round button with no picture.
+B32_THUNK(_CreateRoundButtonControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
+    c.args.u32();
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    giveControl(c, out, madeControl(c, w, Kind::Button, ^NSView *{
+        NSButton *button = [NSButton buttonWithTitle:@"" target:responder() action:@selector(fire:)];
+        button.bezelStyle = NSBezelStyleCircular;
+        button.frame = frame;
+        return button;
+    }));
+}
+// OSStatus SetMenuCommandMark(MenuRef, MenuCommand, UniChar mark): the items with that command, in the menu or (a null
+// one) in every menu, checked when the mark is not 0 (Bug Defender).
+B32_THUNK(_SetMenuCommandMark) {
+    GuestAddr handle = c.args.ptr();
+    uint32_t command = c.args.u32();
+    uint16_t mark = uint16_t(c.args.u32());
+    for (auto &[h, menu] : menus) {
+        if (handle && h != handle) continue;
+        for (NSMenuItem *item in menu->menu.itemArray)
+            if (command && uint32_t(item.tag) == command) item.state = mark ? NSControlStateValueOn : NSControlStateValueOff;
+    }
     c.ret(0);
 }
 // OSStatus HIImageViewSetScaleToFit(HIViewRef, Boolean) (StuntPlayground) and HIWindowSetContentBorderThickness(

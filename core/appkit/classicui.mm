@@ -1431,6 +1431,33 @@ B32_THUNK(_TXNGetViewRect) {
 // OSStatus TXNSetTXNObjectControls(TXNObject, Boolean clearAll, ItemCount, const TXNControlTag[], const TXNControlData[]):
 // none of the controls (word wrap, tabs, read-only and the rest) is kept.
 B32_THUNK(_TXNSetTXNObjectControls) { c.ret(0); }
+// OSStatus TXNGetTXNObjectControls(TXNObject, ItemCount, const TXNControlTag[], TXNControlData[]): each 0, as
+// TXNSetTXNObjectControls keeps none (AlterAeon). void TXNRecalcTextLayout(TXNObject): the text view lays itself out.
+B32_THUNK(_TXNGetTXNObjectControls) {
+    c.args.ptr();
+    uint32_t count = c.args.u32();
+    c.args.ptr();
+    GuestAddr data = c.args.ptr();
+    for (uint32_t i = 0; data && i < count && i < 4096; i++) c.mem.write<uint32_t>(data + i * 4, 0);
+    c.ret(0);
+}
+B32_THUNK(_TXNRecalcTextLayout) { c.args.ptr(); }
+// OSStatus TXNSetCommandEventSupport(TXNObject, TXNCommandEventSupportOptions): accepted; the text view's own
+// commands are AppKit's (AlterAeon).
+B32_THUNK(_TXNSetCommandEventSupport) {
+    c.args.ptr();
+    c.args.u32();
+    c.ret(0);
+}
+// OSStatus TXNGetCommandEventSupport(TXNObject, TXNCommandEventSupportOptions *): none (0), as TXNSetCommandEventSupport
+// changes nothing here (AlterAeon).
+B32_THUNK(_TXNGetCommandEventSupport) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(0);
+}
+// OSStatus TXNSetBackground(TXNObject, const TXNBackground *): the text view's background stays as it is (AlterAeon).
+B32_THUNK(_TXNSetBackground) { c.ret(0); }
 // OSStatus TXNSetTypeAttributes(TXNObject, ItemCount, const TXNTypeAttributes[], TXNOffset start, TXNOffset end): the
 // font by name ('fntn', a Str255) or number ('font'), the size ('size', Fixed) and the style ('face'), for the whole
 // text; { tag, size, data } of 12 bytes each.

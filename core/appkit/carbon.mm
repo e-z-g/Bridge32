@@ -1433,6 +1433,21 @@ B32_THUNK(_SetStdCProcs) {
 }
 B32_THUNK(_NewQDRectUPP) { c.ret(c.args.ptr()); }
 B32_THUNK(_NewQDRgnUPP) { c.ret(c.args.ptr()); }
+// OSStatus ICStop(ICInstance), ICCountMapEntries(ICInstance, Handle, long *), ICGetIndMapEntry(ICInstance, Handle,
+// long index, long *pos, ICMapEntry *), ICFindPrefHandle(ICInstance, ConstStr255Param key, ICAttr *, Handle) and
+// ICMapEntriesFilename(ICInstance, Handle, ConstStr255Param, ICMapEntry *): no settings, so no entries, and
+// icPrefNotFoundErr (-666, InternetConfig.h). wxWidgets 2.8 walks the file mappings until an error, whatever ICStart
+// said (Gridlock).
+B32_THUNK(_ICStop) { c.ret(0); }
+B32_THUNK(_ICCountMapEntries) {
+    c.args.ptr();
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<int32_t>(out, 0);
+    c.ret(0);
+}
+B32_THUNK(_ICGetIndMapEntry) { c.ret(uint32_t(-666)); }
+B32_THUNK(_ICFindPrefHandle) { c.ret(uint32_t(-666)); }
+B32_THUNK(_ICMapEntriesFilename) { c.ret(uint32_t(-666)); }
 // OSStatus ICStart(ICInstance *, OSType creator): Internet Config isn't here: icConfigNotFoundErr (-674,
 // InternetConfig.h), so a program goes on without its settings (Bubble Trouble asks for its helper applications).
 B32_THUNK(_ICStart) {
@@ -1536,6 +1551,8 @@ B32_THUNK(_SetCurrentA5) { c.ret(0); }
 // void InstallDebugAssertOutputHandler(DebugAssertOutputHandlerUPP): assertion messages are never sent to it
 // (Singleplayer).
 B32_THUNK(_InstallDebugAssertOutputHandler) { c.args.ptr(); }
+// DebugAssertOutputHandlerUPP NewDebugAssertOutputHandlerUPP(proc): the routine itself (Gridlock).
+B32_THUNK(_NewDebugAssertOutputHandlerUPP) { c.ret(c.args.ptr()); }
 // DMExtendedNotificationUPP NewDMExtendedNotificationUPP(proc): the routine itself (Amju Super Cool Pool).
 B32_THUNK(_NewDMExtendedNotificationUPP) { c.ret(c.args.ptr()); }
 // OSStatus LSSetDefaultHandlerForURLScheme(CFStringRef scheme, CFStringRef bundleID): not done, since it changes
@@ -1591,6 +1608,46 @@ B32_THUNK(_UCDisposeCollator) {
         UCDisposeCollator(&collator);
     }
     if (in) c.mem.write<uint32_t>(in, 0);
+    c.ret(0);
+}
+// URL Access (URLAccess.h): gone from the host. A reference keeps its URL; downloads are not made, and
+// kURLAccessNotAvailableError (-30787, MacErrors.h) says so (Bug Defender).
+namespace {
+std::mutex urlRefsLock;
+std::unordered_map<uint32_t, std::string> urlRefs;
+uint32_t nextUrlRef = 1;
+}  // namespace
+B32_THUNK(_URLNewReference) {
+    std::string url = c.mem.cstr(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    std::lock_guard guard(urlRefsLock);
+    uint32_t ref = nextUrlRef++;
+    urlRefs[ref] = url;
+    if (out) c.mem.write<uint32_t>(out, ref);
+    c.ret(0);
+}
+B32_THUNK(_URLDisposeReference) {
+    std::lock_guard guard(urlRefsLock);
+    c.ret(urlRefs.erase(c.args.u32()) ? 0 : uint32_t(-30770));
+}
+B32_THUNK(_URLDownload) {
+    uint32_t ref = c.args.u32();
+    std::string url;
+    {
+        std::lock_guard guard(urlRefsLock);
+        if (auto it = urlRefs.find(ref); it != urlRefs.end()) url = it->second;
+    }
+    log("URLDownload(%s): not made (URL Access is gone)", url.c_str());
+    c.ret(uint32_t(-30787));
+}
+B32_THUNK(_URLGetProperty) { c.ret(uint32_t(-30787)); }
+// OSStatus CoreEndianInstallFlipper(OSType domain, OSType type, CoreEndianFlipProc, void *refcon): accepted, and the
+// routine never called: the guest's resources reach it as the file has them (Kill Monty).
+B32_THUNK(_CoreEndianInstallFlipper) {
+    c.args.u32();
+    c.args.u32();
+    c.args.ptr();
+    c.args.ptr();
     c.ret(0);
 }
 // void ReadLocation(MachineLocation *): latitude and longitude (not known: 0), then the offset from GMT in
@@ -1688,6 +1745,16 @@ GuestAddr keyboardLayoutToken(Call &c) {
     return token;
 }
 }  // namespace
+namespace {
+double themeFontSize(int16_t id) {
+    double size = NSFont.systemFontSize;
+    if (id == 1 || id == 2) size = NSFont.smallSystemFontSize;
+    else if (id == 3) size = 12;
+    else if (id == 6) size = NSFont.labelFontSize;
+    else if (id == 109) size = [NSFont systemFontSizeForControlSize:NSControlSizeMini];
+    return size;
+}
+}  // namespace
 // OSStatus GetThemeFont(ThemeFontID, ScriptCode, Str255 name, SInt16 *size, Style *style): Lucida Grande, the Aqua
 // system font (Tiger's release notes: "systemFont with size systemFontSize (Lucida Grande, 13)"), in the sizes the
 // host's NSFont gives each (Appearance.h's ids: system 0, small 1, small emphasized 2, views 3, emphasized 4,
@@ -1697,11 +1764,7 @@ B32_THUNK(_GetThemeFont) {
     int16_t id = int16_t(c.args.u32());
     c.args.u32();
     GuestAddr name = c.args.ptr(), sizeOut = c.args.ptr(), styleOut = c.args.ptr();
-    double size = NSFont.systemFontSize;
-    if (id == 1 || id == 2) size = NSFont.smallSystemFontSize;
-    else if (id == 3) size = 12;
-    else if (id == 6) size = NSFont.labelFontSize;
-    else if (id == 109) size = [NSFont systemFontSizeForControlSize:NSControlSizeMini];
+    double size = themeFontSize(id);
     if (name) {
         static const char kName[] = "Lucida Grande";
         c.mem.write<uint8_t>(name, uint8_t(sizeof kName - 1));
@@ -1709,6 +1772,31 @@ B32_THUNK(_GetThemeFont) {
     }
     if (sizeOut) c.mem.write<int16_t>(sizeOut, int16_t(std::lround(size)));
     if (styleOut) c.mem.write<uint8_t>(styleOut, id == 2 || id == 4 ? 1 : 0);
+    c.ret(0);
+}
+// OSStatus GetThemeTextDimensions(CFStringRef, ThemeFontID, ThemeDrawState, Boolean wrapToWidth, Point *ioBounds,
+// SInt16 *outBaseline) (Appearance.h): the text's height (v) and width (h, or wrapped to the width given), in the
+// theme font of that id at GetThemeFont's size, the emphasized ones bold; the baseline is the offset from the last
+// line's bottom up to the first line's baseline, negative (Singleplayer, AlterAeon).
+B32_THUNK(_GetThemeTextDimensions) {
+    NSString *text = (NSString *)c.rt.bridge().toHost(c.args.ptr());
+    int16_t id = int16_t(c.args.u32());
+    c.args.u32();
+    bool wrap = c.args.u32() & 0xff;
+    GuestAddr bounds = c.args.ptr(), baselineOut = c.args.ptr();
+    if (![text isKindOfClass:[NSString class]]) text = @"";
+    double size = themeFontSize(id);
+    NSFont *font = id == 2 || id == 4 ? [NSFont boldSystemFontOfSize:size] : [NSFont systemFontOfSize:size];
+    CGFloat width = wrap && bounds ? c.mem.read<int16_t>(bounds + 2) : CGFLOAT_MAX;
+    NSRect r = [text boundingRectWithSize:NSMakeSize(width, CGFLOAT_MAX)
+                                  options:NSStringDrawingUsesLineFragmentOrigin
+                               attributes:@{NSFontAttributeName : font}];
+    int16_t height = int16_t(std::ceil(r.size.height));
+    if (bounds) {
+        c.mem.write<int16_t>(bounds, height);
+        if (!wrap) c.mem.write<int16_t>(bounds + 2, int16_t(std::ceil(r.size.width)));
+    }
+    if (baselineOut) c.mem.write<int16_t>(baselineOut, int16_t(std::lround(font.ascender - height)));
     c.ret(0);
 }
 // TextEncoding GetApplicationTextEncoding(void): Mac Roman (kTextEncodingMacRoman 0), an English system's.
@@ -1902,8 +1990,6 @@ B32_THUNK(_MIDIClientCreate) {
     if (out) c.mem.write<uint32_t>(out, 0);
     c.ret(uint32_t(int32_t(-10839)));
 }
-// CMError CMCloseProfile(CMProfileRef): none is ever opened here (CMGetProfileByAVID).
-B32_THUNK(_CMCloseProfile) { c.ret(0); }
 // OSStatus MIDIClientDispose(MIDIClientRef): none is made (MIDIClientCreate above); DOSBox disposes of the one it
 // asked for even so.
 B32_THUNK(_MIDIClientDispose) { c.ret(0); }

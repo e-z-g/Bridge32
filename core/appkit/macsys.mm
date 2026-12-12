@@ -119,6 +119,45 @@ B32_THUNK(_CGWarpMouseCursorPosition) {
     appkit::scriptedPointerWarped();
     c.ret(CGWarpMouseCursorPosition(appkit::gameScreenPoint(point)));
 }
+// The old event status driver (10.5 event_status_driver.h) and IOHIDLib.h's acceleration calls (Bug Defender saves
+// the mouse's acceleration and sets its own). The handle is a number; the acceleration is read from the user's
+// settings and never set, since that would change the Mac's own mouse; NXGet/SetMouseScaling the header calls
+// unsupported, so no scale levels.
+B32_THUNK(_NXOpenEventStatus) { c.ret(1); }
+B32_THUNK(_NXCloseEventStatus) { c.args.u32(); }
+B32_THUNK(_NXGetMouseScaling) {
+    c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<int16_t>(out, 0);  // numScaleLevels
+}
+B32_THUNK(_NXSetMouseScaling) { c.args.u32(); }
+// kern_return_t IOHIDGetAccelerationWithKey(io_connect_t, CFStringRef key, double *), IOHIDSetAccelerationWithKey(
+// io_connect_t, CFStringRef key, double)
+B32_THUNK(_IOHIDGetAccelerationWithKey) {
+    c.args.u32();
+    NSString *key = (NSString *)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    double value = 0;
+    if ([key isKindOfClass:[NSString class]]) {
+        id stored = [[NSUserDefaults standardUserDefaults] persistentDomainForName:NSGlobalDomain][key];
+        if ([stored respondsToSelector:@selector(doubleValue)]) value = [stored doubleValue];
+    }
+    if (out) c.mem.write<double>(out, value);
+    c.ret(0);
+}
+B32_THUNK(_IOHIDSetAccelerationWithKey) {
+    c.args.u32();
+    c.args.ptr();
+    c.args.f64();
+    c.ret(0);
+}
+// kern_return_t IOHIDSetMouseLocation(io_connect_t, int x, int y): as CGWarpMouseCursorPosition.
+B32_THUNK(_IOHIDSetMouseLocation) {
+    c.args.u32();
+    int x = c.args.i32(), y = c.args.i32();
+    appkit::scriptedPointerWarped();
+    CGWarpMouseCursorPosition(appkit::gameScreenPoint(CGPointMake(x, y)));
+    c.ret(0);
+}
 // CGError CGSetLocalEventsSuppressionInterval(CFTimeInterval): how long the mouse stays still after
 // a warp; mouse-look games set it to 0.
 B32_THUNK(_CGSetLocalEventsSuppressionInterval) {

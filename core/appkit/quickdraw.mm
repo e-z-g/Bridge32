@@ -1940,6 +1940,57 @@ B32_THUNK(_GraphicsImportSetGWorld) {
     c.ret(0);
 }
 // ComponentResult GraphicsImportDraw(GraphicsImportComponent)
+// ComponentResult GraphicsImportGetAsPicture(GraphicsImportComponent, PicHandle *): a version 2 picture holding the
+// importer's file as a QuickTime image (opcode 0x8200), its ImageDescription naming the file's own type, as
+// QuickTime makes one of a compressed image; DrawPicture here draws such an image through ImageIO (Bug Defender).
+B32_THUNK(_GraphicsImportGetAsPicture) {
+    GuestAddr instance = c.args.ptr(), out = c.args.ptr();
+    std::lock_guard guard(importersLock);
+    Importer *imp = importerFor(instance);
+    if (!imp || !decode(*imp) || !out) return c.ret(uint32_t(-8960));  // codecErr
+    int w = int(CGImageGetWidth(imp->image)), h = int(CGImageGetHeight(imp->image));
+    NSData *file = imp->data;
+    const uint8_t *fb = static_cast<const uint8_t *>(file.bytes);
+    uint32_t type = file.length > 4 && fb[0] == 0x89 && fb[1] == 'P' ? 'png '
+                    : file.length > 2 && fb[0] == 0xFF && fb[1] == 0xD8 ? 'jpeg'
+                    : file.length > 3 && fb[0] == 'G' && fb[1] == 'I' ? 'gif '
+                    : file.length > 2 && (fb[0] == 'I' || fb[0] == 'M') && fb[1] == fb[0] ? 'tiff' : 'png ';
+    std::vector<uint8_t> pict;
+    auto u16 = [&](uint32_t v) { pict.push_back(uint8_t(v >> 8)), pict.push_back(uint8_t(v)); };
+    auto u32 = [&](uint32_t v) { u16(v >> 16), u16(v & 0xffff); };
+    auto rect = [&](int t, int l, int b, int r) { u16(uint32_t(t)), u16(uint32_t(l)), u16(uint32_t(b)), u16(uint32_t(r)); };
+    u16(0);  // picSize, filled below
+    rect(0, 0, h, w);
+    u16(0x0011), u16(0x02FF);
+    u16(0x0C00), u16(0xFFFE), u16(0), u32(0x00480000), u32(0x00480000), rect(0, 0, h, w), u32(0);
+    u16(0x8200);
+    size_t lengthAt = pict.size();
+    u32(0);
+    size_t start = pict.size();
+    u16(0);  // version
+    const uint32_t matrix[9] = {0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000};
+    for (uint32_t v : matrix) u32(v);
+    u32(0), rect(0, 0, 0, 0);  // no matte
+    u16(0);                    // mode
+    rect(0, 0, h, w);          // srcRect
+    u32(0), u32(0);            // accuracy, no mask
+    // ImageDescription, 86 bytes
+    u32(86), u32(type), u32(0), u16(0), u16(0), u16(0), u16(0), u32(0), u32(0), u32(0);
+    u16(uint32_t(w)), u16(uint32_t(h)), u32(0x00480000), u32(0x00480000), u32(uint32_t(file.length)), u16(1);
+    for (int i = 0; i < 32; i++) pict.push_back(0);
+    u16(32), u16(0xFFFF);
+    pict.insert(pict.end(), fb, fb + file.length);
+    uint32_t length = uint32_t(pict.size() - start);
+    for (int i = 0; i < 4; i++) pict[lengthAt + size_t(i)] = uint8_t(length >> (24 - 8 * i));
+    if (pict.size() & 1) pict.push_back(0);
+    u16(0x00FF);
+    pict[0] = uint8_t(pict.size() >> 8), pict[1] = uint8_t(pict.size());
+    GuestAddr master = c.heap.calloc(1, 4), block = c.heap.calloc(1, uint32_t(pict.size()));
+    c.mem.copyIn(block, pict.data(), pict.size());
+    c.mem.write<uint32_t>(master, block);
+    c.mem.write<uint32_t>(out, master);
+    c.ret(0);
+}
 B32_THUNK(_GraphicsImportDraw) {
     GuestAddr instance = c.args.ptr();
     std::lock_guard guard(importersLock);

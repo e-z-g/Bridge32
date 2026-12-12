@@ -1000,6 +1000,50 @@ B32_THUNK(_fputwc) {
     wchar_t ch = wchar_t(c.args.u32());
     c.ret(uint32_t(std::fputwc(ch, hostFile(c, c.args.ptr()))));
 }
+// int fwprintf(FILE *, const wchar_t *format, ...), vfwprintf(FILE *, const wchar_t *, va_list), wprintf and
+// vwprintf: formatted as printf in UTF-8 (the format's wide characters encoded first) and written as bytes; the
+// count is the characters written (Gridlock).
+namespace {
+std::string utf8OfWide(Call &c, GuestAddr p) {
+    std::string out;
+    for (; p; p += 4) {
+        uint32_t ch = c.mem.read<uint32_t>(p);
+        if (!ch) break;
+        if (ch < 0x80) out += char(ch);
+        else if (ch < 0x800) out += char(0xC0 | ch >> 6), out += char(0x80 | (ch & 0x3F));
+        else if (ch < 0x10000) out += char(0xE0 | ch >> 12), out += char(0x80 | (ch >> 6 & 0x3F)), out += char(0x80 | (ch & 0x3F));
+        else out += char(0xF0 | ch >> 18), out += char(0x80 | (ch >> 12 & 0x3F)), out += char(0x80 | (ch >> 6 & 0x3F)), out += char(0x80 | (ch & 0x3F));
+    }
+    return out;
+}
+void wideWrite(Call &c, FILE *f, GuestAddr format, Args &args) {
+    std::string s = formatGuest(c, utf8OfWide(c, format).c_str(), args);
+    if (std::fwrite(s.data(), 1, s.size(), f) != s.size()) return c.ret(uint32_t(-1));
+    uint32_t characters = 0;
+    for (unsigned char ch : s) characters += (ch & 0xC0) != 0x80;
+    c.ret(characters);
+}
+}  // namespace
+B32_THUNK(_fwprintf) {
+    FILE *f = hostFile(c, c.args.ptr());
+    GuestAddr format = c.args.ptr();
+    wideWrite(c, f, format, c.args);
+}
+B32_THUNK(_vfwprintf) {
+    FILE *f = hostFile(c, c.args.ptr());
+    GuestAddr format = c.args.ptr();
+    Args va = Args::fromVaList(c.cpu, c.args.ptr());
+    wideWrite(c, f, format, va);
+}
+B32_THUNK(_wprintf) {
+    GuestAddr format = c.args.ptr();
+    wideWrite(c, stdout, format, c.args);
+}
+B32_THUNK(_vwprintf) {
+    GuestAddr format = c.args.ptr();
+    Args va = Args::fromVaList(c.cpu, c.args.ptr());
+    wideWrite(c, stdout, format, va);
+}
 B32_THUNK(_ungetwc) {
     wint_t ch = c.args.u32();
     c.ret(uint32_t(std::ungetwc(ch, hostFile(c, c.args.ptr()))));

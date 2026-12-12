@@ -519,6 +519,26 @@ B32_THUNK(_wcschr) {
     wchar_t ch = wchar_t(c.args.u32());
     c.ret(guestWide(s, hostWide(c, s), std::wcschr(hostWide(c, s), ch)));
 }
+// wchar_t *wcspbrk(const wchar_t *, const wchar_t *set), wcsrchr(const wchar_t *, wchar_t); size_t wcsspn and wcscspn
+// (Gridlock's Python)
+B32_THUNK(_wcspbrk) {
+    GuestAddr s = c.args.ptr();
+    const wchar_t *set = hostWide(c, c.args.ptr());
+    c.ret(guestWide(s, hostWide(c, s), std::wcspbrk(hostWide(c, s), set)));
+}
+B32_THUNK(_wcsrchr) {
+    GuestAddr s = c.args.ptr();
+    wchar_t ch = wchar_t(c.args.u32());
+    c.ret(guestWide(s, hostWide(c, s), std::wcsrchr(hostWide(c, s), ch)));
+}
+B32_THUNK(_wcsspn) {
+    const wchar_t *s = hostWide(c, c.args.ptr());
+    c.ret(uint32_t(std::wcsspn(s, hostWide(c, c.args.ptr()))));
+}
+B32_THUNK(_wcscspn) {
+    const wchar_t *s = hostWide(c, c.args.ptr());
+    c.ret(uint32_t(std::wcscspn(s, hostWide(c, c.args.ptr()))));
+}
 B32_THUNK(_wcsncpy) {
     GuestAddr dst = c.args.ptr();
     const wchar_t *src = hostWide(c, c.args.ptr());

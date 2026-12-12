@@ -16,6 +16,7 @@
 #include "core/objc/Bridge.h"
 #include "core/thunks/CTable.h"
 #include "core/audio/guestaudio.h"
+#include "core/appkit/Carbon.h"
 
 #include <AudioToolbox/AudioToolbox.h>
 
@@ -705,4 +706,145 @@ B32_THUNK(_AudioFormatGetProperty) {
     if (data && status == noErr) ga::copyOut(c.mem, data, value, std::min<UInt32>(hostSize, UInt32(value.size())), layout);
     if (size) c.mem.write<uint32_t>(size, hostSize);
     c.ret(uint32_t(status));
+}
+
+// --- MusicSequence's tracks and events (10.5 MusicPlayer.h), the host's ----------------------------------------
+// Sequences, tracks and iterators are handles, as the forwarded MusicPlayer calls give them. Bug Defender reads
+// its MIDI files' events and is told of user events as they play.
+namespace {
+// An event's data, copied into the guest: kept until the iterator's next GetEventInfo or its disposal. The
+// structures MusicPlayer.h gives for each event type are laid out alike on i386 and the host, except AUPresetEvent,
+// whose property list pointer means nothing to the guest.
+std::mutex musicLock;
+std::unordered_map<uint32_t, GuestAddr> eventCopies;  // by iterator handle
+struct GuestUserCallback {
+    GuestAddr function = 0, clientData = 0;
+};
+std::unordered_map<uint32_t, GuestUserCallback> userCallbacks;  // by sequence handle
+void userEventFired(void *client, MusicSequence sequence, MusicTrack track, MusicTimeStamp time,
+                    const MusicEventUserData *data, MusicTimeStamp startBeat, MusicTimeStamp endBeat) {
+    GuestUserCallback callback;
+    {
+        std::lock_guard guard(musicLock);
+        auto it = userCallbacks.find(uint32_t(uintptr_t(client)));
+        if (it == userCallbacks.end() || !it->second.function) return;
+        callback = it->second;
+    }
+    Runtime &rt = b32::objc::Bridge::shared()->runtime();
+    uint32_t length = data ? data->length : 0;
+    GuestAddr copy = rt.heap().alloc(4 + std::max<uint32_t>(length, 1));
+    rt.mem().write<uint32_t>(copy, length);
+    if (length) rt.mem().copyIn(copy + 4, data->data, length);
+    auto words = [](double v, uint32_t &lo, uint32_t &hi) {
+        uint64_t bits;
+        memcpy(&bits, &v, 8);
+        lo = uint32_t(bits), hi = uint32_t(bits >> 32);
+    };
+    uint32_t t0, t1, s0, s1, e0, e1;
+    words(time, t0, t1), words(startBeat, s0, s1), words(endBeat, e0, e1);
+    Runtime::threadCpu().call(callback.function, {callback.clientData, hostHandle(sequence), hostHandle(track), t0, t1, copy,
+                                                  s0, s1, e0, e1});
+    rt.heap().free(copy);
+}
+}  // namespace
+// OSStatus MusicSequenceGetTrackCount(MusicSequence, UInt32 *)
+B32_THUNK(_MusicSequenceGetTrackCount) {
+    auto sequence = static_cast<MusicSequence>(hostPointer(c.args.u32()));
+    GuestAddr out = c.args.ptr();
+    UInt32 count = 0;
+    OSStatus err = MusicSequenceGetTrackCount(sequence, &count);
+    if (out) c.mem.write<uint32_t>(out, count);
+    c.ret(uint32_t(err));
+}
+// OSStatus MusicSequenceGetIndTrack(MusicSequence, UInt32 index, MusicTrack *)
+B32_THUNK(_MusicSequenceGetIndTrack) {
+    auto sequence = static_cast<MusicSequence>(hostPointer(c.args.u32()));
+    uint32_t index = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    MusicTrack track = nullptr;
+    OSStatus err = MusicSequenceGetIndTrack(sequence, index, &track);
+    if (out) c.mem.write<uint32_t>(out, track ? hostHandle(track) : 0);
+    c.ret(uint32_t(err));
+}
+// OSStatus MusicSequenceLoadSMF(MusicSequence, const FSSpec *): gone from the host; the file the spec names, through
+// MusicSequenceFileLoad as a MIDI file.
+B32_THUNK(_MusicSequenceLoadSMF) {
+    auto sequence = static_cast<MusicSequence>(hostPointer(c.args.u32()));
+    std::string path = b32::appkit::specFilePath(c, c.args.ptr());
+    NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+    c.ret(uint32_t(MusicSequenceFileLoad(sequence, (__bridge CFURLRef)url, kMusicSequenceFile_MIDIType, 0)));
+}
+// OSStatus MusicSequenceSetUserCallback(MusicSequence, MusicSequenceUserCallback, void *clientData): the guest's
+// routine called on the player's thread with the event's data copied in (MusicEventUserData: length, then bytes).
+B32_THUNK(_MusicSequenceSetUserCallback) {
+    uint32_t handle = c.args.u32();
+    auto sequence = static_cast<MusicSequence>(hostPointer(handle));
+    GuestAddr function = c.args.ptr(), client = c.args.ptr();
+    {
+        std::lock_guard guard(musicLock);
+        if (function) userCallbacks[handle] = {function, client};
+        else userCallbacks.erase(handle);
+    }
+    c.ret(uint32_t(MusicSequenceSetUserCallback(sequence, function ? userEventFired : nullptr, (void *)uintptr_t(handle))));
+}
+// OSStatus NewMusicEventIterator(MusicTrack, MusicEventIterator *), DisposeMusicEventIterator(MusicEventIterator),
+// MusicEventIteratorHasNextEvent(MusicEventIterator, Boolean *), MusicEventIteratorNextEvent(MusicEventIterator)
+B32_THUNK(_NewMusicEventIterator) {
+    auto track = static_cast<MusicTrack>(hostPointer(c.args.u32()));
+    GuestAddr out = c.args.ptr();
+    MusicEventIterator iterator = nullptr;
+    OSStatus err = NewMusicEventIterator(track, &iterator);
+    if (out) c.mem.write<uint32_t>(out, iterator ? hostHandle(iterator) : 0);
+    c.ret(uint32_t(err));
+}
+B32_THUNK(_DisposeMusicEventIterator) {
+    uint32_t handle = c.args.u32();
+    auto iterator = static_cast<MusicEventIterator>(hostPointer(handle));
+    {
+        std::lock_guard guard(musicLock);
+        auto it = eventCopies.find(handle);
+        if (it != eventCopies.end()) c.heap.free(it->second), eventCopies.erase(it);
+    }
+    if (iterator) forgetHostHandle(iterator);
+    c.ret(uint32_t(DisposeMusicEventIterator(iterator)));
+}
+B32_THUNK(_MusicEventIteratorHasNextEvent) {
+    auto iterator = static_cast<MusicEventIterator>(hostPointer(c.args.u32()));
+    GuestAddr out = c.args.ptr();
+    Boolean has = false;
+    OSStatus err = MusicEventIteratorHasNextEvent(iterator, &has);
+    if (out) c.mem.write<uint8_t>(out, has);
+    c.ret(uint32_t(err));
+}
+B32_THUNK(_MusicEventIteratorNextEvent) {
+    c.ret(uint32_t(MusicEventIteratorNextEvent(static_cast<MusicEventIterator>(hostPointer(c.args.u32())))));
+}
+// OSStatus MusicEventIteratorGetEventInfo(MusicEventIterator, MusicTimeStamp *, MusicEventType *, const void **data,
+// UInt32 *size): the data copied into the guest (see eventCopies).
+B32_THUNK(_MusicEventIteratorGetEventInfo) {
+    uint32_t handle = c.args.u32();
+    auto iterator = static_cast<MusicEventIterator>(hostPointer(handle));
+    GuestAddr timeOut = c.args.ptr(), typeOut = c.args.ptr(), dataOut = c.args.ptr(), sizeOut = c.args.ptr();
+    MusicTimeStamp time = 0;
+    MusicEventType type = 0;
+    const void *data = nullptr;
+    UInt32 size = 0;
+    OSStatus err = MusicEventIteratorGetEventInfo(iterator, &time, &type, &data, &size);
+    if (timeOut) c.mem.write<double>(timeOut, time);
+    if (typeOut) c.mem.write<uint32_t>(typeOut, type);
+    if (sizeOut) c.mem.write<uint32_t>(sizeOut, size);
+    if (dataOut) {
+        GuestAddr copy = 0;
+        if (err == noErr && data && size) {
+            copy = c.heap.alloc(size);
+            c.mem.copyIn(copy, data, size);
+        }
+        std::lock_guard guard(musicLock);
+        auto it = eventCopies.find(handle);
+        if (it != eventCopies.end()) c.heap.free(it->second);
+        if (copy) eventCopies[handle] = copy;
+        else if (it != eventCopies.end()) eventCopies.erase(it);
+        c.mem.write<uint32_t>(dataOut, copy);
+    }
+    c.ret(uint32_t(err));
 }
