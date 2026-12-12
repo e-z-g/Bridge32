@@ -6,6 +6,7 @@
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
+#include "core/appkit/QuickDraw.h"
 #include "core/thunks/Thunks.h"
 
 #import <Carbon/Carbon.h>
@@ -338,6 +339,19 @@ B32_THUNK(_HIShapeCreateMutableWithRect) {
     CGRect r = guestRect(c, c.args.ptr());
     HIMutableShapeRef shape = HIShapeCreateMutableWithRect(&r);
     c.ret(shape ? c.rt.bridge().toGuest((__bridge id)shape) : 0);
+}
+// HIShapeRef HIShapeCreateWithQDRgn(RgnHandle): the region's rectangles joined (wxWidgets 2.8 makes its update shapes
+// so: TinyTumblers Editor). The stub's NULL went on to a forwarded HIShape call, which crashed.
+B32_THUNK(_HIShapeCreateWithQDRgn) {
+    GuestAddr rgn = c.args.ptr();
+    HIMutableShapeRef shape = HIShapeCreateMutable();
+    for (auto &q : b32::appkit::regionRects(c.mem, rgn)) {
+        CGRect r = CGRectMake(q[1], q[0], q[3] - q[1], q[2] - q[0]);
+        HIShapeUnionWithRect(shape, &r);
+    }
+    HIShapeRef copy = HIShapeCreateCopy(shape);
+    CFRelease(shape);
+    c.ret(copy ? c.rt.bridge().toGuest((__bridge id)copy) : 0);
 }
 // HIRect *HIShapeGetBounds(HIShapeRef, HIRect *out): the out pointer back.
 B32_THUNK(_HIShapeGetBounds) {

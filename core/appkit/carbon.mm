@@ -2598,3 +2598,12 @@ B32_THUNK(_RegisterIconRefFromIconFamily) {
     c.ret(0);
 }
 B32_THUNK(_AcquireIconRef) { c.ret(0); }
+// OSStatus GetIconRefFromIconFamilyPtr(const IconFamilyResource *, Size, IconRef *): a NULL IconRef as above (TinyTumblers
+// Editor's toolbar icons).
+B32_THUNK(_GetIconRefFromIconFamilyPtr) {
+    c.args.ptr();
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(0);
+}

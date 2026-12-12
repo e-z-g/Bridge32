@@ -176,6 +176,7 @@ GuestAddr guestValue(Call &c, bool raw, const void *value) {
 }
 }  // namespace
 int b32::objc::rawCollectionFlags(id collection) { return rawFlags(collection); }
+void b32::objc::markRawCollection(id collection, int flags) { markRaw(collection, flags); }
 
 // CFArrayRef CFArrayCreate(CFAllocatorRef, const void **values, CFIndex count, const CFArrayCallBacks *)
 // HFS paths (kCFURLHFSPathStyle, 1): "Volume:folder:file", relative when it starts with ':', an empty part between

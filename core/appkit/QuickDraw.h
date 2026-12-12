@@ -102,4 +102,7 @@ extern GuestAddr wmgrDrawingFor;
 // A classic window's update region added to, in its port's local coordinates (carbon_ui.mm).
 void classicInvalidate(Call &c, GuestAddr window, int top, int left, int bottom, int right);
 
+// A QuickDraw region's rectangles, band by band: {top, left, bottom, right} each (QDRegionToRects's order; an empty
+// region has none, a rectangular one its bounds).
+std::vector<std::array<int, 4>> regionRects(GuestMemory &mem, GuestAddr rgn);
 }  // namespace b32::appkit

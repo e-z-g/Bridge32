@@ -11,6 +11,7 @@
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
+#include "core/objc/Dispatch.h"
 #include "core/thunks/CTable.h"
 
 #import <AppKit/AppKit.h>
@@ -241,6 +242,8 @@ CWindow *windowOf(GuestAddr handle) {
     return it == windows.end() ? nullptr : it->second;
 }
 Runtime &runtime() { return Bridge::shared()->runtime(); }
+bool isToolbarObject(GuestAddr handle);  // a toolbar or toolbar item (the HIToolbar section)
+CMenu *menuOf(GuestAddr handle);        // the menus section
 
 }  // namespace
 
@@ -2366,9 +2369,19 @@ void subtree(CControl *top, std::vector<CControl *> &out);
 // A view of the program's own class marked to be drawn is drawn by its handlers, with the views in it, when the main
 // run loop next comes round, as HIToolbox drew a compositing window's invalid views from its event loop: Qt 4's
 // Carbon widgets mark their views (HIViewSetNeedsDisplayInRegion) and draw only on the kEventControlDraw that
-// follows, never calling HIViewRender (QtMutatris). Marks before the draw make one draw.
+// follows, never calling HIViewRender (QtMutatris). Marks before the draw make one draw. A view of a standard kind with
+// a kEventControlDraw handler of the program's own on it is drawn the same way: wxWidgets 2.8 draws its windows from
+// such handlers on user panes (TinyTumblers Editor).
+bool hasOwnDrawHandler(CControl *control) {
+    auto found = targets.find(control->target);
+    if (found == targets.end()) return false;
+    for (Handler *h : found->second->handlers)
+        for (auto [cls, kind] : h->types)
+            if (cls == kClassControl && kind == 4) return true;
+    return false;
+}
 void queueOwnDraw(CControl *control) {
-    if (!control->ownClass || control->drawQueued) return;
+    if (control->drawQueued || !(control->ownClass || hasOwnDrawHandler(control))) return;
     control->drawQueued = true;
     CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
         control->drawQueued = false;
@@ -3000,8 +3013,6 @@ B32_THUNK(_CGSSetWindowAlpha) {
 // nothing (Qt 4 calls them for every top-level window).
 B32_THUNK(_HIWindowChangeAvailability) { c.ret(windowOf(c.args.ptr()) ? 0 : uint32_t(int32_t(-5600))); }
 B32_THUNK(_ReshapeCustomWindow) { c.ret(windowOf(c.args.ptr()) ? 0 : uint32_t(int32_t(-5600))); }
-B32_THUNK(_SetWindowToolbar) { c.ret(windowOf(c.args.ptr()) ? 0 : uint32_t(int32_t(-5600))); }
-B32_THUNK(_ShowHideWindowToolbar) { c.ret(windowOf(c.args.ptr()) ? 0 : uint32_t(int32_t(-5600))); }
 B32_THUNK(_SetWindowProxyIcon) { c.ret(windowOf(c.args.ptr()) ? 0 : uint32_t(int32_t(-5600))); }
 // MenuRef GetApplicationDockTileMenu(void): NULL, no menu of the program's in the Dock (SetApplicationDockTileMenu
 // keeps none either).
@@ -4161,6 +4172,28 @@ B32_THUNK(_SetControlData) {
     }
     // A user pane's drawing procedure, called as the window is shown (DrawUserPanes).
     if (control && tag == kUserPaneDraw && size >= 4) control->drawProc = c.mem.read<uint32_t>(data);
+    // A popup button's menu, by handle (kControlPopupButtonMenuHandleTag, 'mhan', and the owned menu, 'omrf') or by
+    // ID ('mnid', an SInt16; HIPopupButton.h). wxWidgets 2.8 makes a popup with no menu and gives it its own menu this
+    // way, filling the menu afterwards: its popups were empty (Bug Defender, TinyTumblers Editor).
+    constexpr uint32_t kMenuHandleTag = fourCC("mhan"), kOwnedMenuTag = fourCC("omrf"), kMenuIDTag = fourCC("mnid");
+    if (control && control->kind == Kind::Popup && data && (tag == kMenuHandleTag || tag == kOwnedMenuTag || tag == kMenuIDTag)) {
+        CMenu *menu = nullptr;
+        if (tag == kMenuIDTag && size >= 2) {
+            auto found = menusById.find(c.mem.read<int16_t>(data));
+            if (found != menusById.end()) menu = menuOf(found->second);
+        } else if (size >= 4) {
+            menu = menuOf(c.mem.read<uint32_t>(data));
+        }
+        if (menu) {
+            control->menu = menu;
+            NSPopUpButton *popup = (NSPopUpButton *)control->view;
+            NSMenu *items = menu->menu;
+            runOnMainThread(^{
+                popup.menu = items;
+                for (NSMenuItem *item in items.itemArray) item.target = nil, item.action = nil;
+            });
+        }
+    }
     c.ret(0);
 }
 // OSErr GetControlData(control, part, tag, size, void *out, Size *actual)
@@ -4268,6 +4301,12 @@ B32_THUNK(_GetControlData) {
     uint32_t size = c.args.u32();
     GuestAddr out = c.args.ptr(), actual = c.args.ptr();
     constexpr uint32_t kCFStringTag = fourCC("cfst"), kTextTag = fourCC("text");
+    // A popup button's menu (kControlPopupButtonMenuHandleTag; SetControlData above).
+    if (control && control->kind == Kind::Popup && (tag == fourCC("mhan") || tag == fourCC("omrf"))) {
+        if (out && size >= 4) c.mem.write<uint32_t>(out, control->menu ? control->menu->handle : 0);
+        if (actual) c.mem.write<uint32_t>(actual, 4);
+        return c.ret(0);
+    }
     // A text field's text, or an HITextView's (Lazarus's memo asks its HITextView for kControlEditTextCFStringTag).
     __block NSString *text = nil;
     if (control) {
@@ -4459,7 +4498,7 @@ B32_THUNK(_HIViewGetFocusPart) {
 // --- menus --------------------------------------------------------------------------------
 
 bool b32::appkit::isCarbonObject(uint32_t handle) {
-    return controls.count(handle) || windows.count(handle) || menus.count(handle);
+    return controls.count(handle) || windows.count(handle) || menus.count(handle) || isToolbarObject(handle);
 }
 namespace {
 CMenu *menuOf(GuestAddr handle) {
@@ -7520,6 +7559,624 @@ void markOpenGLView(NSView *view, bool drawing) {
 }
 }  // namespace b32::appkit
 
+// --- HIToolbar -------------------------------------------------------------------------------------------------------
+// Carbon toolbars (HIToolbar.h) shown as an NSToolbar on the window. A toolbar and its items are HIObjects with event
+// targets of their own. Items come from the toolbar's delegate (the toolbar itself unless HIToolbarSetDelegate names
+// another object), asked with kEventToolbarCreateItemWithIdentifier; the standard space, flexible space and separator
+// are made here when the delegate makes none. A toolbar given no items before it is first needed asks its delegate for
+// the default identifiers (kEventToolbarGetDefaultIdentifiers). A click sends kEventToolbarItemPerformAction to the
+// item, then, when no handler takes it, the item's command to the window. Each NSToolbar item is named after its
+// Carbon item's handle, since a Carbon toolbar may hold the same identifier more than once. (Built without ARC: the
+// strings and arrays kept here are owned references.)
+// Not done: custom item views (kEventToolbarItemCreateCustomView), item menus, IconRef images, saved configurations
+// (kHIToolbarAutoSavesConfig) and the customization sheet.
+namespace {
+constexpr uint32_t kClassToolbar = fourCC("tbar"), kClassToolbarItem = fourCC("tbit");
+constexpr uint32_t kToolbarGetDefaultIdentifiers = 1, kToolbarCreateItemWithIdentifier = 3, kToolbarItemPerformAction = 8;
+constexpr uint32_t kParamToolbar = fourCC("tbar"), kParamToolbarItem = fourCC("tbit"), kParamToolbarItemIdentifier = fourCC("tbii"),
+                   kParamToolbarItemConfigData = fourCC("tbid"), kParamMutableArray = fourCC("marr"), kParamAttributes = fourCC("attr");
+constexpr uint32_t kToolbarItemIsSeparator = 1u << 3, kToolbarItemDisabled = 1u << 6;
+NSString *const kSeparatorIdentifier = @"com.apple.hitoolbox.toolbar.separator", *const kSpaceIdentifier = @"com.apple.hitoolbox.toolbar.space",
+                *const kFlexibleSpaceIdentifier = @"com.apple.hitoolbox.toolbar.flexiblespace";
+struct CToolbarItem {
+    GuestAddr handle, target;
+    NSString *identifier;
+    uint32_t attributes = 0, command = 0;
+    NSString *label = @"", *help = nil;
+    CGImageRef image = nullptr;  // retained
+    GuestAddr iconRef = 0, menu = 0, toolbar = 0;
+    std::string hiClass = "com.apple.hitoolbaritem";
+    NSMutableArray<NSToolbarItem *> *shown = [[NSMutableArray alloc] init];  // its NSToolbar items, one a window
+};
+struct CToolbar {
+    GuestAddr handle, target, delegate = 0;
+    NSString *identifier;
+    uint32_t attributes = 0, displayMode = 0, displaySize = 0;
+    std::vector<CToolbarItem *> items;
+    bool itemsKnown = false;  // given items or asked for its default ones
+    std::vector<CWindow *> windows;
+};
+std::unordered_map<GuestAddr, CToolbar *> toolbars;
+std::unordered_map<GuestAddr, CToolbarItem *> toolbarItems;
+std::unordered_map<CWindow *, CToolbar *> windowToolbars;
+CToolbar *toolbarOf(GuestAddr handle) {
+    auto it = toolbars.find(handle);
+    return it == toolbars.end() ? nullptr : it->second;
+}
+CToolbarItem *toolbarItemOf(GuestAddr handle) {
+    auto it = toolbarItems.find(handle);
+    return it == toolbarItems.end() ? nullptr : it->second;
+}
+bool isToolbarObject(GuestAddr handle) { return toolbars.count(handle) || toolbarItems.count(handle); }
+// A CFString argument as an owned copy.
+NSString *hostString(Call &c, GuestAddr string) {
+    id text = string ? c.rt.bridge().toHost(string) : nil;
+    return [text isKindOfClass:[NSString class]] ? [(NSString *)text copy] : nil;
+}
+uint32_t eventParam32(GuestAddr event, uint32_t name) {
+    auto found = events.find(event);
+    if (found == events.end()) return 0;
+    auto param = found->second->params.find(name);
+    if (param == found->second->params.end() || param->second.size() < 4) return 0;
+    uint32_t value;
+    std::memcpy(&value, param->second.data(), 4);
+    return GuestMemory::inGuestOrder(value);
+}
+CToolbarItem *newToolbarItem(Call &c, NSString *identifier, uint32_t attributes) {
+    auto *item = new CToolbarItem;
+    item->handle = newHandle(c);
+    item->target = makeTarget(c, 0);
+    item->identifier = [(identifier ?: @"") copy];
+    item->attributes = attributes;
+    if ([item->identifier isEqualToString:kSeparatorIdentifier]) item->attributes |= kToolbarItemIsSeparator;
+    toolbarItems[item->handle] = item;
+    return item;
+}
+GuestAddr delegateTarget(CToolbar *toolbar) {
+    if (toolbar->delegate) {
+        if (CControl *control = controlOf(toolbar->delegate)) return control->target;
+        if (CToolbar *other = toolbarOf(toolbar->delegate)) return other->target;
+        if (CToolbarItem *item = toolbarItemOf(toolbar->delegate)) return item->target;
+    }
+    return toolbar->target;
+}
+// An item for an identifier, from the delegate or, for the standard spaces and separator, made here.
+CToolbarItem *createToolbarItem(Call &c, CToolbar *toolbar, NSString *identifier, GuestAddr configData) {
+    GuestAddr event = makeEvent(c.rt, kClassToolbar, kToolbarCreateItemWithIdentifier);
+    setParam<uint32_t>(event, kParamToolbar, toolbar->handle);
+    setParam<uint32_t>(event, kParamToolbarItemIdentifier, c.rt.bridge().toGuest(identifier));
+    if (configData) setParam<uint32_t>(event, kParamToolbarItemConfigData, configData);
+    int32_t result = dispatchTo(event, delegateTarget(toolbar));
+    CToolbarItem *item = result == kNoErr ? toolbarItemOf(eventParam32(event, kParamToolbarItem)) : nullptr;
+    releaseEvent(c.rt, event);
+    if (!item && ([identifier isEqualToString:kSeparatorIdentifier] || [identifier isEqualToString:kSpaceIdentifier] ||
+                  [identifier isEqualToString:kFlexibleSpaceIdentifier]))
+        item = newToolbarItem(c, identifier, 0);
+    if (!item) log("HIToolbar: no item made for %s", identifier.UTF8String);
+    return item;
+}
+void loadDefaultItems(Call &c, CToolbar *toolbar) {
+    if (toolbar->itemsKnown) return;
+    toolbar->itemsKnown = true;
+    NSMutableArray *identifiers = [[NSMutableArray alloc] init];
+    GuestAddr event = makeEvent(c.rt, kClassToolbar, kToolbarGetDefaultIdentifiers);
+    setParam<uint32_t>(event, kParamToolbar, toolbar->handle);
+    setParam<uint32_t>(event, kParamMutableArray, c.rt.bridge().toGuest(identifiers));
+    dispatchTo(event, delegateTarget(toolbar));
+    releaseEvent(c.rt, event);
+    NSArray *list = [identifiers copy];
+    [identifiers release];
+    for (id identifier in list)
+        if ([identifier isKindOfClass:[NSString class]])
+            if (CToolbarItem *item = createToolbarItem(c, toolbar, identifier, 0)) {
+                item->toolbar = toolbar->handle;
+                toolbar->items.push_back(item);
+            }
+    [list release];
+}
+NSString *shownIdentifier(CToolbarItem *item) {
+    if ([item->identifier isEqualToString:kFlexibleSpaceIdentifier]) return NSToolbarFlexibleSpaceItemIdentifier;
+    if ([item->identifier isEqualToString:kSpaceIdentifier] || [item->identifier isEqualToString:kSeparatorIdentifier]) return NSToolbarSpaceItemIdentifier;
+    return [NSString stringWithFormat:@"b32.toolbaritem.%u", item->handle];
+}
+// An owned NSImage of the item's picture, or nil.
+NSImage *newItemImage(CGImageRef cg) {
+    return cg ? [[NSImage alloc] initWithCGImage:cg size:NSMakeSize(CGImageGetWidth(cg), CGImageGetHeight(cg))] : nil;
+}
+// An item's look on every window showing it (main thread).
+void refreshToolbarItem(Call &c, CToolbarItem *item) {
+    NSString *label = item->label ?: @"", *help = item->help;
+    NSImage *image = newItemImage(item->image);
+    BOOL enabled = !(item->attributes & kToolbarItemDisabled);
+    NSArray *shown = [item->shown copy];
+    runOnMainThread(^{
+        for (NSToolbarItem *view in shown) {
+            view.label = label;
+            view.paletteLabel = label;
+            view.toolTip = help;
+            if (image) view.image = image;
+            view.enabled = enabled;
+        }
+    });
+    [image release];
+    [shown release];
+}
+}  // namespace
+
+@interface B32ToolbarDelegate : NSObject <NSToolbarDelegate>
+@property(nonatomic) GuestAddr toolbar, window;
+@end
+@implementation B32ToolbarDelegate
+- (NSArray<NSToolbarItemIdentifier> *)identifiers {
+    NSMutableArray *list = [NSMutableArray array];
+    if (CToolbar *toolbar = toolbarOf(self.toolbar))
+        for (CToolbarItem *item : toolbar->items) [list addObject:shownIdentifier(item)];
+    return list;
+}
+- (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar { return [self identifiers]; }
+- (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {
+    return [[self identifiers] arrayByAddingObjectsFromArray:@[ NSToolbarSpaceItemIdentifier, NSToolbarFlexibleSpaceItemIdentifier ]];
+}
+- (NSToolbarItem *)toolbar:(NSToolbar *)toolbar itemForItemIdentifier:(NSToolbarItemIdentifier)name willBeInsertedIntoToolbar:(BOOL)flag {
+    if (![name hasPrefix:@"b32.toolbaritem."]) return nil;
+    CToolbarItem *item = toolbarItemOf(GuestAddr([name substringFromIndex:16].longLongValue));
+    if (!item) return nil;
+    NSToolbarItem *view = [[[NSToolbarItem alloc] initWithItemIdentifier:name] autorelease];
+    view.label = item->label ?: @"";
+    view.paletteLabel = view.label;
+    view.toolTip = item->help;
+    view.tag = NSInteger(item->handle);
+    view.target = self;
+    view.action = @selector(clicked:);
+    view.autovalidates = NO;
+    view.enabled = !(item->attributes & kToolbarItemDisabled);
+    if (NSImage *image = newItemImage(item->image)) {
+        view.image = image;
+        [image release];
+    }
+    if (flag) [item->shown addObject:view];
+    return view;
+}
+- (void)toolbarDidRemoveItem:(NSNotification *)note {
+    NSToolbarItem *view = note.userInfo[@"item"];
+    if (CToolbarItem *item = toolbarItemOf(GuestAddr(view.tag))) [item->shown removeObject:view];
+}
+- (void)clicked:(NSToolbarItem *)view {
+    CToolbarItem *item = toolbarItemOf(GuestAddr(view.tag));
+    if (!item) return;
+    Runtime &rt = runtime();
+    GuestAddr event = makeEvent(rt, kClassToolbarItem, kToolbarItemPerformAction);
+    setParam<uint32_t>(event, kParamToolbarItem, item->handle);
+    int32_t result = dispatchTo(event, item->target);
+    releaseEvent(rt, event);
+    if (result != kEventNotHandled || !item->command) return;
+    CWindow *window = windowOf(self.window);
+    sendCommand(rt, item->command, window ? window->target : applicationTarget);
+}
+@end
+
+namespace {
+std::unordered_map<CWindow *, B32ToolbarDelegate *> toolbarDelegates;
+// The window's NSToolbar made again from its Carbon toolbar, shown or hidden as it was.
+void showToolbarOn(Call &c, CWindow *window, CToolbar *toolbar) {
+    if (toolbar) loadDefaultItems(c, toolbar);
+    B32ToolbarDelegate *delegate = nil;
+    if (toolbar) {
+        delegate = [B32ToolbarDelegate new];
+        delegate.toolbar = toolbar->handle;
+        delegate.window = window->handle;
+        toolbarDelegates[window] = delegate;
+    } else {
+        toolbarDelegates.erase(window);
+    }
+    NSWindow *ns = window->window;
+    uint32_t mode = toolbar ? toolbar->displayMode : 0, size = toolbar ? toolbar->displaySize : 0;
+    NSString *name = toolbar ? [NSString stringWithFormat:@"b32.toolbar.%u.%u", toolbar->handle, window->handle] : nil;
+    runOnMainThread(^{
+        BOOL visible = ns.toolbar.visible;
+        if (!delegate) {
+            ns.toolbar = nil;
+            return;
+        }
+        NSToolbar *bar = [[NSToolbar alloc] initWithIdentifier:name];
+        bar.delegate = delegate;
+        bar.allowsUserCustomization = NO;
+        bar.displayMode = mode == 1 ? NSToolbarDisplayModeIconAndLabel : mode == 2 ? NSToolbarDisplayModeIconOnly
+                        : mode == 3 ? NSToolbarDisplayModeLabelOnly : NSToolbarDisplayModeDefault;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        bar.sizeMode = size == 1 ? NSToolbarSizeModeRegular : size == 2 ? NSToolbarSizeModeSmall : NSToolbarSizeModeDefault;
+#pragma clang diagnostic pop
+        bar.visible = visible;
+        ns.toolbar = bar;
+        [bar release];
+    });
+}
+void toolbarChanged(Call &c, CToolbar *toolbar) {
+    for (CWindow *window : toolbar->windows) showToolbarOn(c, window, toolbar);
+}
+}  // namespace
+
+// OSStatus HIToolbarCreate(CFStringRef identifier, OptionBits attributes, HIToolbarRef *)
+B32_THUNK(_HIToolbarCreate) {
+    NSString *identifier = hostString(c, c.args.ptr());
+    uint32_t attributes = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    auto *toolbar = new CToolbar;
+    toolbar->handle = newHandle(c);
+    toolbar->target = makeTarget(c, 0);
+    toolbar->identifier = identifier ?: @"";
+    toolbar->attributes = attributes;
+    toolbars[toolbar->handle] = toolbar;
+    if (out) c.mem.write<uint32_t>(out, toolbar->handle);
+    c.ret(0);
+}
+B32_THUNK(_HIToolbarGetAttributes) {
+    CToolbar *toolbar = toolbarOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!toolbar) return c.ret(uint32_t(-50));
+    if (out) c.mem.write<uint32_t>(out, toolbar->attributes);
+    c.ret(0);
+}
+// OSStatus HIToolbarChangeAttributes(HIToolbarRef, OptionBits set, OptionBits clear)
+B32_THUNK(_HIToolbarChangeAttributes) {
+    CToolbar *toolbar = toolbarOf(c.args.ptr());
+    uint32_t set = c.args.u32(), clear = c.args.u32();
+    if (!toolbar) return c.ret(uint32_t(-50));
+    toolbar->attributes = (toolbar->attributes | set) & ~clear;
+    c.ret(0);
+}
+B32_THUNK(_HIToolbarGetDisplayMode) {
+    CToolbar *toolbar = toolbarOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!toolbar) return c.ret(uint32_t(-50));
+    if (out) c.mem.write<uint32_t>(out, toolbar->displayMode);
+    c.ret(0);
+}
+B32_THUNK(_HIToolbarSetDisplayMode) {
+    CToolbar *toolbar = toolbarOf(c.args.ptr());
+    uint32_t mode = c.args.u32();
+    if (!toolbar) return c.ret(uint32_t(-50));
+    toolbar->displayMode = mode;
+    toolbarChanged(c, toolbar);
+    c.ret(0);
+}
+B32_THUNK(_HIToolbarGetDisplaySize) {
+    CToolbar *toolbar = toolbarOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!toolbar) return c.ret(uint32_t(-50));
+    if (out) c.mem.write<uint32_t>(out, toolbar->displaySize);
+    c.ret(0);
+}
+B32_THUNK(_HIToolbarSetDisplaySize) {
+    CToolbar *toolbar = toolbarOf(c.args.ptr());
+    uint32_t size = c.args.u32();
+    if (!toolbar) return c.ret(uint32_t(-50));
+    toolbar->displaySize = size;
+    toolbarChanged(c, toolbar);
+    c.ret(0);
+}
+// OSStatus HIToolbarCopyIdentifier(HIToolbarRef, CFStringRef *)
+B32_THUNK(_HIToolbarCopyIdentifier) {
+    CToolbar *toolbar = toolbarOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!toolbar) return c.ret(uint32_t(-50));
+    if (out) c.mem.write<uint32_t>(out, c.rt.bridge().toGuest([toolbar->identifier copy]));
+    c.ret(0);
+}
+// OSStatus HIToolbarSetItemsWithIdentifiers(HIToolbarRef, CFArrayRef): each element an identifier or a dictionary
+// with "identifier" and perhaps "data" (kHIToolbarIdentifierKey, kHIToolbarDataKey).
+B32_THUNK(_HIToolbarSetItemsWithIdentifiers) {
+    CToolbar *toolbar = toolbarOf(c.args.ptr());
+    id list = c.rt.bridge().toHost(c.args.ptr());
+    if (!toolbar || ![list isKindOfClass:[NSArray class]]) return c.ret(uint32_t(-50));
+    toolbar->items.clear();
+    toolbar->itemsKnown = true;
+    for (id entry in (NSArray *)list) {
+        NSString *identifier = [entry isKindOfClass:[NSString class]] ? entry
+                             : [entry isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)entry)[@"identifier"] : nil;
+        if (![identifier isKindOfClass:[NSString class]]) continue;
+        id data = [entry isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)entry)[@"data"] : nil;
+        if (CToolbarItem *item = createToolbarItem(c, toolbar, identifier, data ? c.rt.bridge().toGuest(data) : 0)) {
+            item->toolbar = toolbar->handle;
+            toolbar->items.push_back(item);
+        }
+    }
+    toolbarChanged(c, toolbar);
+    c.ret(0);
+}
+// OSStatus HIToolbarCopyItems(HIToolbarRef, CFArrayRef *): the items, in a new array of HIToolbarItemRefs, kept as
+// plain values (the items are not CF objects here).
+B32_THUNK(_HIToolbarCopyItems) {
+    CToolbar *toolbar = toolbarOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!toolbar) return c.ret(uint32_t(-50));
+    loadDefaultItems(c, toolbar);
+    std::vector<const void *> pointers;
+    for (CToolbarItem *item : toolbar->items) pointers.push_back((const void *)uintptr_t(item->handle));
+    CFArrayRef array = CFArrayCreate(nullptr, pointers.data(), CFIndex(pointers.size()), nullptr);
+    b32::objc::markRawCollection((__bridge id)array, 1);
+    if (out) c.mem.write<uint32_t>(out, c.rt.bridge().toGuest((__bridge id)array));
+    CFRelease(array);
+    c.ret(0);
+}
+// OSStatus HIToolbarCreateItemWithIdentifier(HIToolbarRef, CFStringRef, CFTypeRef configData, HIToolbarItemRef *)
+B32_THUNK(_HIToolbarCreateItemWithIdentifier) {
+    CToolbar *toolbar = toolbarOf(c.args.ptr());
+    NSString *identifier = hostString(c, c.args.ptr());
+    GuestAddr data = c.args.ptr(), out = c.args.ptr();
+    if (!toolbar || !identifier) return c.ret(uint32_t(-50));
+    CToolbarItem *item = createToolbarItem(c, toolbar, identifier, data);
+    if (out) c.mem.write<uint32_t>(out, item ? item->handle : 0);
+    c.ret(item ? 0u : uint32_t(-50));
+}
+namespace {
+void insertToolbarItem(Call &c, CToolbar *toolbar, CToolbarItem *item, int32_t index) {
+    toolbar->itemsKnown = true;
+    if (index < 0 || size_t(index) > toolbar->items.size()) index = int32_t(toolbar->items.size());
+    item->toolbar = toolbar->handle;
+    toolbar->items.insert(toolbar->items.begin() + index, item);
+    NSString *name = shownIdentifier(item);
+    std::vector<NSWindow *> shown;
+    for (CWindow *window : toolbar->windows) shown.push_back(window->window);
+    runOnMainThread(^{
+        for (NSWindow *ns : shown)
+            if (ns.toolbar) [ns.toolbar insertItemWithItemIdentifier:name atIndex:index];
+    });
+}
+}  // namespace
+// OSStatus HIToolbarInsertItemAtIndex(HIToolbarRef, HIToolbarItemRef, CFIndex)
+B32_THUNK(_HIToolbarInsertItemAtIndex) {
+    CToolbar *toolbar = toolbarOf(c.args.ptr());
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    int32_t index = c.args.i32();
+    if (!toolbar || !item) return c.ret(uint32_t(-50));
+    insertToolbarItem(c, toolbar, item, index);
+    c.ret(0);
+}
+// OSStatus HIToolbarAppendItem(HIToolbarRef, HIToolbarItemRef)
+B32_THUNK(_HIToolbarAppendItem) {
+    CToolbar *toolbar = toolbarOf(c.args.ptr());
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    if (!toolbar || !item) return c.ret(uint32_t(-50));
+    insertToolbarItem(c, toolbar, item, -1);
+    c.ret(0);
+}
+// OSStatus HIToolbarRemoveItemAtIndex(HIToolbarRef, CFIndex)
+B32_THUNK(_HIToolbarRemoveItemAtIndex) {
+    CToolbar *toolbar = toolbarOf(c.args.ptr());
+    int32_t index = c.args.i32();
+    if (!toolbar) return c.ret(uint32_t(-50));
+    if (index < 0 || size_t(index) >= toolbar->items.size()) return c.ret(uint32_t(-50));
+    toolbar->items[size_t(index)]->toolbar = 0;
+    toolbar->items.erase(toolbar->items.begin() + index);
+    std::vector<NSWindow *> shown;
+    for (CWindow *window : toolbar->windows) shown.push_back(window->window);
+    runOnMainThread(^{
+        for (NSWindow *ns : shown)
+            if (ns.toolbar && NSInteger(index) < NSInteger(ns.toolbar.items.count)) [ns.toolbar removeItemAtIndex:index];
+    });
+    c.ret(0);
+}
+// OSStatus HIToolbarSetDelegate(HIToolbarRef, HIObjectRef); HIObjectRef HIToolbarGetDelegate(HIToolbarRef)
+B32_THUNK(_HIToolbarSetDelegate) {
+    CToolbar *toolbar = toolbarOf(c.args.ptr());
+    GuestAddr delegate = c.args.ptr();
+    if (!toolbar) return c.ret(uint32_t(-50));
+    toolbar->delegate = delegate;
+    c.ret(0);
+}
+B32_THUNK(_HIToolbarGetDelegate) {
+    CToolbar *toolbar = toolbarOf(c.args.ptr());
+    c.ret(toolbar ? (toolbar->delegate ? toolbar->delegate : toolbar->handle) : 0);
+}
+// OSStatus HIToolbarItemCreate(CFStringRef identifier, OptionBits, HIToolbarItemRef *)
+B32_THUNK(_HIToolbarItemCreate) {
+    NSString *identifier = hostString(c, c.args.ptr());
+    uint32_t options = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    CToolbarItem *item = newToolbarItem(c, identifier, options);
+    if (out) c.mem.write<uint32_t>(out, item->handle);
+    c.ret(0);
+}
+B32_THUNK(_HIToolbarItemCopyIdentifier) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!item) return c.ret(uint32_t(-50));
+    if (out) c.mem.write<uint32_t>(out, c.rt.bridge().toGuest([item->identifier copy]));
+    c.ret(0);
+}
+B32_THUNK(_HIToolbarItemGetAttributes) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!item) return c.ret(uint32_t(-50));
+    if (out) c.mem.write<uint32_t>(out, item->attributes);
+    c.ret(0);
+}
+// OSStatus HIToolbarItemChangeAttributes(HIToolbarItemRef, OptionBits set, OptionBits clear)
+B32_THUNK(_HIToolbarItemChangeAttributes) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    uint32_t set = c.args.u32(), clear = c.args.u32();
+    if (!item) return c.ret(uint32_t(-50));
+    item->attributes = (item->attributes | set) & ~clear;
+    refreshToolbarItem(c, item);
+    c.ret(0);
+}
+// OSStatus HIToolbarItemChangeAttributesInWindow(HIToolbarItemRef, WindowRef, OptionBits set, OptionBits clear): the
+// same for every window here.
+B32_THUNK(_HIToolbarItemChangeAttributesInWindow) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    c.args.ptr();
+    uint32_t set = c.args.u32(), clear = c.args.u32();
+    if (!item) return c.ret(uint32_t(-50));
+    item->attributes = (item->attributes | set) & ~clear;
+    refreshToolbarItem(c, item);
+    c.ret(0);
+}
+// OSStatus HIToolbarItemSetLabel(HIToolbarItemRef, CFStringRef) and the help text, command ID, image and IconRef.
+B32_THUNK(_HIToolbarItemSetLabel) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    NSString *label = hostString(c, c.args.ptr());
+    if (!item) return c.ret(uint32_t(-50));
+    item->label = label ?: @"";
+    refreshToolbarItem(c, item);
+    c.ret(0);
+}
+B32_THUNK(_HIToolbarItemCopyLabel) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!item) return c.ret(uint32_t(-50));
+    if (out) c.mem.write<uint32_t>(out, c.rt.bridge().toGuest([item->label copy]));
+    c.ret(0);
+}
+// OSStatus HIToolbarItemSetHelpText(HIToolbarItemRef, CFStringRef short, CFStringRef long): the short text as the tip.
+B32_THUNK(_HIToolbarItemSetHelpText) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    NSString *help = hostString(c, c.args.ptr());
+    if (!item) return c.ret(uint32_t(-50));
+    item->help = help;
+    refreshToolbarItem(c, item);
+    c.ret(0);
+}
+// OSStatus HIToolbarItemCopyHelpText(HIToolbarItemRef, CFStringRef *short, CFStringRef *long)
+B32_THUNK(_HIToolbarItemCopyHelpText) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    GuestAddr outShort = c.args.ptr(), outLong = c.args.ptr();
+    if (!item) return c.ret(uint32_t(-50));
+    if (outShort) c.mem.write<uint32_t>(outShort, item->help ? c.rt.bridge().toGuest([item->help copy]) : 0);
+    if (outLong) c.mem.write<uint32_t>(outLong, 0);
+    c.ret(0);
+}
+B32_THUNK(_HIToolbarItemSetCommandID) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    uint32_t command = c.args.u32();
+    if (!item) return c.ret(uint32_t(-50));
+    item->command = command;
+    c.ret(0);
+}
+B32_THUNK(_HIToolbarItemGetCommandID) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!item) return c.ret(uint32_t(-50));
+    if (out) c.mem.write<uint32_t>(out, item->command);
+    c.ret(0);
+}
+// OSStatus HIToolbarItemSetImage(HIToolbarItemRef, CGImageRef): the image is kept (retained) and shown.
+B32_THUNK(_HIToolbarItemSetImage) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    GuestAddr image = c.args.ptr();
+    if (!item) return c.ret(uint32_t(-50));
+    CGImageRef cg = image ? (CGImageRef)(__bridge CFTypeRef)c.rt.bridge().toHost(image) : nullptr;
+    if (cg && CFGetTypeID(cg) != CGImageGetTypeID()) cg = nullptr;
+    if (cg) CGImageRetain(cg);
+    if (item->image) CGImageRelease(item->image);
+    item->image = cg;
+    refreshToolbarItem(c, item);
+    c.ret(0);
+}
+// OSStatus HIToolbarItemCopyImage(HIToolbarItemRef, CGImageRef *)
+B32_THUNK(_HIToolbarItemCopyImage) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!item) return c.ret(uint32_t(-50));
+    if (out) c.mem.write<uint32_t>(out, item->image ? c.rt.bridge().toGuest((__bridge id)item->image) : 0);
+    c.ret(0);
+}
+// OSStatus HIToolbarItemSetIconRef(HIToolbarItemRef, IconRef): kept, not shown (no icons are served).
+B32_THUNK(_HIToolbarItemSetIconRef) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    GuestAddr icon = c.args.ptr();
+    if (!item) return c.ret(uint32_t(-50));
+    item->iconRef = icon;
+    c.ret(0);
+}
+B32_THUNK(_HIToolbarItemCopyIconRef) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!item) return c.ret(uint32_t(-50));
+    if (out) c.mem.write<uint32_t>(out, item->iconRef);
+    c.ret(0);
+}
+// OSStatus HIToolbarItemSetMenu(HIToolbarItemRef, MenuRef): kept, not shown.
+B32_THUNK(_HIToolbarItemSetMenu) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    GuestAddr menu = c.args.ptr();
+    if (!item) return c.ret(uint32_t(-50));
+    item->menu = menu;
+    c.ret(0);
+}
+B32_THUNK(_HIToolbarItemCopyMenu) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!item) return c.ret(uint32_t(-50));
+    if (out) c.mem.write<uint32_t>(out, item->menu);
+    c.ret(0);
+}
+// HIToolbarRef HIToolbarItemGetToolbar(HIToolbarItemRef)
+B32_THUNK(_HIToolbarItemGetToolbar) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    c.ret(item ? item->toolbar : 0);
+}
+// Boolean HIToolbarItemIsEnabled(HIToolbarItemRef); OSStatus HIToolbarItemSetEnabled(HIToolbarItemRef, Boolean)
+B32_THUNK(_HIToolbarItemIsEnabled) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    c.ret(item && !(item->attributes & kToolbarItemDisabled) ? 1u : 0u);
+}
+B32_THUNK(_HIToolbarItemSetEnabled) {
+    CToolbarItem *item = toolbarItemOf(c.args.ptr());
+    bool enabled = c.args.u32() & 0xFF;
+    if (!item) return c.ret(uint32_t(-50));
+    if (enabled) item->attributes &= ~kToolbarItemDisabled;
+    else item->attributes |= kToolbarItemDisabled;
+    refreshToolbarItem(c, item);
+    c.ret(0);
+}
+B32_THUNK(_HIToolbarItemConfigDataChanged) { c.ret(toolbarItemOf(c.args.ptr()) ? 0u : uint32_t(-50)); }
+// OSStatus SetWindowToolbar(WindowRef, HIToolbarRef): the toolbar bound to the window, hidden until
+// ShowHideWindowToolbar shows it (SetWindowToolbar's discussion in MacWindows.h says nothing of showing it).
+B32_THUNK(_SetWindowToolbar) {
+    CWindow *window = windowOf(c.args.ptr());
+    CToolbar *toolbar = toolbarOf(c.args.ptr());
+    if (!window) return c.ret(uint32_t(int32_t(-5600)));  // errInvalidWindowRef
+    if (auto old = windowToolbars.find(window); old != windowToolbars.end())
+        std::erase(old->second->windows, window);
+    if (toolbar) {
+        windowToolbars[window] = toolbar;
+        toolbar->windows.push_back(window);
+    } else {
+        windowToolbars.erase(window);
+    }
+    showToolbarOn(c, window, toolbar);
+    c.ret(0);
+}
+// OSStatus GetWindowToolbar(WindowRef, HIToolbarRef *)
+B32_THUNK(_GetWindowToolbar) {
+    CWindow *window = windowOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!window) return c.ret(uint32_t(int32_t(-5600)));
+    auto found = windowToolbars.find(window);
+    if (out) c.mem.write<uint32_t>(out, found == windowToolbars.end() ? 0 : found->second->handle);
+    c.ret(0);
+}
+// OSStatus ShowHideWindowToolbar(WindowRef, Boolean show, Boolean animate)
+B32_THUNK(_ShowHideWindowToolbar) {
+    CWindow *window = windowOf(c.args.ptr());
+    bool show = c.args.u32() & 0xFF;
+    if (!window) return c.ret(uint32_t(int32_t(-5600)));
+    NSWindow *ns = window->window;
+    runOnMainThread(^{ ns.toolbar.visible = show; });
+    c.ret(0);
+}
+// Boolean IsWindowToolbarVisible(WindowRef)
+B32_THUNK(_IsWindowToolbarVisible) {
+    CWindow *window = windowOf(c.args.ptr());
+    if (!window) return c.ret(0);
+    NSWindow *ns = window->window;
+    __block BOOL visible = NO;
+    runOnMainThread(^{ visible = ns.toolbar != nil && ns.toolbar.visible; });
+    c.ret(visible ? 1u : 0u);
+}
+
 // --- HIObject subclasses ---------------------------------------------------------------------------------------------
 // A program's own HIView classes (Lazarus's controls): HIObjectRegisterSubclass names the class and its handler, and
 // HIObjectCreate makes an instance as HIObject.h describes: the handler is called directly with the construct event,
@@ -7570,6 +8227,45 @@ B32_THUNK(_HIObjectCreate) {
         return c.ret(uint32_t(-50));  // paramErr: HIToolbox's errors have none for a class never registered
     }
     HIClass *cls = found->second;
+    // A subclass of HIToolbarItem's class becomes a toolbar item, its identifier and attributes from the initialize
+    // event (HIToolbar.h's "Required construction parameters").
+    bool toolbarItem = false;
+    for (std::string base = cls->base; !base.empty();) {
+        if (base == "com.apple.hitoolbaritem") toolbarItem = true;
+        auto next = hiClasses.find(base);
+        base = next == hiClasses.end() ? std::string() : next->second->base;
+    }
+    if (toolbarItem) {
+        NSString *identifier = init ? hostString(c, eventParam32(init, kParamToolbarItemIdentifier)) : nil;
+        CToolbarItem *item = newToolbarItem(c, identifier, init ? eventParam32(init, kParamAttributes) : 0);
+        [identifier release];
+        item->hiClass = name;
+        GuestAddr construct = makeEvent(c.rt, kClassHIObject, kHIObjectConstruct);
+        setParam<uint32_t>(construct, kHIObjectInstanceParam, item->handle);
+        int32_t result = int32_t(c.cpu.call(cls->handler, {0, construct, cls->data}));
+        uint32_t instance = eventParam32(construct, kHIObjectInstanceParam);
+        releaseEvent(c.rt, construct);
+        if (result != kNoErr) {
+            if (out) c.mem.write<uint32_t>(out, 0);
+            return c.ret(uint32_t(result));
+        }
+        targets[item->target]->handlers.push_back(new Handler{cls->handler, instance, newHandle(c), cls->types});
+        GuestAddr initialize = init;
+        if (initialize && events.count(initialize)) {
+            events[initialize]->cls = kClassHIObject;
+            events[initialize]->kind = kHIObjectInitialize;
+        } else {
+            initialize = makeEvent(c.rt, kClassHIObject, kHIObjectInitialize);
+        }
+        result = dispatchTo(initialize, item->target);
+        if (initialize != init) releaseEvent(c.rt, initialize);
+        if (result != kNoErr && result != kEventNotHandled) {
+            if (out) c.mem.write<uint32_t>(out, 0);
+            return c.ret(uint32_t(result));
+        }
+        if (out) c.mem.write<uint32_t>(out, item->handle);
+        return c.ret(0);
+    }
     auto *control = new CControl{};
     control->handle = newHandle(c);
     control->target = makeTarget(c, 0);
@@ -7617,21 +8313,27 @@ B32_THUNK(_HIObjectCreate) {
 // (the registered base classes, then HIView's own "com.apple.hiview" for every view). Qt 4 tells its own widgets'
 // views from others' so; the missing call's 0 said none was Qt's (QtMutatris).
 B32_THUNK(_HIObjectIsOfClass) {
-    CControl *control = controlOf(c.args.ptr());
+    GuestAddr object = c.args.ptr();
+    CControl *control = controlOf(object);
     std::string wanted = cfText(c, c.args.ptr());
-    if (!control) return c.ret(0);
-    std::string name = control->hiClass;
+    if (toolbarOf(object)) return c.ret(wanted == "com.apple.hitoolbar" ? 1u : 0u);
+    CToolbarItem *item = toolbarItemOf(object);
+    if (!control && !item) return c.ret(0);
+    std::string name = control ? control->hiClass : item->hiClass;
     for (int depth = 0; !name.empty() && depth < 16; depth++) {
         if (name == wanted) return c.ret(1);
         auto found = hiClasses.find(name);
         name = found == hiClasses.end() ? std::string() : found->second->base;
     }
-    c.ret(wanted == "com.apple.hiview" ? 1u : 0u);
+    c.ret(control && wanted == "com.apple.hiview" ? 1u : 0u);
 }
 // EventTargetRef HIObjectGetEventTarget(HIObjectRef)
 B32_THUNK(_HIObjectGetEventTarget) {
-    CControl *control = controlOf(c.args.ptr());
-    c.ret(control ? control->target : 0);
+    GuestAddr object = c.args.ptr();
+    if (CControl *control = controlOf(object)) return c.ret(control->target);
+    if (CToolbar *toolbar = toolbarOf(object)) return c.ret(toolbar->target);
+    if (CToolbarItem *item = toolbarItemOf(object)) return c.ret(item->target);
+    c.ret(0);
 }
 // OSStatus HIViewAddSubview(HIViewRef parent, HIViewRef child): the child's view in the parent's, its window the
 // parent's, and its events going on to the parent.
@@ -7959,6 +8661,7 @@ B32_THUNK(_CreatePopupButtonControl) {
     c.args.u32();
     GuestAddr out = c.args.ptr();
     if (![title isKindOfClass:[NSString class]]) title = @"";
+    if (getenv("B32_TRACE_WINDOWS")) log("CreatePopupButtonControl('%s', menu %d, title width %d)", title.UTF8String, menuID, titleWidth);
     auto found = menusById.find(menuID);
     CMenu *menu = found == menusById.end() ? nullptr : menuOf(found->second);
     auto *control = new CControl{};
@@ -7972,7 +8675,10 @@ B32_THUNK(_CreatePopupButtonControl) {
     __block NSTextField *label = nil;
     runOnMainThread(^{
         NSRect popupFrame = frame;
-        if (title.length) {
+        // A title width of 0 shows no title: Bug Defender names every popup "POPUP" with width 0, and the labels showed
+        // beside its launcher's popups. (HIPopupButton.h says only "The width of the title"; a negative width is
+        // measured here, as before.)
+        if (title.length && titleWidth != 0) {
             CGFloat width = titleWidth > 0 ? titleWidth
                 : [title sizeWithAttributes:@{NSFontAttributeName : [NSFont systemFontOfSize:NSFont.systemFontSize]}].width + 8;
             label = makeLabel(title, NSMakeRect(frame.origin.x, frame.origin.y + 2, width, frame.size.height), NO);
