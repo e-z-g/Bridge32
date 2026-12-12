@@ -1742,13 +1742,32 @@ B32_THUNK(_URLDownload) {
     c.ret(uint32_t(-30787));
 }
 B32_THUNK(_URLGetProperty) { c.ret(uint32_t(-30787)); }
-// OSStatus CoreEndianInstallFlipper(OSType domain, OSType type, CoreEndianFlipProc, void *refcon): accepted, and the
-// routine never called: the guest's resources reach it as the file has them (Kill Monty).
+// OSStatus CoreEndianInstallFlipper(OSType domain, OSType type, CoreEndianFlipProc, void *refcon): a flipper for
+// resources ('rsrc') is kept and called on each resource of its type as an i386 guest receives it, from the file's
+// big-endian order (currentlyNative false), as the Resource Manager did on an Intel Mac. A PowerPC guest reads the
+// file's own bytes and has no use for one. Other domains are accepted and never called. Kill Monty's registration
+// (FreeRegLib) flips its 'CTL#' lists so, and read every control ID backwards without it (21500 as -941).
+namespace {
+std::mutex flipperLock;
+std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> resourceFlippers;
+}  // namespace
+void b32::appkit::installResourceFlipper(uint32_t type, uint32_t proc, uint32_t refcon) {
+    std::lock_guard guard(flipperLock);
+    if (proc) resourceFlippers[type] = {proc, refcon};
+    else resourceFlippers.erase(type);
+}
+bool b32::appkit::resourceFlipper(uint32_t type, uint32_t &proc, uint32_t &refcon) {
+    std::lock_guard guard(flipperLock);
+    auto found = resourceFlippers.find(type);
+    if (found == resourceFlippers.end()) return false;
+    proc = found->second.first;
+    refcon = found->second.second;
+    return true;
+}
 B32_THUNK(_CoreEndianInstallFlipper) {
-    c.args.u32();
-    c.args.u32();
-    c.args.ptr();
-    c.args.ptr();
+    uint32_t domain = c.args.u32(), type = c.args.u32();
+    GuestAddr proc = c.args.ptr(), refcon = c.args.ptr();
+    if (domain == 'rsrc') b32::appkit::installResourceFlipper(type, proc, refcon);
     c.ret(0);
 }
 // void ReadLocation(MachineLocation *): latitude and longitude (not known: 0), then the offset from GMT in
@@ -1875,6 +1894,17 @@ B32_THUNK(_GetThemeFont) {
     if (styleOut) c.mem.write<uint8_t>(styleOut, id == 2 || id == 4 ? 1 : 0);
     c.ret(0);
 }
+// OSStatus UseThemeFont(ThemeFontID, ScriptCode) (Appearance.h): the current port's font set to the theme font of that
+// id, as GetThemeFont gives it: the system font (family 0) at its size, the emphasized ones bold (Kill Monty's
+// registration window).
+B32_THUNK(_UseThemeFont) {
+    int16_t id = int16_t(c.args.u32());
+    c.args.u32();
+    b32::appkit::setCurrentPortText(0, id == 2 || id == 4 ? 1 : 0, int16_t(std::lround(themeFontSize(id))));
+    c.ret(0);
+}
+// void LMSetResErr(OSErr) (LowMem.h): the host's own, which ResError reads (Kill Monty's registration sets it).
+B32_THUNK(_LMSetResErr) { LMSetResErr(OSErr(int16_t(c.args.u32()))); }
 // OSStatus GetThemeTextDimensions(CFStringRef, ThemeFontID, ThemeDrawState, Boolean wrapToWidth, Point *ioBounds,
 // SInt16 *outBaseline) (Appearance.h): the text's height (v) and width (h, or wrapped to the width given), in the
 // theme font of that id at GetThemeFont's size, the emphasized ones bold; the baseline is the offset from the last

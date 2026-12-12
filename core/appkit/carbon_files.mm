@@ -1785,6 +1785,22 @@ bool rawResource(Handle host, std::vector<uint8_t> &out) {
 }
 #endif
 // The guest's copy of a loaded resource's bytes, put under `master`.
+// The program's flipper for the resource's type (CoreEndianInstallFlipper) run on the guest's copy: an i386 guest
+// only. CoreEndianFlipProc(OSType domain, OSType type, short id, void *data, ByteCount size, Boolean currentlyNative,
+// void *refcon).
+void flipForGuest(Call &c, Handle host, GuestAddr bytes, uint32_t size) {
+#if defined(B32_GUEST_BIG_ENDIAN)
+    (void)c, (void)host, (void)bytes, (void)size;
+#else
+    ResID id = 0;
+    ResType type = 0;
+    Str255 name;
+    GetResInfo(host, &id, &type, name);
+    uint32_t proc = 0, refcon = 0;
+    if (ResError() != noErr || !type || !b32::appkit::resourceFlipper(type, proc, refcon)) return;
+    c.cpu.call(proc, {'rsrc', uint32_t(type), uint32_t(uint16_t(id)), bytes, size, 0u, refcon});
+#endif
+}
 void fillGuestHandle(Call &c, Handle host, GuestAddr master) {
     Size size = GetHandleSize(host);
     const void *from = *host;
@@ -1794,6 +1810,7 @@ void fillGuestHandle(Call &c, Handle host, GuestAddr master) {
 #endif
     GuestAddr bytes = c.heap.alloc(uint32_t(std::max<Size>(size, 1)));
     c.mem.copyIn(bytes, from, size_t(size));
+    flipForGuest(c, host, bytes, uint32_t(size));
     c.mem.write<uint32_t>(master, bytes);
     setBlockSize(bytes, uint32_t(size));
 }
@@ -1819,6 +1836,7 @@ GuestAddr toGuestHandle(Call &c, Handle host) {
 #endif
     GuestAddr bytes = c.heap.alloc(uint32_t(std::max<Size>(size, 1))), master = c.heap.calloc(1, 4);
     c.mem.copyIn(bytes, from, size_t(size));
+    flipForGuest(c, host, bytes, uint32_t(size));
     c.mem.write<uint32_t>(master, bytes);
     setBlockSize(bytes, uint32_t(size));
     guestHandles[host] = master;

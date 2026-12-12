@@ -80,6 +80,8 @@ struct PortState {
     GuestAddr penPixPat = 0;   // PenPixPat's: painting in patCopy paints with it; PenPat and PenNormal end it
 };
 PortState portState(GuestAddr port);
+// The current port's font family, style and size, as TextFont, TextFace and TextSize set them (UseThemeFont).
+void setCurrentPortText(int16_t font, int16_t face, int16_t size);
 // A 'PICT' resource's bytes (as its file holds them) drawn at width x height on white, as RGB rows: a Carbon
 // dialog's picture items (CrossCards' registration dialog is all picture but its buttons).
 bool renderPicture(Call &c, const std::vector<uint8_t> &pict, int width, int height, std::vector<uint8_t> &rgb);

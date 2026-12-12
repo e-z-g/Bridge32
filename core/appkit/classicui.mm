@@ -834,7 +834,19 @@ B32_THUNK(_GetNewControl) {
     GuestAddr window = c.args.ptr();
     GuestAddr res = b32::appkit::guestResource(c, 'CNTL', id);
     GuestAddr q = res ? c.mem.read<uint32_t>(res) : 0;
-    if (!q) return c.ret(0);
+    if (!q) {
+        if (getenv("B32_TRACE_WINDOWS")) log("GetNewControl(%d): no 'CNTL' %d in the resource chain (current file %d)", id, id, CurResFile());
+        return c.ret(0);
+    }
+    // A Carbon window's control is an AppKit view (carbon_ui.mm), as Create...Control makes one.
+    {
+        R r = readR(c.mem, q);
+        if (uint32_t made = b32::appkit::carbonControlFromResource(c, window, r.top, r.left, r.bottom, r.right, pstring(c.mem, q + 22),
+                                                                   c.mem.read<int16_t>(q + 10) != 0, c.mem.read<int16_t>(q + 8),
+                                                                   c.mem.read<int16_t>(q + 14), c.mem.read<int16_t>(q + 12),
+                                                                   c.mem.read<int16_t>(q + 16), c.mem.read<uint32_t>(q + 18)))
+            return c.ret(made);
+    }
     c.ret(newControl(c, window, readR(c.mem, q), pstring(c.mem, q + 22), c.mem.read<int16_t>(q + 10) != 0, c.mem.read<int16_t>(q + 8),
                      c.mem.read<int16_t>(q + 14), c.mem.read<int16_t>(q + 12), c.mem.read<int16_t>(q + 16), c.mem.read<uint32_t>(q + 18)));
 }

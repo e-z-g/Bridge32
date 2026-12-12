@@ -1883,6 +1883,22 @@ B32_THUNK(_SetWTitle) {
     NSWindow *ns = w->window;
     runOnMainThread(^{ ns.title = string; });
 }
+// void GetWTitle(WindowRef, Str255): the title as a Pascal string in Mac Roman, cut at 255 bytes.
+B32_THUNK(_GetWTitle) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!out) return;
+    c.mem.write<uint8_t>(out, 0);
+    if (!w) return;
+    NSWindow *ns = w->window;
+    __block NSString *title = nil;
+    runOnMainThread(^{ title = [ns.title copy]; });
+    NSData *bytes = [title dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
+    [title release];
+    size_t n = std::min<size_t>(bytes.length, 255);
+    c.mem.write<uint8_t>(out, uint8_t(n));
+    if (n) c.mem.copyIn(out + 1, bytes.bytes, n);
+}
 namespace {
 void disposeWindow(Call &c, GuestAddr handle);
 }
@@ -8744,6 +8760,110 @@ NSString *titleArg(Call &c) {
     return [title isKindOfClass:[NSString class]] ? title : @"";
 }
 }  // namespace
+// A 'CNTL' resource's control (GetNewControl, NewControl) in a window made by CreateNewWindow or a nib: the AppKit view
+// the matching Create...Control call makes, by procID (ControlDefinitions.h, HIButtonViews.h, HITextViews.h and their
+// neighbours): push buttons (0, 368), check boxes (1, 369), radio buttons (2, 370), edit text (272, 274 a password;
+// 912, 914 the Unicode ones), static text (288, the title as its text), group boxes (160, 161, 164), a separator
+// (144), pictures (304, 305, the value the 'PICT' id); any other kind an empty view in its place. 0 for a classic window, which keeps
+// its classic controls (classicui.mm). Kill Monty's registration window (FreeRegLib) made its ten controls so, and
+// none was shown or found by GetControlByID.
+uint32_t b32::appkit::carbonControlFromResource(Call &c, GuestAddr window, int top, int left, int bottom, int right,
+                                                const std::string &macRomanTitle, bool visible, int value, int minimum,
+                                                int maximum, int procID, uint32_t refcon) {
+    CWindow *w = windowOf(window);
+    if (!w) return 0;
+    NSRect frame = NSMakeRect(left, top, right - left, bottom - top);
+    NSString *title = [[[NSString alloc] initWithBytes:macRomanTitle.data() length:macRomanTitle.size() encoding:NSMacOSRomanStringEncoding] autorelease] ?: @"";
+    CControl *control = nullptr;
+    switch (procID) {
+    case 0: case 368:
+        control = madeControl(c, w, Kind::Button, ^NSView *{
+            NSButton *button = [NSButton buttonWithTitle:title target:responder() action:@selector(fire:)];
+            button.bezelStyle = NSBezelStyleRounded;
+            button.frame = frame;
+            return button;
+        });
+        break;
+    case 1: case 369: case 2: case 370: {
+        bool radio = procID == 2 || procID == 370;
+        control = madeControl(c, w, Kind::CheckBox, ^NSView *{
+            NSButton *button = radio ? [NSButton radioButtonWithTitle:title target:responder() action:@selector(fire:)]
+                                     : [NSButton checkboxWithTitle:title target:responder() action:@selector(fire:)];
+            button.frame = frame;
+            button.state = value ? NSControlStateValueOn : NSControlStateValueOff;
+            return button;
+        });
+        control->value = value ? 1 : 0;
+        break;
+    }
+    case 272: case 274: case 912: case 914: {
+        bool password = procID == 274 || procID == 914;
+        control = madeControl(c, w, Kind::EditText, ^NSView *{
+            NSTextField *field = password ? [NSSecureTextField textFieldWithString:title] : [NSTextField textFieldWithString:title];
+            field.frame = frame;
+            return field;
+        });
+        break;
+    }
+    case 288:
+        control = madeControl(c, w, Kind::StaticText, ^NSView *{ return makeLabel(title, frame, NO); });
+        break;
+    case 160: case 161: case 164:
+        control = madeControl(c, w, Kind::Box, ^NSView *{
+            NSBox *box = [[[NSBox alloc] initWithFrame:frame] autorelease];
+            box.title = title;
+            box.titlePosition = title.length ? NSAtTop : NSNoTitle;
+            return box;
+        });
+        break;
+    case 144:
+        control = madeControl(c, w, Kind::Separator, ^NSView *{
+            NSBox *line = [[[NSBox alloc] initWithFrame:frame] autorelease];
+            line.boxType = NSBoxSeparator;
+            return line;
+        });
+        break;
+    case 304: case 305: {
+        // A picture control's value is its 'PICT' id (ControlDefinitions.h), drawn at the control's size as a dialog's
+        // picture item is.
+        NSImage *image = nil;
+        std::vector<uint8_t> pict, rgb;
+        int width = right - left, height = bottom - top;
+        if (width > 0 && height > 0 && b32::appkit::resourceBytes('PICT', int16_t(value), pict) &&
+            b32::appkit::renderPicture(c, pict, width, height, rgb)) {
+            NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:width pixelsHigh:height
+                                                                          bitsPerSample:8 samplesPerPixel:3 hasAlpha:NO isPlanar:NO
+                                                                         colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:width * 3
+                                                                           bitsPerPixel:24] autorelease];
+            std::memcpy(rep.bitmapData, rgb.data(), rgb.size());
+            image = [[[NSImage alloc] initWithSize:NSMakeSize(width, height)] autorelease];
+            [image addRepresentation:rep];
+        }
+        control = madeControl(c, w, Kind::Image, ^NSView *{
+            if (!image) return [[[NSView alloc] initWithFrame:frame] autorelease];
+            NSImageView *view = [NSImageView imageViewWithImage:image];
+            view.imageScaling = NSImageScaleAxesIndependently;
+            view.frame = frame;
+            return view;
+        });
+        break;
+    }
+    default:
+        control = madeControl(c, w, Kind::Pane, ^NSView *{ return [[[NSView alloc] initWithFrame:frame] autorelease]; });
+        break;
+    }
+    if (procID != 1 && procID != 369 && procID != 2 && procID != 370) {
+        control->value = value;
+        control->minimum = minimum;
+        control->maximum = maximum;
+    }
+    control->refcon = refcon;
+    if (!visible) {
+        NSView *view = control->view;
+        runOnMainThread(^{ view.hidden = YES; });
+    }
+    return control->handle;
+}
 // OSStatus CreateStaticTextControl(WindowRef, const Rect *, CFStringRef text, const ControlFontStyleRec *, ControlRef *)
 // (Bug Defender): the style is not read.
 B32_THUNK(_CreateStaticTextControl) {

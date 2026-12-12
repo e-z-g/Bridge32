@@ -130,6 +130,16 @@ bool resourceBytes(uint32_t type, int16_t id, std::vector<uint8_t> &out);
 // NSHighResolutionCapable when that is missing): it is told the real backing scale. core/appkit/appkit.mm
 bool guestHighResolution();
 
+// The program's CoreEndian flipper for a resource type (CoreEndianInstallFlipper with the 'rsrc' domain), run on the
+// guest's copy of each such resource a little-endian guest is handed (carbon.mm, carbon_files.mm).
+void installResourceFlipper(uint32_t type, uint32_t proc, uint32_t refcon);
+// A 'CNTL' resource's control in a Carbon window (one CreateNewWindow or a nib made) as the AppKit view the matching
+// Create...Control call makes; 0 for a classic window (carbon_ui.mm).
+uint32_t carbonControlFromResource(Call &c, uint32_t window, int top, int left, int bottom, int right,
+                                   const std::string &macRomanTitle, bool visible, int value, int minimum, int maximum,
+                                   int procID, uint32_t refcon);
+bool resourceFlipper(uint32_t type, uint32_t &proc, uint32_t &refcon);
+
 }  // namespace b32::appkit
 
 }  // namespace b32

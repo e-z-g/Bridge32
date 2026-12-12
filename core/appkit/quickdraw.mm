@@ -901,6 +901,12 @@ B32_THUNK(_TextSize) {
     std::lock_guard guard(portsLock);
     stateOf(currentPort).textSize = value;
 }
+void b32::appkit::setCurrentPortText(int16_t font, int16_t face, int16_t size) {
+    std::lock_guard guard(portsLock);
+    stateOf(currentPort).textFont = font;
+    stateOf(currentPort).textFace = face;
+    stateOf(currentPort).textSize = size;
+}
 // short GetPortTextFont(CGrafPtr), Style GetPortTextFace(CGrafPtr), short GetPortTextSize(CGrafPtr)
 B32_THUNK(_GetPortTextFont) { c.ret(uint32_t(int32_t(b32::appkit::portState(c.args.ptr()).textFont))); }
 B32_THUNK(_GetPortTextFace) { c.ret(uint32_t(b32::appkit::portState(c.args.ptr()).textFace & 0xff)); }
