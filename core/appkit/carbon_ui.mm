@@ -58,7 +58,7 @@ constexpr uint32_t kMouseDown = 1, kMouseUp = 2, kMouseMoved = 5, kMouseDragged 
 constexpr uint32_t kMouseWheelMoved = 10;
 constexpr uint32_t kClassTextInput = fourCC("text"), kTextInputUnicodeForKeyEvent = 2;
 constexpr uint32_t kTextInputTextParam = fourCC("tstx"), kTextInputKeyEventParam = fourCC("tske");  // kEventParamTextInputSendKeyboardEvent (CarbonEvents.h); "tsky" until 5 Dec 2026
-constexpr uint32_t kMouseDeltaParam = fourCC("mdta"), kWindowMouseLocationParam = fourCC("wmou"), kClickCountParam = fourCC("ccnt"),
+constexpr uint32_t kMouseDeltaParam = fourCC("mdta"), kWindowRefParam = fourCC("wind"), kWindowMouseLocationParam = fourCC("wmou"), kClickCountParam = fourCC("ccnt"),
                    kMouseChordParam = fourCC("chor"), kWheelAxisParam = fourCC("mwax"), kWheelDeltaParam = fourCC("mwdl");
 constexpr uint32_t kTypeHIPoint = fourCC("hipt"), kTypeQDPoint = fourCC("QDpt");
 // HIObject.h: the class of an object's own events, its construct and initialize, and the instance parameter.
@@ -137,7 +137,17 @@ std::unordered_map<GuestAddr, CMenu *> menus;
 std::map<int16_t, GuestAddr> menusById;  // GetMenu's, GetNewMBar's, InsertMenu's and a nib's menus by MenuID
 std::unordered_map<GuestAddr, CEvent *> events;
 std::unordered_map<GuestAddr, NSXMLDocument *> nibs;
+// Carbon event loop timers: each one's NSTimer (retained), and the block and interval to make another with. A timer
+// that doesn't repeat stays a Carbon timer after it fires, and SetEventLoopTimerNextFireTime sets it going again
+// (pyglet's Carbon loop: Space Train), where its NSTimer was invalidated and freed by then.
 std::unordered_map<GuestAddr, NSTimer *> timers;
+std::unordered_map<GuestAddr, void (^)(NSTimer *)> timerBlocks;
+std::unordered_map<GuestAddr, double> timerIntervals;
+void keepTimer(GuestAddr handle, NSTimer *timer) {
+    NSTimer *old = timers[handle];
+    timers[handle] = [timer retain];
+    [old release];
+}
 std::unordered_map<void *, CControl *> controlByView;
 using b32::appkit::currentPort;  // QuickDraw's, where SetPort and SetGWorld leave it
 GuestAddr applicationTarget = 0, dispatcherTarget = 0;
@@ -1269,6 +1279,9 @@ GuestAddr mouseEvent(NSView *view, NSEvent *event, uint32_t kind) {
     }
     setPoint(carbon, kMouseLocationParam, where.x, where.y);
     setPoint(carbon, kWindowMouseLocationParam, local.x, local.y);
+    // kEventParamWindowRef, "the window under the mouse" (CarbonEvents.h), which the dispatcher sends it to.
+    for (auto &[handle, window] : windows)
+        if (window->window == view.window) setParam<uint32_t>(carbon, kWindowRefParam, handle);
     setParam<uint32_t>(carbon, kModifiersParam, carbonModifiers(event.modifierFlags));
     setParam<uint32_t>(carbon, kMouseChordParam, uint32_t(NSEvent.pressedMouseButtons));
     if (kind == kMouseWheelMoved) {
@@ -6044,6 +6057,12 @@ B32_THUNK(_SendEventToEventTarget) {
         });
         if (focus) target = focus;
     }
+    // A mouse event goes to the window under the mouse, then on to the application: pyglet's Carbon windows (Space
+    // Train) take clicks with a handler on the window's target, and the application's saw them alone.
+    if (toFocus && it->second->cls == kClassMouse)
+        if (auto w = it->second->params.find(kWindowRefParam); w != it->second->params.end() && w->second.size() == 4)
+            if (CWindow *window = windowOf(GuestMemory::inGuestOrder(*reinterpret_cast<const uint32_t *>(w->second.data()))))
+                if (window->target) target = window->target;
     int32_t result = dispatchTo(event, target);
     if (toFocus && it->second->cls == kClassKeyboard && getenv("B32_TRACE_EVENTS"))
         log("dispatched key event %u to target 0x%08x: %d", it->second->kind, target, result);
@@ -6554,7 +6573,7 @@ B32_THUNK(_InstallEventLoopTimer) {
             if (interval <= 0) {
                 NSTimer *again = [NSTimer timerWithTimeInterval:0.001 repeats:NO block:fire];
                 [NSRunLoop.mainRunLoop addTimer:again forMode:NSRunLoopCommonModes];
-                timers[handle] = again;
+                keepTimer(handle, again);
             }
             return;
         }
@@ -6563,14 +6582,20 @@ B32_THUNK(_InstallEventLoopTimer) {
     NSTimer *timer = [NSTimer timerWithTimeInterval:std::max(interval, 0.001) repeats:interval > 0 block:fire];
     timer.fireDate = [NSDate dateWithTimeIntervalSinceNow:delay];
     [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
-    timers[handle] = timer;
+    keepTimer(handle, timer);
+    timerBlocks[handle] = fire;
+    timerIntervals[handle] = interval;
     if (out) c.mem.write<uint32_t>(out, handle);
     c.ret(0);
 }
 B32_THUNK(_RemoveEventLoopTimer) {
     GuestAddr handle = c.args.ptr();
     [timers[handle] invalidate];
+    [timers[handle] release];
     timers.erase(handle);
+    [timerBlocks[handle] release];
+    timerBlocks.erase(handle);
+    timerIntervals.erase(handle);
     c.ret(0);
 }
 
@@ -6578,7 +6603,17 @@ B32_THUNK(_RemoveEventLoopTimer) {
 B32_THUNK(_SetEventLoopTimerNextFireTime) {
     GuestAddr handle = c.args.ptr();
     double next = c.args.f64();
-    if (NSTimer *timer = timers[handle]) timer.fireDate = [NSDate dateWithTimeIntervalSinceNow:std::max(next, 0.0)];
+    NSDate *when = [NSDate dateWithTimeIntervalSinceNow:std::max(next, 0.0)];
+    NSTimer *timer = timers[handle];
+    if (timer && timer.valid) {
+        timer.fireDate = when;
+    } else if (void (^fire)(NSTimer *) = timerBlocks[handle]) {
+        double interval = timerIntervals[handle];
+        NSTimer *again = [NSTimer timerWithTimeInterval:std::max(interval, 0.001) repeats:interval > 0 block:fire];
+        again.fireDate = when;
+        [NSRunLoop.mainRunLoop addTimer:again forMode:NSRunLoopCommonModes];
+        keepTimer(handle, again);
+    }
     c.ret(0);
 }
 
