@@ -358,7 +358,27 @@ template <typename Fn> void hookInstanceMethod(SEL sel, Fn replacement, Fn &orig
 namespace {
 // AppKit connects a nib's outlet through a setter or a real ivar, and never
 // asks KVC, so an outlet that's only a guest ivar gets a made-up setter on the
-// shadow class. As on the Mac, it doesn't retain: the nib owns its objects.
+// shadow class. As on the Mac, it doesn't retain an outlet: the nib owns its objects. Key-value coding finds the same
+// setter for a key named as the ivar (setValue:forKey:@"_filtersArray" calls set_filtersArray:), and its direct ivar
+// access retained the new value and released the old, so outside a nib's outlet connection the setter does that
+// (WaveInsight DVD Creator binds an array controller's content to an ivar, and the arrays the controller set there
+// were freed).
+thread_local int connectingOutlets = 0;
+void (*hostEstablishConnection)(id, SEL) = nullptr;
+void outletEstablishConnection(id self, SEL _cmd) {
+    connectingOutlets++;
+    hostEstablishConnection(self, _cmd);
+    connectingOutlets--;
+}
+[[maybe_unused]] const bool outletConnectionsHooked = [] {
+    if (Class connector = NSClassFromString(@"NSNibOutletConnector"))
+        if (Method m = class_getInstanceMethod(connector, sel_registerName("establishConnection"))) {
+            hostEstablishConnection = reinterpret_cast<void (*)(id, SEL)>(method_getImplementation(m));
+            class_replaceMethod(connector, sel_registerName("establishConnection"),
+                                reinterpret_cast<IMP>(outletEstablishConnection), method_getTypeEncoding(m));
+        }
+    return true;
+}();
 void shadowOutletSetter(id self, SEL _cmd, id value) {
     Bridge &bridge = *Bridge::shared();
     std::string name = sel_getName(_cmd);  // "setWindow:"
@@ -373,7 +393,15 @@ void shadowOutletSetter(id self, SEL _cmd, id value) {
         if (const GuestIvar *lowered = bridge.ivarForKey(cls, key)) ivar = lowered;
     if (ivar) {
         GuestMemory &mem = bridge.runtime().mem();
-        mem.write<uint32_t>(guestSelf + mem.read<uint32_t>(ivar->offsetVar), bridge.toGuest(value));
+        GuestAddr slot = guestSelf + mem.read<uint32_t>(ivar->offsetVar);
+        GuestAddr old = mem.read<uint32_t>(slot);
+        if (connectingOutlets) {
+            mem.write<uint32_t>(slot, bridge.toGuest(value));
+            return;
+        }
+        [value retain];
+        mem.write<uint32_t>(slot, bridge.toGuest(value));
+        if (old) [bridge.toHost(old) release];
     }
 }
 }  // namespace
