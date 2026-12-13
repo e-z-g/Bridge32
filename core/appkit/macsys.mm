@@ -579,6 +579,25 @@ B32_THUNK(_UCConvertCFAbsoluteTimeToSeconds) {
     c.mem.write<uint32_t>(out, seconds);
     c.ret(uint32_t(status));
 }
+// OSStatus UCConvertCFAbsoluteTimeToLongDateTime(CFAbsoluteTime, LongDateTime *out) and
+// UCConvertLongDateTimeToCFAbsoluteTime(LongDateTime, CFAbsoluteTime *out) (10.5 DateTimeUtils.h): LongDateTime is
+// an SInt64 (REALbasic's Date, Zoltan!).
+B32_THUNK(_UCConvertCFAbsoluteTimeToLongDateTime) {
+    CFAbsoluteTime time = c.args.f64();
+    GuestAddr out = c.args.ptr();
+    LongDateTime when = 0;
+    OSStatus status = UCConvertCFAbsoluteTimeToLongDateTime(time, &when);
+    if (out) c.mem.write<int64_t>(out, when);
+    c.ret(uint32_t(status));
+}
+B32_THUNK(_UCConvertLongDateTimeToCFAbsoluteTime) {
+    LongDateTime when = LongDateTime(c.args.u64());
+    GuestAddr out = c.args.ptr();
+    CFAbsoluteTime time = 0;
+    OSStatus status = UCConvertLongDateTimeToCFAbsoluteTime(when, &time);
+    if (out) c.mem.write<double>(out, time);
+    c.ret(uint32_t(status));
+}
 // HideMenuBar: the menu bar put away while the program is active, but not with B32_WINDOWED (or B32Windowed in the
 // app's Info.plist), where the program is in a window: there the bar was a black band over the desktop while it was
 // active (Subway Scramble's Director projector in ClarusCrate, 8 December 2026).

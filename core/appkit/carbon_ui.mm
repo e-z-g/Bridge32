@@ -4916,6 +4916,11 @@ B32_THUNK(_GetWindowGroupParent) {
     c.args.ptr();
     c.ret(0);
 }
+// OSStatus RetainMenu(MenuRef): menus aren't counted here (see ReleaseMenu).
+B32_THUNK(_RetainMenu) {
+    c.args.ptr();
+    c.ret(0);
+}
 // OSStatus ReleaseMenu(MenuRef): menus aren't counted here, so it stays (as a menu RetainMenu was given to).
 B32_THUNK(_ReleaseMenu) {
     c.args.ptr();
@@ -4986,6 +4991,54 @@ B32_THUNK(_IsMenuItemEnabled) {
 B32_THUNK(_CheckMenuItem) {
     NSMenuItem *item = itemArg(c);
     item.state = (c.args.u32() & 0xff) ? NSControlStateValueOn : NSControlStateValueOff;
+}
+// void GetItemMark(MenuRef, MenuItemIndex, CharParameter *): the check mark (0x12, checkMark) of a checked item, else
+// none (SetItemMark's other marks aren't kept).
+B32_THUNK(_GetItemMark) {
+    NSMenuItem *item = itemArg(c);
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint16_t>(out, item.state == NSControlStateValueOn ? 0x12 : 0);
+}
+// OSStatus GetMenuFont(MenuRef, SInt16 *fontID, UInt16 *size), SetMenuFont(MenuRef, SInt16, UInt16) and
+// GetMenuItemIndent(MenuRef, MenuItemIndex, UInt32 *), SetMenuItemIndent(MenuRef, MenuItemIndex, UInt32) (10.5
+// Menus.h): the menus are AppKit's, in the system font (0, size 0, the default) and not indented; an indent is the
+// item's indentation level.
+B32_THUNK(_GetMenuFont) {
+    c.args.ptr();
+    GuestAddr font = c.args.ptr(), size = c.args.ptr();
+    if (font) c.mem.write<int16_t>(font, 0);
+    if (size) c.mem.write<uint16_t>(size, 0);
+    c.ret(0);
+}
+B32_THUNK(_SetMenuFont) { c.ret(0); }
+B32_THUNK(_GetMenuItemIndent) {
+    NSMenuItem *item = itemArg(c);
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, item ? uint32_t(item.indentationLevel) : 0);
+    c.ret(item ? 0 : uint32_t(-5620));  // menuItemNotFoundErr
+}
+B32_THUNK(_SetMenuItemIndent) {
+    NSMenuItem *item = itemArg(c);
+    uint32_t indent = c.args.u32();
+    if (item) item.indentationLevel = std::min<uint32_t>(indent, 15);
+    c.ret(item ? 0 : uint32_t(-5620));
+}
+// OSStatus DuplicateMenu(MenuRef source, MenuRef *out): a new menu with copies of the items, the same id and the
+// same MenuInfo bytes.
+B32_THUNK(_DuplicateMenu) {
+    GuestAddr sourceHandle = c.args.ptr();
+    CMenu *source = menuOf(sourceHandle);
+    GuestAddr out = c.args.ptr();
+    if (!source || !out) return c.ret(uint32_t(int32_t(-50)));
+    auto *menu = new CMenu;
+    menu->menu = [source->menu copy];
+    menu->commands = source->commands;
+    GuestAddr record = c.mem.read<uint32_t>(sourceHandle);
+    std::vector<uint8_t> info(270, 0);
+    if (record) std::memcpy(info.data(), c.mem.ptr<uint8_t>(record), info.size());  // registerMenu gives 512 bytes
+    int16_t id = c.mem.read<int16_t>(record);
+    GuestAddr copy = registerMenu(c, menu, id, info.data(), info.size());
+    menusById[id] = sourceHandle;  // the id still finds the original
+    c.mem.write<uint32_t>(out, copy);
+    c.ret(0);
 }
 B32_THUNK(_EnableMenuItem) { itemArg(c).enabled = YES; }
 B32_THUNK(_DisableMenuItem) { itemArg(c).enabled = NO; }
@@ -8362,6 +8415,21 @@ B32_THUNK(_HIObjectIsOfClass) {
     }
     c.ret(control && wanted == "com.apple.hiview" ? 1u : 0u);
 }
+// void *HIObjectDynamicCast(HIObjectRef, CFStringRef classID): the instance data the class's construct handler left
+// for this object, kept as the refcon of the handler HIObjectCreate installed with it; NULL when the object isn't of
+// that class (REALbasic's controls, Zoltan!).
+B32_THUNK(_HIObjectDynamicCast) {
+    GuestAddr object = c.args.ptr();
+    std::string wanted = cfText(c, c.args.ptr());
+    auto cls = hiClasses.find(wanted);
+    GuestAddr target = 0;
+    if (CControl *control = controlOf(object)) target = control->target;
+    else if (CToolbarItem *item = toolbarItemOf(object)) target = item->target;
+    if (cls == hiClasses.end() || !target || !targets.count(target)) return c.ret(0);
+    for (Handler *h : targets[target]->handlers)
+        if (h->function == cls->second->handler) return c.ret(h->user);
+    c.ret(0);
+}
 // EventTargetRef HIObjectGetEventTarget(HIObjectRef)
 B32_THUNK(_HIObjectGetEventTarget) {
     GuestAddr object = c.args.ptr();
@@ -8533,6 +8601,74 @@ B32_THUNK(_HITextViewCreate) {
     hiTextObjects[object] = (NSTextView *)control->view;
     hiTextObjectOfView[control->handle] = object;
     if (out) c.mem.write<uint32_t>(out, control->handle);
+    c.ret(0);
+}
+// OSStatus HISearchFieldCreate(const HIRect *bounds, OptionBits, MenuRef searchMenu, CFStringRef descriptiveText,
+// HIViewRef *out) (10.5 HISearchField.h): an NSSearchField, its text the control's as an edit text control's is, the
+// descriptive text its placeholder; the menu is kept but not attached (REALbasic makes one, Zoltan!).
+namespace {
+struct SearchField {
+    uint32_t attributes = 0;
+    GuestAddr menu = 0;
+};
+std::unordered_map<GuestAddr, SearchField> searchFields;
+}  // namespace
+B32_THUNK(_HISearchFieldCreate) {
+    NSRect bounds = readHIRect(c, c.args.ptr());
+    uint32_t attributes = c.args.u32();
+    GuestAddr menu = c.args.ptr();
+    id placeholder = bridge(c).toHost(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    NSString *hint = [placeholder isKindOfClass:[NSString class]] ? (NSString *)placeholder : nil;
+    CControl *control = newLooseControl(c, ^NSView * {
+        NSSearchField *field = [[NSSearchField alloc] initWithFrame:bounds];
+        if (hint) field.placeholderString = hint;
+        return field;
+    });
+    control->kind = Kind::EditText;
+    searchFields[control->handle] = {attributes, menu};
+    if (out) c.mem.write<uint32_t>(out, control->handle);
+    c.ret(0);
+}
+// OSStatus HISearchFieldSetDescriptiveText(HIViewRef, CFStringRef), HISearchFieldChangeAttributes(HIViewRef,
+// OptionBits set, OptionBits clear), HISearchFieldGetAttributes(HIViewRef, OptionBits *), HISearchFieldSetSearchMenu(
+// HIViewRef, MenuRef), HISearchFieldGetSearchMenu(HIViewRef, MenuRef *) (10.5 HISearchField.h): the attributes
+// (cancel button 1, search icon 2) and the menu are kept and given back; NSSearchField shows both buttons anyway.
+B32_THUNK(_HISearchFieldSetDescriptiveText) {
+    CControl *control = controlOf(c.args.ptr());
+    id text = bridge(c).toHost(c.args.ptr());
+    if (!control || !searchFields.count(control->handle)) return c.ret(uint32_t(-30580));  // errUnknownControl
+    NSString *hint = [text isKindOfClass:[NSString class]] ? [(NSString *)text copy] : nil;
+    NSSearchField *field = (NSSearchField *)control->view;
+    runOnMainThread(^{ field.placeholderString = hint; });
+    c.ret(0);
+}
+B32_THUNK(_HISearchFieldChangeAttributes) {
+    auto it = searchFields.find(c.args.ptr());
+    uint32_t set = c.args.u32(), clear = c.args.u32();
+    if (it == searchFields.end()) return c.ret(uint32_t(-30580));
+    it->second.attributes = (it->second.attributes | set) & ~clear;
+    c.ret(0);
+}
+B32_THUNK(_HISearchFieldGetAttributes) {
+    auto it = searchFields.find(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (it == searchFields.end()) return c.ret(uint32_t(-30580));
+    if (out) c.mem.write<uint32_t>(out, it->second.attributes);
+    c.ret(0);
+}
+B32_THUNK(_HISearchFieldSetSearchMenu) {
+    auto it = searchFields.find(c.args.ptr());
+    GuestAddr menu = c.args.ptr();
+    if (it == searchFields.end()) return c.ret(uint32_t(-30580));
+    it->second.menu = menu;
+    c.ret(0);
+}
+B32_THUNK(_HISearchFieldGetSearchMenu) {
+    auto it = searchFields.find(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (it == searchFields.end()) return c.ret(uint32_t(-30580));
+    if (out) c.mem.write<uint32_t>(out, it->second.menu);
     c.ret(0);
 }
 // TXNObject HITextViewGetTXNObject(HIViewRef)

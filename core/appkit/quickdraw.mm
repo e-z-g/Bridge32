@@ -1047,6 +1047,18 @@ B32_THUNK(_GetFontName) {
     c.mem.write<uint8_t>(out, length);
     c.mem.copyIn(out + 1, bytes.bytes, length);
 }
+// OSStatus FMGetFontFamilyName(FMFontFamily, Str255 name) (10.5 Fonts.h): as GetFontName.
+B32_THUNK(_FMGetFontFamilyName) {
+    int16_t family = int16_t(c.args.i32());
+    GuestAddr out = c.args.ptr();
+    if (!out) return c.ret(uint32_t(int32_t(-50)));
+    NSString *name = @(b32::appkit::quickDrawFamilyName(family).c_str());
+    NSData *bytes = [name dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
+    uint8_t length = uint8_t(std::min<NSUInteger>(bytes.length, 255));
+    c.mem.write<uint8_t>(out, length);
+    c.mem.copyIn(out + 1, bytes.bytes, length);
+    c.ret(0);
+}
 // void Pt2Rect(Point, Point, Rect *): the smallest rectangle with both points at its corners.
 B32_THUNK(_Pt2Rect) {
     int16_t v1, h1, v2, h2;

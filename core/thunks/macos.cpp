@@ -1558,6 +1558,15 @@ B32_THUNK(_MPAllocateAligned) {
 B32_THUNK(_MPFree) {
     if (GuestAddr block = c.args.ptr()) c.heap.free(block);
 }
+// ByteCount MPGetAllocatedBlockSize(LogicalAddress): the block's size as the guest heap keeps it (Ruby 1.8's
+// allocator asks, under Gosu's games).
+B32_THUNK(_MPGetAllocatedBlockSize) { c.ret(c.heap.sizeOf(c.args.ptr())); }
+// void MPBlockCopy(LogicalAddress source, LogicalAddress destination, ByteCount size): the blocks may overlap.
+B32_THUNK(_MPBlockCopy) {
+    GuestAddr source = c.args.ptr(), destination = c.args.ptr();
+    uint32_t size = c.args.u32();
+    if (size) std::memmove(c.mem.ptr<uint8_t>(destination), c.mem.ptr<uint8_t>(source), size);
+}
 
 // --- launchd and the bootstrap server ------------------------------------------------
 // A guest can't reach host services by Mach message, so it finds none of them.

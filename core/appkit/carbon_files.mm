@@ -159,7 +159,8 @@ bool finderInfoOf(const std::string &path, uint8_t finder[32]) {
     if (getxattr(path.c_str(), "com.apple.FinderInfo", finder, 32, 0, 0) >= 16) return true;
     NSString *contents = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents"];
     NSString *full = @(path.c_str());
-    if (![full hasPrefix:contents]) return false;
+    // Only items inside Contents: the folder itself (the length check) and "ContentsX" siblings have nothing saved.
+    if (full.length <= contents.length + 1 || ![full hasPrefix:[contents stringByAppendingString:@"/"]]) return false;
     NSString *relative = [full substringFromIndex:contents.length + 1];
     if ([relative hasPrefix:@"B32Guest/"]) relative = [relative substringFromIndex:9];
     NSString *saved = [[contents stringByAppendingPathComponent:@"B32Guest/FinderInfo"] stringByAppendingPathComponent:relative];

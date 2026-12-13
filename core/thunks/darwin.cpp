@@ -1152,6 +1152,29 @@ B32_THUNK(_NSGetNextSearchPathEnumeration) {
     c.ret(next);
 }
 // The rest of ctype.h's classifiers (Depths of Peril calls isupper and islower for every frame's text).
+// htons, ntohs, htonl, ntohl: macros in the SDK's headers, but a program that looks them up by name in System.framework
+// (REALbasic's sockets, through CFBundleGetFunctionPointerForName; Zoltan!) calls them as functions. Swapped to and
+// from big-endian for an i386 guest; a PowerPC guest's order is the network's already.
+namespace {
+uint32_t toNetwork16(uint32_t v) {
+#if defined(B32_GUEST_BIG_ENDIAN)
+    return v & 0xFFFF;
+#else
+    return __builtin_bswap16(uint16_t(v));
+#endif
+}
+uint32_t toNetwork32(uint32_t v) {
+#if defined(B32_GUEST_BIG_ENDIAN)
+    return v;
+#else
+    return __builtin_bswap32(v);
+#endif
+}
+}  // namespace
+B32_THUNK(_htons) { c.ret(toNetwork16(c.args.u32())); }
+B32_THUNK(_ntohs) { c.ret(toNetwork16(c.args.u32())); }
+B32_THUNK(_htonl) { c.ret(toNetwork32(c.args.u32())); }
+B32_THUNK(_ntohl) { c.ret(toNetwork32(c.args.u32())); }
 B32_THUNK(_isupper) { c.ret(uint32_t(std::isupper(c.args.i32()))); }
 B32_THUNK(_islower) { c.ret(uint32_t(std::islower(c.args.i32()))); }
 B32_THUNK(_ispunct) { c.ret(uint32_t(std::ispunct(c.args.i32()))); }

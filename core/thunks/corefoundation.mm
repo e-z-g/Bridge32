@@ -271,6 +271,66 @@ B32_THUNK(_CFCalendarComposeAbsoluteTime) {
     if (atOut && ok) c.mem.write<double>(atOut, at);
     c.ret(ok ? 1 : 0);
 }
+// Boolean CFCalendarAddComponents(CFCalendarRef, CFAbsoluteTime *at, CFOptionFlags, const char *componentDesc,
+// int...) and CFCalendarGetComponentDifference(CFCalendarRef, CFAbsoluteTime start, CFAbsoluteTime result,
+// CFOptionFlags, const char *componentDesc, int *...) (10.5 CFCalendar.h): variadic as the two above. Adding is done
+// with all the amounts at once (a month then a day differs from a day then a month); a difference a letter at a time,
+// as each letter's difference is counted on its own. REALbasic's Date looks both up by name (Zoltan!).
+B32_THUNK(_CFCalendarAddComponents) {
+    auto calendar = (__bridge CFCalendarRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr atInOut = c.args.ptr();
+    CFOptionFlags options = c.args.u32();
+    std::string desc = c.mem.cstr(c.args.ptr());
+    int v[8] = {};
+    for (size_t i = 0; i < desc.size() && i < 8; i++) v[i] = c.args.i32();
+    if (!calendar || !atInOut || desc.size() > 8) return c.ret(0);
+    CFAbsoluteTime at = c.mem.read<double>(atInOut);
+    const char *d = desc.c_str();
+    Boolean ok = false;
+    switch (desc.size()) {
+    case 0: ok = CFCalendarAddComponents(calendar, &at, options, d); break;
+    case 1: ok = CFCalendarAddComponents(calendar, &at, options, d, v[0]); break;
+    case 2: ok = CFCalendarAddComponents(calendar, &at, options, d, v[0], v[1]); break;
+    case 3: ok = CFCalendarAddComponents(calendar, &at, options, d, v[0], v[1], v[2]); break;
+    case 4: ok = CFCalendarAddComponents(calendar, &at, options, d, v[0], v[1], v[2], v[3]); break;
+    case 5: ok = CFCalendarAddComponents(calendar, &at, options, d, v[0], v[1], v[2], v[3], v[4]); break;
+    case 6: ok = CFCalendarAddComponents(calendar, &at, options, d, v[0], v[1], v[2], v[3], v[4], v[5]); break;
+    case 7: ok = CFCalendarAddComponents(calendar, &at, options, d, v[0], v[1], v[2], v[3], v[4], v[5], v[6]); break;
+    case 8: ok = CFCalendarAddComponents(calendar, &at, options, d, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]); break;
+    }
+    if (ok) c.mem.write<double>(atInOut, at);
+    c.ret(ok ? 1 : 0);
+}
+B32_THUNK(_CFCalendarGetComponentDifference) {
+    auto calendar = (__bridge CFCalendarRef)c.rt.bridge().toHost(c.args.ptr());
+    double start = c.args.f64(), result = c.args.f64();
+    CFOptionFlags options = c.args.u32();
+    std::string desc = c.mem.cstr(c.args.ptr());
+    bool ok = calendar != nullptr;
+    for (char letter : desc) {
+        GuestAddr out = c.args.ptr();
+        const char one[2] = {letter, 0};
+        int value = 0;
+        ok = ok && CFCalendarGetComponentDifference(calendar, start, result, options, one, &value);
+        if (out) c.mem.write<int32_t>(out, value);
+    }
+    c.ret(ok ? 1 : 0);
+}
+// Boolean CFDateFormatterGetAbsoluteTimeFromString(CFDateFormatterRef, CFStringRef, CFRange *rangep,
+// CFAbsoluteTime *atp) (10.5 CFDateFormatter.h): CFRange is two CFIndex, 32-bit each on i386.
+B32_THUNK(_CFDateFormatterGetAbsoluteTimeFromString) {
+    auto formatter = (__bridge CFDateFormatterRef)c.rt.bridge().toHost(c.args.ptr());
+    auto string = (__bridge CFStringRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr rangeAt = c.args.ptr(), atOut = c.args.ptr();
+    if (!formatter || !string) return c.ret(0);
+    CFRange range = rangeAt ? CFRangeMake(c.mem.read<int32_t>(rangeAt), c.mem.read<int32_t>(rangeAt + 4))
+                            : CFRangeMake(0, CFStringGetLength(string));
+    CFAbsoluteTime at = 0;
+    Boolean ok = CFDateFormatterGetAbsoluteTimeFromString(formatter, string, &range, &at);
+    if (rangeAt) c.mem.write<int32_t>(rangeAt, int32_t(range.location)), c.mem.write<int32_t>(rangeAt + 4, int32_t(range.length));
+    if (ok && atOut) c.mem.write<double>(atOut, at);
+    c.ret(ok ? 1 : 0);
+}
 // CFAbsoluteTime CFGregorianDateGetAbsoluteTime(CFGregorianDate, CFTimeZoneRef) (10.5 CFDate.h): the date passed
 // by value, 16 bytes on i386: year SInt32 at 0, month, day, hour, minute SInt8 at 4 to 7, second double at 8
 // (Christmas Crisis).

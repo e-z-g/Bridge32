@@ -265,8 +265,14 @@ Surface surfaceForBits(GuestMemory &mem, GuestAddr map) {
     s.mem = &mem;
     // A colour port's portBits (&port->portBits, at 2): its "baseAddr" is the port's PixMap handle and its "rowBytes"
     // the portVersion, 0xC000, which says so (Imaging With QuickDraw, CopyBits with a CGrafPort's portBits).
+    // A PixMap 4096 or more pixels wide at 32 bits has the same two bits in its rowBytes (0x8000 and a row of 0x4000
+    // bytes or more; a 15360-wide GWorld when QDGetPictureBounds gave frames unswapped): there the first field is the
+    // pixels, so the "handle" is taken as one only if it leads to a PixMap.
     if ((mem.read<uint16_t>(map + 4) & 0xC000) == 0xC000)
-        if (GuestAddr handle = mem.read<uint32_t>(map)) map = mem.read<uint32_t>(handle);
+        if (GuestAddr handle = mem.read<uint32_t>(map); handle && mem.isMapped(handle) && mem.isMapped(handle + 3))
+            if (GuestAddr pixMap = mem.read<uint32_t>(handle); pixMap && mem.isMapped(pixMap) && mem.isMapped(pixMap + 49) &&
+                                                               (mem.read<uint16_t>(pixMap + 4) & 0x8000))
+                map = pixMap;
     s.base = mem.read<uint32_t>(map);
     uint16_t rb = mem.read<uint16_t>(map + 4);
     s.rowBytes = rb & 0x3FFF;
@@ -1536,6 +1542,14 @@ B32_THUNK(_KillPoly) { c.args.ptr(); }
 B32_THUNK(_PaintPoly) { drawRegion(c, Verb::Paint, polyRegion(readPoly(c.mem, c.args.ptr()))); }
 B32_THUNK(_ErasePoly) { drawRegion(c, Verb::Erase, polyRegion(readPoly(c.mem, c.args.ptr()))); }
 B32_THUNK(_InvertPoly) { drawRegion(c, Verb::Invert, polyRegion(readPoly(c.mem, c.args.ptr()))); }
+// void FillPoly(PolyHandle, const Pattern *): as FillRgn over the polygon's region.
+B32_THUNK(_FillPoly) {
+    Region r = polyRegion(readPoly(c.mem, c.args.ptr()));
+    GuestAddr pat = c.args.ptr();
+    uint8_t pattern[8];
+    for (int i = 0; i < 8; i++) pattern[i] = pat ? c.mem.read<uint8_t>(pat + uint32_t(i)) : 0xFF;
+    drawRegion(c, Verb::Fill, r, pattern);
+}
 B32_THUNK(_FramePoly) {
     std::vector<std::pair<int, int>> pts = readPoly(c.mem, c.args.ptr());
     for (size_t i = 0; i + 1 < pts.size(); i++) drawLine(c, pts[i].first, pts[i].second, pts[i + 1].first, pts[i + 1].second);
@@ -1813,11 +1827,16 @@ B32_THUNK(_VisibleLength) {
     c.ret(uint32_t(std::max(length, 0)));
 }
 // void DrawPicture(PicHandle, const Rect *dstRect)
-// Rect *QDGetPictureBounds(PicHandle, Rect *out): the picture's picFrame, the Rect after its 2-byte size.
+// Rect *QDGetPictureBounds(PicHandle, Rect *out): the picture's picFrame, the Rect after its 2-byte size, in the
+// program's order: a picture's header is big-endian on Intel too, and this call is what swaps it (Universal Binary
+// Programming Guidelines, "QuickDraw Routines"). Given as it was stored, a 60-pixel picture was 15360 wide, and
+// REALbasic's GWorld for it was 15360 square (City of Rauma, Heat Stroke, Zoltan!).
 B32_THUNK(_QDGetPictureBounds) {
     GuestAddr handle = c.args.ptr(), out = c.args.ptr();
     GuestAddr pic = handle ? c.mem.read<uint32_t>(handle) : 0;
-    if (out) for (uint32_t i = 0; i < 8; i += 2) c.mem.write<int16_t>(out + i, pic ? c.mem.read<int16_t>(pic + 2 + i) : 0);
+    if (out)
+        for (uint32_t i = 0; i < 8; i += 2)
+            c.mem.write<int16_t>(out + i, pic ? int16_t(c.mem.read<uint8_t>(pic + 2 + i) << 8 | c.mem.read<uint8_t>(pic + 3 + i)) : 0);
     c.ret(out);
 }
 B32_THUNK(_DrawPicture) {
@@ -2258,6 +2277,15 @@ B32_THUNK(_QDBeginCGContext) {
     if (out) c.mem.write<uint32_t>(out, 0);
     c.ret(uint32_t(kParamErr));
 }
+// OSStatus CreateCGContextForPort(CGrafPtr, CGContextRef *) and SyncCGContextOriginWithPort(CGContextRef, CGrafPtr):
+// as QDBeginCGContext, no context (REALbasic's drawing then stays with QuickDraw).
+B32_THUNK(_CreateCGContextForPort) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(kParamErr));
+}
+B32_THUNK(_SyncCGContextOriginWithPort) { c.ret(uint32_t(kParamErr)); }
 // OSStatus QDEndCGContext(CGrafPtr, CGContextRef *)
 B32_THUNK(_QDEndCGContext) { c.ret(0); }
 B32_THUNK(_CopyDeepMask) {
