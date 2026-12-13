@@ -82,6 +82,24 @@ bool onUnmapped(uc_engine *, uc_mem_type type, uint64_t address, int, int64_t, v
     return cpu->mapAroundForHook(address);
 }
 
+// B32_WATCH_WRITES=lo-hi (hex guest addresses) or =value:V (a 32-bit value): logs each guest write to
+// that range, or of that value (any address), with the writing code's address, to find what changes
+// a piece of guest state or where a value gets copied. Slow; a debugging aid.
+struct WriteWatch {
+    bool byValue = false;
+    uint32_t lo = 0, hi = 0, value = 0;
+};
+WriteWatch writeWatch;
+void onWatchedWrite(uc_engine *uc, uc_mem_type, uint64_t address, int size, int64_t value, void *) {
+    if (writeWatch.byValue ? uint32_t(value) != writeWatch.value : false) return;
+    uint32_t eip = 0, esp = 0, ebp = 0;
+    uc_reg_read(uc, UC_X86_REG_EIP, &eip);
+    uc_reg_read(uc, UC_X86_REG_ESP, &esp);
+    uc_reg_read(uc, UC_X86_REG_EBP, &ebp);
+    std::fprintf(stderr, "WATCHW thread=%p eip=%08x addr=%08x size=%d value=%08x esp=%08x ebp=%08x\n",
+                 static_cast<void *>(pthread_self()), eip, uint32_t(address), size, uint32_t(value), esp, ebp);
+}
+
 // B32_DUMP_ON_SIGUSR1=1: `kill -USR1 <pid>` stops every guest thread long enough to log where it
 // is (the PC, the stack pointer and the frames above), to find what a guest that has gone quiet
 // is doing.
@@ -481,6 +499,21 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
               this, step.lo, step.hi - 1),
               "step hook");
     }
+    if (const char *watch = std::getenv("B32_WATCH_WRITES")) {
+        uint64_t begin = 0, end = ~0ull;
+        if (std::strncmp(watch, "value:", 6) == 0) {
+            writeWatch.byValue = true;
+            writeWatch.value = uint32_t(std::strtoul(watch + 6, nullptr, 16));
+        } else {
+            char *rest = nullptr;
+            begin = std::strtoul(watch, &rest, 16);
+            if (rest && *rest == '-') end = std::strtoul(rest + 1, nullptr, 16);
+        }
+        uc_hook writeHook;
+        check(uc_hook_add(uc_, &writeHook, UC_HOOK_MEM_WRITE, reinterpret_cast<void *>(onWatchedWrite), nullptr, begin, end),
+              "write watch");
+    }
+
     // The sentinel's page, eagerly: it holds the GDT, which segment loads
     // read outside of emulation.
     uint32_t page = layout::kSentinel / GuestMemory::kPageSize;

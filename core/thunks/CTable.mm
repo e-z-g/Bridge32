@@ -249,6 +249,8 @@ void cThunk(Call &c) {
     case 'w': c.ret(uint32_t(int32_t(int16_t(*reinterpret_cast<ffi_arg *>(result))))); break;
     case 'W': c.ret(uint32_t(uint16_t(*reinterpret_cast<ffi_arg *>(result)))); break;
     case 's': {
+        // Guest threads call this at once.
+        static std::mutex stringsLock;
         static std::unordered_map<std::string, GuestAddr> strings;
         const char *s = *reinterpret_cast<const char **>(result);
         if (!s) {
@@ -257,6 +259,7 @@ void cThunk(Call &c) {
         }
         // By content: an object's address is reused once it is freed, and its string can differ.
         std::string key = std::string(c.name) + "#" + s;
+        std::lock_guard<std::mutex> guard(stringsLock);
         auto it = strings.find(key);
         if (it == strings.end()) it = strings.emplace(key, c.rt.bridge().guestCString(s, nil)).first;
         c.ret(it->second);
