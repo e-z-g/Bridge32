@@ -1249,16 +1249,62 @@ B32_THUNK(_SetCPixel) {
     putRaw(s, h, v, valueOf(s, rgbOf(rgb)));
     if (s.window) b32::appkit::showCarbonWindowPort(c.rt, port);
 }
-// void GetCPixel(short h, short v, RGBColor *): the colour of a pixel of the current port; black outside it.
+namespace {
+// The screen as a port with no pixel map of its own (CreateNewPort's) reads it: the desktop picture, scaled to fill
+// the main screen as the system draws it, made once, in global coordinates (0,0 the main screen's top left). The
+// real screen would need the Screen Recording permission. Zoltan! reads the screen under its window at start to make
+// its sky, so the window looks see-through above its hill.
+bool desktopPixel(int h, int v, uint32_t &rgb) {
+    static std::vector<uint32_t> pixels;
+    static int width = 0, height = 0;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        __block NSURL *url = nil;
+        __block NSRect frame = NSZeroRect;
+        b32::appkit::onMainThread(^{
+            NSScreen *screen = NSScreen.screens.firstObject;
+            frame = screen.frame;
+            url = [NSWorkspace.sharedWorkspace desktopImageURLForScreen:screen];
+        });
+        width = int(frame.size.width), height = int(frame.size.height);
+        if (!url || width <= 0 || height <= 0) return log("the screen read: no desktop picture (%dx%d)", width, height);
+        CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+        CGImageRef image = source ? CGImageSourceCreateImageAtIndex(source, 0, nullptr) : nullptr;
+        if (source) CFRelease(source);
+        log("the screen read as the desktop picture %s (%dx%d)%s", url.path.UTF8String, width, height, image ? "" : ": not read");
+        if (!image) return;
+        pixels.assign(size_t(width) * height, 0);
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGContextRef bc = CGBitmapContextCreate(pixels.data(), width, height, 8, size_t(width) * 4, space,
+                                                kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
+        if (bc) {
+            double iw = double(CGImageGetWidth(image)), ih = double(CGImageGetHeight(image));
+            double scale = std::max(width / iw, height / ih);  // fill the screen, the rest cut off at the edges
+            CGContextDrawImage(bc, CGRectMake((width - iw * scale) / 2, (height - ih * scale) / 2, iw * scale, ih * scale), image);
+            CGContextRelease(bc);
+        }
+        CGColorSpaceRelease(space);
+        CGImageRelease(image);
+    });
+    if (pixels.empty() || h < 0 || v < 0 || h >= width || v >= height) return false;
+    rgb = pixels[size_t(v) * width + h] & 0xFFFFFF;  // rows top down: the context's first row is its top
+    return true;
+}
+}  // namespace
+// void GetCPixel(short h, short v, RGBColor *): the colour of a pixel of the current port; black outside it. A port
+// with no pixel map (CreateNewPort's) is the screen's: the desktop picture (desktopPixel).
 B32_THUNK(_GetCPixel) {
     int h = int16_t(c.args.u32()), v = int16_t(c.args.u32());
     GuestAddr color = c.args.ptr();
     if (!color) return;
     Surface s;
     uint32_t rgb = 0;
-    if (surfaceForPort(c.rt, b32::appkit::currentQuickDrawPort(), s) && v >= s.top && v < s.bottom && h >= s.left &&
-        h < s.right)
-        rgb = rgbOfValue(s, getRaw(s, h, v));
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    if (surfaceForPort(c.rt, port, s)) {
+        if (v >= s.top && v < s.bottom && h >= s.left && h < s.right) rgb = rgbOfValue(s, getRaw(s, h, v));
+    } else if (port && c.mem.read<uint32_t>(port + 2) == 0) {
+        desktopPixel(h, v, rgb);
+    }
     c.mem.write<uint16_t>(color, uint16_t(((rgb >> 16) & 0xFF) * 0x101));
     c.mem.write<uint16_t>(color + 2, uint16_t(((rgb >> 8) & 0xFF) * 0x101));
     c.mem.write<uint16_t>(color + 4, uint16_t((rgb & 0xFF) * 0x101));
@@ -1278,6 +1324,31 @@ B32_THUNK(_PaintOval) { drawShape(c, Verb::Paint, Shape::Oval, readRect(c.mem, c
 B32_THUNK(_FrameOval) { drawShape(c, Verb::Frame, Shape::Oval, readRect(c.mem, c.args.ptr())); }
 B32_THUNK(_EraseOval) { drawShape(c, Verb::Erase, Shape::Oval, readRect(c.mem, c.args.ptr())); }
 B32_THUNK(_InvertOval) { drawShape(c, Verb::Invert, Shape::Oval, readRect(c.mem, c.args.ptr())); }
+// void FillOval(const Rect *, const Pattern *), FillRoundRect(const Rect *, short ovalWidth, short ovalHeight,
+// const Pattern *), InvertRoundRect(const Rect *, short, short): as FillRect, InvertRect (Zoltan!).
+namespace {
+void readPattern(Call &c, GuestAddr pat, uint8_t pattern[8]) {
+    for (int i = 0; i < 8; i++) pattern[i] = pat ? c.mem.read<uint8_t>(pat + uint32_t(i)) : 0xFF;
+}
+}  // namespace
+B32_THUNK(_FillOval) {
+    Rect16 r = readRect(c.mem, c.args.ptr());
+    uint8_t pattern[8];
+    readPattern(c, c.args.ptr(), pattern);
+    drawShape(c, Verb::Fill, Shape::Oval, r, 0, 0, pattern);
+}
+B32_THUNK(_FillRoundRect) {
+    Rect16 r = readRect(c.mem, c.args.ptr());
+    int ow = int16_t(c.args.i32()), oh = int16_t(c.args.i32());
+    uint8_t pattern[8];
+    readPattern(c, c.args.ptr(), pattern);
+    drawShape(c, Verb::Fill, Shape::RoundRect, r, ow, oh, pattern);
+}
+B32_THUNK(_InvertRoundRect) {
+    Rect16 r = readRect(c.mem, c.args.ptr());
+    int ow = int16_t(c.args.i32()), oh = int16_t(c.args.i32());
+    drawShape(c, Verb::Invert, Shape::RoundRect, r, ow, oh);
+}
 // void PaintRoundRect(const Rect *, short ovalWidth, short ovalHeight), FrameRoundRect, EraseRoundRect
 B32_THUNK(_PaintRoundRect) {
     Rect16 r = readRect(c.mem, c.args.ptr());
@@ -1855,6 +1926,30 @@ B32_THUNK(_DrawPicture) {
     GuestAddr pic = c.args.ptr();
     GuestAddr dst = c.args.ptr();
     if (dst) drawPicture(c, pic, readRect(c.mem, dst));
+    // B32_DUMP_PICTURES=<folder>: the 32-bit map each picture was drawn into, after it, as pict-<n>.png there.
+    static const char *dumpTo = getenv("B32_DUMP_PICTURES");
+    if (dumpTo && dst) {
+        static int count = 0;
+        Surface s;
+        if (surfaceForPort(c.rt, b32::appkit::currentQuickDrawPort(), s) && s.depth == 32 && s.base && !s.window) {
+            int w = s.right - s.left, h = s.bottom - s.top;
+            std::vector<uint8_t> px(size_t(w) * h * 4);
+            for (int y = 0; y < h; y++) std::memcpy(px.data() + size_t(y) * w * 4, c.mem.base() + s.base + uint32_t(y) * s.rowBytes, size_t(w) * 4);
+            CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+            CGContextRef bc = CGBitmapContextCreate(px.data(), w, h, 8, size_t(w) * 4, space,
+                                                    kCGImageAlphaNoneSkipFirst | (s.bgra ? kCGBitmapByteOrder32Little : kCGBitmapByteOrder32Big));
+            CGImageRef img = bc ? CGBitmapContextCreateImage(bc) : nullptr;
+            NSString *path = [NSString stringWithFormat:@"%s/pict-%03d.png", dumpTo, count++];
+            if (img) {
+                CGImageDestinationRef out = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], CFSTR("public.png"), 1, nullptr);
+                if (out) CGImageDestinationAddImage(out, img, nullptr), CGImageDestinationFinalize(out), CFRelease(out);
+                CGImageRelease(img);
+            }
+            if (bc) CGContextRelease(bc);
+            CGColorSpaceRelease(space);
+            log("DrawPicture: %s (%dx%d)", path.UTF8String, w, h);
+        }
+    }
     // With B32_TRACE_COPYBITS: the picture's frame, size and first opcodes, the destination, and the port.
     static const bool trace = getenv("B32_TRACE_COPYBITS") != nullptr;
     if (trace && dst) {
