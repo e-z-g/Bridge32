@@ -449,6 +449,21 @@ B32_THUNK(_AudioUnitGetParameter) {
 }
 // OSStatus AudioUnitSetParameter(AudioUnit, AudioUnitParameterID, AudioUnitScope, AudioUnitElement,
 //     AudioUnitParameterValue, UInt32 bufferOffsetInFrames)
+// OSStatus MusicDeviceMIDIEvent(MusicDeviceComponent, UInt32 status, UInt32 data1, UInt32 data2,
+// UInt32 offsetSampleFrame) and MusicDeviceSysEx(MusicDeviceComponent, const UInt8 *data, UInt32 length): to the
+// host's unit (Allegro 4.2's MIDI driver plays through a DLS synth in a graph: Zelda Classic).
+B32_THUNK(_MusicDeviceMIDIEvent) {
+    Unit *unit = unitFor(c, c.args.u32());
+    uint32_t status = c.args.u32(), data1 = c.args.u32(), data2 = c.args.u32(), offset = c.args.u32();
+    c.ret(unit ? uint32_t(MusicDeviceMIDIEvent(unit->host, status, data1, data2, offset)) : uint32_t(kAudio_ParamError));
+}
+B32_THUNK(_MusicDeviceSysEx) {
+    Unit *unit = unitFor(c, c.args.u32());
+    GuestAddr data = c.args.ptr();
+    uint32_t length = c.args.u32();
+    if (!unit || (!data && length)) return c.ret(uint32_t(kAudio_ParamError));
+    c.ret(uint32_t(MusicDeviceSysEx(unit->host, c.mem.ptr<UInt8>(data), length)));
+}
 B32_THUNK(_AudioUnitSetParameter) {
     Unit *unit = unitFor(c, c.args.u32());
     if (!unit) return;

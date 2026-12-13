@@ -1251,6 +1251,46 @@ NSDictionary *keyboardProperties() {
     }();
     return properties;
 }
+// A mouse of Bridge32's own: three buttons (button page 9), X, Y and a wheel (generic desktop 0x30, 0x31, 0x38).
+// Allegro 4.2's Mac mouse driver counts a HID mouse's buttons and won't install without one (Zelda Classic); the
+// pointer itself comes from the window's events. Offered only to a search that names a mouse (below).
+constexpr uint32_t kMouseCookieBase = 0x3000;
+uint32_t virtualMouse() {
+    static uint32_t handle = mintFake("IOHIDDevice", "", mintFake("IOUSBInterface", "", usbDevice()));
+    return handle;
+}
+NSDictionary *mouseProperties() {
+    static NSDictionary *properties = [] {
+        NSMutableArray *elements = [NSMutableArray array];
+        for (int button = 1; button <= 3; button++)
+            [elements addObject:@{@"ElementCookie": @(kMouseCookieBase + button), @"Type": @2 /* input button */,
+                                  @"UsagePage": @9, @"Usage": @(button), @"Min": @0, @"Max": @1, @"ScaledMin": @0,
+                                  @"ScaledMax": @1, @"Size": @1, @"Name": [NSString stringWithFormat:@"Button %d", button]}];
+        const int axes[3] = {0x30, 0x31, 0x38};
+        for (int i = 0; i < 3; i++)
+            [elements addObject:@{@"ElementCookie": @(kMouseCookieBase + 0x10 + i), @"Type": @1 /* input misc */,
+                                  @"UsagePage": @1, @"Usage": @(axes[i]), @"Min": @-127, @"Max": @127,
+                                  @"ScaledMin": @-127, @"ScaledMax": @127, @"Size": @8, @"IsRelative": @YES,
+                                  @"Name": i == 0 ? @"X" : i == 1 ? @"Y" : @"Wheel"}];
+        NSDictionary *collection = @{@"ElementCookie": @(kMouseCookieBase), @"Type": @513 /* collection */,
+                                     @"UsagePage": @1, @"Usage": @2, @"Min": @0, @"Max": @0, @"ScaledMin": @0,
+                                     @"ScaledMax": @0, @"Name": @"Mouse", @"Elements": elements};
+        return [@{@"Product": @"Bridge32 Mouse", @"Manufacturer": @"Bridge32", @"VendorID": @0x05ac,
+                  @"ProductID": @0x0304, @"VersionNumber": @1, @"LocationID": @0x1d200000, @"PrimaryUsagePage": @1,
+                  @"PrimaryUsage": @2, @"Transport": @"USB", @"Elements": @[collection]} retain];
+    }();
+    return properties;
+}
+// Whether a matching dictionary for IOHIDDevice names a mouse (generic desktop page 1, usage 2), by
+// PrimaryUsagePage/PrimaryUsage, DeviceUsagePage/DeviceUsage or among DeviceUsagePairs.
+bool matchesMouse(CFDictionaryRef matching) {
+    NSDictionary *d = (__bridge NSDictionary *)matching;
+    auto names = [](id page, id usage) { return page && usage && [page intValue] == 1 && [usage intValue] == 2; };
+    if (NSArray *pairs = d[@"DeviceUsagePairs"]; [pairs isKindOfClass:[NSArray class]])
+        for (NSDictionary *pair in pairs)
+            if ([pair isKindOfClass:[NSDictionary class]] && names(pair[@"DeviceUsagePage"], pair[@"DeviceUsage"])) return true;
+    return names(d[@"PrimaryUsagePage"], d[@"PrimaryUsage"]) || names(d[@"DeviceUsagePage"], d[@"DeviceUsage"]);
+}
 // Whether a matching dictionary for IOHIDDevice would match the keyboard: it names no usage, or a keyboard's
 // (generic desktop page 1, usage 6), by PrimaryUsagePage/PrimaryUsage, DeviceUsagePage/DeviceUsage or among
 // DeviceUsagePairs. A search for joysticks (DDHidLib's, Mr Dork 2's) must not find it.
@@ -1485,12 +1525,14 @@ B32_THUNK(_CFUUIDGetConstantUUIDWithBytes) {
     c.ret(uuid ? bridge(c).toGuest((id)uuid) : 0);
 }
 // kern_return_t IORegistryEntryCreateCFProperties(entry, CFMutableDictionaryRef *, allocator, options): the
-// keyboard's and its USB device's; no other entry's are read.
+// keyboard's, the mouse's and their USB device's; no other entry's are read.
 B32_THUNK(_IORegistryEntryCreateCFProperties) {
     uint32_t entry = c.args.u32();
     GuestAddr out = c.args.ptr();
-    if (entry && (entry == virtualKeyboard() || entry == usbDevice())) {
-        NSDictionary *properties = entry == usbDevice() ? usbDeviceProperties() : keyboardProperties();
+    if (entry && (entry == virtualKeyboard() || entry == virtualMouse() || entry == usbDevice())) {
+        NSDictionary *properties = entry == usbDevice()      ? usbDeviceProperties()
+                                   : entry == virtualMouse() ? mouseProperties()
+                                                             : keyboardProperties();
         if (out) c.mem.write<uint32_t>(out, bridge(c).toGuest([properties mutableCopy]));
         c.ret(kIOReturnSuccess);
         return;
@@ -1549,6 +1591,7 @@ std::vector<uint32_t> matchingEntries(CFDictionaryRef dictionary, kern_return_t 
     // In their place, one keyboard of Bridge32's own, whose device interface answers from the keys GetKeys
     // reports (Nanosaur 2 won't start without a HID keyboard, and reads its controls through it).
     if (hid && matchesKeyboard(dictionary)) entries.push_back(virtualKeyboard());
+    if (hid && matchesMouse(dictionary)) entries.push_back(virtualMouse());
     bool optical = provider && (CFStringCompare(provider, CFSTR("IOCDMedia"), 0) == 0 ||
                                 CFStringCompare(provider, CFSTR("IODVDMedia"), 0) == 0 ||
                                 CFStringCompare(provider, CFSTR("IOBDMedia"), 0) == 0);
@@ -1759,7 +1802,8 @@ B32_THUNK(_IORegistryEntryCreateCFProperty) {
     if (FakeEntry fake = fakeEntry(entry); fake.cls) {
         id value = nil;
         if (!strcmp(fake.cls, "IOHIDDevice") || !strcmp(fake.cls, "IOUSBDevice") || !strcmp(fake.cls, "IOUSBInterface")) {
-            if (!strcmp(fake.cls, "IOHIDDevice")) value = [keyboardProperties()[key] retain];
+            if (!strcmp(fake.cls, "IOHIDDevice"))
+                value = [(entry == virtualMouse() ? mouseProperties() : keyboardProperties())[key] retain];
             else if (!strcmp(fake.cls, "IOUSBDevice")) value = [usbDeviceProperties()[key] retain];
             c.ret(value ? bridge(c).toGuest(value) : 0);
             return;
