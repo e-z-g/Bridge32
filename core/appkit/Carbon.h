@@ -57,6 +57,8 @@ bool keyIsDown(unsigned short code);
 void noteHidKey(unsigned short code, bool down);
 // The path of a guest FSSpec, as the File Manager calls here resolve it (carbon_files.mm).
 std::string specFilePath(b32::Call &c, GuestAddr spec);
+// Writes the FSSpec of a file or folder by its host path (carbon_files.mm's writeSpec).
+void writeFileSpec(b32::Call &c, GuestAddr spec, const std::string &path);
 // The same pointer in the frontmost window's content, from its top left, as B32_CLICKS gives it.
 bool scriptedContentPoint(double &x, double &y);
 // The program moved the pointer (CGWarpMouseCursorPosition): the next scripted event first takes a program that

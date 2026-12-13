@@ -139,6 +139,7 @@ std::string specPath(Call &c, GuestAddr spec) {
 }  // namespace
 namespace b32::appkit {
 std::string specFilePath(Call &c, GuestAddr spec) { return specPath(c, spec); }
+void writeFileSpec(Call &c, GuestAddr spec, const std::string &path) { writeSpec(c, spec, path); }
 }  // namespace b32::appkit
 
 // --- the Standard File Package -------------------------------------------------------------------

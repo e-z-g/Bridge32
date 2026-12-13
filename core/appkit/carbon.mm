@@ -462,6 +462,13 @@ B32_THUNK(_FSSetCatalogInfo) {
     c.ret(uint32_t(int32_t(FSSetCatalogInfo(ref, which, &info))));
 }
 
+namespace {
+// The FSSpec of a file or folder just made, from its path.
+void writeCreatedSpec(Call &c, GuestAddr spec, const FSRef &ref) {
+    UInt8 path[1024];
+    if (FSRefMakePath(&ref, path, sizeof path) == noErr) b32::appkit::writeFileSpec(c, spec, reinterpret_cast<const char *>(path));
+}
+}  // namespace
 // OSErr FSCreateFileUnicode(parent, UniCharCount, name, whichInfo, const FSCatalogInfo *, FSRef *, FSSpec *)
 B32_THUNK(_FSCreateFileUnicode) {
     GuestAddr parent = c.args.ptr();
@@ -469,12 +476,18 @@ B32_THUNK(_FSCreateFileUnicode) {
     GuestAddr name = c.args.ptr();
     FSCatalogInfoBitmap which = c.args.u32() & kSettableInfo;
     GuestAddr guest = c.args.ptr();
-    GuestAddr out = c.args.ptr();
+    GuestAddr out = c.args.ptr(), spec = c.args.ptr();
     std::vector<UniChar> text = c.mem.readArray<UniChar>(name, length);
     FSCatalogInfo info = {};
     if (guest && which) info = catalogInfoFromGuest(c, guest, false);
     else which = kFSCatInfoNone;
-    c.ret(uint32_t(int32_t(FSCreateFileUnicode(fsRef(c, parent), length, text.data(), which, which ? &info : nullptr, out ? fsRef(c, out) : nullptr, nullptr))));
+    FSRef made;
+    OSErr error = FSCreateFileUnicode(fsRef(c, parent), length, text.data(), which, which ? &info : nullptr, &made, nullptr);
+    if (error == noErr && out) *fsRef(c, out) = made;
+    // The new file's FSSpec too: REALbasic writes a movie resource into a new temporary file through it, then opens
+    // the file as a movie (RuntimeGetMovieFromResource; Heat Stroke's intro).
+    if (error == noErr && spec) writeCreatedSpec(c, spec, made);
+    c.ret(uint32_t(int32_t(error)));
 }
 
 // OSErr FSCreateDirectoryUnicode(parent, UniCharCount, name, whichInfo, const FSCatalogInfo *, FSRef *,
@@ -485,8 +498,7 @@ B32_THUNK(_FSCreateDirectoryUnicode) {
     GuestAddr name = c.args.ptr();
     c.args.u32();
     c.args.ptr();
-    GuestAddr out = c.args.ptr();
-    c.args.ptr();
+    GuestAddr out = c.args.ptr(), spec = c.args.ptr();
     GuestAddr directoryID = c.args.ptr();
     std::vector<UniChar> text = c.mem.readArray<UniChar>(name, length);
     UInt32 id = 0;
@@ -502,6 +514,7 @@ B32_THUNK(_FSCreateDirectoryUnicode) {
         }
     }
     if (directoryID) c.mem.write<uint32_t>(directoryID, id);
+    if (error == noErr && spec && out) writeCreatedSpec(c, spec, *fsRef(c, out));
     c.ret(uint32_t(int32_t(error)));
 }
 // --- forks: Unix file descriptors, as the older calls' reference numbers are (carbon_files.mm) -----------------

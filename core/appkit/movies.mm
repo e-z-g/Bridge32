@@ -2,9 +2,9 @@
 // .m4a). A movie with a picture opened through NewMovieFromDataRef (Unity 3's UnityQTPlayback plug-in: Frederic -
 // Resurrection of Music) has its frames decoded by an AVAssetReader as 32-bit BGRA, and MoviesTask writes the frame
 // due by the movie's clock into the movie's GWorld (SetMovieGWorld), in the movie box (its natural size at 0,0 unless
-// SetMovieBox moves it), in the GWorld's own pixel format. NewMovieFromFile still refuses a movie with a picture
-// (invalidMovie), as before, and games skip it: the window ports such movies are drawn into would need the frame
-// put on screen as well.
+// SetMovieBox moves it), in the GWorld's own pixel format. NewMovieFromFile opens one too: a frame drawn into a
+// window's port (the screen's pixels) is put on screen with the window (Heat Stroke's intro in a REALbasic
+// MoviePlayer, a controller's movie, drawn as MCIdle is called).
 //
 // A guest Movie is a small guest block standing for the player. Times are in QuickTime's default movie time
 // scale, 600 a second.
@@ -129,6 +129,7 @@ void drawFrame(Call &c, MoviePicture *p, CVPixelBufferRef image) {
         }
     }
     CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+    b32::appkit::showCarbonWindowPort(c.rt, p->port);  // a window's port: the frame on screen (false for a GWorld)
 }
 // Takes the frames due by the movie's clock and draws the last of them.
 void task(Call &c, MoviePicture *p) {
@@ -240,7 +241,7 @@ B32_THUNK(_NewMovieFromFile) {
         if (auto it = movieFiles.find(ref); it != movieFiles.end()) path = it->second;
     }
     GuestAddr movie = 0;
-    int32_t status = openMovie(c, path, false, &movie, "NewMovieFromFile");
+    int32_t status = openMovie(c, path, true, &movie, "NewMovieFromFile");
     if (out) c.mem.write<uint32_t>(out, movie);
     c.ret(uint32_t(status));
 }
@@ -459,10 +460,24 @@ GuestAddr movieOfController(GuestAddr controller) {
     return it == controllers.end() ? 0 : it->second;
 }
 }  // namespace
-// MovieController NewMovieController(Movie, const Rect *movieRect, long flags)
+// MovieController NewMovieController(Movie, const Rect *movieRect, long flags): a picture's box is placed in the rect,
+// centred unless mcTopLeftMovie (1), and scaled down to fit it with mcScaleMovieToFit (2) (Movies.h).
 B32_THUNK(_NewMovieController) {
     GuestAddr movie = c.args.ptr();
+    GuestAddr rect = c.args.ptr();
+    uint32_t flags = c.args.u32();
     if (!movie) return c.ret(0);
+    if (MoviePicture *p = pictureOf(movie); p && rect) {
+        int top = c.mem.read<int16_t>(rect), left = c.mem.read<int16_t>(rect + 2);
+        int rw = c.mem.read<int16_t>(rect + 6) - left, rh = c.mem.read<int16_t>(rect + 4) - top;
+        double w = p->width, h = p->height;
+        if ((flags & 2) && w > 0 && h > 0 && (w > rw || h > rh)) {
+            double scale = std::min(rw / w, rh / h);
+            w *= scale, h *= scale;
+        }
+        int x = (flags & 1) ? left : left + (rw - int(w)) / 2, y = (flags & 1) ? top : top + (rh - int(h)) / 2;
+        p->box[0] = int16_t(y), p->box[1] = int16_t(x), p->box[2] = int16_t(y + int(h)), p->box[3] = int16_t(x + int(w));
+    }
     GuestAddr controller = c.heap.calloc(1, 16);
     std::lock_guard guard(moviesLock);
     controllers[controller] = movie;
@@ -506,8 +521,12 @@ B32_THUNK(_MCGetControllerBoundsRect) {
     c.ret(0);
 }
 // ComponentResult MCIdle(MovieController), MCMovieChanged(MovieController, Movie), MCDraw(MovieController,
-// WindowRef), MCClick(MovieController, WindowRef, Point, long when, long modifiers): the player plays by itself.
-B32_THUNK(_MCIdle) { c.ret(0); }
+// WindowRef), MCClick(MovieController, WindowRef, Point, long when, long modifiers): the player plays by itself; a
+// playing picture's frame due is drawn at MCIdle.
+B32_THUNK(_MCIdle) {
+    if (MoviePicture *p = pictureOf(movieOfController(c.args.ptr())); p && p->running) task(c, p);
+    c.ret(0);
+}
 B32_THUNK(_MCMovieChanged) { c.ret(0); }
 B32_THUNK(_MCDraw) { c.ret(0); }
 B32_THUNK(_MCClick) { c.ret(0); }
@@ -521,6 +540,13 @@ B32_THUNK(_MCDoAction) {
     GuestAddr movie = movieOfController(c.args.ptr());
     int action = int16_t(c.args.u32());
     uint32_t param = c.args.u32();
+    if (MoviePicture *p = pictureOf(movie)) {
+        if (action == 8 || action == 55 || action == 83) {  // play at a rate (0 pauses), as StartMovie and StopMovie
+            if (int32_t(param) != 0 && !p->running) p->startedAt = NSProcessInfo.processInfo.systemUptime, p->running = true;
+            if (int32_t(param) == 0 && p->running) p->offset = p->now(), p->running = false;
+        }
+        if (action == 42 && param) c.mem.write<int32_t>(param, p->running ? 0x10000 : 0);
+    }
     AVAudioPlayer *player = playerOf(movie);
     if (!player) return c.ret(0);
     switch (action) {
