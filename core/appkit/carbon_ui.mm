@@ -2160,6 +2160,16 @@ B32_THUNK(_GetWindowPortBounds) {
     GuestAddr port = c.args.ptr(), out = c.args.ptr();
     if (!b32::appkit::syncWindowPort(c.rt, port) || !out) return;
     for (uint32_t i = 0; i < 8; i++) c.mem.write<uint8_t>(out + i, c.mem.read<uint8_t>(port + b32::appkit::kPortRect + i));
+    // A compositing window's port is the whole window, its title bar too, as HIViewConvertPoint's window coordinates
+    // count it: wxWidgets 2.8 takes its GL canvas's AGL buffer rectangle as this height less the canvas's bottom in
+    // those coordinates, and the canvas sat a title bar too low (Gridlock).
+    CWindow *w = windowOf(port);
+    if (w && w->compositing) {
+        NSWindow *ns = w->window;
+        __block CGFloat bar = 0;
+        runOnMainThread(^{ bar = ns.frame.size.height - [ns contentRectForFrameRect:ns.frame].size.height; });
+        c.mem.write<int16_t>(out + 4, int16_t(c.mem.read<int16_t>(out + 4) + int(bar)));
+    }
 }
 // short GetWindowKind(WindowRef) / void SetWindowKind(WindowRef, short)
 B32_THUNK(_GetWindowKind) {
@@ -2384,8 +2394,14 @@ B32_THUNK(_HIViewConvertPoint) {
     __block NSPoint result = p;
     runOnMainThread(^{
         CGFloat bar = compositing ? ns.frame.size.height - [ns contentRectForFrameRect:ns.frame].size.height : 0;
-        NSPoint inContent = fromView ? [fromView convertPoint:p toView:content] : NSMakePoint(p.x, p.y - bar);
-        result = toView ? [toView convertPoint:inContent fromView:content] : NSMakePoint(inContent.x, inContent.y + bar);
+        // An HIView's coordinates start at its top left; a control's NSView that isn't flipped starts at its bottom
+        // left, and the point is turned over in it on the way in and out (wxWidgets 2.8's GL canvas, a user pane: its
+        // top came out as its bottom, and its AGL buffer rectangle fell below the window in Gridlock).
+        auto turn = [](NSView *v, NSPoint q) { return v.isFlipped ? q : NSMakePoint(q.x, v.bounds.size.height - q.y); };
+        NSPoint inContent = fromView ? turn(content, [fromView convertPoint:turn(fromView, p) toView:content])
+                                     : NSMakePoint(p.x, p.y - bar);
+        result = toView ? turn(toView, [toView convertPoint:turn(content, inContent) fromView:content])
+                        : NSMakePoint(inContent.x, inContent.y + bar);
     });
     c.mem.write<float>(point, float(result.x));
     c.mem.write<float>(point + 4, float(result.y));
@@ -2402,8 +2418,12 @@ B32_THUNK(_HIViewConvertRect) {
     NSView *content = w->content, *fromView = from ? (NSView *)from->view : nil, *toView = to ? (NSView *)to->view : nil;
     __block NSRect result = r;
     runOnMainThread(^{
-        NSRect inContent = fromView ? [fromView convertRect:r toView:content] : r;
-        result = toView ? [toView convertRect:inContent fromView:content] : inContent;
+        // Top-left coordinates in each view, as HIViewConvertPoint.
+        auto turn = [](NSView *v, NSRect q) {
+            return v.isFlipped ? q : NSMakeRect(q.origin.x, v.bounds.size.height - q.origin.y - q.size.height, q.size.width, q.size.height);
+        };
+        NSRect inContent = fromView ? turn(content, [fromView convertRect:turn(fromView, r) toView:content]) : r;
+        result = toView ? turn(toView, [toView convertRect:turn(content, inContent) fromView:content]) : inContent;
     });
     c.mem.write<float>(rect, float(result.origin.x));
     c.mem.write<float>(rect + 4, float(result.origin.y));

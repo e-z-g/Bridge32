@@ -531,15 +531,7 @@ void Runtime::loadLinkedLibraries(const std::vector<std::string> &dylibs, const 
             if (!librariesByPath_.count(copy)) {
                 log("%s: the guest's build, %s", d.c_str(), copy.c_str());
                 loadHostLibrary(d);  // its classes' host side, as for any framework the guest links
-                size_t index = loadGuestLibrary(copy);
-                // GLUT's stand-in display callback, until the program sets its own, stops the program ("redisplay
-                // needed for window 1, but no display callback"). The window is drawn during glutCreateWindow here,
-                // before the program has called glutDisplayFunc (Crack Attack, Snood 4), where a Mac draws it from
-                // the main loop: that early drawing is skipped.
-                if (auto stand = libraries_[index].locals.find("___glutDefaultDisplay"); stand != libraries_[index].locals.end()) {
-                    mem_->write<uint8_t>(stand->second, 0xC3);  // ret
-                    log("GLUT: __glutDefaultDisplay at 0x%08x returns at once", stand->second);
-                }
+                skipGlutDefaultDisplay(loadGuestLibrary(copy));
             }
             continue;
         }
@@ -644,6 +636,53 @@ size_t Runtime::loadGuestLibrary(const std::string &path) {
     libraries_.push_back(std::move(lib));
     librariesByPath_[path] = libraries_.size() - 1;
     return libraries_.size() - 1;
+}
+
+// GLUT's stand-in display callback, until the program sets its own, stops the program ("redisplay needed for window 1,
+// but no display callback"). The window is drawn during glutCreateWindow here, before the program has called
+// glutDisplayFunc (Crack Attack, Snood 4), where a Mac draws it from the main loop: that early drawing is skipped.
+void Runtime::skipGlutDefaultDisplay(size_t index) {
+    if (auto stand = libraries_[index].locals.find("___glutDefaultDisplay"); stand != libraries_[index].locals.end()) {
+        mem_->write<uint8_t>(stand->second, 0xC3);  // ret
+        log("GLUT: __glutDefaultDisplay at 0x%08x returns at once", stand->second);
+    }
+}
+
+// The i386 build of a system framework in a guest library folder (Name.framework/... there), or "".
+std::string Runtime::guestFrameworkBuild(const std::string &systemPath) const {
+    if (systemPath.rfind("/System/Library/Frameworks/", 0) != 0) return "";
+    std::string base = systemPath.substr(systemPath.rfind('/') + 1);
+    size_t framework = systemPath.rfind("/" + base + ".framework/");
+    if (framework == std::string::npos) return "";
+    for (const auto &dir : guestLibraryDirs_) {
+        std::string copy = dir + "/" + systemPath.substr(framework + 1);
+        if (access(copy.c_str(), R_OK) == 0) return copy;
+    }
+    return "";
+}
+
+// dlopen of a system framework whose i386 build is in a guest library folder: that build, as guest code, with its
+// classes' host side, as loadLinkedLibraries loads one a program links. A program that opens GLUT at run time asks for
+// its calls by name (PyOpenGL: Gridlock's glutSolidCube), most of which have no thunk.
+uint32_t Runtime::openGuestFramework(const std::string &systemPath, Cpu &cpu) {
+    std::string copy = guestFrameworkBuild(systemPath);
+    if (copy.empty()) return 0;
+    bool fresh = false;
+    {
+        std::lock_guard guard(openLock_);
+        char resolved[PATH_MAX];
+        fresh = !librariesByPath_.count(realpath(copy.c_str(), resolved) ? std::string(resolved) : copy) &&
+                !librariesByPath_.count(copy);
+        if (fresh) loadHostLibrary(systemPath);
+    }
+    size_t before = libraries_.size();
+    uint32_t handle = openLibrary(copy, cpu);
+    if (handle && fresh && handle - 1 >= before) {
+        std::lock_guard guard(openLock_);
+        skipGlutDefaultDisplay(handle - 1);
+    }
+    log("dlopen(%s): the guest's build, %s", systemPath.c_str(), copy.c_str());
+    return handle;
 }
 
 uint32_t Runtime::openLibrary(const std::string &requested, Cpu &cpu) {

@@ -573,6 +573,10 @@ B32_THUNK(_dlopen) {
         return;
     }
 #endif
+    if (uint32_t handle = c.rt.openGuestFramework(name, c.cpu)) {
+        c.ret(handle);
+        return;
+    }
     if (name.rfind("/System/", 0) == 0 || name.rfind("/usr/lib/", 0) == 0) {
         log("dlopen(%s)", name.c_str());
         c.ret(kDlHandle);

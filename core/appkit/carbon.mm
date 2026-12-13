@@ -1697,8 +1697,9 @@ B32_THUNK(_NewQDRgnUPP) { c.ret(c.args.ptr()); }
 // OSStatus ICStop(ICInstance), ICCountMapEntries(ICInstance, Handle, long *), ICGetIndMapEntry(ICInstance, Handle,
 // long index, long *pos, ICMapEntry *), ICFindPrefHandle(ICInstance, ConstStr255Param key, ICAttr *, Handle) and
 // ICMapEntriesFilename(ICInstance, Handle, ConstStr255Param, ICMapEntry *): no settings, so no entries, and
-// icPrefNotFoundErr (-666, InternetConfig.h). wxWidgets 2.8 walks the file mappings until an error, whatever ICStart
-// said (Gridlock).
+// icPrefNotFoundErr (-666, InternetConfig.h), except the file mappings ("Mapping"), which are there and empty. wxWidgets
+// 2.8 counts the mappings once Internet Config has started and the preference is found, and later walks them up to
+// that count whatever happened; the count was never set and the walk went on for good (Gridlock).
 B32_THUNK(_ICStop) { c.ret(0); }
 B32_THUNK(_ICCountMapEntries) {
     c.args.ptr();
@@ -1707,13 +1708,55 @@ B32_THUNK(_ICCountMapEntries) {
     c.ret(0);
 }
 B32_THUNK(_ICGetIndMapEntry) { c.ret(uint32_t(-666)); }
-B32_THUNK(_ICFindPrefHandle) { c.ret(uint32_t(-666)); }
+B32_THUNK(_ICFindPrefHandle) {
+    c.args.ptr();
+    GuestAddr key = c.args.ptr(), attr = c.args.ptr(), handle = c.args.ptr();
+    std::string name = key ? std::string(c.mem.ptr<char>(key + 1), c.mem.read<uint8_t>(key)) : "";
+    if (name != "Mapping" || !handle) return c.ret(uint32_t(-666));
+    if (attr) c.mem.write<uint32_t>(attr, 0);
+    c.ret(0);
+}
 B32_THUNK(_ICMapEntriesFilename) { c.ret(uint32_t(-666)); }
-// OSStatus ICStart(ICInstance *, OSType creator): Internet Config isn't here: icConfigNotFoundErr (-674,
-// InternetConfig.h), so a program goes on without its settings (Bubble Trouble asks for its helper applications).
-B32_THUNK(_ICStart) {
+// OSStatus ICGetPref(ICInstance, ConstStr255Param key, ICAttr *, void *buf, long *size), ICGetPrefHandle(ICInstance,
+// key, ICAttr *, Handle *), ICMapFilename(ICInstance, ConstStr255Param name, ICMapEntry *) and ICEditPreferences(
+// ICInstance, key): nothing set, icPrefNotFoundErr. ICBegin(ICInstance, ICPerm) and ICEnd(ICInstance): nothing to do.
+B32_THUNK(_ICGetPref) { c.ret(uint32_t(-666)); }
+B32_THUNK(_ICGetPrefHandle) {
+    c.args.ptr(), c.args.ptr(), c.args.ptr();
     if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
-    c.ret(uint32_t(-674));
+    c.ret(uint32_t(-666));
+}
+B32_THUNK(_ICMapFilename) { c.ret(uint32_t(-666)); }
+B32_THUNK(_ICEditPreferences) { c.ret(uint32_t(-666)); }
+B32_THUNK(_ICBegin) { c.ret(0); }
+B32_THUNK(_ICEnd) { c.ret(0); }
+// OSStatus ICLaunchURL(ICInstance, ConstStr255Param hint, const void *data, long length, long *selStart, long *selEnd):
+// the URL in data from *selStart to *selEnd (the whole when they are not given), without the "<URL:...>" wrapping
+// Internet Config allowed, opened as LSOpenCFURLRef opens one. A sandboxed test run (B32_SANDBOX) only logs it, so
+// that a scripted click on a game's web button opens nothing.
+B32_THUNK(_ICLaunchURL) {
+    c.args.ptr(), c.args.ptr();
+    GuestAddr data = c.args.ptr();
+    int32_t length = c.args.i32();
+    GuestAddr startAt = c.args.ptr(), endAt = c.args.ptr();
+    int32_t start = startAt ? c.mem.read<int32_t>(startAt) : 0, end = endAt ? c.mem.read<int32_t>(endAt) : length;
+    start = std::clamp(start, 0, std::max(length, 0)), end = std::clamp(end, start, std::max(length, 0));
+    std::string text = data && end > start ? std::string(c.mem.ptr<char>(data + uint32_t(start)), size_t(end - start)) : "";
+    if (text.size() > 2 && text.front() == '<' && text.back() == '>') text = text.substr(1, text.size() - 2);
+    if (text.compare(0, 4, "URL:") == 0) text = text.substr(4);
+    NSURL *url = text.empty() ? nil : [NSURL URLWithString:[NSString stringWithUTF8String:text.c_str()]];
+    if (!url) return c.ret(uint32_t(-50));
+    if (getenv("B32_SANDBOX")) {
+        log("ICLaunchURL(%s): not opened in a test run", text.c_str());
+        return c.ret(0);
+    }
+    c.ret(uint32_t(LSOpenCFURLRef((__bridge CFURLRef)url, nullptr)));
+}
+// OSStatus ICStart(ICInstance *, OSType creator): an instance with no settings in it, as a Mac with Internet Config
+// always gave one; each preference asked for is then not found (Bubble Trouble asks for its helper applications).
+B32_THUNK(_ICStart) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, c.heap.calloc(1, 16));
+    c.ret(0);
 }
 // void BlockZero(void *dst, Size count): StarCraft (Carbon) clears its buffers with it.
 B32_THUNK(_BlockZero) {

@@ -1225,8 +1225,8 @@ B32_THUNK(_sscanf) {
 // int swscanf(const wchar_t *, const wchar_t *format, ...): the input and format as UTF-8 through the narrow scanner.
 // As in C, %s, %[ and %c store chars there (Robots vs Zombies' %s into a char buffer, 9 Dec 2026), and %ls, %l[ and
 // %lc wide characters. Widths count bytes, so a width over characters past ASCII stops early.
-B32_THUNK(_swscanf) {
-    auto narrow = [&](GuestAddr p) {
+namespace {
+std::string narrowWide(Call &c, GuestAddr p) {
         std::string out;
         for (;; p += 4) {
             uint32_t ch = c.mem.read<uint32_t>(p);
@@ -1236,9 +1236,20 @@ B32_THUNK(_swscanf) {
             else if (ch < 0x10000) out += {char(0xe0 | ch >> 12), char(0x80 | (ch >> 6 & 0x3f)), char(0x80 | (ch & 0x3f))};
             else out += {char(0xf0 | ch >> 18), char(0x80 | (ch >> 12 & 0x3f)), char(0x80 | (ch >> 6 & 0x3f)), char(0x80 | (ch & 0x3f))};
         }
-    };
-    std::string input = narrow(c.args.ptr()), format = narrow(c.args.ptr());
+}
+}  // namespace
+B32_THUNK(_swscanf) {
+    GuestAddr in = c.args.ptr(), fmt = c.args.ptr();
+    std::string input = narrowWide(c, in), format = narrowWide(c, fmt);
     c.ret(uint32_t(scanGuest(c, c.args, input.c_str(), format.c_str())));
+}
+// int vswscanf(const wchar_t *, const wchar_t *format, va_list): as swscanf (wxWidgets 2.8's wxString::ToLong and the
+// like: Gridlock).
+B32_THUNK(_vswscanf) {
+    GuestAddr in = c.args.ptr(), fmt = c.args.ptr();
+    std::string input = narrowWide(c, in), format = narrowWide(c, fmt);
+    Args va = Args::fromVaList(c.cpu, c.args.ptr());
+    c.ret(uint32_t(scanGuest(c, va, input.c_str(), format.c_str())));
 }
 
 // int vsscanf(const char *, const char *format, va_list)

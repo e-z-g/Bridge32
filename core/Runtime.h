@@ -149,6 +149,8 @@ public:
     // their initializers on `cpu`, and returns a handle, or 0 if there's no
     // such library. Opening one again returns the same handle.
     uint32_t openLibrary(const std::string &path, Cpu &cpu);
+    std::string guestFrameworkBuild(const std::string &systemPath) const;
+    uint32_t openGuestFramework(const std::string &systemPath, Cpu &cpu);
     // dlsym on such a handle: the library's own export, or 0.
     GuestAddr librarySymbol(uint32_t handle, const std::string &symbol);
 
@@ -168,6 +170,7 @@ private:
     std::vector<std::vector<std::string>> rpathStack_;
     // Loads the guest library at `path` into the next window; its index in libraries_.
     size_t loadGuestLibrary(const std::string &path);
+    void skipGlutDefaultDisplay(size_t index);
     // A loaded library that `path` is a copy of (see Runtime.cpp), or -1.
     long copyOfLoadedLibrary(const std::string &path) const;
     std::string findGuestLibrary(const std::string &installName, const std::string &loader = {}) const;
