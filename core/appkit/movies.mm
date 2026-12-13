@@ -149,7 +149,7 @@ void task(Call &c, MoviePicture *p) {
     CFRelease(due);
 }
 // Opens a movie file for a new guest Movie: its sound, and its picture if `pictures` allows one.
-int32_t openMovie(Call &c, const std::string &path, bool allowPicture, GuestAddr *out, const char *caller) {
+int32_t openMovie(GuestHeap &heap, const std::string &path, bool allowPicture, GuestAddr *out, const char *caller) {
     *out = 0;
     NSURL *url = path.empty() ? nil : [NSURL fileURLWithPath:@(path.c_str())];
     AVURLAsset *asset = url ? [AVURLAsset URLAssetWithURL:url options:nil] : nil;
@@ -180,7 +180,7 @@ int32_t openMovie(Call &c, const std::string &path, bool allowPicture, GuestAddr
         return kInvalidMovie;
     }
     [player prepareToPlay];
-    GuestAddr movie = c.heap.calloc(1, 16);
+    GuestAddr movie = heap.calloc(1, 16);
     {
         std::lock_guard guard(moviesLock);
         if (player) movies[movie] = player;
@@ -241,7 +241,7 @@ B32_THUNK(_NewMovieFromFile) {
         if (auto it = movieFiles.find(ref); it != movieFiles.end()) path = it->second;
     }
     GuestAddr movie = 0;
-    int32_t status = openMovie(c, path, true, &movie, "NewMovieFromFile");
+    int32_t status = openMovie(c.heap, path, true, &movie, "NewMovieFromFile");
     if (out) c.mem.write<uint32_t>(out, movie);
     c.ret(uint32_t(status));
 }
@@ -278,7 +278,7 @@ B32_THUNK(_NewMovieFromDataRef) {
     }
     if (id) c.mem.write<int16_t>(id, 0);
     GuestAddr movie = 0;
-    int32_t status = path.empty() ? kFnfErr : openMovie(c, path, true, &movie, "NewMovieFromDataRef");
+    int32_t status = path.empty() ? kFnfErr : openMovie(c.heap, path, true, &movie, "NewMovieFromDataRef");
     if (out) c.mem.write<uint32_t>(out, movie);
     c.ret(uint32_t(status));
 }
@@ -288,8 +288,8 @@ B32_THUNK(_NewMovie) {
     c.ret(c.heap.calloc(1, 16));
 }
 // void DisposeMovie(Movie)
-B32_THUNK(_DisposeMovie) {
-    GuestAddr movie = c.args.ptr();
+namespace {
+void disposeMovie(GuestHeap &heap, GuestAddr movie) {
     AVAudioPlayer *player = nil;
     MoviePicture *picture = nullptr;
     {
@@ -316,8 +316,10 @@ B32_THUNK(_DisposeMovie) {
         [picture->asset release];
         delete picture;
     }
-    if (player || picture) c.heap.free(movie);
+    if (player || picture) heap.free(movie);
 }
+}  // namespace
+B32_THUNK(_DisposeMovie) { disposeMovie(c.heap, c.args.ptr()); }
 // TimeValue GetMovieDuration(Movie)
 B32_THUNK(_GetMovieDuration) {
     GuestAddr movie = c.args.ptr();
@@ -389,6 +391,8 @@ B32_THUNK(_LoadMovieIntoRam) { c.ret(0); }
 B32_THUNK(_PrerollMovie) { c.ret(0); }
 B32_THUNK(_PrePrerollMovie) { c.ret(0); }
 B32_THUNK(_SetMoviePlayHints) {}
+// void SetMovieActive(Movie, Boolean): a movie plays when started whether or not it is active (Phoenix Ball sets it).
+B32_THUNK(_SetMovieActive) {}
 // void MoviesTask(Movie, long maxMilliSecs): a movie's picture drawn as its clock stands; 0 for every movie.
 B32_THUNK(_MoviesTask) {
     GuestAddr movie = c.args.ptr();
@@ -575,6 +579,32 @@ B32_THUNK(_MCDoAction) {
     }
     c.ret(0);
 }
+
+// AppKit's NSMovie, which today's AppKit keeps only as a class with no methods: what the guest gets for the name
+// (Bridge::stubForName), a QuickTime Movie opened from the URL as NewMovieFromFile opens one, and handed out by
+// -QTMovie for the Movie Toolbox calls (Phoenix Ball plays its music so, StartMovie and IsMovieDone).
+@interface B32Compat_NSMovie : NSObject {
+    GuestAddr movie_;
+}
+@end
+@implementation B32Compat_NSMovie
+- (id)initWithURL:(NSURL *)url byReference:(BOOL)byRef {
+    if (!(self = [super init])) return nil;
+    std::string path = url.isFileURL ? url.path.UTF8String : "";
+    if (path.empty() || openMovie(objc::Bridge::shared()->runtime().heap(), path, true, &movie_, "NSMovie") != 0) {
+        [self release];
+        return nil;
+    }
+    return self;
+}
+- (void)dealloc {
+    if (movie_) disposeMovie(objc::Bridge::shared()->runtime().heap(), movie_);
+    [super dealloc];
+}
+// The guest Movie (a 32-bit guest address, so typed here as a 32-bit integer).
+- (unsigned int)QTMovie { return movie_; }
++ (NSArray *)movieUnfilteredFileTypes { return @[ @"mov", @"m4a", @"mp3", @"aiff", @"wav", @"mp4" ]; }
+@end
 
 // QTKit's QTMovie: what the guest gets for the class name QTMovie, which the host no longer has (see
 // Bridge::stubForName). A movie that is sound only plays on an AVAudioPlayer (Mr Dork 2's music); one with a picture

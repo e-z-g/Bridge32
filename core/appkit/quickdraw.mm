@@ -1687,10 +1687,30 @@ GuestAddr newImporter(Call &c) {
 // instance only keeps the PointerDataRefRecord { void *data; Size dataLength; } it was opened with.
 std::unordered_map<GuestAddr, std::pair<GuestAddr, uint32_t>> dataHandlers;
 
+// The AppleScript component ('osa ' 'ascr'): scripts load, and running one answers errAEEventNotHandled, so no Apple
+// event goes from a guest's script to another program (Phoenix Ball's asks iTunes what it is playing, and quits at
+// the start without the component; a failed call reads as iTunes not playing).
+std::unordered_map<GuestAddr, uint32_t> scriptingComponents;  // instance -> the last script id given out
+constexpr uint32_t kOSAComponentType = 'osa ';
+constexpr int32_t kEventNotHandled = -1708;  // errAEEventNotHandled, MacErrors.h
+
+GuestAddr newScriptingComponent(Call &c) {
+    GuestAddr instance = c.heap.calloc(1, 16);
+    std::lock_guard guard(importersLock);
+    scriptingComponents[instance] = 0;
+    static std::once_flag said;
+    std::call_once(said, [] { b32::log("AppleScript component: scripts load; none is run (each answers errAEEventNotHandled)"); });
+    return instance;
+}
+bool isScriptingComponent(GuestAddr instance) {
+    std::lock_guard guard(importersLock);
+    return scriptingComponents.count(instance);
+}
+
 const bool importerHookSet = [] {
     b32::closeComponentHook = [](GuestAddr instance) {
         std::lock_guard guard(importersLock);
-        if (dataHandlers.erase(instance)) return true;
+        if (dataHandlers.erase(instance) || scriptingComponents.erase(instance)) return true;
         Importer *imp = importerFor(instance);
         if (!imp) return b32::closeMusicComponent(instance);
         [imp->data release];
@@ -1762,6 +1782,7 @@ constexpr int32_t kParamErr = -50;
 B32_THUNK(_OpenDefaultComponent) {
     uint32_t type = c.args.u32(), subtype = c.args.u32();
     if (GuestAddr music = b32::openMusicComponent(c.rt, type)) return c.ret(music);
+    if (type == kOSAComponentType && (subtype == 'ascr' || subtype == 0)) return c.ret(newScriptingComponent(c));
     if (type != kGraphicsImporterType) {
         log("OpenDefaultComponent: no '%.4s' '%.4s' component", (char *)&type, (char *)&subtype);
         c.ret(0);
@@ -1776,6 +1797,7 @@ B32_THUNK(_OpenADefaultComponent) {
     GuestAddr out = c.args.ptr();
     GuestAddr instance = b32::openMusicComponent(c.rt, type);
     if (!instance && type == kGraphicsImporterType) instance = newImporter(c);
+    if (!instance && type == kOSAComponentType && (subtype == 'ascr' || subtype == 0)) instance = newScriptingComponent(c);
     if (!instance) log("OpenADefaultComponent: no '%.4s' '%.4s' component", (char *)&type, (char *)&subtype);
     if (out) c.mem.write<uint32_t>(out, instance);
     c.ret(instance ? 0 : uint32_t(-2005));
@@ -1788,6 +1810,41 @@ B32_THUNK(_CloseComponent) {
     c.ret(0);
 }
 #endif
+// OSAError OSALoad(ComponentInstance, const AEDesc *scriptData, SInt32 modeFlags, OSAID *resultingScriptID): a new
+// id for the script, which is not read.
+B32_THUNK(_OSALoad) {
+    GuestAddr instance = c.args.ptr();
+    c.args.ptr(), c.args.u32();
+    GuestAddr out = c.args.ptr();
+    uint32_t id = 0;
+    {
+        std::lock_guard guard(importersLock);
+        auto it = scriptingComponents.find(instance);
+        if (it != scriptingComponents.end()) id = ++it->second;
+    }
+    if (!id) return c.ret(uint32_t(kNoComponentErr));
+    if (out) c.mem.write<uint32_t>(out, id);
+    c.ret(0);
+}
+// OSAError OSADispose(ComponentInstance, OSAID): nothing kept.
+B32_THUNK(_OSADispose) { c.ret(isScriptingComponent(c.args.ptr()) ? 0 : uint32_t(kNoComponentErr)); }
+// OSAError OSAExecuteEvent(ComponentInstance, const AppleEvent *, OSAID contextID, SInt32 modeFlags, OSAID *result)
+// and OSAExecute(ComponentInstance, OSAID compiledScriptID, OSAID contextID, SInt32 modeFlags, OSAID *result): not
+// run (above); the result is kOSANullScript (0).
+B32_THUNK(_OSAExecuteEvent) {
+    GuestAddr instance = c.args.ptr();
+    c.args.ptr(), c.args.u32(), c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(isScriptingComponent(instance) ? kEventNotHandled : kNoComponentErr));
+}
+B32_THUNK(_OSAExecute) {
+    GuestAddr instance = c.args.ptr();
+    c.args.u32(), c.args.u32(), c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(isScriptingComponent(instance) ? kEventNotHandled : kNoComponentErr));
+}
 // OSErr GetGraphicsImporterForDataRef(Handle dataRef, OSType dataRefType, ComponentInstance *): a handle data
 // reference ('hndl', a handle that holds the handle of the bytes) or a URL one ('url ', a C string).
 B32_THUNK(_GetGraphicsImporterForDataRef) {
