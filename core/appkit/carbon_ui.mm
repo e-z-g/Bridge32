@@ -3345,7 +3345,7 @@ NSString *withParamText(NSString *text);  // below, with the dialog items
 B32_THUNK(_StandardAlert) {
     c.args.u32();
     GuestAddr errorText = c.args.ptr(), explanationText = c.args.ptr();
-    c.args.ptr();
+    GuestAddr params = c.args.ptr();
     GuestAddr hit = c.args.ptr();
     auto pstring = [&](GuestAddr p) -> NSString * {
         if (!p) return @"";
@@ -3354,13 +3354,37 @@ B32_THUNK(_StandardAlert) {
     };
     NSString *title = withParamText(pstring(errorText)), *text = withParamText(pstring(explanationText));
     log("StandardAlert: %s / %s", title.UTF8String, text.UTF8String);
+    // The buttons from the AlertStdAlertParamRec (mac68k alignment: defaultText at 6, cancelText 10, otherText 14,
+    // defaultButton 18, cancelButton 20), OK, Cancel and Other from the right, items 1, 2 and 3; a text of -1 is the
+    // standard one (Dialogs.h). No record is OK alone. Leaving Home asks whether to go on without sound, Cancel quits.
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    std::vector<int16_t> items;
+    int16_t defaultItem = 1, cancelItem = 0;
+    if (!params) {
+        [names addObject:@"OK"], items.push_back(1);
+    } else {
+        static NSString *const standard[3] = {@"OK", @"Cancel", @"Don't Save"};
+        for (int16_t i = 0; i < 3; i++) {
+            GuestAddr name = c.mem.read<uint32_t>(params + 6 + uint32_t(i) * 4);
+            if (!name) continue;
+            [names addObject:name == 0xffffffffu ? standard[i] : pstring(name)];
+            items.push_back(int16_t(i + 1));
+        }
+        defaultItem = c.mem.read<int16_t>(params + 18), cancelItem = c.mem.read<int16_t>(params + 20);
+        if (items.empty()) [names addObject:@"OK"], items.push_back(1);
+    }
+    __block NSInteger chosen = 0;
     runOnMainThread(^{
         NSAlert *alert = [[[NSAlert alloc] init] autorelease];
         alert.messageText = title;
         alert.informativeText = text;
-        [alert runModal];
+        for (NSUInteger i = 0; i < names.count; i++) {
+            NSButton *button = [alert addButtonWithTitle:names[i]];
+            button.keyEquivalent = items[i] == defaultItem ? @"\r" : items[i] == cancelItem ? @"\e" : @"";
+        }
+        chosen = [alert runModal] - NSAlertFirstButtonReturn;
     });
-    if (hit) c.mem.write<int16_t>(hit, 1);
+    if (hit) c.mem.write<int16_t>(hit, chosen >= 0 && size_t(chosen) < items.size() ? items[size_t(chosen)] : items[0]);
     c.ret(0);
 }
 // Printing: a session, page format and settings can be made (tokens), with no printer behind them.

@@ -634,6 +634,8 @@ const CFunction kGLU[] = {
     {"gluGetString", "s:u"}, {"gluErrorString", "s:u"}, {"gluOrtho2D", "v:dddd"}, {"gluPerspective", "v:dddd"},
     {"gluLookAt", "v:ddddddddd"}, {"gluBuild2DMipmaps", "i:uiiiuup"}, {"gluScaleImage", "i:uiiupiiup"},
     {"gluProject", "i:dddpppppp"}, {"gluUnProject", "i:dddpppppp"},
+    // void gluPickMatrix(x, y, delX, delY, GLint viewport[4]) (glu.h): Leaving Home picks what is clicked so.
+    {"gluPickMatrix", "v:ddddp"},
     // Quadrics (glu.h, 10.4u): the GLUquadric is the host's, a handle in the guest.
     {"gluNewQuadric", "h:"}, {"gluDeleteQuadric", "v:h"}, {"gluQuadricNormals", "v:hu"},
     {"gluQuadricOrientation", "v:hu"}, {"gluQuadricTexture", "v:hC"}, {"gluQuadricDrawStyle", "v:hu"},
