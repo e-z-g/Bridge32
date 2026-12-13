@@ -326,11 +326,32 @@ void writeStat(GuestMemory &mem, GuestAddr out, const struct stat &st) {
 }  // namespace
 
 namespace {
+// A link the wrapping made (tools/make-app.sh): one directly in a wrapped bundle's Contents, Contents/MacOS or
+// Contents/B32Guest, a bundle with a Contents/B32Guest folder (the program's executables linked into MacOS beside the
+// shell's, its folders into Contents, in place the original's). The program sees its bundle as on a Mac, where these
+// are the files and folders themselves: lstat follows them and readlink says they aren't links. py2app's launcher
+// (Digital, Katawa Shoujo) sets PYTHONHOME only when lstat finds Contents/MacOS/python not a link, and without it
+// Python 2.5 never finds lib-dynload and its zlib.
+bool wrappingLink(const char *path) {
+    std::string p = path;
+    size_t contents = p.rfind(".app/Contents/");
+    if (contents == std::string::npos) return false;
+    std::string bundle = p.substr(0, contents + 4), rest = p.substr(contents + 14);
+    size_t slash = rest.find('/');
+    if (slash != std::string::npos) {
+        std::string top = rest.substr(0, slash);
+        if ((top != "MacOS" && top != "B32Guest") || rest.find('/', slash + 1) != std::string::npos) return false;
+    }
+    struct stat st;
+    if (::lstat(path, &st) != 0 || !S_ISLNK(st.st_mode)) return false;
+    return ::stat((bundle + "/Contents/B32Guest").c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
 void statPath(Call &c, int (*host)(const char *, struct stat *), bool inode64) {
     std::string hostName = hfsName(c.mem.cstr(c.args.ptr()));
     const char *path = hostName.c_str();
     GuestAddr out = c.args.ptr();
     struct stat st;
+    if (host == ::lstat && wrappingLink(path)) host = ::stat;
     int rc = host(path, &st), error = errno;
     // Since macOS 11 the system's libraries and framework programs are only in the dyld shared cache, not files;
     // a guest that checks one exists before loading it (pyglet's find_framework: gw0rp) is told it's a file.
@@ -1459,10 +1480,13 @@ B32_THUNK(_tcsetattr) {
 
 // --- environment and syslog --------------------------------------------------------------------
 
+// With B32_TRACE_GETENV, setenv and unsetenv are logged as well.
 B32_THUNK(_setenv) {
     const char *name = c.mem.cstr(c.args.ptr());
     const char *value = c.mem.cstr(c.args.ptr());
-    c.ret(uint32_t(::setenv(name, value, c.args.i32())));
+    int overwrite = c.args.i32();
+    if (::getenv("B32_TRACE_GETENV")) log("setenv(%s, %s, %d)", name, value, overwrite);
+    c.ret(uint32_t(::setenv(name, value, overwrite)));
 }
 // int putenv(char *string): "NAME=value", copied, so the guest's string needn't live on.
 B32_THUNK(_putenv) {
@@ -1474,7 +1498,11 @@ B32_THUNK(_putenv) {
     }
     retErrno(c, ::setenv(entry.substr(0, equals).c_str(), entry.c_str() + equals + 1, 1));
 }
-B32_THUNK(_unsetenv) { c.ret(uint32_t(::unsetenv(c.mem.cstr(c.args.ptr())))); }
+B32_THUNK(_unsetenv) {
+    const char *name = c.mem.cstr(c.args.ptr());
+    if (::getenv("B32_TRACE_GETENV")) log("unsetenv(%s)", name);
+    c.ret(uint32_t(::unsetenv(name)));
+}
 
 // syslog goes to Bridge32's log.
 B32_THUNK(_openlog) {}
@@ -1630,7 +1658,12 @@ B32_THUNK(_flock) {
 B32_THUNK(_readlink) {
     const char *path = c.mem.cstr(c.args.ptr());
     GuestAddr buf = c.args.ptr();
-    retErrno(c, ::readlink(path, c.mem.ptr<char>(buf), c.args.u32()));
+    uint32_t size = c.args.u32();
+    if (wrappingLink(path)) {  // not a link, as on a Mac
+        setGuestErrno(c, EINVAL);
+        return c.ret(uint32_t(-1));
+    }
+    retErrno(c, ::readlink(path, c.mem.ptr<char>(buf), size));
 }
 B32_THUNK(_symlink) {
     const char *target = c.mem.cstr(c.args.ptr());

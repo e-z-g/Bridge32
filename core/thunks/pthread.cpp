@@ -377,6 +377,13 @@ const bool traceLocks = getenv("B32_TRACE_LOCKS") != nullptr;
 
 B32_THUNK(_pthread_mutex_lock) {
     GuestAddr m = c.args.ptr();
+    // A mutex outside guest memory (a freed or wild pointer) is refused with EINVAL, logged, rather than read.
+    if (!c.mem.isMapped(m)) {
+        uint32_t bp = c.cpu.reg(5);  // the caller's frame (i386 ebp): its own caller and first argument, for finding where the pointer came from
+        log("pthread_mutex_lock(0x%08x) from 0x%08x: not guest memory, EINVAL (frame 0x%08x: returns to 0x%08x, argument 0x%08x)", m,
+            c.cpu.returnAddress(), bp, c.mem.isMapped(bp) ? c.mem.read<uint32_t>(bp + 4) : 0, c.mem.isMapped(bp) ? c.mem.read<uint32_t>(bp + 8) : 0);
+        return c.ret(EINVAL);
+    }
     if (traceLocks) log("lock 0x%08x from 0x%08x (thread %p)", m, c.cpu.returnAddress(), (void *)pthread_self());
     mutexAt(c, m).lock();
     if (traceLocks) log("locked 0x%08x (thread %p)", m, (void *)pthread_self());

@@ -193,6 +193,21 @@ void ThunkTable::dispatch(Runtime &rt, Cpu &cpu, uint32_t index) {
         if (hit) log("%s from 0x%08x", name, cpu.returnAddress());
     }
     Call call{rt, cpu, rt.mem(), rt.heap(), Args(cpu), name};
+    // B32_WATCH_HOST=address (hex): the guest word there is read before and after each import served here, and a
+    // change logged with the import's name and caller: host writes into guest memory, which B32_WATCH_WRITES (the
+    // CPU's) doesn't see. Katawa Shoujo's interpreter lock was overwritten this way.
+    static const GuestAddr watchHost = [] {
+        const char *v = getenv("B32_WATCH_HOST");
+        return v ? GuestAddr(std::strtoul(v, nullptr, 16)) : GuestAddr(0);
+    }();
+    if (watchHost && rt.mem().isMapped(watchHost)) {
+        GuestAddr ret = cpu.returnAddress();
+        uint32_t before = rt.mem().read<uint32_t>(watchHost);
+        fn(call);
+        uint32_t after = rt.mem().read<uint32_t>(watchHost);
+        if (after != before) log("B32_WATCH_HOST: 0x%08x from 0x%08x to 0x%08x in %s from 0x%08x", watchHost, before, after, name, ret);
+        return;
+    }
     fn(call);
 }
 
