@@ -5,6 +5,7 @@
 // give up quietly. Guest memory is all in one region, so vm_read_overwrite
 // is a copy and vm_protect has nothing to do.
 
+#include <sysdir.h>
 #include "Format.h"
 #include "Thunks.h"
 #include "core/Log.h"
@@ -1133,6 +1134,23 @@ B32_THUNK(_arc4random_buf) {
 }
 B32_THUNK(_isdigit) { c.ret(uint32_t(std::isdigit(c.args.i32()))); }
 B32_THUNK(_isalpha) { c.ret(uint32_t(std::isalpha(c.args.i32()))); }
+// NSSearchPathEnumerationState NSStartSearchPathEnumeration(NSSearchPathDirectory, NSSearchPathDomainMask) and
+// NSGetNextSearchPathEnumeration(state, char path[PATH_MAX]) (NSSystemDirectories.h): the host's sysdir calls, which
+// take the same directory and domain numbers and keep the same unsigned state; a user path starts with "~", which the
+// program expands (Enigma looks for its folders this way).
+B32_THUNK(_NSStartSearchPathEnumeration) {
+    uint32_t dir = c.args.u32(), domains = c.args.u32();
+    c.ret(uint32_t(sysdir_start_search_path_enumeration(sysdir_search_path_directory_t(dir),
+                                                        sysdir_search_path_domain_mask_t(domains))));
+}
+B32_THUNK(_NSGetNextSearchPathEnumeration) {
+    uint32_t state = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    char path[PATH_MAX] = {};
+    uint32_t next = uint32_t(sysdir_get_next_search_path_enumeration(sysdir_search_path_enumeration_state(state), path));
+    if (out && next) c.mem.copyIn(out, path, std::strlen(path) + 1);
+    c.ret(next);
+}
 // The rest of ctype.h's classifiers (Depths of Peril calls isupper and islower for every frame's text).
 B32_THUNK(_isupper) { c.ret(uint32_t(std::isupper(c.args.i32()))); }
 B32_THUNK(_islower) { c.ret(uint32_t(std::islower(c.args.i32()))); }

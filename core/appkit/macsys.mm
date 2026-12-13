@@ -1903,6 +1903,17 @@ B32_THUNK(_Gestalt) {
 #endif
         break;
     case 'cfrg': value = 1; break;       // the Code Fragment Manager is present
+    // The file system's attributes (Gestalt.h's gestaltFSAttr bits: FSSpec calls, HFS Plus APIs, POSIX paths for
+    // conversion, ...): the host's own answer. Xerces-C's Mac file code chooses its calls by them, and with no answer
+    // couldn't open Enigma's schema files.
+    case 'fs  ': {
+        SInt32 host = 0;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        value = Gestalt(gestaltFSAttr, &host) == noErr ? int32_t(host) : -1;
+#pragma clang diagnostic pop
+        break;
+    }
     // The Display Manager (Gestalt.h: 'dplv' its version, 'dply' its attributes, bit 0 present): StarCraft (Carbon)
     // asks for 'dply' at start and otherwise says "requires Display Manager 2.0 or greater". The version is given as
     // 2.0, at least what it wants whether it reads it as 0x200 or 0x20000.
