@@ -17,6 +17,7 @@
 #if defined(B32_GUEST_PPC) || defined(B32_GUEST_MAC)
 #include "core/appkit/Carbon.h"
 #import <Foundation/Foundation.h>
+#include <objc/message.h>
 #include <pthread.h>
 #include <cstring>
 // The AppKit shell's onMainThread (carbon_ui.mm) replaces this; a build without the shell runs the work here.
@@ -33,8 +34,24 @@ std::atomic<bool> mainThreadAfterRefusal{false};
 bool refusedOffMainThread(id thrown) {
     if (pthread_main_np() || ![thrown isKindOfClass:[NSException class]]) return false;
     NSException *e = thrown;
-    return [e.name isEqualToString:NSInternalInconsistencyException] &&
-           [e.reason rangeOfString:@"main thread" options:NSCaseInsensitiveSearch].location != NSNotFound;
+    bool refused = [e.name isEqualToString:NSInternalInconsistencyException] &&
+                   [e.reason rangeOfString:@"main thread" options:NSCaseInsensitiveSearch].location != NSNotFound;
+    return refused;
+}
+// Made again on the main thread, a window's geometry call finds the frame already at the size asked for and does
+// nothing, and the window goes on showing its old size: its frame is set a point smaller there and back, which lays
+// the window out again.
+void relayoutAfterRefusal(id recv) {
+    static Class windowClass = objc_getClass("NSWindow");
+    if (!windowClass || object_isClass(recv) || ![recv isKindOfClass:windowClass]) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSRect frame = reinterpret_cast<NSRect (*)(id, SEL)>(objc_msgSend)(recv, sel_registerName("frame"));
+        NSRect smaller = frame;
+        smaller.size.height -= 1;
+        auto setFrame = reinterpret_cast<void (*)(id, SEL, NSRect, BOOL)>(objc_msgSend);
+        setFrame(recv, sel_registerName("setFrame:display:"), smaller, NO);
+        setFrame(recv, sel_registerName("setFrame:display:"), frame, YES);
+    });
 }
 bool hostCallOnMainThread(id recv, const char *name) {
     // NSApplication's event queue, which today's AppKit serves only on the main thread ("nextEventMatchingMask should
@@ -575,6 +592,7 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
                 OverrideFn fn = it->second.fn;
                 OverrideCall *call = &retry;
                 onMainThreadRethrowing(^{ fn(*call); });
+                relayoutAfterRefusal(recv);
             }
         }
 #else
@@ -727,6 +745,7 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
                     if (objectResult) [*reinterpret_cast<id *>(out) retain];
                 });
                 if (objectResult) [*reinterpret_cast<id *>(result) autorelease];
+                relayoutAfterRefusal(recv);
             } @catch (NSException *again) {
                 log("%c[%s %s] threw %s on the main thread too: %s; returning zero to the guest",
                     object_isClass(recv) ? '+' : '-', object_getClassName(recv), name, again.name.UTF8String,

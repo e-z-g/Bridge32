@@ -292,6 +292,23 @@ struct BufferRect {
 };
 std::unordered_map<uint32_t, BufferRect> bufferRects;
 // The context's view from its drawable and buffer rectangle.
+// A context's drawable followed its window: AGL on a Mac kept the surface the size of the window's content (Bitworld
+// draws through aglSetWindowRef, then makes its window 800x600 with -setContentSize: and never calls aglUpdateContext;
+// on 10.13 its picture filled the bigger window). An NSOpenGLContext keeps its surface until -update, so the view it
+// draws into tells it when its frame changes.
+std::unordered_map<uint32_t, id> frameObservers;
+void followFrame(uint32_t handle, NSOpenGLContext *context, NSView *view) {
+    if (id old = frameObservers[handle]) {
+        [NSNotificationCenter.defaultCenter removeObserver:old];
+        [old release];
+        frameObservers.erase(handle);
+    }
+    if (!view) return;
+    view.postsFrameChangedNotifications = YES;
+    id token = [NSNotificationCenter.defaultCenter addObserverForName:NSViewFrameDidChangeNotification object:view queue:nil
+                                                           usingBlock:^(NSNotification *) { [context update]; }];
+    frameObservers[handle] = [token retain];
+}
 void placeContext(uint32_t handle) {
     NSOpenGLContext *context = contextOf(handle);
     auto port = drawables.find(handle);
@@ -320,6 +337,7 @@ void placeContext(uint32_t handle) {
         if (context.view != target) {
             b32::appkit::markOpenGLView(context.view, false);
             context.view = target;
+            followFrame(handle, context, target);
         }
         [context update];
     });
@@ -332,6 +350,7 @@ B32_THUNK(_aglSetDrawable) {
     GuestAddr port = c.args.ptr();
     if (!port) {
         b32::appkit::markOpenGLView(context.view, false);
+        b32::appkit::onMainThread(^{ followFrame(handle, context, nil); });
         [context clearDrawable];
         drawables.erase(handle);
         if (NSView *view = bufferRects[handle].view) b32::appkit::onMainThread(^{ [view removeFromSuperview]; });
