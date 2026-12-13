@@ -1096,6 +1096,11 @@ bool sameShape(const char *host, const std::string &guest) {
 }
 }  // namespace
 
+namespace {
+std::string derivedHostTypes(const std::string &guestTypes);
+bool sameScalars(const char *host, const std::string &derived);
+}  // namespace
+
 std::string Bridge::hostTypesFor(Class lookup, SEL sel, ClassInfo *owner, const std::string &guestTypes) {
     // An override of a host method: the host's encoding is authoritative.
     if (Method m = class_getInstanceMethod(lookup, sel)) return method_getTypeEncoding(m);
@@ -1141,14 +1146,21 @@ std::string Bridge::hostTypesFor(Class lookup, SEL sel, ClassInfo *owner, const 
     // without declaring the protocol. Indexed once, by selector. A method that
     // only shares the name isn't one: Monopoly's animationTimerFired: takes
     // its NSTimer, where some host protocol's takes a double.
+    // Nor is one whose plain values differ from the guest's in kind: The Incident's -(float)opacity, which some
+    // host protocol has returning a CGFloat, was boxed by key-value coding as a double, and the game asserts that
+    // its value has its other values' type.
     if (const char *types = anyProtocolTypes(sel, !owner->isMeta))
-        if (sameShape(types, guestTypes)) return types;
+        if (sameShape(types, guestTypes) && sameScalars(types, derivedHostTypes(guestTypes))) return types;
+    return derivedHostTypes(guestTypes);
+}
 
-    // A method only the guest knows: derive host types from the guest's,
+namespace {
+// A method only the guest knows: derive host types from the guest's,
     // widening geometry structs to CGFloat = double, ranges to NSUInteger =
     // 64 bits (an NSRange is two registers on the host, and the arguments
     // after it follow those), and a float out-parameter to a CGFloat one
     // (NSTypesetter's -willSetLineFragmentRect:...baselineOffset:).
+std::string derivedHostTypes(const std::string &guestTypes) {
     std::string out;
     std::vector<bool> geometry;  // per open struct: are its floats CGFloat?
     std::vector<bool> range;     // ...and are its integers NSUInteger?
@@ -1176,6 +1188,32 @@ std::string Bridge::hostTypesFor(Class lookup, SEL sel, ClassInfo *owner, const 
     }
     return out;
 }
+// Whether two encodings' plain (not object) return and argument types are the same, the guest's as derived for the
+// host: a float and a double, or an int and a long long, are not.
+bool sameScalars(const char *host, const std::string &derived) {
+    NSMethodSignature *h = nil, *g = nil;
+    @try {
+        h = [NSMethodSignature signatureWithObjCTypes:host];
+        g = [NSMethodSignature signatureWithObjCTypes:derived.c_str()];
+    } @catch (NSException *) {
+        return true;
+    }
+    if (!h || !g || h.numberOfArguments != g.numberOfArguments) return true;  // sameShape has judged those
+    auto plain = [](const char *t) {
+        while (*t && std::strchr("rnNoORV", *t)) t++;  // type qualifiers
+        return std::string(t, std::strcspn(t, "0123456789"));
+    };
+    auto differs = [&](const char *a, const char *b) {
+        std::string x = plain(a), y = plain(b);
+        if (x.empty() || y.empty() || x[0] == '@' || x[0] == '#' || y[0] == '@' || y[0] == '#') return false;
+        return x != y;
+    };
+    if (differs(h.methodReturnType, g.methodReturnType)) return false;
+    for (NSUInteger i = 2; i < h.numberOfArguments; i++)
+        if (differs([h getArgumentTypeAtIndex:i], [g getArgumentTypeAtIndex:i])) return false;
+    return true;
+}
+}  // namespace
 
 // --- objects ----------------------------------------------------------------
 
