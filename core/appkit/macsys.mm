@@ -244,10 +244,13 @@ B32_THUNK(_CGGetDisplaysWithRect) {
     if (count) c.mem.write<uint32_t>(count, n);
     c.ret(uint32_t(error));
 }
-// size_t CGDisplayBitsPerPixel(display): 32, the depth the screen's pixels have here.
+// size_t CGDisplayBitsPerPixel(display): 32, the depth the screen's pixels have here, or 8 in an 8-bit mode.
+namespace {
+bool inPaletteModeNow();
+}  // namespace
 B32_THUNK(_CGDisplayBitsPerPixel) {
     c.args.u32();
-    c.ret(32);
+    c.ret(inPaletteModeNow() ? 8 : 32);
 }
 #if defined(B32_GUEST_BIG_ENDIAN)
 // CGError CGGetDisplayTransferByTable(display, capacity, red[], green[], blue[], uint32_t *sampleCount)
@@ -279,6 +282,34 @@ NSDictionary *modeDictionary(size_t width, size_t height, double refresh) {
              @"SamplesPerPixel" : @3, @"RefreshRate" : @(refresh), @"UsableForDesktopGUI" : @YES,
              @"kCGDisplayBytesPerRow" : @(width * 4), @"IOFlags" : @(0x1 | 0x2), @"kCGDisplayModeIsSafeForHardware" : @YES,
              @"kCGDisplayModeIsInterlaced" : @NO, @"kCGDisplayModeIsStretched" : @NO, @"kCGDisplayModeIsTelevisionOutput" : @NO};
+}
+}  // namespace
+namespace {
+std::mutex paletteModeLock;
+int paletteWidth = 0, paletteHeight = 0;  // 0: no 8-bit mode
+uint32_t displayPalette[256];             // 0xAARRGGBB, as the frame buffer's 32-bit pixels are read
+NSDictionary *paletteModeDictionary(size_t width, size_t height) {
+    static NSMutableDictionary<NSString *, NSDictionary *> *kept = [[NSMutableDictionary alloc] init];
+    NSString *key = [NSString stringWithFormat:@"%zux%zu", width, height];
+    @synchronized(kept) {
+        if (!kept[key]) {
+            NSMutableDictionary *mode = [modeDictionary(width, height, 60) mutableCopy];
+            mode[@"BitsPerPixel"] = @8;
+            mode[@"SamplesPerPixel"] = @1;
+            mode[@"kCGDisplayBytesPerRow"] = @(width);
+            kept[key] = [mode autorelease];
+        }
+        return kept[key];
+    }
+}
+bool inPaletteMode(int &width, int &height) {
+    std::lock_guard guard(paletteModeLock);
+    width = paletteWidth, height = paletteHeight;
+    return paletteWidth > 0;
+}
+bool inPaletteModeNow() {
+    int w, h;
+    return inPaletteMode(w, h);
 }
 }  // namespace
 // The modes offered, for CGDisplayAvailableModes and 10.6's CGDisplayMode calls (SDL 2's) alike: the sizes games of
@@ -371,6 +402,11 @@ B32_THUNK(_CGDisplaySwitchToMode) {
     NSDictionary *mode = bridge(c).toHost(c.args.ptr());
     NSNumber *width = mode[@"Width"], *height = mode[@"Height"];
     if (width && height) appkit::setRequestedDisplaySize(width.intValue, height.intValue);
+    {
+        std::lock_guard guard(paletteModeLock);
+        bool eight = [mode isKindOfClass:[NSDictionary class]] && [mode[@"BitsPerPixel"] intValue] == 8 && width && height;
+        paletteWidth = eight ? width.intValue : 0, paletteHeight = eight ? height.intValue : 0;
+    }
     if (getenv("B32_TRACE_WINDOWS")) log("CGDisplaySwitchToMode %d x %d (%s)", width.intValue, height.intValue, [[mode description] UTF8String] ?: "nil");
     c.ret(0);
 }
@@ -419,22 +455,109 @@ B32_THUNK(_DMGetGDeviceByDisplayID) {
 // the screen never changes; what it is is the best there is.
 B32_THUNK(_CGDisplayBestModeForParameters) {
     uint32_t display = c.args.u32();
-    c.args.u32();
+    uint32_t bits = c.args.u32();
     size_t width = c.args.u32(), height = c.args.u32();
     GuestAddr exact = c.args.ptr();
     if (exact) c.mem.write<uint32_t>(exact, 1);
-    if (getenv("B32_TRACE_WINDOWS")) log("CGDisplayBestModeForParameters %zu x %zu", width, height);
+    if (getenv("B32_TRACE_WINDOWS")) log("CGDisplayBestModeForParameters %zu x %zu, %u bits", width, height, bits);
+    if (bits == 8) return c.ret(bridge(c).toGuest(paletteModeDictionary(width, height)));
     c.ret(bridge(c).toGuest(listedMode(display, width, height, 60)));
 }
-// Display palettes, gamma and direct framebuffer access, gone from 64-bit
-// CoreGraphics; SDL 1.2's Quartz driver asks for them while setting up. None
-// is available but the framebuffer (below): a null palette, and gamma calls fail,
-// so SDL skips its fades.
-B32_THUNK(_CGPaletteCreateDefaultColorPalette) { c.ret(0); }
-B32_THUNK(_CGPaletteRelease) { c.args.ptr(); }
-B32_THUNK(_CGPaletteSetColorAtIndex) {}
-B32_THUNK(_CGDisplayCanSetPalette) { c.args.u32(); c.ret(0); }
-B32_THUNK(_CGDisplaySetPalette) { c.ret(1001); }  // kCGErrorIllegalArgument
+// An 8-bit display mode with a palette, for a program that draws the display's memory itself (Allegro 4's
+// full-screen driver: Garden of Coloured Lights asks for 640 x 480 at 8 bits). CGDisplayBestModeForParameters with 8
+// bits a pixel gives a mode saying so, and CGDisplaySwitchToMode to it makes the frame buffer below that size at one
+// byte a pixel, shown through the palette CGDisplaySetPalette last set. Any other mode switched to is 32 bits again.
+namespace {
+// A palette is guest memory: a count, then that many CGDeviceColors (three floats, red, green, blue).
+constexpr uint32_t kPaletteEntries = 256;
+GuestAddr newPalette(Call &c) {
+    GuestAddr palette = c.heap.calloc(1, 4 + kPaletteEntries * 12);
+    c.mem.write<uint32_t>(palette, kPaletteEntries);
+    return palette;
+}
+void setPaletteEntry(Call &c, GuestAddr palette, uint32_t index, float r, float g, float b) {
+    if (!palette || index >= c.mem.read<uint32_t>(palette)) return;
+    GuestAddr at = palette + 4 + index * 12;
+    c.mem.write<float>(at, r), c.mem.write<float>(at + 4, g), c.mem.write<float>(at + 8, b);
+}
+// The default colour palette: the 6 x 6 x 6 colour cube and a ramp of greys after it.
+void fillDefaultPalette(Call &c, GuestAddr palette) {
+    for (uint32_t i = 0; i < kPaletteEntries; i++) {
+        if (i < 216) setPaletteEntry(c, palette, i, float(5 - i / 36) / 5, float(5 - i / 6 % 6) / 5, float(5 - i % 6) / 5);
+        else setPaletteEntry(c, palette, i, float(255 - i) / 39, float(255 - i) / 39, float(255 - i) / 39);
+    }
+}
+}  // namespace
+// CGDirectPaletteRef CGPaletteCreateDefaultColorPalette(void), CGPaletteCreateWithDisplay(display),
+// CGPaletteCreateWithCapacity(count): 256 entries, from the default palette or the display's.
+B32_THUNK(_CGPaletteCreateDefaultColorPalette) {
+    GuestAddr palette = newPalette(c);
+    fillDefaultPalette(c, palette);
+    c.ret(palette);
+}
+B32_THUNK(_CGPaletteCreateWithCapacity) {
+    GuestAddr palette = newPalette(c);
+    fillDefaultPalette(c, palette);
+    c.ret(palette);
+}
+B32_THUNK(_CGPaletteCreateWithDisplay) {
+    GuestAddr palette = newPalette(c);
+    std::lock_guard guard(paletteModeLock);
+    for (uint32_t i = 0; i < kPaletteEntries; i++) {
+        uint32_t v = displayPalette[i];
+        setPaletteEntry(c, palette, i, float(v >> 16 & 0xFF) / 255, float(v >> 8 & 0xFF) / 255, float(v & 0xFF) / 255);
+    }
+    c.ret(palette);
+}
+B32_THUNK(_CGPaletteRelease) {
+    if (GuestAddr palette = c.args.ptr()) c.heap.free(palette);
+}
+// void CGPaletteSetColorAtIndex(CGDirectPaletteRef, CGDeviceColor color (three floats, by value), CGTableCount index)
+B32_THUNK(_CGPaletteSetColorAtIndex) {
+    GuestAddr palette = c.args.ptr();
+    float rgb[3];
+    for (float &v : rgb) {
+        uint32_t bits = c.args.u32();
+        std::memcpy(&v, &bits, 4);
+    }
+    setPaletteEntry(c, palette, c.args.u32(), rgb[0], rgb[1], rgb[2]);
+}
+// CGDeviceColor CGPaletteGetColorAtIndex(CGDirectPaletteRef, CGTableCount index): 12 bytes, returned through memory.
+B32_THUNK(_CGPaletteGetColorAtIndex) {
+    StructResult out(c, 12);
+    GuestAddr palette = c.args.ptr();
+    uint32_t index = c.args.u32();
+    for (uint32_t k = 0; k < 3; k++)
+        c.mem.write<float>(out + k * 4, palette && index < c.mem.read<uint32_t>(palette) ? c.mem.read<float>(palette + 4 + index * 12 + k * 4) : 0);
+}
+B32_THUNK(_CGPaletteGetNumberOfSamples) {
+    GuestAddr palette = c.args.ptr();
+    c.ret(palette ? c.mem.read<uint32_t>(palette) : 0);
+}
+// boolean_t CGDisplayCanSetPalette(display): in an 8-bit mode only.
+B32_THUNK(_CGDisplayCanSetPalette) {
+    c.args.u32();
+    int w, h;
+    c.ret(inPaletteMode(w, h) ? 1 : 0);
+}
+// CGDisplayErr CGDisplaySetPalette(display, CGDirectPaletteRef): the colours the 8-bit frame buffer is shown with.
+B32_THUNK(_CGDisplaySetPalette) {
+    c.args.u32();
+    GuestAddr palette = c.args.ptr();
+    int w, h;
+    if (!palette || !inPaletteMode(w, h)) return c.ret(1001);  // kCGErrorIllegalArgument
+    uint32_t count = std::min(c.mem.read<uint32_t>(palette), kPaletteEntries);
+    std::lock_guard guard(paletteModeLock);
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t v = 0xFF000000;
+        for (uint32_t k = 0; k < 3; k++) {
+            float f = std::clamp(c.mem.read<float>(palette + 4 + i * 12 + k * 4), 0.0f, 1.0f);
+            v |= uint32_t(f * 255 + 0.5f) << (16 - 8 * k);
+        }
+        displayPalette[i] = v;
+    }
+    c.ret(0);
+}
 // void *CGDisplayBaseAddress(display), size_t CGDisplayBytesPerRow(display): the display's memory, which a program
 // with a captured display draws its picture into (SDL 1.2.15 on 10.6 and before, for a software surface in full
 // screen: strife's ZDoom). No Mac today hands that out, so the guest gets a buffer of its own at the display's size
@@ -447,12 +570,15 @@ struct FrameBuffer {
     GuestAddr guest = 0;
     uint8_t *pixels = nullptr;
     int width = 0, height = 0;
+    int bytesPerPixel = 4;  // 1 in an 8-bit mode, shown through displayPalette
+    std::vector<uint32_t> expanded;
     CALayer *layer = nil;
     dispatch_source_t timer = nullptr;
 };
 FrameBuffer frameBuffer;
 
 void frameBufferSize(CGDirectDisplayID display, int &width, int &height) {
+    if (inPaletteMode(width, height)) return;
     if (!appkit::emulatedDisplaySize(width, height) || width <= 0 || height <= 0) {
         width = int(CGDisplayPixelsWide(display ? display : CGMainDisplayID()));
         height = int(CGDisplayPixelsHigh(display ? display : CGMainDisplayID()));
@@ -471,9 +597,23 @@ void showFrameBuffer() {
 #else
         const CGBitmapInfo order = kCGBitmapByteOrder32Little;
 #endif
-        CGContextRef context = CGBitmapContextCreate(frameBuffer.pixels, frameBuffer.width, frameBuffer.height, 8,
+        void *pixels = frameBuffer.pixels;
+        if (frameBuffer.bytesPerPixel == 1) {
+            // One byte a pixel, through the palette, into 32-bit pixels of the host's order.
+            size_t n = size_t(frameBuffer.width) * size_t(frameBuffer.height);
+            frameBuffer.expanded.resize(n);
+            uint32_t colours[256];
+            {
+                std::lock_guard inner(paletteModeLock);
+                std::memcpy(colours, displayPalette, sizeof colours);
+            }
+            for (size_t i = 0; i < n; i++) frameBuffer.expanded[i] = colours[frameBuffer.pixels[i]];
+            pixels = frameBuffer.expanded.data();
+        }
+        CGContextRef context = CGBitmapContextCreate(pixels, frameBuffer.width, frameBuffer.height, 8,
                                                      size_t(frameBuffer.width) * 4, space,
-                                                     kCGImageAlphaNoneSkipFirst | order);
+                                                     kCGImageAlphaNoneSkipFirst |
+                                                         (frameBuffer.bytesPerPixel == 1 ? kCGBitmapByteOrder32Little : order));
         if (context) {
             image = CGBitmapContextCreateImage(context);  // a copy, so the guest may go on drawing
             CGContextRelease(context);
@@ -495,9 +635,12 @@ GuestAddr frameBufferFor(Call &c, CGDirectDisplayID display) {
     GuestAddr guest;
     {
         std::lock_guard guard(frameBuffer.lock);
-        if (frameBuffer.guest && frameBuffer.width == width && frameBuffer.height == height) return frameBuffer.guest;
-        // A buffer of a new size; an older one is kept, as the guest may still write to it.
-        frameBuffer.guest = guest = c.heap.calloc(uint32_t(width) * uint32_t(height), 4);
+        int w8, h8, bytes = inPaletteMode(w8, h8) ? 1 : 4;
+        if (frameBuffer.guest && frameBuffer.width == width && frameBuffer.height == height && frameBuffer.bytesPerPixel == bytes)
+            return frameBuffer.guest;
+        // A buffer of a new size or depth; an older one is kept, as the guest may still write to it.
+        frameBuffer.guest = guest = c.heap.calloc(uint32_t(width) * uint32_t(height), uint32_t(bytes));
+        frameBuffer.bytesPerPixel = bytes;
         frameBuffer.pixels = c.mem.ptr<uint8_t>(frameBuffer.guest);
         frameBuffer.width = width;
         frameBuffer.height = height;
@@ -531,9 +674,9 @@ GuestAddr frameBufferFor(Call &c, CGDirectDisplayID display) {
 }  // namespace
 B32_THUNK(_CGDisplayBaseAddress) { c.ret(frameBufferFor(c, c.args.u32())); }
 B32_THUNK(_CGDisplayBytesPerRow) {
-    int width, height;
+    int width, height, w8, h8;
     frameBufferSize(c.args.u32(), width, height);
-    c.ret(uint32_t(width) * 4);
+    c.ret(uint32_t(width) * (inPaletteMode(w8, h8) ? 1 : 4));
 }
 B32_THUNK(_CGDisplayBeamPosition) { c.args.u32(); c.ret(0); }
 // CGDisplayErr CGDisplayWaitForBeamPositionOutsideLines(CGDirectDisplayID, CGBeamPosition upper, CGBeamPosition lower):

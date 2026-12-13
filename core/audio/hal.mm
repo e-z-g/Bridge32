@@ -236,6 +236,9 @@ bool deviceProperty(Call &c, bool isInput, uint32_t property, std::vector<uint8_
     case kAudioDevicePropertyStreams:  // 'stm#': one output stream, no input (RtAudio's probe asks it)
         if (!isInput) words({kStream});
         return true;
+    case kAudioDevicePropertyStreamFormats:  // 'sfm#': "an array of AudioStreamBasicDescriptions", the one format
+    case kAudioStreamPropertyPhysicalFormats:  // 'pft#', the stream's own list (FMOD 3 asks 'sfm#': Plasma Pong)
+        return deviceProperty(c, isInput, kAudioDevicePropertyStreamFormat, out);
     case kAudioStreamPropertyPhysicalFormat:  // a stream's formats, physical and virtual ('sfmt', the device's), alike
         return deviceProperty(c, isInput, kAudioDevicePropertyStreamFormat, out);
     case kAudioStreamPropertyStartingChannel:

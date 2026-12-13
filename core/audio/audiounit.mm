@@ -387,6 +387,15 @@ B32_THUNK(_AudioUnitGetProperty) {
     AudioUnitScope scope = c.args.u32();
     AudioUnitElement element = c.args.u32();
     GuestAddr data = c.args.ptr(), size = c.args.ptr();
+    // An output unit's device is the HAL's virtual one (hal.mm, device 2), whose properties the guest asks next:
+    // Allegro 4's sound driver reads its name with AudioDeviceGetProperty and gives up on any other id (Garden of
+    // Coloured Lights).
+    if (property == kAudioOutputUnitProperty_CurrentDevice) {
+        if (data) c.mem.write<uint32_t>(data, 2);
+        if (size) c.mem.write<uint32_t>(size, 4);
+        c.ret(0);
+        return;
+    }
     // Properties holding a CF object (the caller owns it): a 4-byte guest
     // reference in place of the host pointer.
     if (property == kAudioUnitProperty_ClassInfo || property == kAudioUnitProperty_ElementName ||
