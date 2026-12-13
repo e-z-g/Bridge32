@@ -6618,8 +6618,37 @@ B32_THUNK(_ZoomWindowIdeal) { c.ret(0); }
 B32_THUNK(_ChangeMouseTrackingRegion) { c.ret(0); }
 B32_THUNK(_SetApplicationDockTileImage) { c.ret(0); }
 B32_THUNK(_HiliteMenu) {}
-// OSErr BeginFullScreen(...): the old QuickTime full-screen switch; refused, so the guest stays windowed.
-B32_THUNK(_BeginFullScreen) { c.ret(uint32_t(-50)); }  // paramErr
+// OSErr BeginFullScreen(Ptr *restoreState, GDHandle, short *width, short *height, WindowRef *newWindow, RGBColor *,
+// long flags): QuickTime's full-screen switch. The display's mode isn't changed: a width and height of 0 come back as
+// the display's (as CGDisplayPixelsWide answers), others as asked, and the window asked for is a borderless one that
+// size, shown, which the full-screen picture (aglSetFullScreen) then keeps clear under it. pyglet 1.1 takes its
+// window's size from the sizes written back, and divided by the 0 it was left with (Intestinvaders).
+B32_THUNK(_BeginFullScreen) {
+    GuestAddr restore = c.args.ptr();
+    c.args.ptr();
+    GuestAddr widthOut = c.args.ptr(), heightOut = c.args.ptr(), windowOut = c.args.ptr();
+    int width = widthOut ? c.mem.read<int16_t>(widthOut) : 0, height = heightOut ? c.mem.read<int16_t>(heightOut) : 0;
+    if (width <= 0 || height <= 0) {
+        if (!appkit::gameDisplaySize(width, height)) {
+            width = int(CGDisplayPixelsWide(CGMainDisplayID()));
+            height = int(CGDisplayPixelsHigh(CGMainDisplayID()));
+        }
+    }
+    if (widthOut) c.mem.write<int16_t>(widthOut, int16_t(width));
+    if (heightOut) c.mem.write<int16_t>(heightOut, int16_t(height));
+    if (restore) c.mem.write<uint32_t>(restore, c.heap.calloc(1, 4));
+    if (windowOut) {
+        ensureCarbonApplication();
+        GuestAddr bounds = c.heap.calloc(1, 8);
+        const int16_t fields[4] = {0, 0, int16_t(height), int16_t(width)};
+        c.mem.writeArray<int16_t>(bounds, fields, 4);
+        CWindow *window = registerWindow(c, makeNSWindow(readRect(c, bounds), NSWindowStyleMaskBorderless));
+        window->windowClass = 2;  // kPlainWindowClass
+        showWindowNow(c, window);
+        c.mem.write<uint32_t>(windowOut, window->handle);
+    }
+    c.ret(0);
+}
 B32_THUNK(_EndFullScreen) { c.ret(0); }
 
 // --- QuickDraw geometry and regions ---------------------------------------------------------
