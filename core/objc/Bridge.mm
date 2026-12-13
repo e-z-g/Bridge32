@@ -1146,7 +1146,7 @@ std::string Bridge::hostTypesFor(Class lookup, SEL sel, ClassInfo *owner, const 
     // without declaring the protocol. Indexed once, by selector. A method that
     // only shares the name isn't one: Monopoly's animationTimerFired: takes
     // its NSTimer, where some host protocol's takes a double.
-    // Nor is one whose plain values differ from the guest's in kind: The Incident's -(float)opacity, which some
+    // Nor is one that has a double where the guest has a float, or the other way: The Incident's -(float)opacity, which some
     // host protocol has returning a CGFloat, was boxed by key-value coding as a double, and the game asserts that
     // its value has its other values' type.
     if (const char *types = anyProtocolTypes(sel, !owner->isMeta))
@@ -1188,8 +1188,9 @@ std::string derivedHostTypes(const std::string &guestTypes) {
     }
     return out;
 }
-// Whether two encodings' plain (not object) return and argument types are the same, the guest's as derived for the
-// host: a float and a double, or an int and a long long, are not.
+// Whether a host encoding and the guest's (as derived for the host) agree on which values are floats and which
+// doubles. Other differences (NSInteger for int, BOOL as B or c, a struct's name) the trampoline converts, and the
+// host's types are kept for them.
 bool sameScalars(const char *host, const std::string &derived) {
     NSMethodSignature *h = nil, *g = nil;
     @try {
@@ -1199,14 +1200,13 @@ bool sameScalars(const char *host, const std::string &derived) {
         return true;
     }
     if (!h || !g || h.numberOfArguments != g.numberOfArguments) return true;  // sameShape has judged those
-    auto plain = [](const char *t) {
+    auto code = [](const char *t) {
         while (*t && std::strchr("rnNoORV", *t)) t++;  // type qualifiers
-        return std::string(t, std::strcspn(t, "0123456789"));
+        return *t;
     };
     auto differs = [&](const char *a, const char *b) {
-        std::string x = plain(a), y = plain(b);
-        if (x.empty() || y.empty() || x[0] == '@' || x[0] == '#' || y[0] == '@' || y[0] == '#') return false;
-        return x != y;
+        char x = code(a), y = code(b);
+        return (x == 'f' && y == 'd') || (x == 'd' && y == 'f');
     };
     if (differs(h.methodReturnType, g.methodReturnType)) return false;
     for (NSUInteger i = 2; i < h.numberOfArguments; i++)

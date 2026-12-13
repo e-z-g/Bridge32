@@ -2185,6 +2185,11 @@ B32_THUNK(_GraphicsImportDraw) {
     }
     int top = imp->bounds[0] - px.top, left = imp->bounds[1] - px.left;
     int bottom = imp->bounds[2] - px.top, right = imp->bounds[3] - px.left;
+    // A bounds rectangle upside down (top below bottom) or right to left maps the image with a negative scale, so
+    // it is drawn mirrored that way: Chopper loads its sprites with top and bottom swapped, upside down as GL wants.
+    bool flipV = top > bottom, flipH = left > right;
+    if (flipV) std::swap(top, bottom);
+    if (flipH) std::swap(left, right);
     // The PixMap's pixelFormat (38): QTNewGWorldFromPtr's 'BGRA', 'RGBA' or 'ABGR'; anything else is ARGB.
     GuestAddr port = imp->port ? imp->port : currentPort;
     GuestAddr pixmapHandle = c.mem.read<uint32_t>(port + b32::appkit::kPortPixMap);
@@ -2195,7 +2200,10 @@ B32_THUNK(_GraphicsImportDraw) {
     if (blend) readPixels(argb, width, height, c.mem.ptr<uint8_t>(px.base), px.rowBytes, px.depth, order, top, left, bottom, right);
     CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
     CGContextSetBlendMode(context, blend ? kCGBlendModeNormal : kCGBlendModeCopy);
-    CGContextDrawImage(context, CGRectMake(left, CGFloat(height) - bottom, right - left, bottom - top), imp->image);
+    CGRect drawn = CGRectMake(left, CGFloat(height) - bottom, right - left, bottom - top);
+    if (flipV) CGContextTranslateCTM(context, 0, 2 * drawn.origin.y + drawn.size.height), CGContextScaleCTM(context, 1, -1);
+    if (flipH) CGContextTranslateCTM(context, 2 * drawn.origin.x + drawn.size.width, 0), CGContextScaleCTM(context, -1, 1);
+    CGContextDrawImage(context, drawn, imp->image);
     CGContextRelease(context);
     writePixels(argb, width, height, c.mem.ptr<uint8_t>(px.base), px.rowBytes, px.depth, order, top, left, bottom, right);
     c.ret(0);
