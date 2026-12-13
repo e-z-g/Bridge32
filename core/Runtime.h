@@ -141,6 +141,8 @@ public:
     // Without `inApp` the app's own exports are skipped, as for a dlsym on a
     // system library: an app that defines malloc looks the real one up there.
     GuestAddr lookUp(const std::string &symbol, bool inApp = true);
+    // Whether the program or a guest library loaded with it exports this symbol (nothing resolved or logged).
+    bool guestExports(const std::string &symbol) const { return image_.exports.count(symbol) || libraryExports_.count(symbol); }
 
     // dlopen of a guest library (a path in the app, as engines load their
     // renderers and game code): loads it and any libraries it needs, runs

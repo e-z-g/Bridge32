@@ -64,8 +64,14 @@ bool hostCallOnMainThread(id recv, const char *name) {
 #if !defined(B32_GUEST_PPC)
     // An i386 program only with B32_MAIN_THREAD_WINDOWS=1 (Penny Arcade Adventures sizes its window from another
     // thread, which today's AppKit stops with an exception), until the i386 games that run are checked with it on.
+    // Allegro 4's Mac driver too (its exports looked for once, when a window or view is first called on): its window
+    // calls from the game thread ("-[NSWindow center]") wait there for ever rather than throw (OpenSonic).
     static const bool wanted = getenv("B32_MAIN_THREAD_WINDOWS") != nullptr;
-    if (!wanted && !mainThreadAfterRefusal.load()) return false;
+    static const bool allegro = [] {
+        b32::Runtime &rt = b32::objc::Bridge::shared()->runtime();
+        return rt.guestExports("_osx_bootstrap_ok") || rt.guestExports("_osx_event_mutex");
+    }();
+    if (!wanted && !allegro && !mainThreadAfterRefusal.load()) return false;
 #endif
     static Class windowClass = objc_getClass("NSWindow"), viewClass = objc_getClass("NSView");
     return !pthread_main_np() && windowClass && !object_isClass(recv) &&
