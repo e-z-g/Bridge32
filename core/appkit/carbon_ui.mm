@@ -1881,6 +1881,12 @@ B32_THUNK(_CreateNewWindow) {
     }
     CWindow *window = registerWindow(c, makeNSWindow(rect, style));
     window->windowClass = windowClass;
+    // A floating window (5) stays above the program's document windows, a utility window (8) above every program's
+    // (MacWindows.h): both at AppKit's floating level (Zoltan!'s banner, "Temple of Zoltan", over its main window).
+    if (windowClass == 5 || windowClass == 8) {
+        NSWindow *ns = window->window;
+        runOnMainThread(^{ ns.level = NSFloatingWindowLevel; });
+    }
     window->standardHandler = attributes & (1u << 25);
     window->compositing = attributes & (1u << 19);
     c.mem.write<uint32_t>(out, window->handle);
@@ -7826,11 +7832,13 @@ void markOpenGLView(NSView *view, bool drawing) {
 // item, then, when no handler takes it, the item's command to the window. Each NSToolbar item is named after its
 // Carbon item's handle, since a Carbon toolbar may hold the same identifier more than once. (Built without ARC: the
 // strings and arrays kept here are owned references.)
-// Not done: custom item views (kEventToolbarItemCreateCustomView), item menus, IconRef images, saved configurations
+// An item's own view (kEventToolbarItemCreateCustomView) is asked for once and shown in the first window's toolbar.
+// Not done: item menus, IconRef images, saved configurations
 // (kHIToolbarAutoSavesConfig) and the customization sheet.
 namespace {
 constexpr uint32_t kClassToolbar = fourCC("tbar"), kClassToolbarItem = fourCC("tbit");
-constexpr uint32_t kToolbarGetDefaultIdentifiers = 1, kToolbarCreateItemWithIdentifier = 3, kToolbarItemPerformAction = 8;
+constexpr uint32_t kToolbarGetDefaultIdentifiers = 1, kToolbarCreateItemWithIdentifier = 3, kToolbarItemCreateCustomView = 6,
+                   kToolbarItemPerformAction = 8;
 constexpr uint32_t kParamToolbar = fourCC("tbar"), kParamToolbarItem = fourCC("tbit"), kParamToolbarItemIdentifier = fourCC("tbii"),
                    kParamToolbarItemConfigData = fourCC("tbid"), kParamMutableArray = fourCC("marr"), kParamAttributes = fourCC("attr");
 constexpr uint32_t kToolbarItemIsSeparator = 1u << 3, kToolbarItemDisabled = 1u << 6;
@@ -7844,6 +7852,8 @@ struct CToolbarItem {
     CGImageRef image = nullptr;  // retained
     GuestAddr iconRef = 0, menu = 0, toolbar = 0;
     std::string hiClass = "com.apple.hitoolbaritem";
+    bool askedForView = false;
+    NSView *customView = nil;  // kEventToolbarItemCreateCustomView's control, shown in place of a button
     NSMutableArray<NSToolbarItem *> *shown = [[NSMutableArray alloc] init];  // its NSToolbar items, one a window
 };
 struct CToolbar {
@@ -7897,6 +7907,19 @@ GuestAddr delegateTarget(CToolbar *toolbar) {
         if (CToolbarItem *item = toolbarItemOf(toolbar->delegate)) return item->target;
     }
     return toolbar->target;
+}
+// An item is asked once for a view of its own (kEventToolbarItemCreateCustomView, its control in
+// kEventParamControlRef), on the program's thread before AppKit asks the delegate on the main thread: REALbasic's
+// search field item, Zoltan!'s question box.
+void askForCustomView(Call &c, CToolbarItem *item) {
+    if (item->askedForView) return;
+    item->askedForView = true;
+    GuestAddr event = makeEvent(c.rt, kClassToolbarItem, kToolbarItemCreateCustomView);
+    setParam<uint32_t>(event, kParamToolbarItem, item->handle);
+    if (dispatchTo(event, item->target) == kNoErr)
+        if (CControl *control = controlOf(eventParam32(event, fourCC("ctrl"))); control && control->view)
+            item->customView = [control->view retain];
+    releaseEvent(c.rt, event);
 }
 // An item for an identifier, from the delegate or, for the standard spaces and separator, made here.
 CToolbarItem *createToolbarItem(Call &c, CToolbar *toolbar, NSString *identifier, GuestAddr configData) {
@@ -7992,6 +8015,10 @@ void refreshToolbarItem(Call &c, CToolbarItem *item) {
         view.image = image;
         [image release];
     }
+    if (item->customView && (!item->customView.superview || !flag)) {  // a view shows in one place: the first window's
+        if (flag) view.view = item->customView;
+        else view.view = [[[NSView alloc] initWithFrame:item->customView.frame] autorelease];
+    }
     if (flag) [item->shown addObject:view];
     return view;
 }
@@ -8018,6 +8045,8 @@ std::unordered_map<CWindow *, B32ToolbarDelegate *> toolbarDelegates;
 // The window's NSToolbar made again from its Carbon toolbar, shown or hidden as it was.
 void showToolbarOn(Call &c, CWindow *window, CToolbar *toolbar) {
     if (toolbar) loadDefaultItems(c, toolbar);
+    if (toolbar)
+        for (CToolbarItem *item : toolbar->items) askForCustomView(c, item);
     B32ToolbarDelegate *delegate = nil;
     if (toolbar) {
         delegate = [B32ToolbarDelegate new];
@@ -8174,6 +8203,7 @@ void insertToolbarItem(Call &c, CToolbar *toolbar, CToolbarItem *item, int32_t i
     if (index < 0 || size_t(index) > toolbar->items.size()) index = int32_t(toolbar->items.size());
     item->toolbar = toolbar->handle;
     toolbar->items.insert(toolbar->items.begin() + index, item);
+    askForCustomView(c, item);
     NSString *name = shownIdentifier(item);
     std::vector<NSWindow *> shown;
     for (CWindow *window : toolbar->windows) shown.push_back(window->window);

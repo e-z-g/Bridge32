@@ -267,6 +267,7 @@ B32_THUNK(_CFBundleGetFunctionPointerForName) {
     if (uint32_t library = guestBundleLibrary(c, bundle)) code = c.rt.librarySymbol(library, symbol);
     if (!code) code = c.rt.lookUp(symbol, true);
     if (!code) log("CFBundleGetFunctionPointerForName(%s): none here", name.UTF8String);
+    else if (getenv("B32_TRACE_LOOKUP")) log("CFBundleGetFunctionPointerForName(%s) -> 0x%08x", name.UTF8String, code);
 #if defined(B32_GUEST_PPC)
     // A CFM caller calls what it gets through a transition vector, { code, TOC }, without wrapping it itself
     // (Zoombinis Mountain Rescue's OSXVideoRequest, for ApplicationServices' display calls): it gets one. A variable

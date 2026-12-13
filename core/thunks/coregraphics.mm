@@ -49,12 +49,31 @@ B32_THUNK(_CFRetain) {
     if (!b32::appkit::isCarbonObject(obj)) CFRetain((CFTypeRef)c.rt.bridge().toHost(obj));
     c.ret(obj);
 }
+// A context over a QuickDraw port (CreateCGContextForPort) shows what was drawn into it when it is released, flushed or
+// synchronized (core/appkit/qddraw.mm).
+__attribute__((weak)) bool b32::appkit::showPortContext(b32::Runtime &, CGContextRef, bool) { return false; }
 B32_THUNK(_CFRelease) {
     GuestAddr obj = c.args.ptr();
-    if (!b32::appkit::isCarbonObject(obj)) CFRelease((CFTypeRef)c.rt.bridge().toHost(obj));
+    if (b32::appkit::isCarbonObject(obj)) return;
+    CFTypeRef ref = (CFTypeRef)c.rt.bridge().toHost(obj);
+    if (ref && CFGetTypeID(ref) == CGContextGetTypeID()) b32::appkit::showPortContext(c.rt, (CGContextRef)ref, true);
+    CFRelease(ref);
 }
 
 // --- CGContext ----------------------------------------------------------------------
+
+B32_THUNK(_CGContextRelease) {
+    auto ctx = ref<CGContextRef>(c);
+    if (!ctx) return;
+    b32::appkit::showPortContext(c.rt, ctx, true);
+    CGContextRelease(ctx);
+}
+B32_THUNK(_CGContextSynchronize) {
+    auto ctx = ref<CGContextRef>(c);
+    if (!ctx) return;
+    CGContextSynchronize(ctx);
+    b32::appkit::showPortContext(c.rt, ctx, false);
+}
 
 B32_THUNK(_CGContextSetRGBFillColor) {
     auto ctx = ref<CGContextRef>(c);
@@ -412,7 +431,7 @@ constexpr CFunction kCoreGraphics[] = {
     {"CGContextSetTextDrawingMode", "v:oi"}, {"CGContextAddPath", "v:oo"}, {"CGContextSetShouldAntialias", "v:ou"},
     {"CGContextSetAllowsFontSubpixelPositioning", "v:ou"}, {"CGContextSetShouldSubpixelQuantizeFonts", "v:ou"},
     {"CGContextSetAllowsAntialiasing", "v:ou"}, {"CGContextDrawPath", "v:oi"}, {"CGContextEOFillPath", "v:o"},
-    {"CGContextRelease", "v:o"}, {"CGContextRetain", "o:o"},
+    {"CGContextRetain", "o:o"},
     {"CGBitmapContextCreateImage", "o:o"}, {"CGBitmapContextGetWidth", "z:o"},
     {"CGBitmapContextGetHeight", "z:o"}, {"CGBitmapContextGetBytesPerRow", "z:o"},
     {"CGPathCreateMutable", "o:"}, {"CGPathRelease", "v:o"}, {"CGPathRetain", "o:o"}, {"CGPathCloseSubpath", "v:o"},
@@ -1527,5 +1546,6 @@ B32_THUNK(_CGContextFlush) {
     auto ctx = (CGContextRef)c.rt.bridge().toHost(c.args.ptr());
     if (!ctx) return;
     CGContextFlush(ctx);
+    if (b32::appkit::showPortContext(c.rt, ctx, false)) return;
     if (b32::contextFlushHook) b32::contextFlushHook(ctx);
 }

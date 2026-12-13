@@ -75,7 +75,7 @@ B32_DATA(_NSFontIdentityMatrix, 4) {
 
 // B32_CLICKS="seconds:x,y seconds:x,y-x2,y2 seconds:@x,y seconds:kCODE seconds:mN,I ...": input for a test run with no one at the
 // screen, posted into the application's own event queue (nothing outside it is moved or pressed). A point is
-// in the frontmost window's content, from its top left, in points: a click there, or a drag between two
+// in the frontmost window's content, from its top left, in points (a negative y is above it, in a toolbar): a click there, or a drag between two
 // points over a quarter second (x,y*SECONDS holds the button that long); @x,y is a click at a point of the screen, in whichever window is there; kCODE presses and lets go of the key with that virtual key code (36 Return,
 // kCODE*SECONDS holds it that long;
 // 49 Space, 53 Escape, 123-126 the arrows). Times count from the application's start.
@@ -341,7 +341,14 @@ void scheduleScriptedInput() {
             held = std::max(0.05, [what substringFromIndex:star.location + 1].doubleValue);
             what = [what substringToIndex:star.location];
         }
-        NSArray<NSString *> *ends = [what componentsSeparatedByString:@"-"];
+        // The drag's two ends are parted by a '-' after a digit; a '-' after the comma is a negative number: a point
+        // above the content, in the window's toolbar (Zoltan!'s question box at 150,-34).
+        NSMutableArray<NSString *> *ends = [NSMutableArray arrayWithObject:what];
+        for (NSUInteger i = 1; i < what.length; i++)
+            if ([what characterAtIndex:i] == '-' && isdigit([what characterAtIndex:i - 1])) {
+                ends = [NSMutableArray arrayWithObjects:[what substringToIndex:i], [what substringFromIndex:i + 1], nil];
+                break;
+            }
         NSArray<NSString *> *xy = [ends[0] componentsSeparatedByString:@","];
         NSArray<NSString *> *xy2 = ends.count > 1 ? [ends[1] componentsSeparatedByString:@","] : xy;
         if (xy.count != 2 || xy2.count != 2) continue;

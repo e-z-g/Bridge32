@@ -11,6 +11,7 @@
 
 #include "core/Log.h"
 #include "core/Runtime.h"
+#include "core/objc/Bridge.h"
 #include "core/appkit/Carbon.h"
 #include "core/appkit/Fonts.h"
 #include "core/appkit/QuickDraw.h"
@@ -2413,15 +2414,79 @@ B32_THUNK(_QDBeginCGContext) {
     if (out) c.mem.write<uint32_t>(out, 0);
     c.ret(uint32_t(kParamErr));
 }
-// OSStatus CreateCGContextForPort(CGrafPtr, CGContextRef *) and SyncCGContextOriginWithPort(CGContextRef, CGrafPtr):
-// as QDBeginCGContext, no context (REALbasic's drawing then stays with QuickDraw).
+// OSStatus CreateCGContextForPort(CGrafPtr, CGContextRef *): a Quartz bitmap context over the port's own 32-bit pixels,
+// the port rectangle's size, with Quartz's origin at its bottom left ("Handling Carbon Windows and Controls": the
+// origin at the bottom left of the context, its height the port's), clipped to the port's clip box. What is drawn
+// shows when the context is released, flushed or synchronized (Zoltan!'s answers, written with
+// CGContextShowTextAtPoint on its scroll). A port of fewer bits gets none, as before, and REALbasic's drawing then
+// stays with QuickDraw.
+namespace {
+std::mutex portContextsLock;
+std::map<CGContextRef, GuestAddr> portContexts;
+}  // namespace
+namespace b32::appkit {
+// A context CreateCGContextForPort made: the port shown again, and forgotten when `last` (its release).
+bool showPortContext(Runtime &rt, CGContextRef ctx, bool last) {
+    GuestAddr port = 0;
+    {
+        std::lock_guard guard(portContextsLock);
+        auto it = portContexts.find(ctx);
+        if (it == portContexts.end()) return false;
+        port = it->second;
+        if (last && CFGetRetainCount(ctx) <= 1) portContexts.erase(it);
+    }
+    CGContextSynchronize(ctx);
+    showCarbonWindowPort(rt, port);
+    return true;
+}
+}  // namespace b32::appkit
 B32_THUNK(_CreateCGContextForPort) {
-    c.args.ptr();
+    GuestAddr port = c.args.ptr();
     GuestAddr out = c.args.ptr();
     if (out) c.mem.write<uint32_t>(out, 0);
-    c.ret(uint32_t(kParamErr));
+    Surface ps;
+    GuestAddr rect = port + b32::appkit::kPortRect;
+    int pt = port ? c.mem.read<int16_t>(rect) : 0, pl = port ? c.mem.read<int16_t>(rect + 2) : 0;
+    int pb = port ? c.mem.read<int16_t>(rect + 4) : 0, pr = port ? c.mem.read<int16_t>(rect + 6) : 0;
+    if (!out || !surfaceForPort(c.rt, port, ps) || ps.depth != 32 || pb <= pt || pr <= pl || pt < ps.top || pl < ps.left ||
+        pb > ps.bottom || pr > ps.right) {
+        if (getenv("B32_TRACE_BITMAPS")) log("CreateCGContextForPort(0x%08x): none", port);
+        return c.ret(uint32_t(kParamErr));
+    }
+    GuestAddr data = ps.base + uint32_t(pt - ps.top) * ps.rowBytes + uint32_t(pl - ps.left) * 4;
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    uint32_t info = kCGImageAlphaNoneSkipFirst | (ps.bgra ? kCGBitmapByteOrder32Little : kCGBitmapByteOrder32Big);
+    CGContextRef ctx = CGBitmapContextCreate(c.mem.ptr<void>(data), size_t(pr - pl), size_t(pb - pt), 8, ps.rowBytes, space, info);
+    CGColorSpaceRelease(space);
+    if (!ctx) return c.ret(uint32_t(kParamErr));
+    // The clip box, from the port's top-left coordinates to Quartz's bottom-left ones.
+    CGContextClipToRect(ctx, CGRectMake(ps.clipLeft - pl, pb - ps.clipBottom, ps.clipRight - ps.clipLeft, ps.clipBottom - ps.clipTop));
+    {
+        std::lock_guard guard(portContextsLock);
+        portContexts[ctx] = port;
+    }
+    if (getenv("B32_TRACE_BITMAPS")) log("CreateCGContextForPort(0x%08x): %dx%d -> %p", port, pr - pl, pb - pt, ctx);
+    c.mem.write<uint32_t>(out, c.rt.bridge().toGuest((id)ctx));
+    c.ret(0);
 }
-B32_THUNK(_SyncCGContextOriginWithPort) { c.ret(uint32_t(kParamErr)); }
+// OSStatus SyncCGContextOriginWithPort(CGContextRef, CGrafPtr): the context's origin moved for the port's SetOrigin
+// (QA1010: it moves the origin from the bottom left to account for SetOrigin, without flipping), so that x is the
+// port's local x and a flip by the port's height (QA1009's listing, which Zoltan! follows) gives its local y. A
+// context not made over a port is left alone, with an error.
+B32_THUNK(_SyncCGContextOriginWithPort) {
+    auto ctx = (CGContextRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr port = c.args.ptr();
+    bool ours = false;
+    {
+        std::lock_guard guard(portContextsLock);
+        auto it = portContexts.find(ctx);
+        ours = it != portContexts.end() && it->second == port;
+    }
+    if (!ours) return c.ret(uint32_t(kParamErr));
+    GuestAddr rect = port + b32::appkit::kPortRect;
+    CGContextTranslateCTM(ctx, -c.mem.read<int16_t>(rect + 2), c.mem.read<int16_t>(rect));
+    c.ret(0);
+}
 // OSStatus QDEndCGContext(CGrafPtr, CGContextRef *)
 B32_THUNK(_QDEndCGContext) { c.ret(0); }
 B32_THUNK(_CopyDeepMask) {

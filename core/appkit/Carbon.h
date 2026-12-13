@@ -119,6 +119,9 @@ std::string guestProgramFolder();
 // Whether a handle is a Carbon window, control (HIView) or menu made here: on a Mac each is a CF type (an HIObject),
 // which programs retain and release with CFRetain and CFRelease.
 bool isCarbonObject(uint32_t handle);
+// A Quartz context CreateCGContextForPort made over a port's pixels: the port shown again (false for any other
+// context); `last` for a release, which forgets it once its last reference goes.
+bool showPortContext(Runtime &rt, CGContextRef ctx, bool last);
 uint32_t guestCGLHandle(CGLContextObj context);
 // The guest's CGLContextObj for an NSOpenGLContext: a record with CGLMacro.h's rend and dispatch table, made the first
 // time it is asked for (agl.mm).
