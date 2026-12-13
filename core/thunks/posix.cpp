@@ -1164,6 +1164,13 @@ int b32::scanGuest(Call &c, Args &args, const char *input, const char *format, s
             std::sscanf(pos, (piece + "%n").c_str(), &used);
             matched = used >= 0 ? 0 : -1;
         } else if (conv == 'n') {
+            // The literal text and white space before it are consumed first: Kartofel's "Dot %d %d %d %n" checks
+            // that the count reaches the line's end, past its newline.
+            if (!piece.empty()) {
+                std::sscanf(pos, (piece + "%n").c_str(), &used);
+                if (used < 0) break;
+                pos += used;
+            }
             c.mem.write<int32_t>(args.ptr(), int32_t(pos - input));
             continue;
         } else {
