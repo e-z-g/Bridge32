@@ -26,6 +26,7 @@
 #include <sys/sysctl.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -174,14 +175,22 @@ B32_THUNK(_CGGetLastMouseDelta) {
     CGGetLastMouseDelta(&dx, &dy);
     // During a scripted run (B32_CLICKS) the movement is the scripted pointer's: the first call pins a full-screen
     // game's relative pointer to its top left corner (SDL 1.2 moves its pointer by these deltas alone in full
-    // screen), and each later one moves it by the change since the last.
+    // screen, and in a window while it holds the mouse), and each later one moves it by the change since the last.
+    // For a tenth of a second after the pin the calls answer no movement: SDL adds up the deltas of one pass over
+    // its events and posts their sum, so a move asked for in the same pass would cancel against the pin (OpenArena's
+    // first click, whose events come with those its warp sends). The scripted click's second movement event, 0.15 s
+    // after the first, then brings the move in a pass of its own.
     double x, y;
     if (appkit::scriptedContentPoint(x, y)) {
         static bool pinned = false;
         static double lastX = 0, lastY = 0;
+        static std::chrono::steady_clock::time_point pinnedAt;
         if (!pinned) {
             pinned = true;
+            pinnedAt = std::chrono::steady_clock::now();
             dx = dy = -20000;
+        } else if (std::chrono::steady_clock::now() - pinnedAt < std::chrono::milliseconds(100)) {
+            dx = dy = 0;
         } else {
             dx = int32_t(std::lround(x - lastX));
             dy = int32_t(std::lround(y - lastY));
