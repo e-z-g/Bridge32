@@ -1133,6 +1133,13 @@ B32_THUNK(_arc4random_buf) {
 }
 B32_THUNK(_isdigit) { c.ret(uint32_t(std::isdigit(c.args.i32()))); }
 B32_THUNK(_isalpha) { c.ret(uint32_t(std::isalpha(c.args.i32()))); }
+// The rest of ctype.h's classifiers (Depths of Peril calls isupper and islower for every frame's text).
+B32_THUNK(_isupper) { c.ret(uint32_t(std::isupper(c.args.i32()))); }
+B32_THUNK(_islower) { c.ret(uint32_t(std::islower(c.args.i32()))); }
+B32_THUNK(_ispunct) { c.ret(uint32_t(std::ispunct(c.args.i32()))); }
+B32_THUNK(_isprint) { c.ret(uint32_t(std::isprint(c.args.i32()))); }
+B32_THUNK(_isgraph) { c.ret(uint32_t(std::isgraph(c.args.i32()))); }
+B32_THUNK(_iscntrl) { c.ret(uint32_t(std::iscntrl(c.args.i32()))); }
 // int getchar(void): the host's standard input, which is the guest's.
 B32_THUNK(_getchar) { c.ret(uint32_t(std::getchar())); }
 // char *tmpnam(char *): a name in the user's temporary folder as confstr gives it (which the sandbox lets a guest

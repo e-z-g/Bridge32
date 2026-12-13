@@ -1512,9 +1512,16 @@ NSView *carbonFullScreenView(int &width, int &height) {
 }
 // These events go to the guest's handlers, as nothing here hands them to it.
 void pumpCarbonEvents(double seconds) { pumpOne(seconds, false); }
+// Set while a present pumps the host's events: Carbon fired an event-loop timer only while the program ran its event
+// loop (ReceiveNextEvent, RunApplicationEventLoop and the like), never inside aglSwapBuffers, so InstallEventLoopTimer's
+// timers hold their call until the next pump the program asked for (Depths of Peril installs its frame timer, shows
+// a first frame and only then makes the objects the timer uses).
+bool presentPumping = false;
 void pumpForPresent() {
     if (NSProcessInfo.processInfo.systemUptime - lastGuestPull < 1) return;
+    presentPumping = true;
     pumpOne(0, false);
+    presentPumping = false;
 }
 
 namespace {
@@ -6260,9 +6267,21 @@ B32_THUNK(_InstallEventLoopTimer) {
     double delay = c.args.f64(), interval = c.args.f64();
     GuestAddr function = c.args.ptr(), user = c.args.u32(), out = c.args.ptr();
     GuestAddr handle = newHandle(c);
-    NSTimer *timer = [NSTimer timerWithTimeInterval:std::max(interval, 0.001) repeats:interval > 0 block:^(NSTimer *) {
+    // A firing during a present's pump is put off, a timer that repeats to its next interval and one that doesn't
+    // to the next pump (presentPumping).
+    __block void (^fire)(NSTimer *) = nil;
+    fire = [^(NSTimer *) {
+        if (b32::appkit::presentPumping) {
+            if (interval <= 0) {
+                NSTimer *again = [NSTimer timerWithTimeInterval:0.001 repeats:NO block:fire];
+                [NSRunLoop.mainRunLoop addTimer:again forMode:NSRunLoopCommonModes];
+                timers[handle] = again;
+            }
+            return;
+        }
         Runtime::threadCpu().call(function, {handle, user});
-    }];
+    } copy];
+    NSTimer *timer = [NSTimer timerWithTimeInterval:std::max(interval, 0.001) repeats:interval > 0 block:fire];
     timer.fireDate = [NSDate dateWithTimeIntervalSinceNow:delay];
     [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
     timers[handle] = timer;
