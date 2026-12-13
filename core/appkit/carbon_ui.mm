@@ -1729,12 +1729,61 @@ bool regionEmpty(GuestMemory &mem, GuestAddr handle) {
 }
 
 
+// The update region grows by the rect, as a region (not its bounds): an update drawn by the standard window handler
+// keeps inside it (drawUpdate), and MrBriscola's table, redrawn where its New Game buttons were hidden, covered its
+// cards when the region was their bounds.
 void invalidate(Call &c, CWindow *w, int top, int left, int bottom, int right) {
+    if (bottom <= top || right <= left) return;
     GuestAddr handle = c.mem.read<uint32_t>(w->handle + kUpdateRgn);
-    int b[4];
-    regionBox(c.mem, handle, b);
-    if (b[2] > b[0] && b[3] > b[1]) top = std::min(top, b[0]), left = std::min(left, b[1]), bottom = std::max(bottom, b[2]), right = std::max(right, b[3]);
-    writeRectRegion(c.mem, handle, top, left, bottom, right);
+    std::vector<uint8_t> rect = b32::appkit::rectRegionRecord(top, left, bottom, right);
+    if (regionEmpty(c.mem, handle)) b32::appkit::setRegionRecord(c, handle, rect);
+    else b32::appkit::setRegionRecord(c, handle, b32::appkit::combineRegionRecords(0 /* union */, b32::appkit::regionRecordOf(c, handle), rect));
+}
+// An update begun (BeginUpdate, or the standard window handler's drawing of one): the window's port draws only inside
+// its update region, in the port's local coordinates, as the narrowed visRgn keeps it, and GetPortVisibleRegion
+// answers that region; nothing narrows when the region is empty. Ended (EndUpdate): the port draws everywhere again
+// and the region is emptied. MrBriscola (REALbasic) redraws its whole table on each update, and with nothing narrowed
+// the table covered its cards wherever a hidden button had asked for an update.
+bool beginUpdate(Call &c, CWindow *w, GuestAddr window) {
+    GuestAddr handle = c.mem.read<uint32_t>(w->handle + kUpdateRgn);
+    if (regionEmpty(c.mem, handle)) {
+        if (getenv("B32_TRACE_EVENTS")) log("update of window 0x%08x begun, whole", window);
+        return false;
+    }
+    NSRect g = globalBounds(w);
+    b32::appkit::PortState st = b32::appkit::portState(window);
+    std::vector<uint8_t> local = b32::appkit::offsetRegionRecord(b32::appkit::regionRecordOf(c, handle),
+                                                                 st.originH - int(g.origin.x), st.originV - int(g.origin.y));
+    b32::appkit::editPortState(window, [&](b32::appkit::PortState &s) { s.updateClip = local; });
+    if (getenv("B32_TRACE_EVENTS")) {
+        int box[4];
+        regionBox(c.mem, handle, box);
+        log("update of window 0x%08x begun inside %d,%d,%d,%d (global; %zu bytes)", window, box[0], box[1], box[2], box[3], local.size());
+    }
+    return true;
+}
+void endUpdate(Call &c, CWindow *w, GuestAddr window) {
+    b32::appkit::editPortState(window, [](b32::appkit::PortState &s) { s.updateClip.clear(); });
+    writeRectRegion(c.mem, c.mem.read<uint32_t>(w->handle + kUpdateRgn), 0, 0, 0, 0);
+}
+// The standard window handler's drawing of an update: kEventWindowDrawContent to the window between the two.
+void drawUpdate(Call &c, CWindow *w, GuestAddr window) {
+    beginUpdate(c, w, window);
+    GuestAddr draw = makeEvent(c.rt, kClassWindow, kWindowDrawContent);
+    setParam<uint32_t>(draw, kDirectObject, window);
+    dispatchTo(draw, w->target);
+    releaseEvent(c.rt, draw);
+    endUpdate(c, w, window);
+}
+// Part of the update region taken out (ValidWindowRect, ValidWindowRgn, ValidRect, ValidRgn): a region in the port's
+// local coordinates.
+void validate(Call &c, CWindow *w, GuestAddr window, const std::vector<uint8_t> &local) {
+    GuestAddr handle = c.mem.read<uint32_t>(w->handle + kUpdateRgn);
+    if (regionEmpty(c.mem, handle)) return;
+    NSRect g = globalBounds(w);
+    b32::appkit::PortState st = b32::appkit::portState(window);
+    std::vector<uint8_t> global = b32::appkit::offsetRegionRecord(local, int(g.origin.x) - st.originH, int(g.origin.y) - st.originV);
+    b32::appkit::setRegionRecord(c, handle, b32::appkit::combineRegionRecords(2 /* diff */, b32::appkit::regionRecordOf(c, handle), global));
 }
 bool takeUpdateEvent(Call &c, uint32_t &message) {
     linkWindows(c);
@@ -1861,7 +1910,7 @@ struct ToolboxClass {
     std::vector<std::pair<uint32_t, uint32_t>> types;
 };
 std::unordered_map<GuestAddr, ToolboxClass> toolboxClasses;
-std::unordered_map<GuestAddr, GuestAddr> definedControlTargets;  // a custom control's event target
+std::unordered_map<GuestAddr, GuestAddr> definedControlTargets;  // a custom or classic control's event target
 }  // namespace
 B32_THUNK(_RegisterToolboxObjectClass) {
     c.args.ptr();  // the class's name
@@ -1918,10 +1967,17 @@ B32_THUNK(_GetWindowProxyIcon) {
     if (out) c.mem.write<uint32_t>(out, 0);
     c.ret(uint32_t(-5602));
 }
-// OSStatus ValidWindowRect(WindowRef, const Rect *): a window is drawn whole each time, so nothing is invalid.
+// OSStatus ValidWindowRect(WindowRef, const Rect *), ValidWindowRgn(WindowRef, RgnHandle): the window's update region
+// less the rect or region (its port's coordinates).
 B32_THUNK(_ValidWindowRect) {
-    c.args.ptr();
-    c.args.ptr();
+    GuestAddr window = c.args.ptr(), r = c.args.ptr();
+    if (CWindow *w = windowOf(window); w && r)
+        validate(c, w, window, b32::appkit::rectRegionRecord(c.mem.read<int16_t>(r), c.mem.read<int16_t>(r + 2), c.mem.read<int16_t>(r + 4), c.mem.read<int16_t>(r + 6)));
+    c.ret(0);
+}
+B32_THUNK(_ValidWindowRgn) {
+    GuestAddr window = c.args.ptr(), rgn = c.args.ptr();
+    if (CWindow *w = windowOf(window); w && rgn) validate(c, w, window, b32::appkit::regionRecordOf(c, rgn));
     c.ret(0);
 }
 // OSStatus CreateStandardFontMenu(MenuRef, MenuItemIndex after, MenuID firstHierMenuID, OptionBits, ItemCount *):
@@ -1972,14 +2028,26 @@ B32_THUNK(_ShowHide) {
     }
     linkWindows(c);
 }
-// void BeginUpdate(WindowRef), EndUpdate(WindowRef): the program's update drawing goes over the whole window (the
-// visRgn isn't narrowed to the update region); EndUpdate empties the updateRgn. ValidRect, ValidRgn: likewise.
-B32_THUNK(_BeginUpdate) { c.args.ptr(); }
-B32_THUNK(_EndUpdate) {
-    if (CWindow *w = windowOf(c.args.ptr())) writeRectRegion(c.mem, c.mem.read<uint32_t>(w->handle + kUpdateRgn), 0, 0, 0, 0);
+// void BeginUpdate(WindowRef), EndUpdate(WindowRef): the update's drawing kept inside the update region, and the
+// region emptied after (beginUpdate, endUpdate). ValidRect(const Rect *), ValidRgn(RgnHandle): the current port's
+// window's update region less the rect or region (its local coordinates).
+B32_THUNK(_BeginUpdate) {
+    GuestAddr window = c.args.ptr();
+    if (CWindow *w = windowOf(window)) beginUpdate(c, w, window);
 }
-B32_THUNK(_ValidRgn) { c.args.ptr(); }
-B32_THUNK(_ValidRect) { c.args.ptr(); }
+B32_THUNK(_EndUpdate) {
+    GuestAddr window = c.args.ptr();
+    if (CWindow *w = windowOf(window)) endUpdate(c, w, window);
+}
+B32_THUNK(_ValidRgn) {
+    GuestAddr rgn = c.args.ptr();
+    if (CWindow *w = windowOf(currentPort); w && rgn) validate(c, w, currentPort, b32::appkit::regionRecordOf(c, rgn));
+}
+B32_THUNK(_ValidRect) {
+    GuestAddr r = c.args.ptr();
+    if (CWindow *w = windowOf(currentPort); w && r)
+        validate(c, w, currentPort, b32::appkit::rectRegionRecord(c.mem.read<int16_t>(r), c.mem.read<int16_t>(r + 2), c.mem.read<int16_t>(r + 4), c.mem.read<int16_t>(r + 6)));
+}
 // void InvalRect(const Rect *), InvalRgn(RgnHandle): the current port's window to be updated there (a region by its
 // bounds).
 B32_THUNK(_InvalRect) {
@@ -2157,13 +2225,26 @@ B32_THUNK(_CopyWindowTitleAsCFString) {
     if (out) c.mem.write<uint32_t>(out, bridge(c).toGuest([(w ? w->window.title : @"") copy]));
     c.ret(w ? 0 : uint32_t(-5600));  // errInvalidWindowRef
 }
-// OSStatus GetWindowRegion(WindowRef, WindowRegionCode, Rect *out): the content,
-// which is the part a game draws into.
+// OSStatus GetWindowRegion(WindowRef, WindowRegionCode, RgnHandle ioWinRgn) (MacWindows.h; it was taken as a Rect *,
+// and the rect written over the region's master pointer): the update region (kWindowUpdateRgn 34) as kept, else the
+// content's rect in global coordinates (kWindowContentRgn 33, kWindowGlobalPortRgn 40 and the rest), with the title
+// bar above it for the structure (32) and the title bar (0) when the window has one (22 points).
 B32_THUNK(_GetWindowRegion) {
     CWindow *w = windowOf(c.args.ptr());
-    c.args.u32();
+    uint32_t code = c.args.u32() & 0xFFFF;
     GuestAddr out = c.args.ptr();
-    if (w) writeRect(c, out, globalBounds(w));
+    if (!w) return c.ret(uint32_t(-5600));  // errInvalidWindowRef
+    if (!out) return c.ret(uint32_t(-50));
+    if (code == 34) {
+        b32::appkit::setRegionRecord(c, out, b32::appkit::regionRecordOf(c, c.mem.read<uint32_t>(w->handle + kUpdateRgn)));
+        return c.ret(0);
+    }
+    NSRect g = globalBounds(w);
+    int top = int(g.origin.y), left = int(g.origin.x), bottom = int(NSMaxY(g)), right = int(NSMaxX(g));
+    int bar = (w->window.styleMask & NSWindowStyleMaskTitled) ? 22 : 0;
+    if (code == 32) top -= bar;
+    else if (code == 0) bottom = top, top -= bar;
+    b32::appkit::setRegionRecord(c, out, b32::appkit::rectRegionRecord(top, left, bottom, right));
     c.ret(0);
 }
 // OSStatus InvalWindowRect(WindowRef, const Rect *), InvalWindowRgn(WindowRef, RgnHandle): the window's update region
@@ -2797,11 +2878,20 @@ B32_THUNK(_GetWindowEventTarget) {
     CWindow *w = windowOf(c.args.ptr());
     c.ret(w ? w->target : 0);
 }
+// A classic control's (NewControl, classicui.mm) target is made when first asked for, its window's its parent: Heat
+// Stroke (REALbasic) installs its handlers on it, and was given 0.
 B32_THUNK(_GetControlEventTarget) {
     GuestAddr handle = c.args.ptr();
     CControl *control = controlOf(handle);
-    if (!control)
+    if (!control) {
         if (auto it = definedControlTargets.find(handle); it != definedControlTargets.end()) return c.ret(it->second);
+        if (b32::appkit::classicIsControl(handle)) {
+            CWindow *w = windowOf(b32::appkit::classicControlOwner(c, handle));
+            GuestAddr target = makeTarget(c, w ? w->target : appTarget(c));
+            definedControlTargets[handle] = target;
+            return c.ret(target);
+        }
+    }
     c.ret(control ? control->target : 0);
 }
 // OSStatus CreateCustomControl(WindowRef, const Rect *, const ControlDefSpec *, Collection initData, ControlRef *): a
@@ -2868,6 +2958,36 @@ B32_THUNK(_CreateCustomControl) {
     b32::appkit::classicSetControlVisible(c, control, true);
     if (out) c.mem.write<uint32_t>(out, control);
     c.ret(0);
+}
+void b32::appkit::classicControlHit(Call &c, GuestAddr control, int part) {
+    auto it = definedControlTargets.find(control);
+    GuestAddr target = it == definedControlTargets.end() ? 0 : it->second;
+    int32_t result = kEventNotHandled;
+    if (target) {
+        GuestAddr event = makeEvent(c.rt, kClassControl, 1);  // kEventControlHit
+        setParam<uint32_t>(event, kDirectObject, control);
+        setParam<int16_t>(event, kControlPartParam, int16_t(part));
+        setParam<uint32_t>(event, kModifiersParam, 0);
+        result = dispatchTo(event, target);
+        releaseEvent(c.rt, event);
+    }
+    uint32_t command = b32::appkit::classicControlCommand(control);
+    if (result != kEventNotHandled || !command) return;
+    if (!target) {
+        CWindow *w = windowOf(b32::appkit::classicControlOwner(c, control));
+        target = w ? w->target : appTarget(c);
+    }
+    // HICommandExtended: attributes (kHICommandFromControl, 1 << 1), commandID, then the control.
+    GuestAddr event = makeEvent(c.rt, kClassCommand, kCommandProcess);
+    uint8_t hc[16] = {};
+    const uint32_t attributes = GuestMemory::inGuestOrder(uint32_t(2)), commandGuest = GuestMemory::inGuestOrder(command),
+                   controlGuest = GuestMemory::inGuestOrder(control);
+    std::memcpy(hc, &attributes, 4);
+    std::memcpy(hc + 4, &commandGuest, 4);
+    std::memcpy(hc + 8, &controlGuest, 4);
+    setParamBytes(event, kDirectObject, hc, sizeof hc);
+    dispatchTo(event, target);
+    releaseEvent(c.rt, event);
 }
 B32_THUNK(_GetMenuEventTarget) { c.ret(appTarget(c)); }
 B32_THUNK(_GetApplicationEventTarget) { c.ret(appTarget(c)); }
@@ -5166,6 +5286,40 @@ B32_THUNK(_GetMenu) {
     int16_t id = int16_t(c.args.u32());
     c.ret(menuFromResource(c, id));
 }
+// Help tags (MacHelp.h) aren't shown here: HMSetWindowHelpContent(WindowRef, const HMHelpContentRec *),
+// HMSetControlHelpContent(ControlRef, ...) and HMSetMenuItemHelpContent(MenuRef, MenuItemIndex, ...) take the content
+// and answer noErr (MrBriscola sets its window's when a hand is played).
+B32_THUNK(_HMSetWindowHelpContent) { c.ret(0); }
+B32_THUNK(_HMSetControlHelpContent) { c.ret(0); }
+B32_THUNK(_HMSetMenuItemHelpContent) { c.ret(0); }
+// The rest of the tag settings (MacHelp.h): HMSetTagDelay(Duration) kept for HMGetTagDelay(Duration *);
+// HMSetHelpTagsDisplayed(Boolean) kept for HMAreHelpTagsDisplayed(); HMDisplayTag, HMHideTag, HMHideTagWithOptions
+// and the content callbacks' installers (HMInstallControlContentCallback and the window, menu title and menu item
+// ones) answer noErr, nothing shown.
+namespace {
+int32_t helpTagDelay = 500;  // milliseconds
+bool helpTagsDisplayed = true;
+}  // namespace
+B32_THUNK(_HMSetTagDelay) {
+    helpTagDelay = c.args.i32();
+    c.ret(0);
+}
+B32_THUNK(_HMGetTagDelay) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<int32_t>(out, helpTagDelay);
+    c.ret(0);
+}
+B32_THUNK(_HMSetHelpTagsDisplayed) {
+    helpTagsDisplayed = c.args.u32() & 0xFF;
+    c.ret(0);
+}
+B32_THUNK(_HMAreHelpTagsDisplayed) { c.ret(helpTagsDisplayed ? 1 : 0); }
+B32_THUNK(_HMDisplayTag) { c.ret(0); }
+B32_THUNK(_HMHideTag) { c.ret(0); }
+B32_THUNK(_HMHideTagWithOptions) { c.ret(0); }
+B32_THUNK(_HMInstallControlContentCallback) { c.ret(0); }
+B32_THUNK(_HMInstallWindowContentCallback) { c.ret(0); }
+B32_THUNK(_HMInstallMenuTitleContentCallback) { c.ret(0); }
+B32_THUNK(_HMInstallMenuItemContentCallback) { c.ret(0); }
 // OSStatus HMGetHelpMenu(MenuRef *, MenuItemIndex *firstCustomItem): the Help menu (kHMHelpMenuID, -16490,
 // MacHelp.h), empty, made once, for a program to add its items to (CrossCards).
 B32_THUNK(_HMGetHelpMenu) {
@@ -5615,6 +5769,24 @@ B32_THUNK(_GetWindowAttributes) {
     if (out) c.mem.write<uint32_t>(out, attributes);
     c.ret(w ? 0 : uint32_t(-5600));  // errInvalidWindowRef
 }
+// OSStatus GetWindowFeatures(WindowRef, UInt32 *): what the window's definition can do (MacWindows.h): a title bar
+// (kWindowHasTitleBar 1 << 6) on a titled window, grow (1 << 0) and zoom (1 << 1) on a resizable one, collapse (1 << 2)
+// on a miniaturizable one, and regions, drag hilite, the modified bit, the title's measure and a colour port
+// (1 << 4, 7, 8, 11) on every window, as the standard definitions answer. Heat Stroke (REALbasic) asks.
+B32_THUNK(_GetWindowFeatures) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    uint32_t features = 0;
+    if (w) {
+        NSWindowStyleMask style = w->window.styleMask;
+        features = 1 << 4 | 1 << 7 | 1 << 8 | 1 << 11 | 2;
+        if (style & NSWindowStyleMaskTitled) features |= 1 << 6;
+        if (style & NSWindowStyleMaskResizable) features |= 1 << 0 | 1 << 1;
+        if (style & NSWindowStyleMaskMiniaturizable) features |= 1 << 2;
+    }
+    if (out) c.mem.write<uint32_t>(out, features);
+    c.ret(w ? 0 : uint32_t(-5600));  // errInvalidWindowRef
+}
 B32_THUNK(_ChangeWindowAttributes) {
     CWindow *w = windowOf(c.args.ptr());
     uint32_t set = c.args.u32(), clear = c.args.u32();
@@ -5846,10 +6018,7 @@ B32_THUNK(_SendEventToEventTarget) {
             window = GuestMemory::inGuestOrder(*reinterpret_cast<const uint32_t *>(p->second.data()));
         if (CWindow *w = windowOf(window)) {
             if (result == kEventNotHandled) {
-                GuestAddr draw = makeEvent(c.rt, kClassWindow, kWindowDrawContent);
-                setParam<uint32_t>(draw, kDirectObject, window);
-                dispatchTo(draw, w->target);
-                releaseEvent(c.rt, draw);
+                drawUpdate(c, w, window);
                 result = kNoErr;
             }
             writeRectRegion(c.mem, c.mem.read<uint32_t>(w->handle + kUpdateRgn), 0, 0, 0, 0);
@@ -5983,12 +6152,7 @@ PumpedEvent pumpClassic(Call &c, double seconds) {
         setParam<uint32_t>(update, kDirectObject, message);
         int32_t result = dispatchTo(update, w->target);
         releaseEvent(c.rt, update);
-        if (result == kEventNotHandled) {
-            GuestAddr draw = makeEvent(c.rt, kClassWindow, kWindowDrawContent);
-            setParam<uint32_t>(draw, kDirectObject, message);
-            dispatchTo(draw, w->target);
-            releaseEvent(c.rt, draw);
-        }
+        if (result == kEventNotHandled) drawUpdate(c, w, message);
         writeRectRegion(c.mem, c.mem.read<uint32_t>(w->handle + kUpdateRgn), 0, 0, 0, 0);
     }
     return seconds > 0 ? pumpOne(seconds) : event;
@@ -6232,6 +6396,12 @@ B32_THUNK(_ConvertEventRefToEventRecord) {
     } else if (event->cls == kClassMouse && (event->kind == kMouseMoved || event->kind == kMouseDragged)) {
         what = 15;  // osEvt
         message = 0xFA000000u;  // mouseMovedMessage
+    } else if (event->cls == kClassWindow && event->kind == kWindowUpdate) {
+        // updateEvt, the window its message: REALbasic takes ReceiveNextEvent's update so and answers it between
+        // BeginUpdate and EndUpdate (MrBriscola).
+        what = 6;
+        if (auto p = event->params.find(kDirectObject); p != event->params.end() && p->second.size() == 4)
+            message = GuestMemory::inGuestOrder(*reinterpret_cast<const uint32_t *>(p->second.data()));
     } else {
         return c.ret(0);
     }

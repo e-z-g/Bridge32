@@ -139,6 +139,9 @@ uint32_t carbonControlFromResource(Call &c, uint32_t window, int top, int left, 
                                    const std::string &macRomanTitle, bool visible, int value, int minimum, int maximum,
                                    int procID, uint32_t refcon);
 bool resourceFlipper(uint32_t type, uint32_t &proc, uint32_t &refcon);
+// After TrackControl's click in a classic control ends on a part: kEventControlHit to the control's event target, and
+// when nothing handles it and the control has a command ID, kEventCommandProcess (carbon_ui.mm).
+void classicControlHit(Call &c, GuestAddr control, int part);
 
 }  // namespace b32::appkit
 

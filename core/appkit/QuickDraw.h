@@ -75,6 +75,10 @@ struct PortState {
     uint8_t backPattern[8] = {};
     int16_t penHidden = 0, textMode = 1;  // srcOr
     std::vector<uint8_t> clip;
+    // While the standard window handler has the window draw its content (kEventWindowDrawContent after an unhandled
+    // kEventWindowUpdate): the update region in the port's local coordinates, a record of big-endian words. Drawing
+    // keeps inside it as BeginUpdate's narrowed visRgn keeps it, and GetPortVisibleRegion answers it.
+    std::vector<uint8_t> updateClip;
     int16_t originH = 0, originV = 0;
     GuestAddr backPixPat = 0;  // BackPixPat's: erasing paints with it
     GuestAddr penPixPat = 0;   // PenPixPat's: painting in patCopy paints with it; PenPat and PenNormal end it
@@ -107,4 +111,10 @@ void classicInvalidate(Call &c, GuestAddr window, int top, int left, int bottom,
 // A QuickDraw region's rectangles, band by band: {top, left, bottom, right} each (QDRegionToRects's order; an empty
 // region has none, a rectangular one its bounds).
 std::vector<std::array<int, 4>> regionRects(GuestMemory &mem, GuestAddr rgn);
+// Region records (big-endian words), for the files that keep regions of their own (quickdraw.mm).
+std::vector<uint8_t> regionRecordOf(Call &c, GuestAddr handle);
+void setRegionRecord(Call &c, GuestAddr handle, const std::vector<uint8_t> &record);
+std::vector<uint8_t> combineRegionRecords(int operation, const std::vector<uint8_t> &a, const std::vector<uint8_t> &b);
+std::vector<uint8_t> offsetRegionRecord(const std::vector<uint8_t> &a, int dh, int dv);
+std::vector<uint8_t> rectRegionRecord(int top, int left, int bottom, int right);
 }  // namespace b32::appkit

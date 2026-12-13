@@ -1293,7 +1293,8 @@ B32_THUNK(_GetGrayRgn) {
     c.ret(gray);
 }
 // RgnHandle GetPortVisibleRegion(CGrafPtr, RgnHandle): the port's whole rect, in its own coordinates (nothing here
-// covers part of a window): an offscreen port's rect as made, a window's content from its top left corner.
+// covers part of a window): an offscreen port's rect as made, a window's content from its top left corner; while the
+// standard window handler has the window draw an update, the update region (PortState::updateClip).
 B32_THUNK(_GetPortVisibleRegion) {
     GuestAddr port = c.args.ptr(), region = c.args.ptr();
     b32::appkit::syncWindowPort(c.rt, port);
@@ -1305,7 +1306,9 @@ B32_THUNK(_GetPortVisibleRegion) {
         std::lock_guard guard(portsLock);
         offscreen = worldPorts.count(port) != 0;
     }
-    if (offscreen) setRectRegion(c, region, top, left, bottom, right);
+    std::vector<uint8_t> update = b32::appkit::portState(port).updateClip;
+    if (!offscreen && !update.empty()) b32::appkit::setRegionRecord(c, region, update);
+    else if (offscreen) setRectRegion(c, region, top, left, bottom, right);
     else setRectRegion(c, region, 0, 0, int16_t(bottom - top), int16_t(right - left));
     c.ret(region);
 }
@@ -1337,6 +1340,35 @@ B32_THUNK(_InsetRgn) {
 }
 // void SectRgn(RgnHandle, RgnHandle, RgnHandle out), and the rest of the family
 B32_THUNK(_SectRgn) { combineRegions(c, kB32RegionSect); }
+namespace b32::appkit {
+// For carbon_ui.mm and qddraw.mm: region records (big-endian words) read from and written to handles, combined and
+// moved, and a rectangle's.
+std::vector<uint8_t> regionRecordOf(Call &c, GuestAddr handle) { return regionRecord(c, regionOf(c, handle)); }
+void setRegionRecord(Call &c, GuestAddr handle, const std::vector<uint8_t> &record) {
+    setRegion(c, handle, record.data(), uint32_t(record.size()));
+}
+std::vector<uint8_t> combineRegionRecords(int operation, const std::vector<uint8_t> &a, const std::vector<uint8_t> &b) {
+    uint8_t *out = nullptr;
+    long length = b32_region_combine(operation, a.data(), long(a.size()), b.data(), long(b.size()), &out);
+    std::vector<uint8_t> record;
+    if (length > 0 && out) record.assign(out, out + length);
+    std::free(out);
+    return record.size() >= 10 ? record : std::vector<uint8_t>{0, 10, 0, 0, 0, 0, 0, 0, 0, 0};
+}
+std::vector<uint8_t> offsetRegionRecord(const std::vector<uint8_t> &a, int dh, int dv) {
+    uint8_t *out = nullptr;
+    long length = b32_region_offset(a.data(), long(a.size()), int16_t(dh), int16_t(dv), &out);
+    std::vector<uint8_t> record;
+    if (length > 0 && out) record.assign(out, out + length);
+    std::free(out);
+    return record.size() >= 10 ? record : a;
+}
+std::vector<uint8_t> rectRegionRecord(int top, int left, int bottom, int right) {
+    std::vector<uint8_t> r{0, 10};
+    for (int v : {top, left, bottom, right}) r.push_back(uint8_t(uint16_t(v) >> 8)), r.push_back(uint8_t(v));
+    return r;
+}
+}  // namespace b32::appkit
 B32_THUNK(_UnionRgn) { combineRegions(c, kB32RegionUnion); }
 B32_THUNK(_DiffRgn) { combineRegions(c, kB32RegionDiff); }
 B32_THUNK(_XorRgn) { combineRegions(c, kB32RegionXor); }

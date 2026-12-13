@@ -249,7 +249,19 @@ bool surfaceForPort(Runtime &rt, GuestAddr port, Surface &s) {
     } else if (b32::appkit::wmgrDrawingFor && port == b32::appkit::wmgrPort(rt)) {  // a window's frame: global coordinates
         b32::appkit::windowsAbove(b32::appkit::wmgrDrawingFor, s.covered);
     }
-    if (!state.clip.empty()) {
+    if (!state.updateClip.empty()) {  // an update being drawn: the clip less what lies outside the update region
+        std::vector<uint8_t> clip = state.updateClip;
+        if (!state.clip.empty()) {
+            std::vector<uint8_t> own = state.clip;
+            if (!kGuestBigEndian)
+                for (size_t i = 0; i + 1 < own.size(); i += 2) std::swap(own[i], own[i + 1]);
+            clip = b32::appkit::combineRegionRecords(1 /* kB32RegionSect */, own, state.updateClip);
+        }
+        s.clip = regionFromBytes(clip.data(), clip.size(), true);
+        s.hasClip = true;
+        s.clipTop = std::max(s.clipTop, s.clip.top + s.dy), s.clipBottom = std::min(s.clipBottom, s.clip.bottom + s.dy);
+        s.clipLeft = std::max(s.clipLeft, s.clip.left + s.dx), s.clipRight = std::min(s.clipRight, s.clip.right + s.dx);
+    } else if (!state.clip.empty()) {
         s.clip = regionFromBytes(state.clip.data(), state.clip.size(), kGuestBigEndian);
         s.hasClip = true;
         s.clipTop = std::max(s.clipTop, s.clip.top + s.dy), s.clipBottom = std::min(s.clipBottom, s.clip.bottom + s.dy);
@@ -1874,7 +1886,7 @@ void copyBits(Call &c, Surface &src, Surface &dst, Rect16 s, Rect16 d, int mode,
     PortState st = b32::appkit::portState(b32::appkit::currentQuickDrawPort());
     uint32_t backRgb = rgbOf(st.back), foreValue = valueOf(dst, rgbOf(st.fore)), backValue = valueOf(dst, backRgb);
     mode &= 0x7F;
-    bool same = sw == dw && sh == dh, direct = (mode == kSrcCopy || mode == 64 /*ditherCopy*/) && !maskRgn && !mask &&
+    bool same = sw == dw && sh == dh, direct = (mode == kSrcCopy || mode == 64 /*ditherCopy*/) && !maskRgn && !mask && !(dst.hasClip && !dst.clip.rect) &&
                                                 src.depth == dst.depth && src.depth >= 8 && (src.depth != 32 || src.bgra == dst.bgra) &&
                                                 (src.depth != 8 || src.palette == dst.palette ||
                                                  (src.palette && dst.palette && !std::memcmp(src.palette->rgb, dst.palette->rgb, sizeof src.palette->rgb)));
@@ -1885,6 +1897,12 @@ void copyBits(Call &c, Surface &src, Surface &dst, Rect16 s, Rect16 d, int mode,
     }
     static const Region none;  // not `maskRgn ? *maskRgn : Region{}`, a temporary copy the walker would outlive
     RegionWalker walk(maskRgn ? *maskRgn : none);
+    // The destination port's clip region when it is more than its box (clipToPort): its spans, in the map's coordinates,
+    // narrow the mask region's, or stand for it.
+    bool clipped = dst.hasClip && !dst.clip.rect;
+    RegionWalker clipWalk(clipped ? dst.clip : none);
+    const Region *maskRgnGiven = maskRgn;
+    if (clipped && !maskRgn) maskRgn = &none;  // so the paths below that honour a mask honour the clip
     for (int y = d.top; y < d.bottom; y++) {
         if (y < dst.clipTop || y >= dst.clipBottom) continue;
         int sy = s.top + (same ? y - d.top : (y - d.top) * sh / dh);
@@ -1892,9 +1910,26 @@ void copyBits(Call &c, Surface &src, Surface &dst, Rect16 s, Rect16 d, int mode,
         int x0 = std::max<int>(d.left, dst.clipLeft), x1 = std::min<int>(d.right, dst.clipRight);
         if (x0 >= x1) continue;
         std::vector<int> spans;
-        if (maskRgn) {
-            if (maskRgn->rect) spans = (y >= maskRgn->top && y < maskRgn->bottom) ? std::vector<int>{maskRgn->left, maskRgn->right} : std::vector<int>{};
+        if (maskRgnGiven) {
+            if (maskRgnGiven->rect) spans = (y >= maskRgnGiven->top && y < maskRgnGiven->bottom) ? std::vector<int>{maskRgnGiven->left, maskRgnGiven->right} : std::vector<int>{};
             else spans = walk.at(y);
+            if (spans.empty()) continue;
+        }
+        if (clipped) {
+            std::vector<int> clip;
+            const std::vector<int> &xs = clipWalk.at(y - dst.dy);
+            for (size_t i = 0; i + 1 < xs.size(); i += 2) clip.push_back(xs[i] + dst.dx), clip.push_back(xs[i + 1] + dst.dx);
+            if (maskRgnGiven) {  // the two sets of spans intersected
+                std::vector<int> both;
+                for (size_t i = 0; i + 1 < spans.size(); i += 2)
+                    for (size_t j = 0; j + 1 < clip.size(); j += 2) {
+                        int a = std::max(spans[i], clip[j]), b = std::min(spans[i + 1], clip[j + 1]);
+                        if (a < b) both.push_back(a), both.push_back(b);
+                    }
+                spans.swap(both);
+            } else {
+                spans.swap(clip);
+            }
             if (spans.empty()) continue;
         }
         bool coveredRow = false;
@@ -2007,6 +2042,12 @@ void clipToPort(Call &c, Surface &dst, GuestAddr port) {
     dst.clipBottom = std::min(dst.clipBottom, ps.clipBottom), dst.clipRight = std::min(dst.clipRight, ps.clipRight);
     // The windows in front, from the port's pixmap coordinates to this map's (the same pixels, maybe other bounds).
     for (auto r : ps.covered) dst.covered.push_back({r[0] - ps.top + dst.top, r[1] - ps.left + dst.left, r[2] - ps.top + dst.top, r[3] - ps.left + dst.left});
+    // And the clip region itself, not only its box: REALbasic clips its window's backdrop to the window less its
+    // controls, and MrBriscola's table, copied after its cards, covered them.
+    if (ps.hasClip && !ps.clip.rect) {
+        dst.clip = ps.clip, dst.hasClip = true;
+        dst.dx = ps.dx + dst.left - ps.left, dst.dy = ps.dy + dst.top - ps.top;
+    }
 }
 void clipToPort(Call &c, Surface &dst) { clipToPort(c, dst, b32::appkit::currentQuickDrawPort()); }
 }  // namespace

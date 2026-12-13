@@ -182,8 +182,44 @@ uint32_t callControlDef(Call &c, GuestAddr ctl, int message, uint32_t param) {
     return uint32_t(c.cpu.call(routine, {uint32_t(it->second.variant), ctl, uint32_t(message), param}));
 }
 
+// A control's kind (procID / 16) and variant, with the Appearance Manager's push buttons, check boxes and radio
+// buttons (ControlDefinitions.h: kControlPushButtonProc 368, kControlCheckBoxProc 369, kControlRadioButtonProc 370,
+// the auto-toggling 371 and 372, the push buttons with an icon 374 and 375) taken as System 7's (kind 0, variants 0,
+// 1 and 2). Heat Stroke (REALbasic) makes them with NewControl in a NewCWindow window.
+void classicKind(int procID, int &kind, int &variant) {
+    kind = procID >> 4, variant = procID & 3;
+    switch (procID) {
+    case 368: case 374: case 375: kind = 0, variant = 0; break;
+    case 369: case 371: kind = 0, variant = 1; break;
+    case 370: case 372: kind = 0, variant = 2; break;
+    }
+}
+constexpr int kSliderKind = 3, kSeparatorKind = 9, kGroupBoxKind = 10, kImageWellKind = 11;  // kControlImageWellProc 176  // kControlSliderProc 48, kControlSeparatorLineProc 144, kControlGroupBoxTextTitleProc 160
+
+// Draws with the port's foreground colour set to a grey, as the Appearance Manager's lines are.
+template <typename F> void inGrey(F draw) {
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    b32::appkit::QDColor before = b32::appkit::portState(port).fore;
+    b32::appkit::editPortState(port, [](b32::appkit::PortState &s) { s.fore = b32::appkit::QDColor{0x8888, 0x8888, 0x8888}; });
+    draw();
+    b32::appkit::editPortState(port, [&](b32::appkit::PortState &s) { s.fore = before; });
+}
+
+// Where a slider's thumb is centred, for its value; and the value for a point along it.
+int sliderAt(const R &r, int value, int min, int max) {
+    int span = r.right - r.left - 12;
+    return r.left + 6 + (max > min && span > 0 ? (std::clamp(value, min, max) - min) * span / (max - min) : 0);
+}
+int sliderValue(const R &r, int h, int min, int max) {
+    int span = r.right - r.left - 12;
+    if (max <= min || span <= 0) return min;
+    return min + (std::clamp(h - r.left - 6, 0, span) * (max - min) + span / 2) / span;
+}
+
 // A standard control drawn: a push button's rounded frame and centred title, a check box's or radio button's box or
-// circle and title, a scroll bar's frame and thumb, a pop-up's frame and title; dimmed (hilite 255) in grey.
+// circle and title, a scroll bar's frame and thumb, a slider's track and thumb, a separator's line, a group box's
+// frame with its title in a gap at the top (neither erasing what lies inside), a pop-up's frame and title; dimmed
+// (hilite 255) in grey.
 void drawStandard(Call &c, GuestAddr ctl, const Control &info) {
     GuestAddr p = ctlRec(c, ctl);
     R r = readR(c.mem, p + kRect);
@@ -191,8 +227,9 @@ void drawStandard(Call &c, GuestAddr ctl, const Control &info) {
     std::string title = pstring(c.mem, p + kTitle);
     int ascent, descent, leading;
     b32::appkit::qdFontMetrics(c, ascent, descent, leading);
-    int kind = info.procID >> 4, variant = info.procID & 3;
-    b32::appkit::qdEraseRect(c, r.top, r.left, r.bottom, r.right);
+    int kind, variant;
+    classicKind(info.procID, kind, variant);
+    if (kind != kSeparatorKind && kind != kGroupBoxKind) b32::appkit::qdEraseRect(c, r.top, r.left, r.bottom, r.right);
     auto text = [&](int h, int baseline) {
         b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &s) { s.penH = int16_t(h), s.penV = int16_t(baseline); });
         b32::appkit::qdDrawText(c, title);
@@ -224,6 +261,41 @@ void drawStandard(Call &c, GuestAddr ctl, const Control &info) {
             int at = (value - min) * span / (max - min) + 16;
             if (vertical) b32::appkit::qdPaintRect(c, r.top + at - 8, r.left + 2, r.top + at + 8, r.right - 2);
             else b32::appkit::qdPaintRect(c, r.top + 2, r.left + at - 8, r.bottom - 2, r.left + at + 8);
+        }
+    } else if (kind == kSliderKind) {
+        int min = c.mem.read<int16_t>(p + kMin), max = c.mem.read<int16_t>(p + kMax), mid = (r.top + r.bottom) / 2;
+        b32::appkit::qdFrameRoundRect(c, mid - 2, r.left + 4, mid + 3, r.right - 4, 4, 4);
+        int at = sliderAt(r, value, min, max), half = std::min(6, (r.bottom - r.top) / 2);
+        b32::appkit::qdEraseRect(c, mid - half, at - 5, mid + half, at + 6);
+        b32::appkit::qdFrameRoundRect(c, mid - half, at - 5, mid + half, at + 6, 4, 4);
+        if (hilite == 129) b32::appkit::qdInvertRect(c, mid - half + 1, at - 4, mid + half - 1, at + 5);
+    } else if (kind == kImageWellKind) {  // a sunken frame with its picture centred, shrunk to fit when larger
+        b32::appkit::qdFrameRect(c, r.top, r.left, r.bottom, r.right);
+        GuestAddr block = info.picture ? c.mem.read<uint32_t>(info.picture) : 0;
+        const uint8_t *pic = block ? c.mem.ptr<uint8_t>(block) : nullptr;
+        int ph = pic ? int16_t(pic[6] << 8 | pic[7]) - int16_t(pic[2] << 8 | pic[3]) : 0,
+            pw = pic ? int16_t(pic[8] << 8 | pic[9]) - int16_t(pic[4] << 8 | pic[5]) : 0;
+        int iw = r.right - r.left - 4, ih = r.bottom - r.top - 4;
+        if (pw > 0 && ph > 0 && iw > 0 && ih > 0) {
+            if (pw > iw || ph > ih) {
+                double k = std::min(double(iw) / pw, double(ih) / ph);
+                pw = std::max(1, int(pw * k)), ph = std::max(1, int(ph * k));
+            }
+            int x = (r.left + r.right - pw) / 2, y = (r.top + r.bottom - ph) / 2;
+            b32::appkit::qdDrawPicture(c, info.picture, y, x, y + ph, x + pw);
+        }
+    } else if (kind == kSeparatorKind) {
+        inGrey([&] {
+            if (r.right - r.left >= r.bottom - r.top) b32::appkit::qdLine(c, r.left, (r.top + r.bottom) / 2, r.right - 1, (r.top + r.bottom) / 2);
+            else b32::appkit::qdLine(c, (r.left + r.right) / 2, r.top, (r.left + r.right) / 2, r.bottom - 1);
+        });
+    } else if (kind == kGroupBoxKind) {
+        int lineV = title.empty() ? r.top : r.top + (ascent + descent) / 2;
+        inGrey([&] { b32::appkit::qdFrameRect(c, lineV, r.left, r.bottom, r.right); });
+        if (!title.empty()) {
+            int width = b32::appkit::qdTextWidth(c, title);
+            b32::appkit::qdEraseRect(c, r.top, r.left + 6, r.top + ascent + descent + 1, r.left + 14 + width);
+            text(r.left + 10, r.top + ascent);
         }
     } else if (kind == 2) {  // a bevel button: its picture, its title and a frame over them; pressed, inverted
         int inTop = r.top + 2, inLeft = r.left + 2, inBottom = r.bottom - 2, inRight = r.right - 2;
@@ -275,9 +347,11 @@ int testControl(Call &c, GuestAddr ctl, int v, int h) {
     if (it->second.own) return int(int16_t(callControlDef(c, ctl, kTestCntl, packPoint(v, h))));
     R r = readR(c.mem, p + kRect);
     if (!r.contains(v, h)) return 0;
-    int kind = it->second.procID >> 4;
-    if (kind == 0) return (it->second.procID & 3) == 0 ? kInButton : kInCheckBox;
-    if (kind == 1) return 129;  // inThumb
+    int kind, variant;
+    classicKind(it->second.procID, kind, variant);
+    if (kind == kSeparatorKind || kind == kGroupBoxKind) return 0;  // lines only: a click goes to what lies inside
+    if (kind == 0) return variant == 0 ? kInButton : kInCheckBox;
+    if (kind == 1 || kind == kSliderKind) return 129;  // inThumb, kControlIndicatorPart
     return kInButton;
 }
 
@@ -344,9 +418,23 @@ int trackControl(Call &c, GuestAddr ctl, int v, int h, GuestAddr action) {
     int now = part;
     c.mem.write<uint8_t>(p + kHilite, uint8_t(part));
     drawControl(c, ctl, part);
+    int kind = 0, variant = 0;
+    if (auto it = controls.find(ctl); it != controls.end() && !it->second.own) classicKind(it->second.procID, kind, variant);
     for (int guard = 0; guard < 1000000 && b32_buttonDown(c); guard++) {
         int mv, mh;
         mouseLocal(c, mv, mh);
+        if (kind == kSliderKind) {  // the thumb follows the pointer; a live slider's action routine hears each change
+            R r = readR(c.mem, p + kRect);
+            int value = sliderValue(r, mh, c.mem.read<int16_t>(p + kMin), c.mem.read<int16_t>(p + kMax));
+            if (value != c.mem.read<int16_t>(p + kValue)) {
+                c.mem.write<int16_t>(p + kValue, int16_t(value));
+                drawControl(c, ctl, part);
+                if (action) c.cpu.call(action, {ctl, uint32_t(part)});
+            }
+            if (pthread_main_np()) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+            else usleep(10000);
+            continue;
+        }
         int over = testControl(c, ctl, mv, mh) == part ? part : 0;
         if (over != now) {
             now = over;
@@ -356,6 +444,12 @@ int trackControl(Call &c, GuestAddr ctl, int v, int h, GuestAddr action) {
         if (now && action && part != 129) c.cpu.call(action, {ctl, uint32_t(part)});
         if (pthread_main_np()) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
         else usleep(10000);
+    }
+    if (kind == kSliderKind) now = part;
+    else if (now && kind == 0 && variant != 0) {  // the auto-toggling check box and radio button (371, 372) set themselves
+        int procID = controls.count(ctl) ? controls[ctl].procID : 0;
+        if (procID == 371) c.mem.write<int16_t>(p + kValue, c.mem.read<int16_t>(p + kValue) ? 0 : 1);
+        if (procID == 372) c.mem.write<int16_t>(p + kValue, 1);
     }
     c.mem.write<uint8_t>(p + kHilite, 0);
     drawControl(c, ctl, 0);
@@ -806,6 +900,7 @@ B32_THUNK(_NewControl) {
     bool visible = c.args.u32() & 0xFF;
     int value = int16_t(c.args.u32()), min = int16_t(c.args.u32()), max = int16_t(c.args.u32()), procID = int16_t(c.args.u32());
     uint32_t refCon = c.args.u32();
+    if (getenv("B32_TRACE_WINDOWS")) log("NewControl procID %d \"%s\" value %d (%d..%d)", procID, pstring(c.mem, title).c_str(), value, min, max);
     c.ret(newControl(c, window, readR(c.mem, rect), pstring(c.mem, title), visible, value, min, max, procID, refCon));
 }
 // OSStatus CreateScrollBarControl(WindowRef, const Rect *, SInt32 value, SInt32 min, SInt32 max, SInt32 viewSize,
@@ -885,7 +980,26 @@ B32_THUNK(_TrackControl) {
     int16_t v, h;
     b32::appkit::splitPoint(c.args.u32(), v, h);
     GuestAddr action = c.args.ptr();
-    c.ret(uint32_t(trackControl(c, ctl, v, h, action)));
+    int part = trackControl(c, ctl, v, h, action);
+    if (part) b32::appkit::classicControlHit(c, ctl, part);
+    if (getenv("B32_TRACE_WINDOWS")) {
+        GuestAddr p = controls.count(ctl) ? ctlRec(c, ctl) : 0;
+        log("TrackControl(%d,%d) on procID %d \"%s\": part %d", h, v, controls.count(ctl) ? controls[ctl].procID : -1,
+            p ? pstring(c.mem, p + kTitle).c_str() : "", part);
+    }
+    c.ret(uint32_t(part));
+}
+// ControlPartCode HandleControlClick(ControlRef, Point, EventModifiers, ControlActionUPP): TrackControl's, the modifiers
+// aside (MrBriscola, REALbasic, on its New Game button).
+B32_THUNK(_HandleControlClick) {
+    GuestAddr ctl = c.args.ptr();
+    int16_t v, h;
+    b32::appkit::splitPoint(c.args.u32(), v, h);
+    c.args.u32();  // modifiers
+    GuestAddr action = c.args.ptr();
+    int part = controls.count(ctl) ? trackControl(c, ctl, v, h, action) : 0;
+    if (part) b32::appkit::classicControlHit(c, ctl, part);
+    c.ret(uint32_t(part));
 }
 // OSErr SetBevelButtonContentInfo(ControlRef, ControlButtonContentInfoPtr): ControlButtonContentInfo (Controls.h,
 // mac68k alignment) is contentType (SInt16) 0, then the handle or resource number at 2. A picture by handle
@@ -902,6 +1016,20 @@ B32_THUNK(_SetBevelButtonContentInfo) {
     drawControl(c, ctl);
     c.ret(0);
 }
+// OSErr SetImageWellContentInfo(ControlRef, ControlButtonContentInfoPtr): an image well's picture, as a bevel
+// button's (MrBriscola, REALbasic: its card pictures and flags).
+B32_THUNK(_SetImageWellContentInfo) { thunk__SetBevelButtonContentInfo(c); }
+// OSErr GetBevelButtonContentInfo / GetImageWellContentInfo(ControlRef, ControlButtonContentInfoPtr): the picture by
+// handle (kControlContentPictHandle 131), or none (kControlContentTextOnly 0).
+B32_THUNK(_GetBevelButtonContentInfo) {
+    GuestAddr ctl = c.args.ptr(), info = c.args.ptr();
+    auto it = controls.find(ctl);
+    if (it == controls.end() || !info) return c.ret(uint32_t(-50));
+    c.mem.write<int16_t>(info, int16_t(it->second.picture ? 131 : 0));
+    c.mem.write<uint32_t>(info + 2, it->second.picture);
+    c.ret(0);
+}
+B32_THUNK(_GetImageWellContentInfo) { thunk__GetBevelButtonContentInfo(c); }
 // OSErr SetBevelButtonGraphicAlignment(ControlRef, ControlButtonGraphicAlignment, SInt16 hOffset, SInt16 vOffset)
 B32_THUNK(_SetBevelButtonGraphicAlignment) {
     GuestAddr ctl = c.args.ptr();
@@ -922,8 +1050,24 @@ B32_THUNK(_SetBevelButtonTextPlacement) {
 }
 // OSErr SetBevelButtonTextAlignment(ControlRef, ControlButtonTextAlignment, SInt16 hOffset): titles are centred here.
 B32_THUNK(_SetBevelButtonTextAlignment) { c.ret(controls.count(c.args.ptr()) ? 0 : uint32_t(-50)); }
-// OSErr SetBevelButtonMenuValue(ControlRef, SInt16): a bevel button's menu isn't shown here.
-B32_THUNK(_SetBevelButtonMenuValue) { c.ret(controls.count(c.args.ptr()) ? 0 : uint32_t(-50)); }
+// OSErr SetBevelButtonMenuValue(ControlRef, SInt16) and GetBevelButtonMenuValue(ControlRef, MenuItemIndex *): a bevel
+// button's menu isn't shown here; the item chosen is kept for the getter (MrBriscola asks).
+namespace {
+std::unordered_map<GuestAddr, int16_t> bevelMenuValues;
+}
+B32_THUNK(_SetBevelButtonMenuValue) {
+    GuestAddr ctl = c.args.ptr();
+    int16_t value = int16_t(c.args.u32());
+    if (!controls.count(ctl)) return c.ret(uint32_t(-50));
+    bevelMenuValues[ctl] = value;
+    c.ret(0);
+}
+B32_THUNK(_GetBevelButtonMenuValue) {
+    GuestAddr ctl = c.args.ptr(), out = c.args.ptr();
+    if (!controls.count(ctl)) return c.ret(uint32_t(-50));
+    if (out) c.mem.write<int16_t>(out, bevelMenuValues.count(ctl) ? bevelMenuValues[ctl] : 0);
+    c.ret(0);
+}
 // void HiliteControl(ControlRef, ControlPartCode): 0 normal, 255 dimmed, a part hilited.
 B32_THUNK(_HiliteControl) {
     GuestAddr ctl = c.args.ptr(), p = ctlRec(c, ctl);

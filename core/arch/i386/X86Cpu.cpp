@@ -410,7 +410,14 @@ void writeThunkStub(GuestMemory &mem, GuestAddr stub, uint32_t index, bool inHoo
     mem.copyIn(stub, code, sizeof code);
 }
 
-void writeSentinel(GuestMemory &mem, GuestAddr addr) { mem.write<uint8_t>(addr, 0xF4); }
+// hlt, then leave and ret, never reached: REALbasic's frame walker scans forward from each return address for leave
+// (0xC9) or pop %ebp; ret (0x5D 0xC3), and from a guest call's return here it ran off the page through the GDTs
+// (Heat Stroke's Preferences OK button, its kEventControlHit handler).
+void writeSentinel(GuestMemory &mem, GuestAddr addr) {
+    mem.write<uint8_t>(addr, 0xF4);
+    mem.write<uint8_t>(addr + 1, 0xC9);
+    mem.write<uint8_t>(addr + 2, 0xC3);
+}
 
 // Nothing returns `this` in the i386 C++ ABI.
 GuestAddr thisReturningShim(GuestMemory &mem, GuestHeap &heap, GuestAddr target) { return target; }
