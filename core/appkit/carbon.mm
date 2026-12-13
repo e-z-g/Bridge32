@@ -24,6 +24,9 @@
 #include <mach/mach_time.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <mutex>
 #include <map>
 #include <cstring>
 #include <ctime>
@@ -989,11 +992,154 @@ B32_THUNK(_CGEventCreate) {
     CGEventRef e = CGEventCreate(nullptr);
     c.ret(e ? c.rt.bridge().toGuest((id)e) : 0);  // +1: the guest releases it
 }
-// CFMachPortRef CGEventTapCreate(tap, place, options, mask, callback, refcon) and CGEventTapCreateForPSN: no tap.
-// The 10.5 reference: "or NULL if the event tap could not be created", as for a process not run as root that asks
-// for HID events. Bridge32 hands events to the program itself; SDL 2 (Reversion's) goes on without its tap.
-B32_THUNK(_CGEventTapCreate) { c.ret(0); }
+// CFMachPortRef CGEventTapCreate(tap, place, options, mask, callback, refcon): a tap that only listens, made here,
+// since a real one needs the Input Monitoring permission. The pointer's moves and drags (kCGEventMouseMoved,
+// kCGEventLeftMouseDragged, kCGEventRightMouseDragged) and the modifier keys' changes (kCGEventFlagsChanged) are read
+// from the system's state 60 times a second, as CGEventCreate(NULL) gives them, and handed to the callback, for the
+// kinds its mask asks for, on the thread whose run loop holds the tap's source (CFMachPortCreateRunLoopSource) while
+// it is enabled (CGEventTapEnable). The callback's answer is not used: nothing is changed or held back.
+// FGDesktopLoupe follows the pointer so, and quits without a tap. CGEventTapCreateForPSN gives none ("or NULL if the
+// event tap could not be created", the 10.5 reference); SDL 2 (Reversion's) goes on without its tap.
+namespace {
+struct ListeningTap {
+    GuestAddr callback = 0, refcon = 0, port = 0;
+    uint64_t mask = 0;
+    std::atomic<bool> enabled{true};
+    CFRunLoopSourceRef source = nullptr;
+    std::mutex lock;
+    std::vector<CFRunLoopRef> loops;
+    std::vector<CGEventRef> pending;
+    CGPoint last = CGPointMake(NAN, NAN);
+    CGEventFlags lastFlags = 0;
+    dispatch_source_t poll = nullptr;
+};
+std::mutex tapsLock;
+std::map<GuestAddr, ListeningTap *> listeningTaps;  // by the guest's port
+ListeningTap *tapOf(GuestAddr port) {
+    std::lock_guard guard(tapsLock);
+    auto it = listeningTaps.find(port);
+    return it == listeningTaps.end() ? nullptr : it->second;
+}
+void tapScheduled(void *info, CFRunLoopRef loop, CFStringRef) {
+    auto *tap = static_cast<ListeningTap *>(info);
+    std::lock_guard guard(tap->lock);
+    tap->loops.push_back(loop);
+}
+void tapCancelled(void *info, CFRunLoopRef loop, CFStringRef) {
+    auto *tap = static_cast<ListeningTap *>(info);
+    std::lock_guard guard(tap->lock);
+    std::erase(tap->loops, loop);
+}
+Runtime *tapRuntime = nullptr;
+void tapPerform(void *info) {
+    auto *tap = static_cast<ListeningTap *>(info);
+    std::vector<CGEventRef> events;
+    {
+        std::lock_guard guard(tap->lock);
+        events.swap(tap->pending);
+    }
+    for (CGEventRef event : events) {
+        if (tap->enabled && tapRuntime) {
+            GuestAddr guestEvent = tapRuntime->bridge().toGuest((__bridge id)event);
+            Runtime::threadCpu().call(tap->callback, {0, uint32_t(CGEventGetType(event)), guestEvent, tap->refcon});
+        }
+        CFRelease(event);
+    }
+}
+// What changed since the last look, as events of the kinds the mask asks for, queued and the source signalled.
+void tapPoll(ListeningTap *tap) {
+    if (!tap->enabled) return;
+    CGEventRef now = CGEventCreate(nullptr);
+    if (!now) return;
+    CGPoint at = CGEventGetLocation(now);
+    CGEventFlags flags = CGEventGetFlags(now) & ~CGEventFlags(0xFF);  // the device-dependent low bits left out
+    CFRelease(now);
+    // A test run's scripted pointer (B32_CLICKS) stands for the real one, as for CGEventGetLocation.
+    double sx, sy;
+    bool scriptedDown = false, scripted = b32::appkit::scriptedPointer(sx, sy, scriptedDown);
+    if (scripted) at = CGPointMake(sx, sy);
+    std::vector<CGEventRef> made;
+    if (!CGPointEqualToPoint(at, tap->last) && !std::isnan(tap->last.x)) {
+        NSUInteger buttons = scripted ? (scriptedDown ? 1 : 0) : NSEvent.pressedMouseButtons;
+        CGEventType type = (buttons & 1) ? kCGEventLeftMouseDragged : (buttons & 2) ? kCGEventRightMouseDragged : kCGEventMouseMoved;
+        if (tap->mask & CGEventMaskBit(type))
+            if (CGEventRef e = CGEventCreateMouseEvent(nullptr, type, at, (buttons & 2) ? kCGMouseButtonRight : kCGMouseButtonLeft)) {
+                CGEventSetFlags(e, flags);
+                made.push_back(e);
+            }
+    }
+    if (flags != tap->lastFlags && (tap->mask & CGEventMaskBit(kCGEventFlagsChanged)))
+        if (CGEventRef e = CGEventCreate(nullptr)) {
+            CGEventSetType(e, kCGEventFlagsChanged);
+            CGEventSetFlags(e, flags);
+            made.push_back(e);
+        }
+    tap->last = at, tap->lastFlags = flags;
+    if (made.empty()) return;
+    std::vector<CFRunLoopRef> loops;
+    {
+        std::lock_guard guard(tap->lock);
+        tap->pending.insert(tap->pending.end(), made.begin(), made.end());
+        loops = tap->loops;
+    }
+    CFRunLoopSourceSignal(tap->source);
+    for (CFRunLoopRef loop : loops) CFRunLoopWakeUp(loop);
+}
+}  // namespace
+B32_THUNK(_CGEventTapCreate) {
+    c.args.u32();  // tap
+    c.args.u32();  // place
+    uint32_t options = c.args.u32();
+    uint64_t mask = c.args.u32();
+    mask |= uint64_t(c.args.u32()) << 32;
+    GuestAddr callback = c.args.ptr(), refcon = c.args.ptr();
+    if (!callback) return c.ret(0);
+    tapRuntime = &c.rt;
+    auto *tap = new ListeningTap;
+    tap->callback = callback, tap->refcon = refcon, tap->mask = mask;
+    CFMachPortRef port = CFMachPortCreate(kCFAllocatorDefault, [](CFMachPortRef, void *, CFIndex, void *) {}, nullptr, nullptr);
+    if (!port) return c.ret(0);
+    tap->port = c.rt.bridge().toGuest((__bridge id)port);  // the guest owns the +1
+    CFRunLoopSourceContext context = {0, tap, nullptr, nullptr, nullptr, nullptr, nullptr, tapScheduled, tapCancelled, tapPerform};
+    tap->source = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &context);
+    tap->poll = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+    dispatch_source_set_timer(tap->poll, DISPATCH_TIME_NOW, NSEC_PER_SEC / 60, NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(tap->poll, ^{ tapPoll(tap); });
+    dispatch_resume(tap->poll);
+    {
+        std::lock_guard guard(tapsLock);
+        listeningTaps[tap->port] = tap;
+    }
+    log("CGEventTapCreate: a listening tap (options %u, mask 0x%llx), fed the pointer's moves and the modifier keys",
+        options, (unsigned long long)mask);
+    c.ret(tap->port);
+}
 B32_THUNK(_CGEventTapCreateForPSN) { c.ret(0); }
+// void CGEventTapEnable(CFMachPortRef, bool)
+B32_THUNK(_CGEventTapEnable) {
+    GuestAddr port = c.args.ptr();
+    bool on = c.args.u32() & 0xFF;
+    if (ListeningTap *tap = tapOf(port)) tap->enabled = on;
+}
+// bool CGEventTapIsEnabled(CFMachPortRef)
+B32_THUNK(_CGEventTapIsEnabled) {
+    ListeningTap *tap = tapOf(c.args.ptr());
+    c.ret(tap && tap->enabled ? 1 : 0);
+}
+// CFRunLoopSourceRef CFMachPortCreateRunLoopSource(CFAllocatorRef, CFMachPortRef, CFIndex order): a listening tap's
+// own source (+1 for the guest); for any other port the host's.
+B32_THUNK(_CFMachPortCreateRunLoopSource) {
+    c.args.ptr();
+    GuestAddr port = c.args.ptr();
+    CFIndex order = c.args.i32();
+    if (ListeningTap *tap = tapOf(port)) {
+        CFRetain(tap->source);
+        return c.ret(c.rt.bridge().toGuest((__bridge id)tap->source));
+    }
+    auto host = (CFMachPortRef)c.rt.bridge().toHost(port);
+    CFRunLoopSourceRef source = host ? CFMachPortCreateRunLoopSource(kCFAllocatorDefault, host, order) : nullptr;
+    c.ret(source ? c.rt.bridge().toGuest((__bridge id)source) : 0);
+}
 // TextEncoding CreateTextEncoding(base, variant, format): the base encoding, with the variant and format in
 // their bits as the Text Encoding Converter packs them.
 B32_THUNK(_CreateTextEncoding) {
