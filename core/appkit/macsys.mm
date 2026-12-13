@@ -2074,6 +2074,10 @@ B32_THUNK(_Gestalt) {
 #endif
         break;
     case 'cfrg': value = 1; break;       // the Code Fragment Manager is present
+    // The Folder Manager (gestaltFindFolderAttr, Gestalt.h): present (bit 0), FolderDesc calls (1), aliases followed
+    // (2), the extended calls (3), domains (4) and the FSRef calls (5). Mike's Marbles finds its preferences folder
+    // only when bit 0 is set, and its shareware check quits the game without the file.
+    case 'fold': value = 0x3F; break;
     // The file system's attributes (Gestalt.h's gestaltFSAttr bits: FSSpec calls, HFS Plus APIs, POSIX paths for
     // conversion, ...): the host's own answer. Xerces-C's Mac file code chooses its calls by them, and with no answer
     // couldn't open Enigma's schema files.

@@ -1712,10 +1712,10 @@ std::string forkPath(const std::string &path) {
 }
 
 // A guest Handle: a pointer to a pointer to the bytes.
-#if defined(B32_GUEST_BIG_ENDIAN)
 // A resource's bytes as its file holds them. The host's Resource Manager swaps Apple's own types (STR#, DITL, crsr,
 // snd and others; checked 1 December 2026 on Cythera's forks: a STR# count of 00 04 came back as 04 00) into the
-// host's order for a little-endian program, which a big-endian guest must not see, and there is no call left that
+// host's order for a little-endian program, which a big-endian guest must not see (and resourceBytes' readers,
+// which read the Mac's order, for either guest), and there is no call left that
 // turns it off (RegisterResourceEndianFilter is not in Mac OS X). So the guest's copy is read from the file: the
 // resource map of the fork the resource came from, found through its file reference number. False when it isn't
 // in a file (a resource the program added) or the fork can't be read.
@@ -1785,7 +1785,6 @@ bool rawResource(Handle host, std::vector<uint8_t> &out) {
     fclose(f);
     return ok;
 }
-#endif
 // The guest's copy of a loaded resource's bytes, put under `master`.
 // The program's flipper for the resource's type (CoreEndianInstallFlipper) run on the guest's copy: an i386 guest
 // only. CoreEndianFlipProc(OSType domain, OSType type, short id, void *data, ByteCount size, Boolean currentlyNative,
@@ -2300,9 +2299,23 @@ B32_THUNK(_UpdateResFile) {
 }
 // void FSpCreateResFile(const FSSpec *, OSType creator, OSType type, ScriptCode): the file made if it isn't there,
 // with an empty resource map in its resource fork.
+namespace {
+void createResFile(const std::string &path, uint32_t creator, uint32_t type, bool setInfo);
+}
 B32_THUNK(_FSpCreateResFile) {
     std::string path = specPath(c, c.args.ptr());
     uint32_t creator = c.args.u32(), type = c.args.u32();
+    createResFile(path, creator, type, true);
+}
+// void HCreateResFile(short vRefNum, long dirID, ConstStr255Param fileName): FSpCreateResFile's, the file's type and
+// creator left as they are (Mike's Marbles makes its preferences file so).
+B32_THUNK(_HCreateResFile) {
+    int16_t volume = int16_t(c.args.u32());
+    int32_t dir = directoryOn(volume, c.args.i32());
+    createResFile(resolve(dir, pascalString(c, c.args.ptr())), 0, 0, false);
+}
+namespace {
+void createResFile(const std::string &path, uint32_t creator, uint32_t type, bool setInfo) {
     int fd = open(path.c_str(), O_WRONLY | O_CREAT, 0644);
     if (fd >= 0) close(fd);
     FSRef ref;
@@ -2311,15 +2324,16 @@ B32_THUNK(_FSpCreateResFile) {
     FSGetResourceForkName(&resourceFork);
     FSCreateResourceFork(&ref, resourceFork.length, resourceFork.unicode, 0);
     FSCatalogInfo info;
-    if (FSGetCatalogInfo(&ref, kFSCatInfoFinderInfo, &info, nullptr, nullptr, nullptr) == noErr) {
+    if (setInfo && FSGetCatalogInfo(&ref, kFSCatInfoFinderInfo, &info, nullptr, nullptr, nullptr) == noErr) {
         auto *finder = reinterpret_cast<FileInfo *>(info.finderInfo);
         finder->fileType = type;
         finder->fileCreator = creator;
         FSSetCatalogInfo(&ref, kFSCatInfoFinderInfo, &info);
     }
     static const bool trace = getenv("B32_TRACE_RESFILES") != nullptr;
-    if (trace) log("FSpCreateResFile(%s)", path.c_str());
+    if (trace) log("CreateResFile(%s)", path.c_str());
 }
+}  // namespace
 // short HOpenResFile(short vRefNum, long dirID, ConstStr255Param name, SInt8 permission)
 B32_THUNK(_HOpenResFile) {
     int16_t volume = int16_t(c.args.u32());
@@ -2349,9 +2363,9 @@ bool b32::appkit::resourceBytes(uint32_t type, int16_t id, std::vector<uint8_t> 
     Handle h = GetResource(type, id);
     if (!h) return false;
     Size size = GetHandleSize(h);
-#if defined(B32_GUEST_BIG_ENDIAN)
+    // The file's own bytes for either guest, which the callers read in the Mac's order: for an i386 one the host
+    // swaps Apple's types, 'MBAR' among them (Mike's Marbles' menus 500 and 501 came out as -3071 and -2815).
     if (rawResource(h, out) && Size(out.size()) == size) return true;
-#endif
     out.assign(reinterpret_cast<const uint8_t *>(*h), reinterpret_cast<const uint8_t *>(*h) + size);
     return true;
 }

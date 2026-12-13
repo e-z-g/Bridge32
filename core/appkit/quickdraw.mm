@@ -19,6 +19,7 @@
 #include <ImageIO/ImageIO.h>
 
 #include <algorithm>
+#include <iterator>
 #include <cmath>
 #include <cstdlib>
 #include <atomic>
@@ -1233,6 +1234,68 @@ B32_THUNK(_RectRgn) {
     GuestAddr handle = c.args.ptr(), rect = c.args.ptr();
     setRectRegion(c, handle, c.mem.read<int16_t>(rect), c.mem.read<int16_t>(rect + 2), c.mem.read<int16_t>(rect + 4),
                   c.mem.read<int16_t>(rect + 6));
+}
+// OSErr BitMapToRegion(RgnHandle, const BitMap *): the set pixels of a one-bit bitmap (baseAddr 0, rowBytes 4,
+// bounds 6, most significant bit first) as a region in the bitmap's coordinates. Built row by row: the x's where
+// being inside changes in a row, kept where they differ from the row above's (the region's own rows). A PixMap
+// (rowBytes' top bit) is refused, as the call takes only one-bit ones here; a record past 32767 bytes is rgnTooBigError
+// (-147, MacErrors.h). Mike's Marbles makes its marbles' shapes so.
+B32_THUNK(_BitMapToRegion) {
+    GuestAddr handle = c.args.ptr(), map = c.args.ptr();
+    if (!handle || !map) return c.ret(uint32_t(-50));  // paramErr
+    GuestAddr base = c.mem.read<uint32_t>(map);
+    uint16_t rowBytesField = c.mem.read<uint16_t>(map + 4);
+    if (rowBytesField & 0x8000) return c.ret(uint32_t(int32_t(-148)));  // pixmapTooDeepErr
+    uint32_t rowBytes = rowBytesField & 0x3FFF;
+    int top = c.mem.read<int16_t>(map + 6), left = c.mem.read<int16_t>(map + 8);
+    int bottom = c.mem.read<int16_t>(map + 10), right = c.mem.read<int16_t>(map + 12);
+    int width = right - left, height = bottom - top;
+    if (width <= 0 || height <= 0 || !base || rowBytes * 8 < uint32_t(width)) {
+        setRectRegion(c, handle, 0, 0, 0, 0);
+        return c.ret(0);
+    }
+    std::vector<int16_t> words = {0, 0, 0, 0, 0};  // rgnSize and the bounds, filled in at the end
+    std::vector<int> previous, current, changed;
+    int minX = INT32_MAX, maxX = INT32_MIN, minY = INT32_MAX, maxY = INT32_MIN;
+    std::vector<uint8_t> row(rowBytes);
+    for (int y = 0; y <= height; y++) {
+        current.clear();
+        if (y < height) {
+            std::memcpy(row.data(), c.mem.ptr<uint8_t>(base + GuestAddr(y) * rowBytes), rowBytes);
+            bool inside = false;
+            for (int x = 0; x <= width; x++) {
+                bool set = x < width && (row[x >> 3] & (0x80 >> (x & 7)));
+                if (set != inside) current.push_back(left + x), inside = set;
+                if (set) minX = std::min(minX, left + x), maxX = std::max(maxX, left + x + 1),
+                         minY = std::min(minY, top + y), maxY = std::max(maxY, top + y + 1);
+            }
+        }
+        changed.clear();
+        std::set_symmetric_difference(previous.begin(), previous.end(), current.begin(), current.end(),
+                                      std::back_inserter(changed));
+        if (!changed.empty()) {
+            words.push_back(int16_t(top + y));
+            for (int x : changed) words.push_back(int16_t(x));
+            words.push_back(0x7FFF);
+        }
+        previous.swap(current);
+        if (words.size() * 2 > 32766) return c.ret(uint32_t(int32_t(-147)));
+    }
+    if (minX > maxX) {
+        setRectRegion(c, handle, 0, 0, 0, 0);
+        return c.ret(0);
+    }
+    words.push_back(0x7FFF);
+    // A rectangle is the bounds alone: two rows of two x's, the first at the top and the second at the bottom.
+    if (words.size() == 5 + 4 * 2 + 1 && words[5] == minY && words[6] == minX && words[7] == maxX &&
+        words[9] == maxY && words[10] == minX && words[11] == maxX)
+        words.resize(5);
+    words[0] = int16_t(words.size() * 2);
+    words[1] = int16_t(minY), words[2] = int16_t(minX), words[3] = int16_t(maxY), words[4] = int16_t(maxX);
+    std::vector<uint8_t> record(words.size() * 2);
+    for (size_t i = 0; i < words.size(); i++) record[i * 2] = uint8_t(uint16_t(words[i]) >> 8), record[i * 2 + 1] = uint8_t(words[i]);
+    setRegion(c, handle, record.data(), uint32_t(record.size()));
+    c.ret(0);
 }
 // void OpenRgn(void), CloseRgn(RgnHandle): the rectangles, round rectangles and ovals framed in between make the region
 // (each by its bounding rectangle, exclusive-or with the rest), and draw nothing; lines drawn add nothing (Key Caps

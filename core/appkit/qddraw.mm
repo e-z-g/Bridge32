@@ -1659,6 +1659,15 @@ B32_THUNK(_SetClip) {
     if (r.rect && r.top <= -32000 && r.left <= -32000 && r.bottom >= 32000 && r.right >= 32000) bytes.clear();
     b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &p) { p.clip = bytes; });
 }
+// void SetPortClipRegion(CGrafPtr, RgnHandle): SetClip's for any port (Mike's Marbles clips its offscreen worlds so).
+B32_THUNK(_SetPortClipRegion) {
+    GuestAddr port = c.args.ptr();
+    std::vector<uint8_t> bytes = regionBytes(c.mem, c.args.ptr());
+    if (!port) return;
+    Region r = bytes.empty() ? Region{} : regionFromBytes(bytes.data(), bytes.size(), kGuestBigEndian);
+    if (r.rect && r.top <= -32000 && r.left <= -32000 && r.bottom >= 32000 && r.right >= 32000) bytes.clear();
+    b32::appkit::editPortState(port, [&](PortState &p) { p.clip = bytes; });
+}
 namespace {
 void copyClip(Call &c, GuestAddr port, GuestAddr handle);
 }

@@ -5067,6 +5067,15 @@ B32_THUNK(_IsWindowHilited) {
 // void DrawGrowIcon(WindowRef): the window's frame has its own resize corner.
 B32_THUNK(_DrawGrowIcon) { c.args.ptr(); }
 // void SetItemCmd(MenuRef, short item, CharParameter): SetMenuItemCommandKey's character key.
+// void GetItemCmd(MenuRef, MenuItemIndex, CharParameter *cmdChar): the item's key equivalent, upper case as menus
+// hold it, or 0.
+B32_THUNK(_GetItemCmd) {
+    NSMenuItem *item = itemArg(c);
+    GuestAddr out = c.args.ptr();
+    NSString *key = item.keyEquivalent;
+    uint16_t ch = key.length == 1 ? [key characterAtIndex:0] : 0;
+    if (out) c.mem.write<uint16_t>(out, ch < 0x80 ? uint16_t(toupper(ch)) : 0);
+}
 B32_THUNK(_SetItemCmd) {
     NSMenuItem *item = itemArg(c);
     uint8_t key = uint8_t(c.args.u32());
@@ -5485,6 +5494,27 @@ B32_THUNK(_SetMenuItemTextWithCFString) {
     id text = object(c);
     if (item) item.title = [text isKindOfClass:[NSString class]] ? (NSString *)text : @"";
     c.ret(item ? 0 : uint32_t(-5604));
+}
+// StringPtr GetMenuTitle(MenuRef, Str255 title) and void SetMenuTitle(MenuRef, ConstStr255Param): the title as a
+// Mac Roman Pascal string (Menus.h; Mike's Marbles sets its menus' titles from strings of its own).
+B32_THUNK(_GetMenuTitle) {
+    CMenu *menu = menuOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!out) return c.ret(0);
+    NSData *bytes = [(menu && menu->menu.title ? menu->menu.title : @"") dataUsingEncoding:NSMacOSRomanStringEncoding
+                                                                    allowLossyConversion:YES];
+    uint8_t length = uint8_t(std::min<NSUInteger>(bytes.length, 255));
+    c.mem.write<uint8_t>(out, length);
+    c.mem.copyIn(out + 1, bytes.bytes, length);
+    c.ret(out);
+}
+B32_THUNK(_SetMenuTitle) {
+    CMenu *menu = menuOf(c.args.ptr());
+    GuestAddr text = c.args.ptr();
+    if (!menu || !text) return;
+    NSString *title = [[[NSString alloc] initWithBytes:c.mem.ptr<char>(text + 1) length:c.mem.read<uint8_t>(text)
+                                              encoding:NSMacOSRomanStringEncoding] autorelease];
+    menu->menu.title = title ?: @"";
 }
 B32_THUNK(_SetMenuTitleWithCFString) {
     CMenu *menu = menuOf(c.args.ptr());
