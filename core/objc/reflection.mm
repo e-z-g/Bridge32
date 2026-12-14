@@ -204,9 +204,14 @@ B32_THUNK(_class_addMethod) {
 // {obsolete, method_count, {SEL, types, IMP}...}, i386 12 bytes a method. A list added later is searched first, so
 // its methods replace ones of the same selector. PyObjC 1.x (Ren'Py's games through py2app) adds its methods this way.
 B32_THUNK(_class_addMethods) {
+    GuestAddr record = c.cpu.arg(0);
     ClassInfo *cls = classArg(c);
     GuestAddr list = c.args.ptr();
-    if (!cls || !list) return;
+    if (!list) return;
+    if (!cls) {  // a record objc_addClass hasn't had yet (PyObjC 1.x builds its classes so)
+        if (record) bridge(c).addPendingLegacyMethods(record, list);
+        return;
+    }
     int32_t count = c.mem.read<int32_t>(list + 4);
     for (int32_t i = 0; i < count; i++) {
         GuestAddr m = list + 8 + uint32_t(i) * 12;
@@ -280,14 +285,29 @@ const GuestIvar *findIvar(ClassInfo *cls, const std::string &name) {
             if (ivar.name == name) return &ivar;
     return nullptr;
 }
-uint32_t ivarOffset(Call &c, GuestAddr ivar) { return c.mem.read<uint32_t>(c.mem.read<uint32_t>(ivar)); }
+// An Ivar is the Objective-C 1 runtime's struct objc_ivar { name, type, int offset } (objc-class.h, 10.4u SDK), which
+// code of that time reads itself: PyObjC 1.x adds ivar_offset at +8 to the object (Shadow Runner 2210); handed the
+// modern ivar_t, it added the type string's address. A class read from a legacy record has that record; one made at
+// run time gets one, its offset as it stands then.
+GuestAddr legacyIvar(Call &c, const GuestIvar *ivar) {
+    if (!ivar) return 0;
+    if (!ivar->legacy) {
+        GuestAddr record = c.heap.calloc(1, 12);
+        c.mem.write<uint32_t>(record, c.mem.read<uint32_t>(ivar->entry + 4));
+        c.mem.write<uint32_t>(record + 4, c.mem.read<uint32_t>(ivar->entry + 8));
+        c.mem.write<uint32_t>(record + 8, c.mem.read<uint32_t>(ivar->offsetVar));
+        const_cast<GuestIvar *>(ivar)->legacy = record;
+    }
+    return ivar->legacy;
+}
+uint32_t ivarOffset(Call &c, GuestAddr ivar) { return c.mem.read<uint32_t>(ivar + 8); }
 }  // namespace
 
 B32_THUNK(_class_getInstanceVariable) {
     ClassInfo *cls = classArg(c);
     GuestAddr name = c.args.ptr();
     const GuestIvar *ivar = cls && name ? findIvar(cls, c.mem.cstr(name)) : nullptr;
-    c.ret(ivar ? ivar->entry : 0);
+    c.ret(legacyIvar(c, ivar));
 }
 // const char **objc_copyImageNames(unsigned int *outCount): the app's own
 // executable, the image SDKs search for their classes.
@@ -307,7 +327,7 @@ B32_THUNK(_class_copyIvarList) {
     std::vector<GuestAddr> entries;
     if (cls && cls->isGuest)
         for (const auto &ivar : cls->ivars)
-            if (ivar.entry) entries.push_back(ivar.entry);
+            if (ivar.entry) entries.push_back(legacyIvar(c, &ivar));
     if (outCount) c.mem.write<uint32_t>(outCount, uint32_t(entries.size()));
     if (entries.empty()) {
         c.ret(0);
@@ -326,8 +346,8 @@ B32_THUNK(_class_getInstanceSize) {
     c.ret(cls ? cls->instanceSize : 0);
 }
 B32_THUNK(_class_getIvarLayout) { c.ret(0); }
-B32_THUNK(_ivar_getName) { c.ret(fieldOf(c, c.args.ptr(), 4)); }
-B32_THUNK(_ivar_getTypeEncoding) { c.ret(fieldOf(c, c.args.ptr(), 8)); }
+B32_THUNK(_ivar_getName) { c.ret(fieldOf(c, c.args.ptr(), 0)); }
+B32_THUNK(_ivar_getTypeEncoding) { c.ret(fieldOf(c, c.args.ptr(), 4)); }
 B32_THUNK(_ivar_getOffset) {
     GuestAddr ivar = c.args.ptr();
     c.ret(ivar ? ivarOffset(c, ivar) : 0);
@@ -347,7 +367,7 @@ B32_THUNK(_object_getInstanceVariable) {
     ClassInfo *cls = object ? bridge(c).classOf(object) : nullptr;
     const GuestIvar *ivar = cls ? findIvar(cls, c.mem.cstr(name)) : nullptr;
     if (out) c.mem.write<uint32_t>(out, ivar ? c.mem.read<uint32_t>(object + c.mem.read<uint32_t>(ivar->offsetVar)) : 0);
-    c.ret(ivar ? ivar->entry : 0);
+    c.ret(legacyIvar(c, ivar));
 }
 // Ivar object_setInstanceVariable(id, const char *name, void *value)
 B32_THUNK(_object_setInstanceVariable) {
@@ -355,7 +375,7 @@ B32_THUNK(_object_setInstanceVariable) {
     ClassInfo *cls = object ? bridge(c).classOf(object) : nullptr;
     const GuestIvar *ivar = cls ? findIvar(cls, c.mem.cstr(name)) : nullptr;
     if (ivar) c.mem.write<uint32_t>(object + c.mem.read<uint32_t>(ivar->offsetVar), value);
-    c.ret(ivar ? ivar->entry : 0);
+    c.ret(legacyIvar(c, ivar));
 }
 B32_THUNK(_object_getIndexedIvars) {
     GuestAddr object = c.args.ptr();

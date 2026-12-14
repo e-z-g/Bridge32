@@ -124,7 +124,7 @@ GuestAddr Bridge::makeLegacyRo(uint32_t flags, GuestAddr name, GuestAddr methods
     return ro;
 }
 
-ClassInfo *Bridge::realizeLegacyClass(GuestAddr addr) {
+ClassInfo *Bridge::realizeLegacyClass(GuestAddr addr, ClassInfo *knownSuper) {
     std::lock_guard guard(lock_);
     if (ClassInfo *existing = classInfo(addr)) return existing;
     GuestMemory &mem = rt_.mem();
@@ -132,8 +132,8 @@ ClassInfo *Bridge::realizeLegacyClass(GuestAddr addr) {
     GuestAddr metaAddr = mem.read<uint32_t>(addr + kIsa);
     GuestAddr nameAddr = mem.read<uint32_t>(addr + kName);
     GuestAddr superName = mem.read<uint32_t>(addr + kSuper);
-    ClassInfo *super = nullptr;
-    if (superName) {
+    ClassInfo *super = knownSuper;
+    if (!super && superName) {
         std::string name = mem.cstr(superName);
         auto inImage = legacyClasses_.find(name);
         super = inImage != legacyClasses_.end() ? realizeLegacyClass(inImage->second) : classNamed(name);
@@ -183,7 +183,7 @@ ClassInfo *Bridge::realizeLegacyClass(GuestAddr addr) {
             mem.write<uint32_t>(entry + 12, align);
             mem.write<uint32_t>(entry + 16, size);
             instanceStart = std::min(instanceStart, mem.read<uint32_t>(offsetVar));
-            cls->ivars.push_back({name ? mem.cstr(name) : "", offsetVar, type ? mem.cstr(type) : "", entry});
+            cls->ivars.push_back({name ? mem.cstr(name) : "", offsetVar, type ? mem.cstr(type) : "", entry, legacy});
         }
     }
 
@@ -200,6 +200,66 @@ ClassInfo *Bridge::realizeLegacyClass(GuestAddr addr) {
     meta->ro = makeLegacyRo(kRoFlagMeta, nameAddr, metaMethods, 0, 0, 0, 0, 0);
 
     finishGuestClass(cls);
+    return cls;
+}
+
+// void objc_addClass(Class) (objc-runtime.h, 10.4u SDK): a class record made at run time, as PyObjC 1.x makes one for
+// each Python subclass (pygame's PyGameAppDelegate: Shadow Runner 2210). Unlike one in an image, its super_class is
+// the superclass itself, and its methodLists, unless CLS_NO_METHOD_ARRAY (0x4000) is set, an array of method lists
+// that ends at -1 (or NULL). The record is read as an image's is, with the lists taken in, and left as it was made.
+void Bridge::addPendingLegacyMethods(GuestAddr record, GuestAddr list) {
+    std::lock_guard guard(lock_);
+    pendingLegacyMethods_[record].push_back(list);
+}
+ClassInfo *Bridge::addLegacyClass(GuestAddr addr) {
+    std::lock_guard guard(lock_);
+    if (!addr) return nullptr;
+    if (ClassInfo *existing = classInfo(addr)) return existing;
+    GuestMemory &mem = rt_.mem();
+    constexpr uint32_t kNoMethodArray = 0x4000;
+    GuestAddr metaAddr = mem.read<uint32_t>(addr + kIsa);
+    GuestAddr superField = mem.read<uint32_t>(addr + kSuper);
+    ClassInfo *super = superField ? classInfo(superField) : nullptr;
+    if (super && super->isMeta) super = super->instance;
+    // The lists of an array record, set aside while the record is read and added after.
+    auto takeLists = [&](GuestAddr record) {
+        std::vector<GuestAddr> lists;
+        GuestAddr field = mem.read<uint32_t>(record + kMethods);
+        if (!field || (mem.read<uint32_t>(record + kInfo) & kNoMethodArray)) return std::make_pair(field, lists);
+        for (uint32_t i = 0; i < 64; i++) {
+            GuestAddr list = mem.read<uint32_t>(field + i * 4);
+            if (!list || list == 0xffffffffu) break;
+            lists.push_back(list);
+        }
+        mem.write<uint32_t>(record + kMethods, 0);
+        return std::make_pair(field, lists);
+    };
+    auto [classField, classLists] = takeLists(addr);
+    auto [metaField, metaLists] = metaAddr ? takeLists(metaAddr) : std::make_pair(GuestAddr(0), std::vector<GuestAddr>{});
+    // Lists class_addMethods was given before the record was added (PyObjC adds its methods so), newest last.
+    auto pending = [&](GuestAddr record, std::vector<GuestAddr> &lists) {
+        auto it = pendingLegacyMethods_.find(record);
+        if (it == pendingLegacyMethods_.end()) return;
+        lists.insert(lists.begin(), it->second.rbegin(), it->second.rend());
+        pendingLegacyMethods_.erase(it);
+    };
+    pending(addr, classLists);
+    if (metaAddr) pending(metaAddr, metaLists);
+    if (!super && superField) super = classNamed(mem.cstr(superField));  // a name, as in an image
+    ClassInfo *cls = realizeLegacyClass(addr, super);
+    // The array's first list is searched first: added last, as class_addMethods adds a list, the host side too.
+    auto addList = [&](ClassInfo *to, GuestAddr list) {
+        int32_t count = mem.read<int32_t>(list + 4);
+        for (int32_t i = 0; i < count; i++) {
+            GuestAddr m = list + 8 + uint32_t(i) * 12;
+            GuestAddr sel = mem.read<uint32_t>(m), types = mem.read<uint32_t>(m + 4), imp = mem.read<uint32_t>(m + 8);
+            if (sel && imp) addMethod(to, sel, imp, types ? mem.cstr(types) : "", true);
+        }
+    };
+    for (auto it = classLists.rbegin(); it != classLists.rend(); ++it) addList(cls, *it);
+    for (auto it = metaLists.rbegin(); it != metaLists.rend(); ++it) addList(cls->meta, *it);
+    mem.write<uint32_t>(addr + kMethods, classField);
+    if (metaAddr) mem.write<uint32_t>(metaAddr + kMethods, metaField);
     return cls;
 }
 

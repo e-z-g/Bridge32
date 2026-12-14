@@ -77,6 +77,9 @@ struct GuestIvar {
     GuestAddr offsetVar;  // the guest's OBJC_IVAR_$ variable
     std::string type;
     GuestAddr entry = 0;  // its ivar_t { offset *, name, type, alignment, size }
+    // The Objective-C 1 struct objc_ivar { name, type, int offset } the guest is handed (Ivar on i386 and PowerPC):
+    // a legacy class's own record, else one made when first asked for (reflection.mm).
+    GuestAddr legacy = 0;
 };
 
 struct ClassInfo {
@@ -265,6 +268,10 @@ public:
     // A class by name: guest classes first, then host classes.
     ClassInfo *classNamed(const std::string &name);
     ClassInfo *stubForName(const std::string &name);
+    // objc_addClass: an Objective-C 1 class record made at run time (LegacyImage.mm).
+    ClassInfo *addLegacyClass(GuestAddr cls);
+    // class_addMethods on a record not yet added: kept for objc_addClass.
+    void addPendingLegacyMethods(GuestAddr record, GuestAddr list);
 
 private:
     ClassInfo *makeStub(Class hostClass, const std::string &name);
@@ -274,7 +281,7 @@ private:
     void addCategoryMethods(ClassInfo *cls, const char *category, GuestAddr instanceMethods, GuestAddr classMethods);
     // Legacy __OBJC images (LegacyImage.mm).
     void setupLegacyImage(const Image &image);
-    ClassInfo *realizeLegacyClass(GuestAddr cls);
+    ClassInfo *realizeLegacyClass(GuestAddr cls, ClassInfo *knownSuper = nullptr);
     GuestAddr makeLegacyProtocolList(GuestAddr list);
     GuestAddr makeLegacyDescriptionList(GuestAddr list);
     void prepareLegacyMethods(GuestAddr list);
@@ -346,6 +353,7 @@ private:
     std::unordered_map<GuestAddr, std::string> guestProtocols_;  // protocol_t -> name
     std::unordered_map<std::string, GuestAddr> guestProtocolByName_;
     std::unordered_map<GuestAddr, GuestAddr> legacyProtocols_;  // the guest's protocol -> its modern protocol_t
+    std::unordered_map<GuestAddr, std::vector<GuestAddr>> pendingLegacyMethods_;  // addPendingLegacyMethods
     std::unordered_map<std::string, GuestAddr> legacyClasses_;   // while reading a legacy image, by name
     Protocol *hostProtocol(const std::string &name);
     std::recursive_mutex initLock_;

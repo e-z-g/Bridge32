@@ -7,6 +7,7 @@
 #include "core/thunks/Format.h"
 
 #import <Foundation/Foundation.h>
+#include <cstring>
 #include <vector>
 #include <objc/objc-sync.h>
 #include <objc/runtime.h>
@@ -155,14 +156,43 @@ B32_THUNK(_objc_getClass) {
 }
 // int objc_getClassList(Class *buffer, int count): the app's own classes;
 // SDKs look through them for subclasses of their own.
+// int objc_getClassList(Class *buffer, int count): the guest's classes, then the host's from the public system
+// frameworks (/System/Library/Frameworks), libobjc (NSObject) and Bridge32's stand-ins for system classes, names
+// that start with an underscore left out, as guest stubs. PyObjC 1.x's loadBundle puts every listed class into the module it fills (Foundation, AppKit); with
+// the guest's alone, pygame's `from Foundation import *` gave no NSObject (Shadow Runner 2210). The host's list is
+// taken once.
 B32_THUNK(_objc_getClassList) {
     GuestAddr buffer = c.args.ptr();
     int32_t count = c.args.i32();
     std::vector<GuestAddr> classes = bridge(c).guestClasses();
+    static std::vector<Class> hostClasses = [] {
+        std::vector<Class> found;
+        const char *libobjc = class_getImageName([NSObject class]);  // NSObject's, Foundation's until 10.8
+        // Bridge32's own stand-ins for the classes the system no longer has (compat.mm: NSAppleMenuController, which
+        // pygame 1.7's macosx.py makes).
+        const char *own = class_getImageName(objc_getClass("NSAppleMenuController")) ?: "";
+        unsigned int n = 0;
+        Class *all = objc_copyClassList(&n);
+        for (unsigned int i = 0; i < n; i++) {
+            const char *name = class_getName(all[i]), *image = class_getImageName(all[i]);
+            if (name[0] == '_' || std::strchr(name, '.') || !image) continue;
+            bool standIn = std::strcmp(image, own) == 0 && (std::strncmp(name, "NS", 2) == 0 || std::strncmp(name, "QT", 2) == 0);
+            if (std::strncmp(image, "/System/Library/Frameworks/", 27) != 0 && std::strcmp(image, libobjc) != 0 && !standIn)
+                continue;
+            found.push_back(all[i]);
+        }
+        free(all);
+        return found;
+    }();
+    for (Class host : hostClasses)
+        if (ClassInfo *stub = bridge(c).stubFor(host)) classes.push_back(stub->addr);
     for (int32_t i = 0; buffer && i < count && size_t(i) < classes.size(); i++)
         c.mem.write<uint32_t>(buffer + uint32_t(i) * 4, classes[size_t(i)]);
     c.ret(uint32_t(classes.size()));
 }
+
+// void objc_addClass(Class): the Objective-C 1 runtime's (Bridge::addLegacyClass).
+B32_THUNK(_objc_addClass) { bridge(c).addLegacyClass(c.args.ptr()); }
 
 // BOOL class_conformsToProtocol(Class, Protocol *): a guest Protocol is a
 // protocol_t { isa, name, ... }.
