@@ -134,6 +134,8 @@ public:
     // Whether the address is an object the bridge handed the guest (a handle or an alias), without toHost's checks
     // and fatal ends: an out slot's leftover contents are tested with it.
     bool knowsObject(GuestAddr object);
+    // Whether the address is one of the guest's own constant CFStrings (a CFSTR in an image, or one made loose).
+    bool isConstantString(GuestAddr object);
     GuestAddr toGuest(id object);
 
     // Makes a guest address that isn't a bridged object (a framework's global,

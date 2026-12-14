@@ -1595,6 +1595,13 @@ bool Bridge::knowsObject(GuestAddr addr) {
     return aliases_.count(addr) || handleByGuest_.count(addr);
 }
 
+bool Bridge::isConstantString(GuestAddr addr) {
+    std::lock_guard guard(lock_);
+    for (auto [begin, end] : cfstringSections_)
+        if (addr >= begin && addr < end) return true;
+    return looseCfstrings_.count(addr) != 0;
+}
+
 id Bridge::toHost(GuestAddr addr) {
     if (!addr) return nil;
     std::unique_lock guard(lock_);

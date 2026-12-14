@@ -36,8 +36,8 @@ constexpr CFunction kCoreFoundation[] = {
     {"CFDictionaryGetCount", "z:o"},
     
     {"CFPreferencesAppSynchronize", "B:o"}, {"CFPreferencesCopyAppValue", "o:oo"},
-    {"CFPreferencesCopyKeyList", "o:ooo"}, {"CFPreferencesSetValue", "v:ooooo"}, {"CFPreferencesSynchronize", "B:ooo"},
-    {"CFPreferencesSetAppValue", "v:ooo"}, {"CFPreferencesGetAppBooleanValue", "B:oop"},
+    {"CFPreferencesCopyKeyList", "o:ooo"}, {"CFPreferencesSynchronize", "B:ooo"},
+    {"CFPreferencesGetAppBooleanValue", "B:oop"},
     {"CFPreferencesGetAppIntegerValue", "z:oop"},
     {"CFRunLoopGetCurrent", "o:"}, {"CFRunLoopGetMain", "o:"}, {"CFRunLoopPerformBlock", "v:ooo"},
     {"CFRunLoopWakeUp", "v:o"}, {"CFRunLoopRun", "v:"},
@@ -120,7 +120,7 @@ constexpr CFunction kCoreFoundation[] = {
     {"CFBundleCopyBundleLocalizations", "o:o"}, {"CFBundleCopyPreferredLocalizationsFromArray", "o:o"}, {"CFBundleCopyLocalizationsForPreferences", "o:oo"},
     {"CFBundleCopyResourceURLsOfTypeForLocalization", "o:oooo"},
     {"CFPreferencesCopyValue", "o:oooo"}, {"CFTimeZoneCreateWithName", "o:oou"},
-    {"CFRunLoopAddCommonMode", "v:oo"}, {"CFPropertyListCreateXMLData", "o:oo"}, {"CFShow", "v:o"},
+    {"CFRunLoopAddCommonMode", "v:oo"}, {"CFShow", "v:o"},
     {"CFWriteStreamGetStatus", "z:o"}, {"CFTreeGetChildCount", "z:o"}, {"CFTreeGetChildAtIndex", "o:oz"},
     {"CFCopyDescription", "o:o"}, {"CFDateCompare", "z:oop"},
     {"CFArrayAppendArray", "v:oozz"}, {"CFArrayRemoveValueAtIndex", "v:oz"},
@@ -1399,6 +1399,69 @@ B32_THUNK(_CFURLCreateDataAndPropertiesFromResource) {
     if (propertiesOut) c.mem.write<uint32_t>(propertiesOut, 0);
     if (errorOut) c.mem.write<int32_t>(errorOut, data ? 0 : kCFURLResourceNotFoundError);
     c.ret(data ? 1 : 0);
+}
+
+namespace {
+// A property list as CF reads it: a collection made with no callbacks (raw, kRawValues and kRawKeys) holds the guest's
+// addresses as they were given, which on a Mac are the objects themselves when the program put CF objects in it. Kill
+// Monty keeps its scores in arrays from CFArrayCreateMutable(NULL, 0, NULL), filled with CFStrings and CFNumbers, and
+// saves them with CFPreferencesSetAppValue: CF took the addresses for objects and Bridge32 crashed as the game ended.
+// Copied here with each raw value or key that is an object the guest holds turned into that object, and the
+// collections inside done the same; a raw value that is no object is left out.
+id plistValue(Call &c, id value) {
+    if (!value) return nil;
+    auto object = [&](const void *raw) -> id {
+        GuestAddr addr = GuestAddr(uintptr_t(raw));
+        return bridge(c).knowsObject(addr) || bridge(c).isConstantString(addr) ? bridge(c).toHost(addr) : nil;
+    };
+    CFTypeID type = CFGetTypeID((CFTypeRef)value);
+    if (type == CFArrayGetTypeID()) {
+        bool raw = rawFlags(value) & kRawValues;
+        CFIndex n = CFArrayGetCount((CFArrayRef)value);
+        NSMutableArray *out = [NSMutableArray arrayWithCapacity:NSUInteger(n)];
+        for (CFIndex i = 0; i < n; i++) {
+            const void *v = CFArrayGetValueAtIndex((CFArrayRef)value, i);
+            id item = plistValue(c, raw ? object(v) : (id)v);
+            if (item) [out addObject:item];
+        }
+        return out;
+    }
+    if (type == CFDictionaryGetTypeID()) {
+        int flags = rawFlags(value);
+        CFIndex n = CFDictionaryGetCount((CFDictionaryRef)value);
+        std::vector<const void *> keys(static_cast<size_t>(n)), values(static_cast<size_t>(n));
+        CFDictionaryGetKeysAndValues((CFDictionaryRef)value, keys.data(), values.data());
+        NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:NSUInteger(n)];
+        for (CFIndex i = 0; i < n; i++) {
+            id k = flags & kRawKeys ? object(keys[size_t(i)]) : (id)keys[size_t(i)];
+            id v = plistValue(c, flags & kRawValues ? object(values[size_t(i)]) : (id)values[size_t(i)]);
+            if (k && v) out[k] = v;
+        }
+        return out;
+    }
+    return value;
+}
+}  // namespace
+
+// void CFPreferencesSetAppValue(CFStringRef key, CFPropertyListRef value, CFStringRef appID) and
+// CFPreferencesSetValue(key, value, appID, user, host): the value as plistValue gives it.
+B32_THUNK(_CFPreferencesSetAppValue) {
+    id key = bridge(c).toHost(c.args.ptr()), value = plistValue(c, bridge(c).toHost(c.args.ptr())),
+       app = bridge(c).toHost(c.args.ptr());
+    CFPreferencesSetAppValue((CFStringRef)key, (CFPropertyListRef)value, (CFStringRef)app);
+}
+B32_THUNK(_CFPreferencesSetValue) {
+    id key = bridge(c).toHost(c.args.ptr()), value = plistValue(c, bridge(c).toHost(c.args.ptr()));
+    id app = bridge(c).toHost(c.args.ptr()), user = bridge(c).toHost(c.args.ptr()), host = bridge(c).toHost(c.args.ptr());
+    CFPreferencesSetValue((CFStringRef)key, (CFPropertyListRef)value, (CFStringRef)app, (CFStringRef)user, (CFStringRef)host);
+}
+// CFDataRef CFPropertyListCreateXMLData(CFAllocatorRef, CFPropertyListRef)
+B32_THUNK(_CFPropertyListCreateXMLData) {
+    c.args.ptr();
+    id list = plistValue(c, bridge(c).toHost(c.args.ptr()));
+    CFDataRef data = list ? CFPropertyListCreateData(nullptr, (CFPropertyListRef)list, kCFPropertyListXMLFormat_v1_0, 0, nullptr) : nullptr;
+    c.ret(data ? bridge(c).toGuest((id)data) : 0);
+    if (data) CFRelease(data);
 }
 
 // CFPropertyListRef CFPropertyListCreateFromXMLData(CFAllocatorRef, CFDataRef,

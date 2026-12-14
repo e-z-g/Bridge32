@@ -291,7 +291,18 @@ extern double lastClassicPull;
     if (it == controlByView.end()) return;
     CControl *control = it->second;
     if (control->action) Runtime::threadCpu().call(control->action, {control->handle, 0});
-    if (control->command) sendCommand(runtime(), control->command, control->target);
+    // kEventControlHit to the control (and on to its window and the application), as the Control Manager sends it when a
+    // click ends on a control, the part a push button's (10, kControlButtonPart), a check box's (11) or 1; then the
+    // command when nothing handled the hit. Freeverse's registration window (FreeRegLib, Kill Monty) acts on its buttons
+    // only from the hit: its Purchase Later did nothing.
+    int16_t part = control->kind == Kind::Button ? 10 : control->kind == Kind::CheckBox ? 11 : 1;
+    GuestAddr event = makeEvent(runtime(), kClassControl, 1);
+    setParam<uint32_t>(event, kDirectObject, control->handle);
+    setParam<int16_t>(event, fourCC("cprt"), part);
+    setParam<uint32_t>(event, kModifiersParam, 0);
+    int32_t result = dispatchTo(event, control->target);
+    releaseEvent(runtime(), event);
+    if (result == kEventNotHandled && control->command) sendCommand(runtime(), control->command, control->target);
 }
 // A radio button of a radio group: the group is the control (its value the button's number, from 1).
 - (void)radioFired:(NSButton *)sender {
