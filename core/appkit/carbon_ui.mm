@@ -1886,6 +1886,11 @@ B32_THUNK(_NewCWindow) {
         uint8_t length = c.mem.read<uint8_t>(titlePtr);
         title = [[NSString alloc] initWithBytes:c.mem.ptr<char>(titlePtr + 1) length:length encoding:NSMacOSRomanStringEncoding];
     }
+    // B32_TRACE_WINDOWS=1: each window asked for, its rectangle and kind.
+    static const bool traceWindows = getenv("B32_TRACE_WINDOWS") != nullptr;
+    if (traceWindows)
+        log("NewCWindow %.0f,%.0f %.0f x %.0f procID %d%s", rect.origin.x, rect.origin.y, rect.size.width, rect.size.height,
+            procID, visible ? " visible" : "");
     c.ret(newClassicWindow(c, rect, title, visible, procID, refcon));
 }
 // OSStatus CreateNewWindow(class, attributes, const Rect *bounds, WindowRef *out)

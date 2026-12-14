@@ -153,6 +153,17 @@ GuestAddr screenDeviceHandle(Runtime &rt) {
     if (deviceHandle) return deviceHandle;
     NSScreen *screen = NSScreen.mainScreen;
     int16_t width = int16_t(screen.frame.size.width), height = int16_t(screen.frame.size.height);
+    // B32_DISPLAY_MODE=WxH: the program starts with that display mode emulated, as if the screen had been switched to
+    // it before (a CD game of the time takes the screen as it finds it: the ClueFinders' Toy Store Adventure made
+    // windows the size of 1440 x 900 and drew its 640 x 480 in a corner). The device's rectangles are that size.
+    int modeWidth = 0, modeHeight = 0;
+    if (const char *mode = getenv("B32_DISPLAY_MODE"); mode && sscanf(mode, "%dx%d", &modeWidth, &modeHeight) == 2 &&
+        modeWidth > 0 && modeHeight > 0 && (modeWidth != width || modeHeight != height)) {
+        b32::appkit::setEmulatedDisplayMode(modeWidth, modeHeight);
+        b32::appkit::setRequestedDisplaySize(modeWidth, modeHeight);
+        width = int16_t(modeWidth);
+        height = int16_t(modeHeight);
+    }
 
     GuestAddr pixmapBounds = rt.heap().alloc(8);
     writeRect(rt, pixmapBounds, 0, 0, height, width);
@@ -1716,6 +1727,12 @@ B32_THUNK(_DMGetDisplayMode) {
     NSSize screen = NSScreen.mainScreen.frame.size;
     auto it = std::find(modes.begin(), modes.end(), std::make_pair(uint32_t(screen.width), uint32_t(screen.height)));
     uint32_t index = uint32_t(it == modes.end() ? 0 : it - modes.begin());
+    // An emulated mode (DMSetDisplayMode's, BeginFullScreen's or B32_DISPLAY_MODE's) is the one reported.
+    int emulatedWidth = 0, emulatedHeight = 0;
+    if (appkit::emulatedDisplaySize(emulatedWidth, emulatedHeight)) {
+        auto at = std::find(modes.begin(), modes.end(), std::make_pair(uint32_t(emulatedWidth), uint32_t(emulatedHeight)));
+        if (at != modes.end()) index = uint32_t(at - modes.begin());
+    }
     if (info) {
         c.mem.write<uint16_t>(info + 0, uint16_t(0x80 + kDepthCount - 1));
         c.mem.write<uint32_t>(info + 2, 0x80 + index);
@@ -1723,6 +1740,29 @@ B32_THUNK(_DMGetDisplayMode) {
         c.mem.write<uint32_t>(info + 8, 0);
         c.mem.write<uint32_t>(info + 12, 0);
     }
+    c.ret(0);
+}
+// OSErr DMSetDisplayMode(GDHandle, unsigned long mode, unsigned long *depthMode, unsigned long reserved,
+// Handle displayState) (Displays.h, 10.4u SDK): mode is a DisplayModeID from the list above (0x80 and up). The screen
+// isn't switched: the mode is emulated as BeginFullScreen's is, a borderless window that size filling the screen and
+// the main GDevice's gdRect and PixMap bounds that size (the ClueFinders' Toy Store Adventure, 640 x 480, drew in a
+// corner of 1440 x 900 when the call was a stub that answered 0). The screen's own mode ends the emulation.
+B32_THUNK(_DMSetDisplayMode) {
+    c.args.ptr();
+    uint32_t mode = c.args.u32();
+    std::vector<std::pair<uint32_t, uint32_t>> modes = displayModes();
+    constexpr int32_t kParamErr = -50;
+    if (mode < 0x80 || mode - 0x80 >= modes.size()) {
+        c.ret(uint32_t(kParamErr));
+        return;
+    }
+    auto [width, height] = modes[mode - 0x80];
+    NSSize screen = NSScreen.mainScreen.frame.size;
+    bool same = width == uint32_t(screen.width) && height == uint32_t(screen.height);
+    log("DMSetDisplayMode: %u x %u%s", width, height, same ? ", the screen's" : ", emulated");
+    appkit::setEmulatedDisplayMode(same ? 0 : int(width), same ? 0 : int(height));
+    appkit::setRequestedDisplaySize(int(width), int(height));
+    appkit::setMainDeviceRect(c.rt, same ? 0 : int(width), same ? 0 : int(height));
     c.ret(0);
 }
 // OSErr DMDisposeList(DMListType)
