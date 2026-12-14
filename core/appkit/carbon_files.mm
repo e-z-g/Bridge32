@@ -322,10 +322,13 @@ int positionOf(const std::vector<Volume> &volumes, int16_t index, int16_t refere
 }
 // Where a Mac volume named in a full path is: a mounted volume of that name, else a folder of that name beside the
 // program or beside its app (a copy of a game's CD: Zoombinis Mountain Rescue reads "Zoombini2:bmp:..."), else the
-// root, as names of the start-up disk.
+// root, as names of the start-up disk. The name is compared without regard to case, as HFS compares names: ClueFinders
+// Mystery Mansion reads "Cluefinder's Arcade:..." from its CD named "ClueFinder's Arcade", and was sent to the root.
 std::string volumeRoot(const std::string &name) {
+    NSString *wanted = @(name.c_str());
     for (const Volume &v : mountedVolumes())
-        if (v.name == name && v.mount != "/") return v.mount;
+        if (v.mount != "/" && (v.name == name || (wanted && [@(v.name.c_str()) caseInsensitiveCompare:wanted] == NSOrderedSame)))
+            return v.mount;
     NSString *bundle = NSBundle.mainBundle.bundlePath;
     for (NSString *dir in @[@(b32::appkit::guestProgramFolder().c_str()), bundle.stringByDeletingLastPathComponent]) {
         std::string candidate = std::string(dir.fileSystemRepresentation) + "/" + name;
