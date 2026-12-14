@@ -344,6 +344,14 @@ B32_THUNK(_FSMakeFSRefUnicode) {
     TextEncoding hint = c.args.u32();
     GuestAddr out = c.args.ptr();
     std::vector<UniChar> text = c.mem.readArray<UniChar>(name, length);
+    // ".." is the parent's own parent: today's File Manager refuses the name (bdNamErr), and Word Challenge Extreme
+    // walks up from Contents/MacOS that way, going on with the FSRef it did not get.
+    if (length == 2 && text[0] == '.' && text[1] == '.' && parent && out) {
+        FSRef up;
+        OSErr error = FSGetCatalogInfo(fsRef(c, parent), kFSCatInfoNone, nullptr, nullptr, nullptr, &up);
+        if (!error) *fsRef(c, out) = up;
+        return c.ret(uint32_t(int32_t(error)));
+    }
     OSErr error = FSMakeFSRefUnicode(fsRef(c, parent), length, text.data(), hint, fsRef(c, out));
     if (error) {  // the name it wanted, and where: a missing resource named for the log
         char path[PATH_MAX] = "";
@@ -693,6 +701,68 @@ B32_THUNK(_FSSetForkSize) {
     if (::ftruncate(fd, size) != 0) return c.ret(uint32_t(int32_t(errno == ENOSPC ? dskFulErr : ioErr)));
     if (::lseek(fd, 0, SEEK_CUR) > size) ::lseek(fd, size, SEEK_SET);
     c.ret(0);
+}
+// The fork calls with their arguments in an FSForkIOParam (68k-aligned, Files.h; offsets from the 10.4u SDK through
+// i386layout.py): ioResult 16, forkRefNum 24, buffer 32, requestCount 36, actualCount 40, positionMode 44,
+// positionOffset 46 (an SInt64: the position asked for, and the mark, or the size, back) (Word Challenge Extreme).
+namespace {
+int16_t finishForkBlock(Call &c, GuestAddr pb, OSErr error) {
+    c.mem.write<int16_t>(pb + 16, error);
+    c.ret(uint32_t(int32_t(error)));
+    return error;
+}
+void forkBlockMark(Call &c, GuestAddr pb, int fd) { c.mem.write<int64_t>(pb + 46, int64_t(::lseek(fd, 0, SEEK_CUR))); }
+void forkBlockTransfer(Call &c, bool write) {
+    GuestAddr pb = c.args.ptr();
+    int fd = c.mem.read<int16_t>(pb + 24);
+    uint32_t count = c.mem.read<uint32_t>(pb + 36);
+    GuestAddr buffer = c.mem.read<uint32_t>(pb + 32);
+    c.mem.write<uint32_t>(pb + 40, 0);
+    if (!isOpen(fd)) return void(finishForkBlock(c, pb, rfNumErr));
+    off_t at = forkPosition(fd, c.mem.read<uint16_t>(pb + 44), c.mem.read<int64_t>(pb + 46));
+    if (at < 0 || ::lseek(fd, at, SEEK_SET) < 0) return void(finishForkBlock(c, pb, posErr));
+    uint32_t done = 0;
+    uint8_t *p = count ? c.mem.ptr<uint8_t>(buffer) : nullptr;
+    while (done < count) {
+        ssize_t n = write ? ::write(fd, p + done, count - done) : ::read(fd, p + done, count - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += uint32_t(n);
+    }
+    c.mem.write<uint32_t>(pb + 40, done);
+    forkBlockMark(c, pb, fd);
+    finishForkBlock(c, pb, done == count ? noErr : write ? (errno == ENOSPC ? dskFulErr : ioErr) : eofErr);
+}
+}  // namespace
+// OSErr PBReadForkSync(FSForkIOParam *), PBWriteForkSync(FSForkIOParam *): FSReadFork and FSWriteFork.
+B32_THUNK(_PBReadForkSync) { forkBlockTransfer(c, false); }
+B32_THUNK(_PBWriteForkSync) { forkBlockTransfer(c, true); }
+// OSErr PBGetForkSizeSync(FSForkIOParam *): the size in positionOffset.
+B32_THUNK(_PBGetForkSizeSync) {
+    GuestAddr pb = c.args.ptr();
+    struct stat st;
+    if (::fstat(c.mem.read<int16_t>(pb + 24), &st) != 0) return void(finishForkBlock(c, pb, rfNumErr));
+    c.mem.write<int64_t>(pb + 46, int64_t(st.st_size));
+    finishForkBlock(c, pb, noErr);
+}
+// OSErr PBSetForkPositionSync(FSForkIOParam *): the mark moved to positionMode and positionOffset.
+B32_THUNK(_PBSetForkPositionSync) {
+    GuestAddr pb = c.args.ptr();
+    int fd = c.mem.read<int16_t>(pb + 24);
+    if (!isOpen(fd)) return void(finishForkBlock(c, pb, rfNumErr));
+    off_t at = forkPosition(fd, c.mem.read<uint16_t>(pb + 44), c.mem.read<int64_t>(pb + 46));
+    finishForkBlock(c, pb, at >= 0 && ::lseek(fd, at, SEEK_SET) >= 0 ? noErr : posErr);
+}
+// OSErr PBSetForkSizeSync(FSForkIOParam *): FSSetForkSize, the end where positionMode and positionOffset say.
+B32_THUNK(_PBSetForkSizeSync) {
+    GuestAddr pb = c.args.ptr();
+    int fd = c.mem.read<int16_t>(pb + 24);
+    if (!isOpen(fd)) return void(finishForkBlock(c, pb, rfNumErr));
+    off_t size = forkPosition(fd, c.mem.read<uint16_t>(pb + 44), c.mem.read<int64_t>(pb + 46));
+    if (size < 0) return void(finishForkBlock(c, pb, posErr));
+    if (::ftruncate(fd, size) != 0) return void(finishForkBlock(c, pb, errno == ENOSPC ? dskFulErr : ioErr));
+    if (::lseek(fd, 0, SEEK_CUR) > size) ::lseek(fd, size, SEEK_SET);
+    finishForkBlock(c, pb, noErr);
 }
 
 // --- Memory Manager: blocks from the guest heap -----------------------------------------

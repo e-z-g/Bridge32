@@ -6718,6 +6718,16 @@ B32_THUNK(_BeginFullScreen) {
     c.args.ptr();
     GuestAddr widthOut = c.args.ptr(), heightOut = c.args.ptr(), windowOut = c.args.ptr();
     int width = widthOut ? c.mem.read<int16_t>(widthOut) : 0, height = heightOut ? c.mem.read<int16_t>(heightOut) : 0;
+    // A size asked for that is not the screen's is a mode the display would have been switched to: emulated, as
+    // CGDisplaySetDisplayMode's is, with the main GDevice's gdRect that size, since a program sizes its window from it
+    // (Word Challenge Extreme: SetWindowBounds to gdRect, its 640 x 480 picture in a corner of 1440 x 900).
+    if (width > 0 && height > 0) {
+        bool same = size_t(width) == CGDisplayPixelsWide(CGMainDisplayID()) && size_t(height) == CGDisplayPixelsHigh(CGMainDisplayID());
+        log("BeginFullScreen: %d x %d asked for%s", width, height, same ? ", the screen's" : ", emulated");
+        appkit::setEmulatedDisplayMode(same ? 0 : width, same ? 0 : height);
+        appkit::setRequestedDisplaySize(width, height);
+        appkit::setMainDeviceRect(c.rt, same ? 0 : width, same ? 0 : height);
+    }
     if (width <= 0 || height <= 0) {
         if (!appkit::gameDisplaySize(width, height)) {
             width = int(CGDisplayPixelsWide(CGMainDisplayID()));
@@ -6739,7 +6749,12 @@ B32_THUNK(_BeginFullScreen) {
     }
     c.ret(0);
 }
-B32_THUNK(_EndFullScreen) { c.ret(0); }
+// OSErr EndFullScreen(Ptr restoreState, long flags): an emulated mode ended, the main GDevice the screen's size again.
+B32_THUNK(_EndFullScreen) {
+    appkit::setEmulatedDisplayMode(0, 0);
+    appkit::setMainDeviceRect(c.rt, 0, 0);
+    c.ret(0);
+}
 
 // --- QuickDraw geometry and regions ---------------------------------------------------------
 

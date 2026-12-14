@@ -89,6 +89,8 @@ void onMainThread(void (^work)(void));
 // full-screen window fills the real screen but tells the game it has the mode's size, its picture is drawn at the
 // mode's size and scaled to the window, and the pointer is scaled to match. 0 x 0: no mode change in force.
 void setEmulatedDisplayMode(int width, int height);
+// The main screen GDevice's gdRect and its PixMap's bounds made a mode's size, or the screen's again with 0 x 0 (QuickTime's BeginFullScreen).
+void setMainDeviceRect(Runtime &rt, int width, int height);
 bool emulatedDisplaySize(int &width, int &height);
 // The size of the display a game believes it has: an emulated mode's, or else that of its full-screen picture
 // (carbonFullScreenView: aglSetFullScreen, CGLSetFullScreen). False when the game has neither.

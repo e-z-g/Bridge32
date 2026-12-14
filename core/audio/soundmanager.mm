@@ -526,9 +526,11 @@ B32_THUNK(_SndPlayDoubleBuffer) {
                    c.mem.read<int16_t>(header), c.mem.read<int16_t>(header + 2), c.mem.read<uint32_t>(header + 8) / 65536.0, error);
     c.ret(uint32_t(int32_t(error)));
 }
-// OSErr SndGetInfo(SndChannelPtr, OSType selector, void *infoPtr): the output's rate ('srat', UnsignedFixed),
-// sample size ('ssiz') and channel count ('chav'); siUnknownInfoType for anything else.
-B32_THUNK(_SndGetInfo) {
+// OSErr SndGetInfo(SndChannelPtr, OSType selector, void *infoPtr) and GetSoundOutputInfo(Component, OSType selector,
+// void *infoPtr) (Word Challenge Extreme): the output's rate ('srat', UnsignedFixed), sample size ('ssiz') and channel
+// count ('chav' available, 'chan' current); siUnknownInfoType for anything else.
+namespace {
+void outputInfo(Call &c) {
     c.args.ptr();
     uint32_t selector = c.args.u32();
     GuestAddr info = c.args.ptr();
@@ -536,11 +538,14 @@ B32_THUNK(_SndGetInfo) {
     switch (selector) {
     case 'srat': c.mem.write<uint32_t>(info, 44100u << 16); break;
     case 'ssiz': c.mem.write<int16_t>(info, 16); break;
-    case 'chav': c.mem.write<int16_t>(info, 2); break;
+    case 'chav': case 'chan': c.mem.write<int16_t>(info, 2); break;
     default: return c.ret(uint32_t(int32_t(-231)));
     }
     c.ret(0);
 }
+}  // namespace
+B32_THUNK(_SndGetInfo) { outputInfo(c); }
+B32_THUNK(_GetSoundOutputInfo) { outputInfo(c); }
 // OSErr GetDefaultOutputVolume(long *level), SetDefaultOutputVolume(long level): the computer's own volume is
 // never touched; it is said to be full (0x0100 each side), and a new one is taken and ignored.
 B32_THUNK(_GetDefaultOutputVolume) {

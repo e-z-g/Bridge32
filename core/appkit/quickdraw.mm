@@ -230,6 +230,18 @@ b32::appkit::PortState &stateOf(GuestAddr port) {
 
 namespace b32::appkit {
 GuestAddr mainDeviceHandle(Runtime &rt) { return screenDeviceHandle(rt); }
+void setMainDeviceRect(Runtime &rt, int width, int height) {
+    if (width <= 0 || height <= 0) {
+        width = int(NSScreen.mainScreen.frame.size.width);
+        height = int(NSScreen.mainScreen.frame.size.height);
+    }
+    GuestAddr device = rt.mem().read<uint32_t>(screenDeviceHandle(rt));
+    writeRect(rt, device + 34, 0, 0, int16_t(height), int16_t(width));
+    // and its PixMap's bounds (at 6), which GetPixBounds gives and Word Challenge Extreme sizes its window from; the
+    // row bytes stay the screen's, the pixels being the screen's still.
+    GuestAddr pixmap = rt.mem().read<uint32_t>(rt.mem().read<uint32_t>(device + 22));
+    writeRect(rt, pixmap + 6, 0, 0, int16_t(height), int16_t(width));
+}
 }  // namespace b32::appkit
 
 namespace b32::appkit {
@@ -389,6 +401,21 @@ B32_THUNK(_HasDepth) {
     c.args.ptr();
     int16_t depth = int16_t(c.args.u32());
     c.ret(depth >= 1 && depth <= 32 ? 1 : 0);
+}
+// void ScreenRes(short *scrnHRes, short *scrnVRes): 72 dots an inch each way, as the screen's PixMap says (Sveerz).
+B32_THUNK(_ScreenRes) {
+    GuestAddr h = c.args.ptr(), v = c.args.ptr();
+    if (h) c.mem.write<int16_t>(h, 72);
+    if (v) c.mem.write<int16_t>(v, 72);
+}
+// OSErr SetDepth(GDHandle, short depth, short whichFlags, short flags): a program asking for the screen's depth (Gold
+// Miner Joe, 32 bits); the screen is the host's, drawn into through the program's own windows, and is left as it is.
+B32_THUNK(_SetDepth) {
+    c.args.ptr();
+    c.args.u32();
+    c.args.u32();
+    c.args.u32();
+    c.ret(0);
 }
 // void CTabChanged(CTabHandle): the table's seed would change; nothing keeps a copy here.
 B32_THUNK(_CTabChanged) { c.args.ptr(); }
@@ -1676,6 +1703,26 @@ B32_THUNK(_DMGetIndexedDisplayModeFromList) {
         return;
     }
     if (iterator) c.cpu.call(iterator, {user, index, list + kListHeader + index * kModeSize});
+    c.ret(0);
+}
+// OSErr DMGetDisplayMode(GDHandle, VDSwitchInfoPtr): the screen's mode as the mode list numbers it (DMNewDisplayModeList:
+// csData the DisplayModeID, 0x80 and up in the list's order; csMode the depth mode, 0x81 for 32 bits). VDSwitchInfoRec
+// is packed the 68k way (Video.h: options align=mac68k): csMode 0, csData 2, csPage 6, csBaseAddr 8, csReserved 12
+// (Gold Miner Joe).
+B32_THUNK(_DMGetDisplayMode) {
+    c.args.ptr();
+    GuestAddr info = c.args.ptr();
+    std::vector<std::pair<uint32_t, uint32_t>> modes = displayModes();
+    NSSize screen = NSScreen.mainScreen.frame.size;
+    auto it = std::find(modes.begin(), modes.end(), std::make_pair(uint32_t(screen.width), uint32_t(screen.height)));
+    uint32_t index = uint32_t(it == modes.end() ? 0 : it - modes.begin());
+    if (info) {
+        c.mem.write<uint16_t>(info + 0, uint16_t(0x80 + kDepthCount - 1));
+        c.mem.write<uint32_t>(info + 2, 0x80 + index);
+        c.mem.write<uint16_t>(info + 6, 0);
+        c.mem.write<uint32_t>(info + 8, 0);
+        c.mem.write<uint32_t>(info + 12, 0);
+    }
     c.ret(0);
 }
 // OSErr DMDisposeList(DMListType)

@@ -772,11 +772,40 @@ GuestAddr Runtime::librarySymbol(uint32_t handle, const std::string &symbol) {
     return it == exports.end() ? 0 : it->second;
 }
 
+#if defined(B32_GUEST_PPC)
+namespace {
+// A file's 'cfrg' members, read from the wrapped copy's plain-file copy of its resource fork (B32Guest/Forks beside
+// MacOS; for the program run from its link in the wrapper's Contents/MacOS, still B32Guest's) or from the fork itself.
+std::vector<PefLoader::Member> cfrgMembers(const std::string &file) {
+    std::string dir = file.substr(0, file.rfind('/')), leaf = file.substr(file.rfind('/') + 1);
+    std::string forks = dir.substr(0, dir.rfind('/')) + "/Forks/" + dir.substr(dir.rfind('/') + 1) + "/" + leaf;
+    static const std::string macos = "/Contents/MacOS";
+    if (dir.size() > macos.size() && dir.compare(dir.size() - macos.size(), macos.size(), macos) == 0)
+        forks = dir.substr(0, dir.size() - 6) + "/B32Guest/Forks/MacOS/" + leaf;
+    for (const std::string &fork : {forks, file + "/..namedfork/rsrc"}) {
+        std::vector<PefLoader::Member> members = PefLoader::fragmentMembers(fork);
+        if (!members.empty()) return members;
+    }
+    return {};
+}
+// A file holding PowerPC code: a PEF container at its start, or one its 'cfrg' places in its data fork after
+// something else (a Director projector's fragments follow the projector's own header: Sveerz).
+bool holdsPef(const std::string &file) { return PefLoader::isPef(file) || !cfrgMembers(file).empty(); }
+}  // namespace
+#endif
+
 void Runtime::load(const std::string &path) {
     mainDir_ = path.substr(0, path.rfind('/'));
 #if defined(B32_GUEST_PPC)
     if (PefLoader::isPef(path)) {
         loadPef(path);
+        return;
+    }
+    // Else the application member of its 'cfrg' (usage 1), where the data fork holds it.
+    for (const PefLoader::Member &member : cfrgMembers(path)) {
+        if (member.usage != 1) continue;
+        log("the program's fragment \"%s\" at %u in its data fork, %u bytes", member.name.c_str(), member.offset, member.length);
+        loadPef(path, member.offset, member.length);
         return;
     }
 #endif
@@ -924,15 +953,9 @@ const PefFragment *Runtime::pefLibrary(const std::string &name) {
         if (!d) return found;
         while (dirent *e = readdir(d)) {
             std::string file = dir + "/" + e->d_name;
-            if (e->d_name[0] == '.' || !PefLoader::isPef(file)) continue;
-            std::string forks = dir.substr(0, dir.rfind('/')) + "/Forks/" + dir.substr(dir.rfind('/') + 1) + "/" + e->d_name;
-            // The program run from its link in the wrapper's Contents/MacOS: its fork copies are still B32Guest's.
-            static const std::string macos = "/Contents/MacOS";
-            if (dir.size() > macos.size() && dir.compare(dir.size() - macos.size(), macos.size(), macos) == 0)
-                forks = dir.substr(0, dir.size() - 6) + "/B32Guest/Forks/MacOS/" + e->d_name;
-            for (const std::string &fork : {forks, file + "/..namedfork/rsrc"})
-                for (const PefLoader::Member &member : PefLoader::fragmentMembers(fork))
-                    if (member.name == name && member.usage != 1 && found.file.empty()) found = {file, member.offset, member.length};
+            if (e->d_name[0] == '.' || !holdsPef(file)) continue;
+            for (const PefLoader::Member &member : cfrgMembers(file))
+                if (member.name == name && member.usage != 1 && found.file.empty()) found = {file, member.offset, member.length};
         }
         closedir(d);
         return found;
@@ -1078,10 +1101,10 @@ GuestAddr Runtime::cfmSymbol(uint32_t connection, const std::string &symbol, int
     return thunkVector("_" + symbol);
 }
 
-void Runtime::loadPef(const std::string &path) {
+void Runtime::loadPef(const std::string &path, uint32_t offset, uint32_t length) {
     pef_ = true;
     image_.path = path;  // known while its imports are resolved
-    PefFragment program = makePefLoader().load(path);
+    PefFragment program = makePefLoader().load(path, offset, length);
     bool interfaceLib = false, carbonLib = false;
     for (const std::string &library : program.libraries) {
         interfaceLib = interfaceLib || library == "InterfaceLib";

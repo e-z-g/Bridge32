@@ -123,7 +123,8 @@ if [ -d "$input/Contents" ]; then
         [ -f "$file" ] && [ ! -L "$file" ] || continue
         name=$(basename "$file")
         case "$name" in
-        Info.plist | PkgInfo | CodeResources | version.plist) ;;
+        # .DS_Store too: only the Finder's view of the folder, and codesign refuses one that is a link (Gold Miner Joe).
+        Info.plist | PkgInfo | CodeResources | version.plist | .DS_Store) ;;
         *) clone "$file" "$out/Contents/B32Guest/$name"
            [ -e "$out/Contents/$name" ] || ln -s "B32Guest/$name" "$out/Contents/$name" ;;
         esac
@@ -213,7 +214,8 @@ if [ -d "$input/Contents" ]; then
             [ -f "$file" ] && [ ! -L "$file" ] || continue
             name=$(basename "$file")
             case "$name" in
-            Info.plist | PkgInfo | CodeResources | version.plist) ;;
+            # .DS_Store too: only the Finder's view of the folder, and codesign refuses one that is a link (Gold Miner Joe).
+            Info.plist | PkgInfo | CodeResources | version.plist | .DS_Store) ;;
             *) ln -s "$file" "$out/Contents/B32Guest/$name"
                [ -e "$out/Contents/$name" ] || ln -s "B32Guest/$name" "$out/Contents/$name" ;;
             esac

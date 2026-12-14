@@ -2117,6 +2117,10 @@ B32_THUNK(_Gestalt) {
         value = 'ixxx';
 #endif
         break;
+    // gestaltPowerPCProcessorFeatures (Gestalt.h): the G3's, as 'cpu ' says, fres/frsqrte/fsel (bit 0) and stfiwx (1);
+    // the CPU emulated (Unicorn's 7447A) has both. No fsqrt, AltiVec or 64-bit. Sveerz's Director projector says
+    // "This application cannot run" without an answer.
+    case 'ppcf': value = 0x3; break;
     case 'cfrg': value = 1; break;       // the Code Fragment Manager is present
     // The Folder Manager (gestaltFindFolderAttr, Gestalt.h): present (bit 0), FolderDesc calls (1), aliases followed
     // (2), the extended calls (3), domains (4) and the FSRef calls (5). Mike's Marbles finds its preferences folder

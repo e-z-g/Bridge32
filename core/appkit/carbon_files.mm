@@ -1118,18 +1118,38 @@ B32_THUNK(_PBGetFCBInfoSync) {
     int fd = c.mem.read<int16_t>(pb + 24);
     char path[PATH_MAX] = "";
     struct stat st;
-    if (c.mem.read<int16_t>(pb + 28) != 0 || ::fcntl(fd, F_GETPATH, path) != 0 || ::fstat(fd, &st) != 0)
-        return void(finishParamBlock(c, pb, int16_t(-51)));  // rfNumErr
+    static const bool trace = getenv("B32_TRACE_FILES") != nullptr;
+    uint64_t eof = 0, mark = 0;
+    bool writable = false;
+    if (c.mem.read<int16_t>(pb + 28) == 0 && ::fcntl(fd, F_GETPATH, path) == 0 && ::fstat(fd, &st) == 0) {
+        eof = uint64_t(st.st_size);
+        mark = uint64_t(::lseek(fd, 0, SEEK_CUR));
+        writable = (::fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY;
+    } else {
+        // Not a descriptor here: a resource file's refnum from the host's Resource Manager (the program's own, as
+        // LMGetCurApRefNum gives it), which on Mac OS X is a File Manager fork refnum the host can describe. Sveerz's
+        // Director projector finds its own file this way, and stops ("This application cannot run") without it.
+        FSForkInfo info = {};
+        FSRef ref;
+        if (c.mem.read<int16_t>(pb + 28) != 0 || FSGetForkCBInfo(FSIORefNum(fd), 0, nullptr, nullptr, &info, &ref, nullptr) != noErr ||
+            FSRefMakePath(&ref, reinterpret_cast<uint8_t *>(path), sizeof path) != noErr) {
+            if (trace) log("PBGetFCBInfoSync(%d, index %d): rfNumErr", fd, c.mem.read<int16_t>(pb + 28));
+            return void(finishParamBlock(c, pb, int16_t(-51)));  // rfNumErr
+        }
+        eof = uint64_t(info.logicalEOF);
+        mark = uint64_t(info.currentPosition);
+        writable = (info.permissions & fsWrPerm) != 0;
+    }
     std::string owner = forkOwner(path);
     std::strncpy(path, owner.c_str(), sizeof path - 1);
+    if (trace) log("PBGetFCBInfoSync(%d): %s", fd, path);
     if (GuestAddr name = c.mem.read<uint32_t>(pb + 18)) writePascal(c, name, leafOf(path), 63);
     c.mem.write<int16_t>(pb + 22, kVolume);
     c.mem.write<int32_t>(pb + 32, idForPath(path));
-    int flags = ::fcntl(fd, F_GETFL);
-    c.mem.write<uint16_t>(pb + 36, uint16_t((flags & O_ACCMODE) != O_RDONLY ? 0x0100 : 0));  // write permission
-    c.mem.write<uint32_t>(pb + 40, uint32_t(st.st_size));
-    c.mem.write<uint32_t>(pb + 44, uint32_t((st.st_size + 511) & ~off_t(511)));
-    c.mem.write<uint32_t>(pb + 48, uint32_t(::lseek(fd, 0, SEEK_CUR)));
+    c.mem.write<uint16_t>(pb + 36, uint16_t(writable ? 0x0100 : 0));  // write permission
+    c.mem.write<uint32_t>(pb + 40, uint32_t(eof));
+    c.mem.write<uint32_t>(pb + 44, uint32_t((eof + 511) & ~uint64_t(511)));
+    c.mem.write<uint32_t>(pb + 48, uint32_t(mark));
     c.mem.write<int16_t>(pb + 52, kVolume);
     c.mem.write<int32_t>(pb + 58, idForPath(parentOf(path)));
     finishParamBlock(c, pb, kNoErr);
@@ -1344,6 +1364,18 @@ B32_THUNK(_FSResolveAliasFile) {
     GuestAddr ref = c.args.ptr();
     c.args.u32();
     GuestAddr targetIsFolder = c.args.ptr(), wasAliased = c.args.ptr();
+    bool found = false, folder = refIsFolder(c, ref, found);
+    if (targetIsFolder) c.mem.write<uint8_t>(targetIsFolder, folder ? 1 : 0);
+    if (wasAliased) c.mem.write<uint8_t>(wasAliased, 0);
+    c.ret(found ? 0u : uint32_t(kFnfErr));
+}
+// OSErr FSResolveAliasFileWithMountFlags(FSRef *, Boolean resolveAliasChains, Boolean *targetIsFolder,
+// Boolean *wasAliased, unsigned long mountFlags): FSResolveAliasFile's answer, nothing to mount (Word Challenge Extreme).
+B32_THUNK(_FSResolveAliasFileWithMountFlags) {
+    GuestAddr ref = c.args.ptr();
+    c.args.u32();
+    GuestAddr targetIsFolder = c.args.ptr(), wasAliased = c.args.ptr();
+    c.args.u32();
     bool found = false, folder = refIsFolder(c, ref, found);
     if (targetIsFolder) c.mem.write<uint8_t>(targetIsFolder, folder ? 1 : 0);
     if (wasAliased) c.mem.write<uint8_t>(wasAliased, 0);
@@ -1983,6 +2015,20 @@ B32_THUNK(_FSNewAlias) {
     if (!out || !target) return c.ret(uint32_t(kParamErr));
     if (FSRefMakePath(fsRef(c, target), reinterpret_cast<uint8_t *>(path), sizeof path) != noErr) return c.ret(uint32_t(kFnfErr));
     newAlias(c, path, out);
+    c.ret(0);
+}
+// OSErr NewAliasMinimalFromFullPath(short fullPathLength, const void *fullPath, ConstStr32Param zoneName,
+// ConstStr31Param serverName, AliasHandle *): the same record, from a full HFS path ("Volume:Folder:File", Mac Roman;
+// the target need not exist) (Word Challenge Extreme).
+B32_THUNK(_NewAliasMinimalFromFullPath) {
+    int16_t length = int16_t(c.args.u32());
+    GuestAddr full = c.args.ptr();
+    c.args.ptr();
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (!out || !full || length <= 0) return c.ret(uint32_t(kParamErr));
+    std::string name = macRomanToUtf8(c.mem.ptr<char>(full), size_t(length));
+    newAlias(c, name[0] == '/' ? name : resolve(0, name), out);
     c.ret(0);
 }
 void newAlias(Call &c, const std::string &path, GuestAddr out) {

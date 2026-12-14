@@ -225,7 +225,7 @@ private:
     std::vector<std::pair<GuestAddr, std::string>> pefInits_;  // the fragments' init routines and files, dependencies first
     size_t pefInitsRun_ = 0;  // how many of them have run
     std::unordered_map<std::string, GuestAddr> thunkVectors_;  // a thunk's transition vector, by symbol
-    void loadPef(const std::string &path);
+    void loadPef(const std::string &path, uint32_t offset = 0, uint32_t length = 0);
     GuestAddr thunkVector(const std::string &symbol);
     const PefFragment *pefLibrary(const std::string &name);
     PefLoader makePefLoader();
