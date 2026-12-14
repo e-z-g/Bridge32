@@ -42,6 +42,9 @@ private:
     std::map<GuestAddr, uint32_t> free_;          // start -> size, coalesced
     std::set<std::pair<uint32_t, GuestAddr>> freeBySize_;  // the same blocks, smallest first
     std::unordered_map<GuestAddr, uint32_t> live_;  // start -> size
+    // Where a freed block started, and the Mac malloc zone its size belongs to (zoneOf): the guest's malloc keeps what
+    // was there only for a block of the same zone handed out at the same start (allocLocked).
+    std::map<GuestAddr, uint8_t> freedZone_;
 
     // B32_HEAP_REDZONE=1: 16 bytes of 0xfd after each block (past its 16-byte
     // rounding), checked when it's freed, to find writes past the end.

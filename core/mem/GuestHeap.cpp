@@ -61,6 +61,12 @@ void GuestHeap::checkRedzone(GuestAddr addr) {
     redzones_.erase(it);
 }
 
+namespace {
+// The Mac's malloc zone for a block of this size (32-bit: tiny to 496 bytes, small to 127 KB, large past that), whose
+// blocks are never handed out for another zone's sizes.
+uint8_t zoneOf(uint32_t size) { return size <= 496 ? 0 : size <= 127 * 1024 ? 1 : 2; }
+}  // namespace
+
 GuestAddr GuestHeap::allocLocked(uint32_t size, uint32_t align, uint32_t keep) {
     size = roundUp(std::max(size, 1u), kGrain);
     align = std::max(align, kGrain);
@@ -77,7 +83,13 @@ GuestAddr GuestHeap::allocLocked(uint32_t size, uint32_t align, uint32_t keep) {
         uint32_t tail = start + freeSize - (aligned + size);
         if (tail) insertFree(aligned + size, tail);
         // Cleared as it is handed out again, so a block comes back zeroed as fresh heap memory is (freeLocked); for
-        // the guest's malloc, but for the first `keep` bytes (allocForMalloc).
+        // the guest's malloc, but for the first `keep` bytes (allocForMalloc), when the block starts where a freed
+        // block of the same zone started. The Mac never gives a small object memory a bigger one held: The Three
+        // Musketeers' font object leaves two fields unset, and here took them from zlib's freed inflate state, which
+        // made a text picture 3.8 GB.
+        auto freed = freedZone_.find(aligned);
+        if (freed == freedZone_.end() || freed->second != zoneOf(size)) keep = 0;
+        freedZone_.erase(freedZone_.lower_bound(aligned), freedZone_.lower_bound(aligned + size));
         keep = std::min(keep, size);
         std::memset(mem_.ptr<uint8_t>(aligned + keep), 0, size - keep);
         live_[aligned] = size;
@@ -196,6 +208,7 @@ void GuestHeap::freeLocked(GuestAddr addr) {
     }
     uint32_t size = it->second;
     live_.erase(it);
+    freedZone_[addr] = zoneOf(size);
     // A block comes back zeroed past what was asked for, padding to the grain included, as fresh heap memory is:
     // games read past what they asked for, counting on that (cocos2d-x's base64Decode leaves its result
     // unterminated, and SuShi takes its strlen). It is cleared when it is handed out again (allocLocked), not here,
