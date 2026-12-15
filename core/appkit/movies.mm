@@ -51,11 +51,22 @@ struct MoviePicture {
     int width = 0, height = 0;            // natural size
     int16_t box[4] = {0, 0, 0, 0};        // top, left, bottom, right
     GuestAddr port = 0;                   // SetMovieGWorld's
+    GuestAddr context = 0;                // a QuickTime visual context the frames go to instead (NewMovieFromProperties)
     bool running = false;
     double startedAt = 0, offset = 0;     // host uptime when started; movie time then (or when stopped)
     double now() const { return running ? offset + (NSProcessInfo.processInfo.systemUptime - startedAt) : offset; }
 };
 std::unordered_map<GuestAddr, MoviePicture *> pictures;
+
+// A pixel buffer visual context (QTPixelBufferContextCreate): the pixel format and size its images are given in (0 for
+// the movie's natural size), and the latest frame the movie's clock has reached, as decoded (BGRA).
+struct VisualContext {
+    OSType format = kCVPixelFormatType_32ARGB;
+    int width = 0, height = 0;
+    CVPixelBufferRef latest = nullptr;
+    bool fresh = false;
+};
+std::unordered_map<GuestAddr, VisualContext *> visualContexts;  // under moviesLock
 
 AVAudioPlayer *playerOf(GuestAddr movie) {
     std::lock_guard guard(moviesLock);
@@ -145,7 +156,18 @@ void task(Call &c, MoviePicture *p) {
         p->pending = nullptr;
     }
     if (!due) return;
-    if (CVImageBufferRef image = CMSampleBufferGetImageBuffer(due)) drawFrame(c, p, image);
+    if (CVImageBufferRef image = CMSampleBufferGetImageBuffer(due)) {
+        if (p->context) {
+            std::lock_guard guard(moviesLock);
+            if (auto it = visualContexts.find(p->context); it != visualContexts.end()) {
+                if (it->second->latest) CVPixelBufferRelease(it->second->latest);
+                it->second->latest = CVPixelBufferRetain(image);
+                it->second->fresh = true;
+            }
+        } else {
+            drawFrame(c, p, image);
+        }
+    }
     CFRelease(due);
 }
 // Opens a movie file for a new guest Movie: its sound, and its picture if `pictures` allows one.
@@ -448,6 +470,175 @@ B32_THUNK(_GetMoviesError) { c.ret(0); }
 // TimeValue, long flags): the player has the sound already.
 B32_THUNK(_GetTrackMedia) { c.ret(c.args.ptr()); }
 B32_THUNK(_LoadMediaIntoRam) { c.ret(0); }
+
+// --- visual contexts ----------------------------------------------------------------------------------------------
+// QTPixelBufferContextCreate's context hands the movie's frames out as CVPixelBuffers in guest memory, in the pixel
+// format and size its attributes ask for (kQTVisualContextPixelBufferAttributesKey: a dictionary with
+// kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey and kCVPixelBufferHeightKey), 32-bit ARGB at the movie's
+// size when they don't. A movie draws into one when NewMovieFromProperties names it (Armado's intro).
+B32_DATA(_kQTVisualContextPixelBufferAttributesKey, 4) {
+    rt.mem().write<uint32_t>(addr, rt.bridge().toGuest(@"QTVisualContextPixelBufferAttributesKey"));
+}
+B32_DATA(_kQTVisualContextOutputColorSpaceKey, 4) {
+    rt.mem().write<uint32_t>(addr, rt.bridge().toGuest(@"QTVisualContextOutputColorSpaceKey"));
+}
+B32_DATA(_kQTVisualContextWorkingColorSpaceKey, 4) {
+    rt.mem().write<uint32_t>(addr, rt.bridge().toGuest(@"QTVisualContextWorkingColorSpaceKey"));
+}
+// OSStatus QTPixelBufferContextCreate(CFAllocatorRef, CFDictionaryRef attributes, QTVisualContextRef *)
+B32_THUNK(_QTPixelBufferContextCreate) {
+    c.args.ptr();
+    auto attributes = (NSDictionary *)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    auto *context = new VisualContext;
+    NSDictionary *buffer = [attributes isKindOfClass:[NSDictionary class]] ? attributes[@"QTVisualContextPixelBufferAttributesKey"] : nil;
+    if ([buffer isKindOfClass:[NSDictionary class]]) {
+        if (NSNumber *n = buffer[(id)kCVPixelBufferPixelFormatTypeKey]; [n isKindOfClass:[NSNumber class]]) context->format = n.unsignedIntValue;
+        if (NSNumber *n = buffer[(id)kCVPixelBufferWidthKey]; [n isKindOfClass:[NSNumber class]]) context->width = n.intValue;
+        if (NSNumber *n = buffer[(id)kCVPixelBufferHeightKey]; [n isKindOfClass:[NSNumber class]]) context->height = n.intValue;
+    }
+    GuestAddr handle = c.heap.calloc(1, 16);
+    {
+        std::lock_guard guard(moviesLock);
+        visualContexts[handle] = context;
+    }
+    log("QTPixelBufferContextCreate: '%.4s' %dx%d", (const char *)&context->format, context->width, context->height);
+    if (out) c.mem.write<uint32_t>(out, handle);
+    c.ret(0);
+}
+namespace {
+VisualContext *visualContextOf(GuestAddr handle) {
+    std::lock_guard guard(moviesLock);
+    auto it = visualContexts.find(handle);
+    return it == visualContexts.end() ? nullptr : it->second;
+}
+// Runs the clock of each movie drawing into the context.
+void taskContext(Call &c, GuestAddr handle) {
+    std::vector<MoviePicture *> due;
+    {
+        std::lock_guard guard(moviesLock);
+        for (auto &[m, p] : pictures)
+            if (p->context == handle) due.push_back(p);
+    }
+    for (MoviePicture *p : due) task(c, p);
+}
+}  // namespace
+// void QTVisualContextTask(QTVisualContextRef)
+B32_THUNK(_QTVisualContextTask) { taskContext(c, c.args.ptr()); }
+// Boolean QTVisualContextIsNewImageAvailable(QTVisualContextRef, const CVTimeStamp *): a frame not yet copied out.
+B32_THUNK(_QTVisualContextIsNewImageAvailable) {
+    GuestAddr handle = c.args.ptr();
+    taskContext(c, handle);
+    VisualContext *context = visualContextOf(handle);
+    std::lock_guard guard(moviesLock);
+    c.ret(context && context->fresh && context->latest ? 1 : 0);
+}
+// OSStatus QTVisualContextCopyImageForTime(QTVisualContextRef, CFAllocatorRef, const CVTimeStamp *, CVImageBufferRef *):
+// the latest frame, converted into a new pixel buffer in guest memory that the guest releases.
+B32_THUNK(_QTVisualContextCopyImageForTime) {
+    GuestAddr handle = c.args.ptr();
+    c.args.ptr(), c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    VisualContext *context = visualContextOf(handle);
+    CVPixelBufferRef frame = nullptr;
+    {
+        std::lock_guard guard(moviesLock);
+        if (context && context->latest) frame = CVPixelBufferRetain(context->latest), context->fresh = false;
+    }
+    if (!frame) return c.ret(uint32_t(int32_t(-50)));  // paramErr: nothing to give
+    int srcW = int(CVPixelBufferGetWidth(frame)), srcH = int(CVPixelBufferGetHeight(frame));
+    int w = context->width > 0 ? context->width : srcW, h = context->height > 0 ? context->height : srcH;
+    OSType format = context->format;
+    int bytes = format == kCVPixelFormatType_24RGB ? 3 : 4;
+    size_t rowBytes = (size_t(w) * bytes + 15) & ~size_t(15);
+    GuestAddr pixels = c.heap.calloc(1, uint32_t(rowBytes * h));
+    CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
+    const uint8_t *src = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(frame));
+    size_t srcRow = CVPixelBufferGetBytesPerRow(frame);
+    for (int y = 0; y < h && src; y++) {
+        const uint8_t *line = src + size_t(y * srcH / h) * srcRow;
+        uint8_t *dst = c.mem.ptr<uint8_t>(pixels + uint32_t(y * rowBytes));
+        for (int x = 0; x < w; x++, dst += bytes) {
+            const uint8_t *px = line + size_t(x * srcW / w) * 4;  // B, G, R, A
+            switch (format) {
+            case kCVPixelFormatType_32BGRA: dst[0] = px[0], dst[1] = px[1], dst[2] = px[2], dst[3] = 0xff; break;
+            case kCVPixelFormatType_32RGBA: dst[0] = px[2], dst[1] = px[1], dst[2] = px[0], dst[3] = 0xff; break;
+            case kCVPixelFormatType_32ABGR: dst[0] = 0xff, dst[1] = px[0], dst[2] = px[1], dst[3] = px[2]; break;
+            case kCVPixelFormatType_24RGB: dst[0] = px[2], dst[1] = px[1], dst[2] = px[0]; break;
+            default: dst[0] = 0xff, dst[1] = px[2], dst[2] = px[1], dst[3] = px[0]; break;  // 32ARGB
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferRelease(frame);
+    auto release = [](void *refCon, const void *) {
+        objc::Bridge::shared()->runtime().heap().free(GuestAddr(uintptr_t(refCon)));
+    };
+    CVPixelBufferRef image = nullptr;
+    CVReturn status = CVPixelBufferCreateWithBytes(nullptr, w, h, format, c.mem.ptr<void>(pixels), rowBytes, release,
+                                                   (void *)uintptr_t(pixels), nullptr, &image);
+    if (status != kCVReturnSuccess) {
+        c.heap.free(pixels);
+        return c.ret(uint32_t(status));
+    }
+    if (out) c.mem.write<uint32_t>(out, c.rt.bridge().toGuest((id)image));
+    c.ret(0);
+}
+// void QTVisualContextRelease(QTVisualContextRef)
+B32_THUNK(_QTVisualContextRelease) {
+    GuestAddr handle = c.args.ptr();
+    VisualContext *context = nullptr;
+    {
+        std::lock_guard guard(moviesLock);
+        if (auto it = visualContexts.find(handle); it != visualContexts.end()) context = it->second, visualContexts.erase(it);
+        for (auto &[m, p] : pictures)
+            if (p->context == handle) p->context = 0;
+    }
+    if (!context) return;
+    if (context->latest) CVPixelBufferRelease(context->latest);
+    delete context;
+    c.heap.free(handle);
+}
+// TimeScale GetMovieTimeScale(Movie): QuickTime's default, as every time here is given in.
+B32_THUNK(_GetMovieTimeScale) {
+    c.args.ptr();
+    c.ret(uint32_t(kTimeScale));
+}
+// OSStatus NewMovieFromProperties(ItemCount inputCount, QTNewMoviePropertyElement *inputs, ItemCount outputCount,
+//     QTNewMoviePropertyElement *outputs, Movie *): each element is { propClass, propID, propValueSize,
+// propValueAddress, propStatus }, 20 bytes (Movies.h). The movie's place is 'dloc' with a CFString path ('cfnp',
+// 'cfpp') or a CFURL ('cfur'); 'ctxt' 'visu' gives the visual context to draw into. Other properties are accepted.
+B32_THUNK(_NewMovieFromProperties) {
+    uint32_t count = c.args.u32();
+    GuestAddr inputs = c.args.ptr();
+    c.args.u32(), c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    std::string path;
+    GuestAddr context = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        GuestAddr e = inputs + i * 20;
+        uint32_t cls = c.mem.read<uint32_t>(e), prop = c.mem.read<uint32_t>(e + 4);
+        GuestAddr value = c.mem.read<uint32_t>(e + 12);
+        c.mem.write<uint32_t>(e + 16, 0);
+        if (!value) continue;
+        if (cls == 'dloc' && (prop == 'cfnp' || prop == 'cfpp')) {
+            id string = c.rt.bridge().toHost(c.mem.read<uint32_t>(value));
+            if ([string isKindOfClass:[NSString class]]) path = [string UTF8String];
+        } else if (cls == 'dloc' && prop == 'cfur') {
+            id url = c.rt.bridge().toHost(c.mem.read<uint32_t>(value));
+            if ([url isKindOfClass:[NSURL class]] && [url path]) path = [[url path] UTF8String];
+        } else if (cls == 'ctxt' && prop == 'visu') {
+            context = c.mem.read<uint32_t>(value);
+        }
+    }
+    GuestAddr movie = 0;
+    int32_t status = path.empty() ? kFnfErr : openMovie(c.heap, path, true, &movie, "NewMovieFromProperties");
+    if (movie && context)
+        if (MoviePicture *p = pictureOf(movie)) p->context = context;
+    if (out) c.mem.write<uint32_t>(out, movie);
+    c.ret(uint32_t(status));
+}
 
 // --- movie controllers --------------------------------------------------------------------------------------------
 // A controller stands for its movie's player, with no bar drawn: MCDoAction's play, time, volume and looping act on
@@ -777,3 +968,34 @@ B32_THUNK(_QTTimeCompare) {
     c.ret(uint32_t(result));
 }
 
+
+// CVPixelBuffer's calls for the Mac shell (the iOS shell has its own in core/gl/gles.mm): a guest pixel buffer is the
+// host's, and its pixels are in guest memory when QTVisualContextCopyImageForTime made it (Armado).
+namespace {
+CVPixelBufferRef guestPixelBuffer(Call &c) { return (CVPixelBufferRef)c.rt.bridge().toHost(c.args.ptr()); }
+}  // namespace
+B32_THUNK(_CVPixelBufferGetBaseAddress) {
+    CVPixelBufferRef buffer = guestPixelBuffer(c);
+    void *base = buffer ? CVPixelBufferGetBaseAddress(buffer) : nullptr;
+    c.ret(base ? c.mem.guestAddrOf(base) : 0);
+}
+B32_THUNK(_CVPixelBufferGetBytesPerRow) { c.ret(uint32_t(CVPixelBufferGetBytesPerRow(guestPixelBuffer(c)))); }
+B32_THUNK(_CVPixelBufferGetWidth) { c.ret(uint32_t(CVPixelBufferGetWidth(guestPixelBuffer(c)))); }
+B32_THUNK(_CVPixelBufferGetHeight) { c.ret(uint32_t(CVPixelBufferGetHeight(guestPixelBuffer(c)))); }
+B32_THUNK(_CVPixelBufferGetPixelFormatType) { c.ret(CVPixelBufferGetPixelFormatType(guestPixelBuffer(c))); }
+B32_THUNK(_CVPixelBufferLockBaseAddress) {
+    CVPixelBufferRef buffer = guestPixelBuffer(c);
+    c.ret(uint32_t(CVPixelBufferLockBaseAddress(buffer, c.args.u32())));
+}
+B32_THUNK(_CVPixelBufferUnlockBaseAddress) {
+    CVPixelBufferRef buffer = guestPixelBuffer(c);
+    c.ret(uint32_t(CVPixelBufferUnlockBaseAddress(buffer, c.args.u32())));
+}
+B32_THUNK(_CVPixelBufferRelease) {
+    if (CVPixelBufferRef buffer = guestPixelBuffer(c)) CFRelease(buffer);
+}
+B32_THUNK(_CVPixelBufferRetain) {
+    GuestAddr guest = c.args.ptr();
+    if (auto buffer = (CVPixelBufferRef)c.rt.bridge().toHost(guest)) CFRetain(buffer);
+    c.ret(guest);
+}
