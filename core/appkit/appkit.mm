@@ -403,6 +403,15 @@ bool b32::appkit::scriptedPointer(double &x, double &y, bool &down) {
 namespace {
 // Scheduled when the shell starts; the main queue runs once the guest's event loop does.
 __attribute__((constructor)) void scheduleAtStart() { scheduleScriptedInput(); }
+// NSGrayFrame, the frame view of 10.4's utility and HUD panels, is gone from AppKit; a guest frame view built on it
+// (iLifeControls' NFHUDFrame, which its NFHUDWindow returns from +frameViewClassForStyleMask:, in HexAddict) gets
+// NSThemeFrame, the frame view of every titled window today, under the name B32Compat_NSGrayFrame that the bridge
+// looks up first for a class the host lacks.
+__attribute__((constructor)) void grayFrameStandIn() {
+    Class theme = objc_getClass("NSThemeFrame");
+    if (!theme || objc_getClass("B32Compat_NSGrayFrame")) return;
+    if (Class gray = objc_allocateClassPair(theme, "B32Compat_NSGrayFrame", 0)) objc_registerClassPair(gray);
+}
 // B32_ASSUME_ACTIVE=1: a click on a window of the application, which is in the background during a test run, is
 // a click for the view under it too, not only the one that would bring the application forward (SDL 2.0.3's view
 // doesn't take that first click: Tales from the Borderlands never heard a scripted click).
@@ -1178,6 +1187,18 @@ B32_THUNK(_NSApplicationLoad) {
 }
 
 B32_THUNK(_NSBeep) { NSBeep(); }
+
+// void _NSSetWindowOpacity(int windowNumber, BOOL opaque): AppKit's private call of the 10.2 era, from before
+// -[NSWindow setOpaque:]; the window with that number made opaque or not (NekoOnDesktop's see-through window).
+B32_THUNK(__NSSetWindowOpacity) {
+    NSInteger number = c.args.i32();
+    BOOL opaque = (c.args.u32() & 0xFF) != 0;
+    void (^work)(void) = ^{
+        if (NSWindow *w = [NSApp windowWithWindowNumber:number]) w.opaque = opaque;
+    };
+    if (pthread_main_np()) work();
+    else dispatch_sync(dispatch_get_main_queue(), work);
+}
 // void NSDisableScreenUpdates(void), NSEnableScreenUpdates(void): window updates aren't held back here (AppKit has
 // done nothing with them since 10.11's deprecation); Adobe AIR 3.5 brackets its full-screen switch with them.
 B32_THUNK(_NSDisableScreenUpdates) {}

@@ -2889,6 +2889,15 @@ B32_THUNK(_GetIconRef) {
     c.ret(uint32_t(int32_t(-2582)));  // noSuchIconErr
 }
 B32_THUNK(_ReleaseIconRef) { c.ret(0); }
+// OSErr GetIconRefFromFile(const FSSpec *, IconRef *, SInt16 *label): as GetIconRef, noSuchIconErr (Angband's About
+// box leaves its icon out).
+B32_THUNK(_GetIconRefFromFile) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr(), label = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    if (label) c.mem.write<int16_t>(label, 0);
+    c.ret(uint32_t(int32_t(-2582)));
+}
 // OSErr SetIconFamilyData(IconFamilyHandle, OSType, Handle), RegisterIconRefFromIconFamily(OSType creator, OSType type,
 // IconFamilyHandle, IconRef *) and AcquireIconRef(IconRef): icons aren't served (above), so an icon family is taken
 // and nothing kept, and the IconRef handed back is NULL, which the calls that take one accept here (Qt 4 makes its
