@@ -3140,6 +3140,9 @@ B32_THUNK(_InlineGetHandleSize) {
 B32_THUNK(_SetHandleSize) {
     GuestAddr master = c.args.ptr();
     uint32_t size = c.args.u32();
+    b32::appkit::setHandleSize(c, master, size);
+}
+void b32::appkit::setHandleSize(Call &c, GuestAddr master, uint32_t size) {
     if (!master) return;
     GuestAddr old = c.mem.read<uint32_t>(master);
     uint32_t had = blockSize(c, old);

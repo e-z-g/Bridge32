@@ -26,6 +26,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+#include <unistd.h>
 
 using namespace b32;
 
@@ -503,11 +504,99 @@ B32_THUNK(_SndChannelStatus) {
     }
     c.ret(0);
 }
-// OSErr SndPlay(SndChannelPtr, SndListHandle, Boolean async): 'snd ' resources aren't read yet.
+// OSErr SndPlay(SndChannelPtr, SndListHandle, Boolean async): a format 1 or 2 'snd ' resource's first bufferCmd or
+// soundCmd with a header in the resource (the command's top bit set, param2 the header's offset), played through
+// bufferCmd's path. A resource read from a file is big-endian and one made in memory (PutMovieIntoTypedHandle) is in
+// the guest's order; the format word (1 or 2) tells which. A swapped header is rewritten as a compressed header (cmpSH)
+// in the guest's order whose format ('twos', 'raw ') gives the samples' order. With no channel one is made for the
+// sound and kept. Without async the call returns once the sound has played (Inside Macintosh: Sound, 2-152).
+namespace {
+Channel *soundPlayChannel(Call &c) {
+    static Channel *shared = nullptr;
+    if (shared) return shared;
+    auto *ch = new Channel;
+    ch->guest = c.heap.calloc(1, kChannelSize);
+    ch->ownsMemory = true;
+    c.mem.write<int16_t>(ch->guest + kQLengthOffset, 128);
+    c.mem.write<int16_t>(ch->guest + kQHeadOffset, -1);
+    c.mem.write<int16_t>(ch->guest + kQTailOffset, kQueueMiddle);
+    ch->scratch = c.heap.calloc(1, 8);
+    std::lock_guard guard(channelsLock);
+    channels[ch->guest] = ch;
+    return shared = ch;
+}
+}  // namespace
 B32_THUNK(_SndPlay) {
-    static bool warned = false;
-    if (!warned) log("Sound Manager: SndPlay of a 'snd ' resource isn't supported yet"), warned = true;
-    c.ret(0);
+    GuestAddr chanAddr = c.args.ptr(), handle = c.args.ptr();
+    bool async = c.args.u32() & 0xff;
+    GuestAddr data = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (!data) return c.ret(uint32_t(int32_t(-50)));
+    uint16_t format = c.mem.read<uint16_t>(data);
+    bool swapped = false;
+    if (format != 1 && format != 2) {
+        format = __builtin_bswap16(format);
+        swapped = true;
+        if (format != 1 && format != 2) return c.ret(uint32_t(kBadFormat));
+    }
+    auto r16 = [&](GuestAddr a) { uint16_t v = c.mem.read<uint16_t>(a); return swapped ? __builtin_bswap16(v) : v; };
+    auto r32 = [&](GuestAddr a) { uint32_t v = c.mem.read<uint32_t>(a); return swapped ? __builtin_bswap32(v) : v; };
+    GuestAddr at = data + 2;
+    if (format == 1) at += 2 + 6 * r16(data + 2);  // the modifiers
+    else at += 2;                                   // refCount
+    uint16_t commands = r16(at);
+    GuestAddr header = 0;
+    for (uint16_t i = 0; i < commands && !header; i++) {
+        GuestAddr cmd = at + 2 + 8 * i;
+        uint16_t number = r16(cmd);
+        if ((number & 0x7fff) == kBufferCmd || (number & 0x7fff) == kSoundCmd)
+            header = number & 0x8000 ? data + r32(cmd + 4) : r32(cmd + 4);
+    }
+    if (!header) return c.ret(uint32_t(kBadFormat));
+    Channel *ch = chanAddr ? channelAt(chanAddr) : soundPlayChannel(c);
+    if (!ch) return c.ret(uint32_t(kBadChannel));
+    GuestAddr scratch = 0;
+    if (swapped) {
+        uint8_t encode = c.mem.read<uint8_t>(header + 20);
+        GuestAddr samples = r32(header);
+        uint32_t channelsCount = 1, frames, bits = 8, type = 'raw ';
+        int16_t compression = 0;
+        if (encode == kStdSH) {
+            frames = r32(header + 4);
+            if (!samples) samples = header + 22;
+        } else if (encode == kExtSH || encode == kCmpSH) {
+            channelsCount = r32(header + 4);
+            frames = r32(header + 22);
+            bits = r16(header + (encode == kExtSH ? 48 : 62));
+            if (!samples) samples = header + 64;
+            if (encode == kCmpSH) type = r32(header + 40), compression = int16_t(r16(header + 56));
+            else type = bits == 16 ? 'twos' : 'raw ';
+        } else {
+            return c.ret(uint32_t(kBadFormat));
+        }
+        scratch = c.heap.calloc(1, 64);
+        c.mem.write<uint32_t>(scratch, samples);
+        c.mem.write<uint32_t>(scratch + 4, channelsCount);
+        c.mem.write<uint32_t>(scratch + 8, r32(header + 8));
+        c.mem.write<uint8_t>(scratch + 20, kCmpSH);
+        c.mem.write<uint32_t>(scratch + 22, frames);
+        c.mem.write<uint32_t>(scratch + 40, type);
+        c.mem.write<int16_t>(scratch + 56, compression);
+        c.mem.write<uint16_t>(scratch + 62, uint16_t(bits));
+        header = scratch;
+    }
+    OSErr error = playBuffer(ch, header);
+    if (scratch) c.heap.free(scratch);
+    static const bool trace = getenv("B32_TRACE_SOUND") != nullptr;
+    if (trace) log("Sound Manager: SndPlay of a format %d 'snd '%s on 0x%08x -> %d", format, swapped ? " (big-endian)" : "", ch->guest, error);
+    if (error == noErr && !async)
+        for (int waited = 0; waited < 6000; waited++) {  // at most a minute
+            {
+                std::lock_guard guard(ch->lock);
+                if (ch->completed >= ch->enqueued) break;
+            }
+            usleep(10000);
+        }
+    c.ret(uint32_t(int32_t(error)));
 }
 // OSErr SndPlayDoubleBuffer(SndChannelPtr, SndDoubleBufferHeaderPtr): see queueDouble.
 B32_THUNK(_SndPlayDoubleBuffer) {

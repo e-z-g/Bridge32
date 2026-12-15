@@ -1039,6 +1039,18 @@ B32_THUNK(_ATSUSetLayoutControls) {
     }
     c.ret(kNoErr);
 }
+// OSStatus ATSUCopyLayoutControls(ATSUTextLayout source, ATSUTextLayout dest): the controls kept here (the CGContext
+// and the operation override) copied across (Real Studio's framework: SquareBid).
+B32_THUNK(_ATSUCopyLayoutControls) {
+    uint32_t source = c.args.u32(), dest = c.args.u32();
+    std::lock_guard guard(atsuiLock);
+    auto from = layouts.find(source), to = layouts.find(dest);
+    if (from == layouts.end() || to == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    to->second.context = from->second.context;
+    to->second.overrideSelector = from->second.overrideSelector;
+    to->second.overrideUPP = from->second.overrideUPP;
+    c.ret(kNoErr);
+}
 B32_THUNK(_ATSUSetTransientFontMatching) { c.ret(kNoErr); }
 // OSStatus ATSUCreateAndCopyStyle(ATSUStyle, ATSUStyle *)
 B32_THUNK(_ATSUCreateAndCopyStyle) {
@@ -1167,6 +1179,28 @@ B32_THUNK(_ATSUOffsetToPosition) {
     for (GuestAddr out : {mainOut, secondOut})
         if (out) for (uint32_t i = 0; i < 4; i++) c.mem.write<int32_t>(out + i * 4, caret[i]);
     if (splitOut) c.mem.write<uint8_t>(splitOut, 0);
+    c.ret(kNoErr);
+}
+// OSStatus ATSUPositionToOffset(ATSUTextLayout, ATSUTextMeasurement x, ATSUTextMeasurement y (Fixed, from the line's
+// start), UniCharArrayOffset *ioPrimaryOffset, Boolean *oIsLeading, UniCharArrayOffset *oSecondaryOffset): the offset
+// nearest the point along the line, as CoreText gives it (CTLineGetStringIndexForPosition), the inverse of
+// ATSUOffsetToPosition above; leading, and the secondary offset the same (Real Studio's text fields: SquareBid).
+B32_THUNK(_ATSUPositionToOffset) {
+    uint32_t handle = c.args.u32();
+    int32_t x = c.args.i32();
+    c.args.i32();
+    GuestAddr primaryOut = c.args.ptr(), leadingOut = c.args.ptr(), secondaryOut = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    uint32_t start = 0;
+    CTLineRef line = copyLine(c, it->second, kFromTextBeginning, kToTextEnd, &start);
+    CFIndex index = CTLineGetStringIndexForPosition(line, CGPointMake(x / 65536.0, 0));
+    CFRelease(line);
+    uint32_t offset = start + uint32_t(index == kCFNotFound || index < 0 ? 0 : index);
+    if (primaryOut) c.mem.write<uint32_t>(primaryOut, offset);
+    if (secondaryOut) c.mem.write<uint32_t>(secondaryOut, offset);
+    if (leadingOut) c.mem.write<uint8_t>(leadingOut, 1);
     c.ret(kNoErr);
 }
 // OSStatus ATSUGetLineControl(ATSUTextLayout, UniCharArrayOffset, ATSUAttributeTag, ByteCount, void *value,

@@ -4504,6 +4504,16 @@ B32_THUNK(_GetThemeButtonBackgroundBounds) {
     if (in && out) c.mem.writeArray<int16_t>(out, c.mem.readArray<int16_t>(in, 4).data(), 4);
     c.ret(0);
 }
+// OSStatus DrawThemeButton(const Rect *, ThemeButtonKind, const ThemeButtonDrawInfo *, const ThemeButtonDrawInfo *prev,
+// ThemeEraseUPP, ThemeButtonDrawUPP, URefCon), DrawThemePlacard(const Rect *, ThemeDrawState) and
+// DrawThemeChasingArrows(const Rect *, UInt32 index, ThemeDrawState, ThemeEraseUPP, URefCon): not drawn, as the
+// frames here (Real Studio's RBAppearancePak plug-in: SquareBid).
+B32_THUNK(_DrawThemeButton) { c.ret(0); }
+B32_THUNK(_DrawThemePlacard) { c.ret(0); }
+B32_THUNK(_DrawThemeChasingArrows) { c.ret(0); }
+// SInt32 SendControlMessage(ControlRef, SInt16 message, void *param): no control definition procedure runs here, so
+// every message (RBAppearancePak sends kControlMsgIdle, 18) is answered with 0.
+B32_THUNK(_SendControlMessage) { c.ret(0); }
 // OSStatus DrawThemeListBoxFrame(const Rect *, ThemeDrawState): not drawn, as the focus ring above (Pyramid Tease).
 B32_THUNK(_DrawThemeListBoxFrame) { c.ret(0); }
 // OSStatus CopyThemeIdentifier(CFStringRef *): Aqua in the system's accent, blue or graphite (Appearance.h's
@@ -5493,6 +5503,9 @@ B32_THUNK(_SetMenuItemText) {
                                               encoding:NSMacOSRomanStringEncoding] autorelease];
     item.title = title ?: @"";
 }
+// long PopUpMenuSelect(MenuRef, short top, short left, short popUpItem): no pop-up menu is shown here, and nothing is
+// chosen (0).
+B32_THUNK(_PopUpMenuSelect) { c.ret(0); }
 // long MenuSelect(Point): the item chosen in the Mac's menu bar that made the mouse-down being handled (menu id high,
 // item low), else 0. long MenuChoice(void): the same.
 namespace {
@@ -6028,6 +6041,19 @@ B32_THUNK(_GetEventClass) {
 B32_THUNK(_GetEventKind) {
     auto it = events.find(c.args.ptr());
     c.ret(it != events.end() ? it->second->kind : 0);
+}
+// Boolean IsShowContextualMenuEvent(EventRef): a mouse-down with the secondary button (kEventParamMouseButton 2) or
+// with the control key held (controlKey, 0x1000, in kEventParamKeyModifiers), as Mac OS X opened a contextual menu
+// (Real Studio's framework asks of each mouse-down: SquareBid).
+B32_THUNK(_IsShowContextualMenuEvent) {
+    auto it = events.find(c.args.ptr());
+    if (it == events.end() || it->second->cls != fourCC("mous") || it->second->kind != 1) return c.ret(0);
+    auto &params = it->second->params;
+    uint16_t button = 1;
+    uint32_t modifiers = 0;
+    if (auto p = params.find(kMouseButtonParam); p != params.end() && p->second.size() >= 2) std::memcpy(&button, p->second.data(), 2);
+    if (auto p = params.find(kModifiersParam); p != params.end() && p->second.size() >= 4) std::memcpy(&modifiers, p->second.data(), 4);
+    c.ret(button == 2 || (modifiers & 0x1000) ? 1 : 0);
 }
 // EventTime GetEventTime(EventRef): when the event happened, in seconds since startup (CarbonEventsCore.h); Tiny
 // Tumblers asks it of each key press. SetEventTime(EventRef, EventTime) sets it.

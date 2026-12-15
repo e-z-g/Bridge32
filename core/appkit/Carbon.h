@@ -73,6 +73,8 @@ void announceKeyWindowsOnce();
 GuestAddr windowRefForCocoaWindow(Runtime &rt, NSWindow *window);
 // A new Memory Manager handle of `size` zeroed bytes (carbon_files.mm).
 GuestAddr newHandleOfSize(Call &c, uint32_t size);
+// A Memory Manager handle resized to `size` bytes, its contents kept and any new bytes zeroed (carbon_files.mm).
+void setHandleSize(Call &c, GuestAddr master, uint32_t size);
 // A window filling the main display, for aglSetFullScreen.
 // The view a game's "full screen" picture goes in: a borderless window over the whole screen, or with
 // B32_WINDOWED=1 (or B32Windowed in the app's Info.plist) an ordinary window of the size the game asked for.

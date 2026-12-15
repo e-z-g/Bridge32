@@ -20,7 +20,10 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 
+#include <AudioToolbox/AudioToolbox.h>
+
 #include <algorithm>
+#include <cmath>
 #include <unistd.h>
 #include <cstring>
 #include <mutex>
@@ -470,6 +473,84 @@ B32_THUNK(_GetMoviesError) { c.ret(0); }
 // TimeValue, long flags): the player has the sound already.
 B32_THUNK(_GetTrackMedia) { c.ret(c.args.ptr()); }
 B32_THUNK(_LoadMediaIntoRam) { c.ret(0); }
+
+// OSErr PutMovieIntoTypedHandle(Movie, Track, OSType handleType, Handle, TimeValue start, TimeValue duration, long
+// flags, ComponentInstance): only 'snd ', for a movie of sound. The file is decoded whole to 16-bit samples at its own
+// rate (one or two channels) and written into the handle as a format 1 'snd ' resource in the guest's byte order: one
+// sampledSynth modifier, one bufferCmd pointing at an extended sound header (64 bytes) followed by the samples
+// (Real Studio's FolderItem.OpenAsSound: SquareBid). Anything else is invalidMovie (-2010).
+B32_THUNK(_PutMovieIntoTypedHandle) {
+    GuestAddr movie = c.args.ptr();
+    c.args.ptr();
+    uint32_t type = c.args.u32();
+    GuestAddr handle = c.args.ptr();
+    NSURL *url = nil;
+    {
+        std::lock_guard guard(moviesLock);
+        if (auto it = movies.find(movie); it != movies.end()) url = it->second.url;
+    }
+    if (type != 'snd ' || !handle || !url) {
+        log("PutMovieIntoTypedHandle('%.4s'): not converted", (const char *)&type);
+        return c.ret(uint32_t(int32_t(-2010)));
+    }
+    ExtAudioFileRef file = nullptr;
+    if (ExtAudioFileOpenURL((__bridge CFURLRef)url, &file) != noErr) return c.ret(uint32_t(int32_t(-2010)));
+    AudioStreamBasicDescription source{};
+    UInt32 size = sizeof(source);
+    ExtAudioFileGetProperty(file, kExtAudioFileProperty_FileDataFormat, &size, &source);
+    SInt64 fileFrames = 0;
+    size = sizeof(fileFrames);
+    ExtAudioFileGetProperty(file, kExtAudioFileProperty_FileLengthFrames, &size, &fileFrames);
+    UInt32 channels = std::min<UInt32>(std::max<UInt32>(source.mChannelsPerFrame, 1), 2);
+    AudioStreamBasicDescription pcm{};
+    pcm.mSampleRate = source.mSampleRate > 0 ? source.mSampleRate : 22050;
+    pcm.mFormatID = kAudioFormatLinearPCM;
+    pcm.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+#if defined(B32_GUEST_BIG_ENDIAN)
+    pcm.mFormatFlags |= kAudioFormatFlagIsBigEndian;
+#endif
+    pcm.mChannelsPerFrame = channels;
+    pcm.mBitsPerChannel = 16;
+    pcm.mBytesPerFrame = pcm.mBytesPerPacket = 2 * channels;
+    pcm.mFramesPerPacket = 1;
+    ExtAudioFileSetProperty(file, kExtAudioFileProperty_ClientDataFormat, sizeof(pcm), &pcm);
+    std::vector<uint8_t> samples;
+    std::vector<uint8_t> chunk(65536);
+    for (;;) {
+        AudioBufferList list{};
+        list.mNumberBuffers = 1;
+        list.mBuffers[0].mNumberChannels = channels;
+        list.mBuffers[0].mDataByteSize = UInt32(chunk.size());
+        list.mBuffers[0].mData = chunk.data();
+        UInt32 frames = UInt32(chunk.size() / pcm.mBytesPerFrame);
+        if (ExtAudioFileRead(file, &frames, &list) != noErr || !frames) break;
+        samples.insert(samples.end(), chunk.begin(), chunk.begin() + frames * pcm.mBytesPerFrame);
+    }
+    ExtAudioFileDispose(file);
+    uint32_t frames = uint32_t(samples.size() / pcm.mBytesPerFrame);
+    constexpr uint32_t kHeader = 20, kExtHeaderSize = 64;
+    b32::appkit::setHandleSize(c, handle, kHeader + kExtHeaderSize + uint32_t(samples.size()));
+    GuestAddr p = c.mem.read<uint32_t>(handle);
+    if (!p) return c.ret(uint32_t(int32_t(-108)));  // memFullErr
+    for (uint32_t i = 0; i < kHeader + kExtHeaderSize; i++) c.mem.write<uint8_t>(p + i, 0);
+    c.mem.write<uint16_t>(p, 1);              // format 1
+    c.mem.write<uint16_t>(p + 2, 1);          // one modifier
+    c.mem.write<uint16_t>(p + 4, 5);          // sampledSynth
+    c.mem.write<uint32_t>(p + 6, channels == 2 ? 0xC0 : 0x80);  // initStereo or initMono
+    c.mem.write<uint16_t>(p + 10, 1);         // one command
+    c.mem.write<uint16_t>(p + 12, 0x8051);    // bufferCmd, its param2 an offset into the resource
+    c.mem.write<uint32_t>(p + 16, kHeader);
+    GuestAddr h = p + kHeader;
+    c.mem.write<uint32_t>(h + 4, channels);
+    c.mem.write<uint32_t>(h + 8, uint32_t(std::lround(std::min(pcm.mSampleRate, 65535.0) * 65536.0)));
+    c.mem.write<uint8_t>(h + 20, 0xFF);       // extSH
+    c.mem.write<uint8_t>(h + 21, 60);         // baseFrequency, middle C
+    c.mem.write<uint32_t>(h + 22, frames);
+    c.mem.write<uint16_t>(h + 48, 16);        // sampleSize
+    if (!samples.empty()) c.mem.copyIn(h + kExtHeaderSize, samples.data(), uint32_t(samples.size()));
+    log("PutMovieIntoTypedHandle(%s): 'snd ', %u frames, %u channels, %.0f Hz", url.path.UTF8String, frames, channels, pcm.mSampleRate);
+    c.ret(0);
+}
 
 // --- visual contexts ----------------------------------------------------------------------------------------------
 // QTPixelBufferContextCreate's context hands the movie's frames out as CVPixelBuffers in guest memory, in the pixel
