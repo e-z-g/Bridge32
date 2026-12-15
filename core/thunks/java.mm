@@ -7,8 +7,8 @@
 // emulated. The maintainer chose this on 11 December 2026 for the 14 such programs on ADDL6TB.
 //
 // The dictionary is read as Apple's sample launcher reads it (JavaSplashScreen's JavaAppLauncher.m, 2003): ClassPath
-// a string or an array of strings, VMOptions a string or an array, Properties as -Dkey=value, WorkingDirectory (the
-// bundle by default, given as user.dir too), Arguments a string or an array, MainClass; $APP_PACKAGE is the bundle,
+// a string or an array of strings, VMOptions a string or an array, Properties as -Dkey=value, WorkingDirectory (given
+// as user.dir too), Arguments a string or an array, MainClass; $APP_PACKAGE is the bundle,
 // $JAVAROOT the Java dictionary's own $JAVAROOT or Contents/Resources/Java in the bundle. JVMVersion is not checked:
 // whichever Java is installed is used. A VMOptions string is split at spaces, as a command line needs.
 
@@ -93,7 +93,11 @@ B32_THUNK(_launchJavaApplication) {
         args.push_back("-cp");
         args.push_back([classPath componentsJoinedByString:@":"].UTF8String);
     }
-    NSString *cwd = java[@"WorkingDirectory"] ? expand(java[@"WorkingDirectory"], java, bundle) : bundle;
+    // With no WorkingDirectory, the folder that holds the bundle. Apple's JavaApplicationStub changes to bundle/.. when
+    // the Info.plist has no Java dictionary (its i386 code, read in Project; Orbit's copy), and Project; Orbit, with no
+    // WorkingDirectory, loads media/*.png from a folder beside its bundle. The sample launcher above used the bundle.
+    NSString *cwd = java[@"WorkingDirectory"] ? expand(java[@"WorkingDirectory"], java, bundle)
+                                              : bundle.stringByDeletingLastPathComponent;
     args.push_back(std::string("-Duser.dir=") + cwd.UTF8String + "/");
     NSDictionary *properties = java[@"Properties"];
     if ([properties isKindOfClass:[NSDictionary class]])
