@@ -81,6 +81,9 @@ public:
         uint32_t size;
     };
     static std::vector<Segment> segments(const std::string &path, bool *splitSegments);
+    // The libraries an image links and cannot run without (LC_LOAD_DYLIB, LC_REEXPORT_DYLIB; not the weak ones), as
+    // their install names give them.
+    static std::vector<std::string> requiredDylibs(const std::string &path);
 
     // Called with the image's linked libraries after its load commands are
     // read and before anything is bound, with the image's run-path search

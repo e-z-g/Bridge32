@@ -235,6 +235,29 @@ std::vector<MachOLoader::Segment> MachOLoader::segments(const std::string &path,
     return out;
 }
 
+std::vector<std::string> MachOLoader::requiredDylibs(const std::string &path) {
+    std::vector<uint8_t> file = readFile(path);
+    auto [sliceOffset, sliceSize] = pickSlice(file);
+    const uint8_t *slice = file.data() + sliceOffset;
+    mach_header header;
+    header = fetch<decltype(header)>(slice);
+    std::vector<std::string> out;
+    const uint8_t *cmd = slice + sizeof header;
+    for (uint32_t i = 0; i < header.ncmds; i++) {
+        load_command lc;
+        lc = fetch<decltype(lc)>(cmd);
+        if (lc.cmd == LC_LOAD_DYLIB || lc.cmd == LC_REEXPORT_DYLIB) {
+            dylib_command dc;
+            dc = fetch<decltype(dc)>(cmd);
+            if (dc.dylib.name.offset < lc.cmdsize)
+                out.emplace_back(reinterpret_cast<const char *>(cmd + dc.dylib.name.offset),
+                                 strnlen(reinterpret_cast<const char *>(cmd + dc.dylib.name.offset), lc.cmdsize - dc.dylib.name.offset));
+        }
+        cmd += lc.cmdsize;
+    }
+    return out;
+}
+
 Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
     std::vector<uint8_t> file = readFile(path);
     auto [sliceOffset, sliceSize] = pickSlice(file);

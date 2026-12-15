@@ -797,6 +797,24 @@ uint32_t Runtime::openLibrary(const std::string &requested, Cpu &cpu) {
         return uint32_t(copy + 1);
     }
 
+    // dyld fails to open an image when a library it links beside itself is missing ("Library not loaded"), and the
+    // program goes on without it: Unity raises DllNotFoundException for a plug-in. A Steam copy of A Valley Without
+    // Wind 2 lacks the libsteam_api.dylib its AVWWST.bundle links by @loader_path, and loaded anyway the plug-in
+    // stopped on SteamAPI_Init.
+    {
+        std::string dir = path.substr(0, path.rfind('/'));
+        for (const std::string &d : MachOLoader::requiredDylibs(path)) {
+            std::string near;
+            if (d.rfind("@loader_path/", 0) == 0) near = dir + d.substr(12);
+            else if (d.rfind("@executable_path/", 0) == 0) near = mainDir_ + d.substr(16);
+            else continue;
+            if (access(near.c_str(), R_OK) == 0 || !findGuestLibrary(d, path).empty()) continue;
+            log("openLibrary(%s): %s links %s, which isn't there; not opened, as with dyld", requested.c_str(),
+                path.c_str(), d.c_str());
+            return 0;
+        }
+    }
+
     size_t first = libraries_.size();
     size_t index = loadGuestLibrary(path);
     // Their classes' +load first, then their initializers: dependencies loaded first and come
