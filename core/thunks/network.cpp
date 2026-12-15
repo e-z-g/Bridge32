@@ -443,3 +443,51 @@ B32_THUNK(_select) {
     c.ret(uint32_t(r));
 }
 #endif  // B32_GUEST_BIG_ENDIAN
+
+// --- Open Transport, with no network --------------------------------------------------------------------------
+// Open Transport went with 10.4's SDK, and today's Mac has none of it. A program that opens an endpoint is told the
+// configuration is bad (kOTBadConfigurationErr), and every call on an endpoint, which can only be the null one,
+// fails with kOTBadReferenceErr. Flash Player 8's plugin (in MDM Zinc projectors such as BlockAde Blitz) opens one
+// whether or not Gestalt reports Open Transport, and on the failure removes its notifier and unbinds before going
+// on without it.
+namespace {
+constexpr int32_t kOTBadReferenceErr = -3153, kOTBadConfigurationErr = -3282, kOTNotFoundErr = -3201;
+}  // namespace
+// OSStatus InitOpenTransportInContext(OTInitializationFlags, OTClientContextPtr *)
+B32_THUNK(_InitOpenTransportInContext) {
+    c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(kOTNotFoundErr));
+}
+B32_THUNK(_CloseOpenTransportInContext) {}
+// OTConfigurationRef OTCreateConfiguration(const char *path)
+B32_THUNK(_OTCreateConfiguration) { c.ret(0); }
+// EndpointRef OTOpenEndpointInContext(OTConfigurationRef, OTOpenFlags, TEndpointInfo *, OSStatus *err, context)
+B32_THUNK(_OTOpenEndpointInContext) {
+    c.args.u32(), c.args.u32(), c.args.ptr();
+    if (GuestAddr err = c.args.ptr()) c.mem.write<uint32_t>(err, uint32_t(kOTBadConfigurationErr));
+    c.ret(0);
+}
+// OTByteCount OTInitDNSAddress(DNSAddress *, char *): no address written.
+B32_THUNK(_OTInitDNSAddress) { c.ret(0); }
+// Calls on an endpoint: void ones do nothing, the others fail.
+B32_THUNK(_OTRemoveNotifier) {}
+B32_THUNK(_OTUseSyncIdleEvents) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTCancelSynchronousCalls) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTInstallNotifier) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTSetBlocking) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTSetNonBlocking) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTSetSynchronous) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTCloseProvider) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTBind) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTUnbind) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTConnect) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTLook) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTCountDataBytes) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTRcv) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTSnd) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTRcvUData) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTSndUData) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTRcvDisconnect) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTRcvOrderlyDisconnect) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTSndOrderlyDisconnect) { c.ret(uint32_t(kOTBadReferenceErr)); }

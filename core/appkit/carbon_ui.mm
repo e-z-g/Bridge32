@@ -1325,11 +1325,9 @@ unichar carbonCharacter(unichar c) {
     default: return c;
     }
 }
-void deliverKey(NSView *view, NSEvent *event, uint32_t kind) {
-    GuestAddr target = targetOf(view);
-    if (handingEventToGuest || !target) return;
-    Runtime &rt = runtime();
-    GuestAddr carbon = makeEvent(rt, kClassKeyboard, kind);
+// The Carbon keyboard event for an AppKit key event.
+GuestAddr keyboardEvent(NSEvent *event, uint32_t kind) {
+    GuestAddr carbon = makeEvent(runtime(), kClassKeyboard, kind);
     NSString *chars = event.charactersIgnoringModifiers;
     setParam<uint32_t>(carbon, kKeyCodeParam, event.keyCode);
     setParam<uint8_t>(carbon, kMacCharParam, chars.length ? uint8_t(carbonCharacter([chars characterAtIndex:0])) : 0);
@@ -1342,6 +1340,13 @@ void deliverKey(NSView *view, NSEvent *event, uint32_t kind) {
         for (unichar &unit : units) unit = GuestMemory::inGuestOrder(carbonCharacter(unit));
         setParamBytes(carbon, kKeyUnicodesParam, units.data(), units.size() * sizeof(unichar));
     }
+    return carbon;
+}
+void deliverKey(NSView *view, NSEvent *event, uint32_t kind) {
+    GuestAddr target = targetOf(view);
+    if (handingEventToGuest || !target) return;
+    Runtime &rt = runtime();
+    GuestAddr carbon = keyboardEvent(event, kind);
     int32_t result = dispatchTo(carbon, target);
     if (getenv("B32_TRACE_EVENTS"))
         log("key event %u (key %u) in %s to target 0x%08x: %d", kind, event.keyCode, object_getClassName(view), target, result);
@@ -6191,6 +6196,68 @@ B32_THUNK(_RetainEvent) {
     GuestAddr event = c.args.ptr();
     if (auto it = events.find(event); it != events.end()) it->second->references++;
     c.ret(event);
+}
+// EventRef CopyEvent(EventRef): a new event with the same class, kind, time and parameters (BlockAde Blitz's MDM
+// projector copies the event it hands to the Flash plugin).
+B32_THUNK(_CopyEvent) {
+    auto it = events.find(c.args.ptr());
+    if (it == events.end()) return c.ret(0);
+    GuestAddr copy = makeEvent(c.rt, it->second->cls, it->second->kind);
+    events[copy]->when = it->second->when;
+    events[copy]->params = it->second->params;
+    c.ret(copy);
+}
+// -[NSEvent _eventRef], AppKit's private way to the Carbon event behind an NSEvent: a program built when AppKit ran on
+// Carbon events (MDM Zinc's projector, which hands the Flash plugin an EventRecord made from it) gets a guest Carbon
+// event made from the NSEvent, which lives as long as the NSEvent. Events with no Carbon form give NULL.
+namespace {
+bool isEvent(id receiver) { return [receiver isKindOfClass:[NSEvent class]]; }
+char kGuestEventRefKey;
+}  // namespace
+@interface B32GuestEventRef : NSObject {
+@public
+    GuestAddr handle;
+}
+@end
+@implementation B32GuestEventRef
+- (void)dealloc {
+    GuestAddr h = handle;
+    runOnMainThread(^{ releaseEvent(runtime(), h); });
+    [super dealloc];
+}
+@end
+B32_OVERRIDE_WHEN(isEvent, "_eventRef") {
+    NSEvent *event = o.receiver;
+    if (B32GuestEventRef *held = objc_getAssociatedObject(event, &kGuestEventRefKey)) return o.c.ret(held->handle);
+    GuestAddr carbon = 0;
+    NSView *view = event.window.contentView;
+    switch (event.type) {
+    case NSEventTypeLeftMouseDown: case NSEventTypeRightMouseDown: case NSEventTypeOtherMouseDown:
+        if (view) carbon = mouseEvent(view, event, kMouseDown);
+        break;
+    case NSEventTypeLeftMouseUp: case NSEventTypeRightMouseUp: case NSEventTypeOtherMouseUp:
+        if (view) carbon = mouseEvent(view, event, kMouseUp);
+        break;
+    case NSEventTypeMouseMoved:
+        if (view) carbon = mouseEvent(view, event, kMouseMoved);
+        break;
+    case NSEventTypeLeftMouseDragged: case NSEventTypeRightMouseDragged: case NSEventTypeOtherMouseDragged:
+        if (view) carbon = mouseEvent(view, event, kMouseDragged);
+        break;
+    case NSEventTypeScrollWheel:
+        if (view) carbon = mouseEvent(view, event, kMouseWheelMoved);
+        break;
+    case NSEventTypeKeyDown: carbon = keyboardEvent(event, event.isARepeat ? kKeyRepeat : kKeyDown); break;
+    case NSEventTypeKeyUp: carbon = keyboardEvent(event, kKeyUp); break;
+    default: break;
+    }
+    if (carbon) {
+        B32GuestEventRef *held = [[B32GuestEventRef alloc] init];
+        held->handle = carbon;
+        objc_setAssociatedObject(event, &kGuestEventRefKey, held, OBJC_ASSOCIATION_RETAIN);
+        [held release];
+    }
+    o.c.ret(carbon);
 }
 // OSStatus CallNextEventHandler(EventHandlerCallRef, EventRef): no handler is behind the guest's here, except the base
 // class of an HIObject (HIObject.h): its initialize, which a subclass passes on first and wants noErr from, has nothing
