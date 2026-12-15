@@ -7031,6 +7031,17 @@ B32_THUNK(_GetMouse) {
 }
 namespace {
 uint32_t pressedButtons() {
+    // A program that waits for the button by polling it and nothing else (Blades of Avernum's story screens) never
+    // lets the main run loop turn: its dispatch queue (scripted input, timers) is serviced here, at most every 20 ms.
+    // Events stay in their queue for the program's next event call.
+    if (pthread_main_np()) {
+        static double lastTurn = 0;
+        double now = NSProcessInfo.processInfo.systemUptime;
+        if (now - lastTurn > 0.02) {
+            lastTurn = now;
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
+        }
+    }
     double x, y;
     bool down;
     uint32_t buttons = b32::appkit::scriptedPointer(x, y, down) ? (down ? 1 : 0) : uint32_t(NSEvent.pressedMouseButtons);
