@@ -2029,11 +2029,15 @@ B32_THUNK(_AudioConverterFillComplexBuffer) { c.ret(kAudioUnspecified); }
 // --- image loading (SDL_image): a sequential provider's callbacks are guest code -------
 
 // CGDataProviderRef CGDataProviderCreateSequential(void *info, const CGDataProviderSequentialCallbacks *)
-// with { version, getBytes, skipForward, rewind, releaseInfo }: read it all now.
+// with { version, getBytes, skipForward, rewind, releaseInfo }: read it all now, from the start (rewind first: SDL_image
+// makes a provider over the same stream for its type check and then for the image, and the second read nothing from
+// where the first left it, so Mystical Island's textures came out empty).
 B32_THUNK(_CGDataProviderCreateSequential) {
     GuestAddr info = c.args.ptr(), callbacks = c.args.ptr();
     GuestAddr getBytes = c.mem.read<uint32_t>(callbacks + 4);
+    GuestAddr rewind = c.mem.read<uint32_t>(callbacks + 12);
     GuestAddr release = c.mem.read<uint32_t>(callbacks + 16);
+    if (rewind) c.cpu.call(rewind, {info});
     NSMutableData *all = [NSMutableData data];
     constexpr uint32_t kChunk = 64 * 1024;
     GuestAddr buffer = c.heap.alloc(kChunk);
