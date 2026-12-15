@@ -2120,19 +2120,6 @@ void disposeWindow(Call &c, GuestAddr handle) {
     linkWindows(c);
 }
 }  // namespace
-// void ShowHide(WindowRef, Boolean show): shown or hidden, its place in the order kept.
-B32_THUNK(_ShowHide) {
-    GuestAddr handle = c.args.ptr();
-    bool show = c.args.u32() & 0xFF;
-    CWindow *w = windowOf(handle);
-    if (w) {
-        runOnMainThread(^{
-            if (show) [w->window orderFront:nil];
-            else [w->window orderOut:nil];
-        });
-    }
-    linkWindows(c);
-}
 // void BeginUpdate(WindowRef), EndUpdate(WindowRef): the update's drawing kept inside the update region, and the
 // region emptied after (beginUpdate, endUpdate). ValidRect(const Rect *), ValidRgn(RgnHandle): the current port's
 // window's update region less the rect or region (its local coordinates).
@@ -2229,6 +2216,29 @@ void hideWindowNow(Call &c, CWindow *w) {
 }  // namespace
 B32_THUNK(_ShowWindow) { showWindowNow(c, windowOf(c.args.ptr())); }
 B32_THUNK(_HideWindow) { hideWindowNow(c, windowOf(c.args.ptr())); }
+// void ShowHide(WindowRef, Boolean show): shown or hidden, its place in the order kept. Hidden, the windows it covered
+// get its place in their update regions, as with HideWindow; shown, it is erased and updated whole, as with
+// ShowWindow. SquareBid hides its About window this way, and its game window under it went without its board.
+B32_THUNK(_ShowHide) {
+    GuestAddr handle = c.args.ptr();
+    bool show = c.args.u32() & 0xFF;
+    CWindow *w = windowOf(handle);
+    __block bool wasVisible = false;
+    if (w && !show && w->window.visible) exposeUnder(c, w);
+    if (w) {
+        runOnMainThread(^{
+            wasVisible = w->window.visible;
+            if (show) [w->window orderFront:nil];
+            else [w->window orderOut:nil];
+        });
+    }
+    linkWindows(c);
+    if (w && show && !wasVisible && !w->dialog && !w->panesOnly) {
+        eraseWindowPixels(w);
+        NSRect g = globalBounds(w);
+        invalidate(c, w, int(g.origin.y), int(g.origin.x), int(NSMaxY(g)), int(NSMaxX(g)));
+    }
+}
 B32_THUNK(_SelectWindow) {
     CWindow *w = windowOf(c.args.ptr());
     if (w) runOnMainThread(^{ [w->window makeKeyAndOrderFront:nil]; });
