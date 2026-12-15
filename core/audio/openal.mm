@@ -4,11 +4,15 @@
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/thunks/CTable.h"
+#include "core/thunks/Thunks.h"
 
 #include <TargetConditionals.h>
 #include <dlfcn.h>
 
+#include <cstdio>
+#include <cstring>
 #include <string>
+#include <vector>
 
 using namespace b32;
 
@@ -107,3 +111,110 @@ B32_THUNK(_alBufferDataStatic) {
 // The host mixes at its own rate.
 B32_THUNK(_alcMacOSXMixerOutputRate) {}
 B32_THUNK(_alcMacOSXGetMixerOutputRate) { c.retF64(44100.0); }
+
+// --- ALUT -----------------------------------------------------------------------------------
+// The utility calls Apple's OpenAL.framework carried until 10.4 (from OpenAL 1.0's ALUT), which today's leaves out:
+// alutInit and alutExit open and close the default device with one current context, and alutLoadWAVFile and
+// alutLoadWAVMemory read a PCM WAV into guest memory, which alutUnloadWAV frees. These are the Mac's forms, with
+// no loop argument (FallingUp passes five). A WAV that is not 8- or 16-bit PCM in one or two channels loads as nothing.
+namespace {
+template <typename F> F alcFunction(const char *name) { return reinterpret_cast<F>(dlsym(openAL(), name)); }
+void *alutDevice = nullptr, *alutContext = nullptr;
+
+uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | uint32_t(p[3]) << 24; }
+uint16_t le16(const uint8_t *p) { return uint16_t(p[0] | p[1] << 8); }
+
+struct Wave {
+    int32_t format = 0, frequency = 0;
+    const uint8_t *samples = nullptr;
+    uint32_t size = 0;
+};
+// The RIFF chunks of a WAV in `bytes` (at most `length` of them): its fmt and data.
+bool parseWave(const uint8_t *bytes, size_t length, Wave &out) {
+    if (length < 12 || std::memcmp(bytes, "RIFF", 4) || std::memcmp(bytes + 8, "WAVE", 4)) return false;
+    int channels = 0, bits = 0;
+    bool pcm = false;
+    for (size_t at = 12; at + 8 <= length;) {
+        uint32_t chunk = le32(bytes + at + 4);
+        const uint8_t *body = bytes + at + 8;
+        size_t room = length - at - 8;
+        if (!std::memcmp(bytes + at, "fmt ", 4) && chunk >= 16 && room >= 16) {
+            pcm = le16(body) == 1;
+            channels = le16(body + 2);
+            out.frequency = int32_t(le32(body + 4));
+            bits = le16(body + 14);
+        } else if (!std::memcmp(bytes + at, "data", 4)) {
+            out.samples = body;
+            out.size = uint32_t(std::min<size_t>(chunk, room));
+            break;
+        }
+        at += 8 + size_t(chunk) + (chunk & 1);
+    }
+    constexpr int32_t kMono8 = 0x1100, kMono16 = 0x1101, kStereo8 = 0x1102, kStereo16 = 0x1103;
+    if (!pcm || !out.samples || (channels != 1 && channels != 2) || (bits != 8 && bits != 16)) return false;
+    out.format = channels == 1 ? (bits == 8 ? kMono8 : kMono16) : (bits == 8 ? kStereo8 : kStereo16);
+    return true;
+}
+// alutLoadWAV*'s outputs: the samples copied into a guest block, or zeros.
+void giveWave(Call &c, const Wave *wave, GuestAddr format, GuestAddr data, GuestAddr size, GuestAddr frequency) {
+    GuestAddr block = 0;
+    if (wave) {
+        block = c.heap.alloc(std::max<uint32_t>(wave->size, 1));
+        if (block) c.mem.copyIn(block, wave->samples, wave->size);
+    }
+    bool ok = wave && block;
+    if (format) c.mem.write<int32_t>(format, ok ? wave->format : 0);
+    if (data) c.mem.write<uint32_t>(data, block);
+    if (size) c.mem.write<int32_t>(size, ok ? int32_t(wave->size) : 0);
+    if (frequency) c.mem.write<int32_t>(frequency, ok ? wave->frequency : 0);
+}
+}  // namespace
+
+// void alutInit(ALint *argc, ALbyte **argv)
+B32_THUNK(_alutInit) {
+    if (alutContext) return;
+    alutDevice = alcFunction<void *(*)(const char *)>("alcOpenDevice")(nullptr);
+    if (!alutDevice) return log("alutInit: no OpenAL device");
+    alutContext = alcFunction<void *(*)(void *, const int *)>("alcCreateContext")(alutDevice, nullptr);
+    if (alutContext) alcFunction<char (*)(void *)>("alcMakeContextCurrent")(alutContext);
+}
+// void alutExit(void)
+B32_THUNK(_alutExit) {
+    alcFunction<char (*)(void *)>("alcMakeContextCurrent")(nullptr);
+    if (alutContext) alcFunction<void (*)(void *)>("alcDestroyContext")(alutContext);
+    if (alutDevice) alcFunction<char (*)(void *)>("alcCloseDevice")(alutDevice);
+    alutContext = alutDevice = nullptr;
+}
+// void alutLoadWAVFile(ALbyte *file, ALenum *format, ALvoid **data, ALsizei *size, ALsizei *freq)
+B32_THUNK(_alutLoadWAVFile) {
+    std::string path = hfsName(c.mem.cstr(c.args.ptr()));
+    GuestAddr format = c.args.ptr(), data = c.args.ptr(), size = c.args.ptr(), frequency = c.args.ptr();
+    std::vector<uint8_t> bytes;
+    if (FILE *f = std::fopen(path.c_str(), "rb")) {
+        uint8_t buffer[65536];
+        for (size_t n; (n = std::fread(buffer, 1, sizeof buffer, f)) > 0;) bytes.insert(bytes.end(), buffer, buffer + n);
+        std::fclose(f);
+    }
+    Wave wave;
+    bool ok = parseWave(bytes.data(), bytes.size(), wave);
+    if (!ok) log("alutLoadWAVFile(%s): %s", path.c_str(), bytes.empty() ? "can't read it" : "not a PCM WAV");
+    giveWave(c, ok ? &wave : nullptr, format, data, size, frequency);
+}
+// void alutLoadWAVMemory(ALbyte *memory, ALenum *format, ALvoid **data, ALsizei *size, ALsizei *freq): the
+// WAV's length is its RIFF header's.
+B32_THUNK(_alutLoadWAVMemory) {
+    GuestAddr memory = c.args.ptr();
+    GuestAddr format = c.args.ptr(), data = c.args.ptr(), size = c.args.ptr(), frequency = c.args.ptr();
+    Wave wave;
+    bool ok = false;
+    if (memory) {
+        const uint8_t *bytes = c.mem.ptr<const uint8_t>(memory);
+        ok = parseWave(bytes, size_t(le32(bytes + 4)) + 8, wave);
+    }
+    giveWave(c, ok ? &wave : nullptr, format, data, size, frequency);
+}
+// void alutUnloadWAV(ALenum format, ALvoid *data, ALsizei size, ALsizei freq)
+B32_THUNK(_alutUnloadWAV) {
+    c.args.i32();
+    if (GuestAddr data = c.args.ptr()) c.heap.free(data);
+}

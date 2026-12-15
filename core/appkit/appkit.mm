@@ -1392,7 +1392,11 @@ B32_OVERRIDE_WHEN_SUPER(isGuestView, "lockFocus") {
         held.push_back('N');
         return;
     }
-    if (!view.window) {
+    // No window, or a view that draws with OpenGL (one that answers -openGLContext, as GLUT's GLUTView and
+    // NSOpenGLView do), which has no use for a store: AppKit's lockFocus. A store's first -drawRect: ran GLUT's
+    // during glutCreateWindow, which locks and unlocks its new view, and spent the window's one reshape before the
+    // program had set its callback (FallingUp's projection stayed the identity, and its blocks were never seen).
+    if (!view.window || [view respondsToSelector:@selector(openGLContext)]) {
         superSend(view, @selector(lockFocus));
         held.push_back('H');
         return;
