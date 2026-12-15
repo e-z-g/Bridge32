@@ -950,6 +950,13 @@ GuestAddr keyboardLayoutRef(Call &c) {
     return ref;
 }
 }  // namespace
+// void WebInitForCarbon(void): WebKit's set-up for Carbon programs, before any HIWebView. Nothing is needed for it here,
+// and the HIWebView calls are missing, so a program that makes one stops there (REALbasic's runtime calls it at
+// start: Sim Stapler Arena, Rats and Spears).
+B32_THUNK(_WebInitForCarbon) {
+    static std::once_flag logged;
+    std::call_once(logged, [] { log("WebInitForCarbon: nothing to set up"); });
+}
 // OSStatus KLGetCurrentKeyboardLayout(KeyboardLayoutRef *)
 B32_THUNK(_KLGetCurrentKeyboardLayout) {
     GuestAddr out = c.args.ptr();

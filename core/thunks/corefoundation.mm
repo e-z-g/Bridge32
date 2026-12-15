@@ -896,6 +896,103 @@ B32_THUNK(_CFRunLoopTimerCreate) {
     c.ret(t->timer);
 }
 
+// --- sockets ----------------------------------------------------------------------------------------
+// A CFSocket is the host's, as the guest's object; the guest's callout is called on the thread whose run loop has the
+// socket's source, as CFSocketCallBack(s, type, address, data, info). Its data is guest memory or a guest object, by
+// type: the accepted socket's native handle (accept), the error as an SInt32 (connect, NULL when it succeeds), the
+// CFData read (data), NULL otherwise. The CFSocket calls with no callout (CFSocketGetNative, CFSocketInvalidate, the
+// run loop source and the rest) are forwarded_calls.mm's (netPong, Apple's TCPServer sample).
+
+namespace {
+struct GuestSocket {
+    GuestAddr callout;
+    GuestAddr info;
+};
+
+void socketEvent(CFSocketRef s, CFSocketCallBackType type, CFDataRef address, const void *data, void *context) {
+    auto *g = static_cast<GuestSocket *>(context);
+    if (!g->callout) return;
+    objc::Bridge &b = *objc::Bridge::shared();
+    Runtime &rt = b.runtime();
+    GuestAddr guestData = 0, scratch = 0;
+    if (type == kCFSocketAcceptCallBack && data) {
+        guestData = scratch = rt.heap().alloc(4);
+        rt.mem().write<int32_t>(guestData, *static_cast<const CFSocketNativeHandle *>(data));
+    } else if (type == kCFSocketConnectCallBack && data) {
+        guestData = scratch = rt.heap().alloc(4);
+        rt.mem().write<int32_t>(guestData, *static_cast<const SInt32 *>(data));
+    } else if (type == kCFSocketDataCallBack && data) {
+        guestData = b.toGuest((id)data);
+    }
+    Runtime::threadCpu().call(g->callout, {b.toGuest((id)s), uint32_t(type), address ? b.toGuest((id)address) : 0,
+                                           guestData, g->info});
+    if (scratch) rt.heap().free(scratch);
+}
+
+GuestSocket *guestSocket(Call &c, GuestAddr callout, GuestAddr context) {
+    return new GuestSocket{callout, context ? c.mem.read<uint32_t>(context + 4) : 0};
+}
+}  // namespace
+
+// CFSocketRef CFSocketCreate(CFAllocatorRef, SInt32 family, SInt32 type, SInt32 protocol, CFOptionFlags callBackTypes,
+//     CFSocketCallBack, const CFSocketContext *)
+// The guest context is { version, info, retain, release, copyDescription }; only info is kept.
+B32_THUNK(_CFSocketCreate) {
+    c.args.ptr();
+    SInt32 family = c.args.i32(), type = c.args.i32(), protocol = c.args.i32();
+    CFOptionFlags types = c.args.u32();
+    GuestAddr callout = c.args.ptr(), context = c.args.ptr();
+    CFSocketContext hostContext = {0, guestSocket(c, callout, context), nullptr, nullptr, nullptr};
+    CFSocketRef s = CFSocketCreate(nullptr, family, type, protocol, types, socketEvent, &hostContext);
+    c.ret(s ? bridge(c).toGuest((id)s) : 0);
+}
+// CFSocketRef CFSocketCreateWithNative(CFAllocatorRef, CFSocketNativeHandle, CFOptionFlags, CFSocketCallBack,
+//     const CFSocketContext *)
+B32_THUNK(_CFSocketCreateWithNative) {
+    c.args.ptr();
+    CFSocketNativeHandle sock = c.args.i32();
+    CFOptionFlags types = c.args.u32();
+    GuestAddr callout = c.args.ptr(), context = c.args.ptr();
+    CFSocketContext hostContext = {0, guestSocket(c, callout, context), nullptr, nullptr, nullptr};
+    CFSocketRef s = CFSocketCreateWithNative(nullptr, sock, types, socketEvent, &hostContext);
+    c.ret(s ? bridge(c).toGuest((id)s) : 0);
+}
+// CFSocketError CFSocketSetAddress(CFSocketRef, CFDataRef address): the address's bytes are a sockaddr, laid out
+// the same for the guest and the host.
+B32_THUNK(_CFSocketSetAddress) {
+    auto s = (CFSocketRef)bridge(c).toHost(c.args.ptr());
+    auto address = (CFDataRef)bridge(c).toHost(c.args.ptr());
+    c.ret(uint32_t(CFSocketSetAddress(s, address)));
+}
+// CFSocketError CFSocketConnectToAddress(CFSocketRef, CFDataRef address, CFTimeInterval timeout)
+B32_THUNK(_CFSocketConnectToAddress) {
+    auto s = (CFSocketRef)bridge(c).toHost(c.args.ptr());
+    auto address = (CFDataRef)bridge(c).toHost(c.args.ptr());
+    CFTimeInterval timeout = c.args.f64();
+    c.ret(uint32_t(CFSocketConnectToAddress(s, address, timeout)));
+}
+// CFSocketError CFSocketSendData(CFSocketRef, CFDataRef address, CFDataRef data, CFTimeInterval timeout)
+B32_THUNK(_CFSocketSendData) {
+    auto s = (CFSocketRef)bridge(c).toHost(c.args.ptr());
+    GuestAddr address = c.args.ptr(), data = c.args.ptr();
+    CFTimeInterval timeout = c.args.f64();
+    c.ret(uint32_t(CFSocketSendData(s, address ? (CFDataRef)bridge(c).toHost(address) : nullptr,
+                                    (CFDataRef)bridge(c).toHost(data), timeout)));
+}
+// void CFStreamCreatePairWithSocket(CFAllocatorRef, CFSocketNativeHandle, CFReadStreamRef *, CFWriteStreamRef *)
+B32_THUNK(_CFStreamCreatePairWithSocket) {
+    c.args.ptr();
+    CFSocketNativeHandle sock = c.args.i32();
+    GuestAddr readOut = c.args.ptr(), writeOut = c.args.ptr();
+    CFReadStreamRef read = nullptr;
+    CFWriteStreamRef write = nullptr;
+    CFStreamCreatePairWithSocket(nullptr, sock, readOut ? &read : nullptr, writeOut ? &write : nullptr);
+    if (readOut) c.mem.write<uint32_t>(readOut, read ? bridge(c).toGuest((id)read) : 0);
+    if (writeOut) c.mem.write<uint32_t>(writeOut, write ? bridge(c).toGuest((id)write) : 0);
+}
+B32_OBJC_CONSTANT(kCFStreamPropertyShouldCloseNativeSocket)
+B32_OBJC_CONSTANT(kCFStreamPropertySocketNativeHandle)
+
 // --- the rest of CFString and CFArray -----------------------------------------------------------------
 
 // The characters live in host memory; "no direct pointer" is always allowed.

@@ -1823,10 +1823,9 @@ B32_THUNK(_execvp) {
     c.ret(uint32_t(-1));
 }
 #endif
-// The folders of a command "mkdir -p PATH..." whose paths are each in double or single quotes or plain words with
-// nothing a shell would expand, or false for any other command.
-static bool plainMkdirP(const std::string &command, std::vector<std::string> &paths) {
-    static const std::string head = "mkdir -p ";
+// The paths of a command HEAD PATH... whose paths are each in double or single quotes or plain words with nothing a
+// shell would expand but a leading "~/" (the home folder, as the shell reads it), or false for any other command.
+static bool plainPaths(const std::string &command, const std::string &head, std::vector<std::string> &paths) {
     if (command.compare(0, head.size(), head) != 0) return false;
     size_t i = head.size();
     while (i < command.size()) {
@@ -1843,6 +1842,8 @@ static bool plainMkdirP(const std::string &command, std::vector<std::string> &pa
             size_t end = command.find(' ', i);
             if (end == std::string::npos) end = command.size();
             path = command.substr(i, end - i);
+            if (path.compare(0, 2, "~/") == 0)
+                if (const char *home = getenv("HOME")) path = home + path.substr(1);
             if (path.find_first_of("$`\\\"'*?[]{}~;&|<>()!#") != std::string::npos) return false;
             i = end;
         }
@@ -1852,9 +1853,10 @@ static bool plainMkdirP(const std::string &command, std::vector<std::string> &pa
     return !paths.empty();
 }
 
-// int system(const char *command): no shell either; system(NULL) asks whether there is one. A plain "mkdir -p" of
-// quoted paths is done here, as the shell would: Playground SDK games make their save folders that way (Making
-// Mr. Right's ~/Library/GameBrains/<game>/user, whose prefsdb.dat could not be written without it).
+// int system(const char *command): no shell either; system(NULL) asks whether there is one. A plain "mkdir -p",
+// "mkdir" or "chmod OCTAL" of such paths is done here, as the shell would: Playground SDK games make their save
+// folders that way (Making Mr. Right's ~/Library/GameBrains/<game>/user, whose prefsdb.dat could not be written
+// without it), and Rats and Spears makes ~/Library/Rats-and-Spears with "mkdir" and "chmod 777".
 B32_THUNK(_system) {
     GuestAddr command = c.args.ptr();
     if (!command) {
@@ -1863,16 +1865,32 @@ B32_THUNK(_system) {
     }
     std::string text = c.mem.cstr(command);
     std::vector<std::string> paths;
-    if (plainMkdirP(text, paths)) {
+    bool parents = plainPaths(text, "mkdir -p ", paths);
+    if (parents || plainPaths(text, "mkdir ", paths)) {
         bool ok = true;
         for (const std::string &path : paths) {
             std::error_code error;
-            std::filesystem::create_directories(path, error);
+            if (parents) std::filesystem::create_directories(path, error);
+            else if (!std::filesystem::create_directory(path, error)) ok = false;
             if (error) ok = false;
         }
         log("system(\"%s\") done here (%s)", text.c_str(), ok ? "made" : "failed");
         c.ret(ok ? 0 : uint32_t(1 << 8));  // the exit status as wait() reports it
         return;
+    }
+    // chmod with an octal mode: the mode's digits, then the paths.
+    if (text.compare(0, 6, "chmod ") == 0) {
+        size_t end = text.find(' ', 6);
+        std::string mode = end == std::string::npos ? "" : text.substr(6, end - 6);
+        if (!mode.empty() && mode.size() <= 4 && mode.find_first_not_of("01234567") == std::string::npos &&
+            plainPaths(text, text.substr(0, end + 1), paths)) {
+            bool ok = true;
+            for (const std::string &path : paths)
+                if (chmod(path.c_str(), mode_t(std::stoul(mode, nullptr, 8))) != 0) ok = false;
+            log("system(\"%s\") done here (%s)", text.c_str(), ok ? "changed" : "failed");
+            c.ret(ok ? 0 : uint32_t(1 << 8));
+            return;
+        }
     }
     log("system(\"%s\") ignored", text.c_str());
     c.ret(uint32_t(-1));
