@@ -234,6 +234,13 @@ int main(int argc, char **argv) {
         // test of a program that opens its data by relative paths.
         if (const char *cwd = getenv("B32_GUEST_CWD"))
             chdir(std::strcmp(cwd, "Resources") == 0 ? bundle.resourcePath.fileSystemRepresentation : cwd);
+        // PWD names the folder the guest starts in, as a shell's cd sets it: the guest's getenv reads this process's
+        // environment, and Blender 2.49's player makes a relative .blend path absolute from PWD before getcwd (Dead
+        // Cyborg's level, started from data/ by its script).
+        if (char *here = getcwd(nullptr, 0)) {
+            setenv("PWD", here, 1);
+            std::free(here);
+        }
         // A Steam game started other than by Steam: the app ID Steam would have put in the environment (SteamAppId),
         // from a steam_appid.txt in the bundle. libsteam_api looks for that file only in the current folder, which
         // here isn't the game's, and SteamAPI_Init then fails with "no appID found" before it reaches the Steam
