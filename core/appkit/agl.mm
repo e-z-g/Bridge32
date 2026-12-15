@@ -9,6 +9,7 @@
 #import <AppKit/AppKit.h>
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl.h>
+#include <OpenGL/glext.h>
 
 #include <cstring>
 #include <set>
@@ -355,9 +356,28 @@ B32_THUNK(_aglSetDrawable) {
         drawables.erase(handle);
         if (NSView *view = bufferRects[handle].view) b32::appkit::onMainThread(^{ [view removeFromSuperview]; });
         bufferRects[handle].view = nil;
-    } else if (b32::appkit::carbonViewForPort(port)) {
+    } else if (NSView *content = b32::appkit::carbonViewForPort(port)) {
         drawables[handle] = port;
         placeContext(handle);
+        // The first drawable sets the context's viewport and scissor to its size, as OpenGL has it for a context
+        // first attached to a window. A context made current before it had one (ClanLib's, Paddle Wars) had kept
+        // the 16384 x 16384 a context without a drawable starts with, and its picture fell outside the window.
+        static std::unordered_set<uint32_t> attached;
+        if (attached.insert(handle).second) {
+            __block NSSize size = NSZeroSize;
+            NSView *target = bufferRects[handle].view ?: content;
+            b32::appkit::onMainThread(^{ size = target.bounds.size; });
+            if (size.width > 0 && size.height > 0) {
+                NSOpenGLContext *previous = [NSOpenGLContext currentContext];
+                [context makeCurrentContext];
+                glViewport(0, 0, GLsizei(size.width), GLsizei(size.height));
+                glScissor(0, 0, GLsizei(size.width), GLsizei(size.height));
+                if (previous != context) {
+                    if (previous) [previous makeCurrentContext];
+                    else [NSOpenGLContext clearCurrentContext];
+                }
+            }
+        }
     }
     c.ret(1);
 }
@@ -472,14 +492,85 @@ B32_THUNK(_aglGetInteger) {
     c.ret(0);
 }
 B32_THUNK(_aglGetError) { c.ret(0); }
-// GLboolean aglCreatePBuffer(GLint width, GLint height, GLenum target, GLenum internalFormat, long max_level,
-// AGLPbuffer *): pixel buffers went from macOS in 10.9 (Bridge32 leaves the pixel format attribute out too), so none
-// is made: GL_FALSE and a NULL buffer, which callers take as no off-screen drawing.
+// AGL's pixel buffers, off-screen surfaces a context draws into, are refused by today's CGL (CGLCreatePBuffer answers
+// kCGLBadDrawable on Apple silicon), so each is a framebuffer object of its size. GLboolean aglCreatePBuffer(GLint
+// width, GLint height, GLenum target, GLenum internalFormat, long max_level, AGLPbuffer *) records the size under a
+// handle; GLboolean aglSetPBuffer(AGLContext, AGLPbuffer, GLint face, GLint level, GLint screen) gives the context a
+// framebuffer of that size (an RGBA8 color and a depth and stencil renderbuffer), bound in that context from then on,
+// as the pixel buffer was its drawable; GLboolean aglDestroyPBuffer(AGLPbuffer) deletes it. ClanLib 0.8's
+// CL_Canvas_OpenGL draws a canvas so and copies it into a texture of the shared context with glCopyTexSubImage2D
+// (Paddle Wars, MindWall), and refused to start without one.
+namespace {
+struct PixelBuffer {
+    GLint width = 0, height = 0;
+    NSOpenGLContext *context = nil;  // the context its framebuffer was made in
+    GLuint framebuffer = 0, color = 0, depth = 0;
+};
+std::unordered_map<uint32_t, PixelBuffer> pixelBuffers;
+void deleteFramebuffer(PixelBuffer &buffer) {
+    if (!buffer.context || !buffer.framebuffer) return;
+    NSOpenGLContext *previous = [NSOpenGLContext currentContext];
+    [buffer.context makeCurrentContext];
+    glDeleteFramebuffersEXT(1, &buffer.framebuffer);
+    glDeleteRenderbuffersEXT(1, &buffer.color);
+    glDeleteRenderbuffersEXT(1, &buffer.depth);
+    if (previous) [previous makeCurrentContext];
+    else [NSOpenGLContext clearCurrentContext];
+    [buffer.context release];
+    buffer.context = nil;
+    buffer.framebuffer = buffer.color = buffer.depth = 0;
+}
+}  // namespace
 B32_THUNK(_aglCreatePBuffer) {
-    for (int i = 0; i < 5; i++) c.args.u32();
+    GLint width = c.args.i32(), height = c.args.i32();
+    for (int i = 0; i < 3; i++) c.args.u32();
     GuestAddr out = c.args.ptr();
-    if (out) c.mem.write<uint32_t>(out, 0);
-    c.ret(0);
+    if (!out || width <= 0 || height <= 0) return c.ret(0);
+    uint32_t handle = c.heap.calloc(1, 16);
+    pixelBuffers[handle] = PixelBuffer{width, height};
+    c.mem.write<uint32_t>(out, handle);
+    c.ret(1);
+}
+B32_THUNK(_aglSetPBuffer) {
+    NSOpenGLContext *context = contextOf(c.args.u32());
+    uint32_t handle = c.args.u32();
+    auto it = pixelBuffers.find(handle);
+    if (!context || it == pixelBuffers.end()) return c.ret(0);
+    PixelBuffer &buffer = it->second;
+    if (buffer.context != context) deleteFramebuffer(buffer);
+    NSOpenGLContext *previous = [NSOpenGLContext currentContext];
+    [context makeCurrentContext];
+    if (!buffer.framebuffer) {
+        buffer.context = [context retain];
+        glGenFramebuffersEXT(1, &buffer.framebuffer);
+        glGenRenderbuffersEXT(1, &buffer.color);
+        glGenRenderbuffersEXT(1, &buffer.depth);
+        glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, buffer.color);
+        glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, GL_RGBA8, buffer.width, buffer.height);
+        glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, buffer.depth);
+        glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, GL_DEPTH24_STENCIL8_EXT, buffer.width, buffer.height);
+        glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, 0);
+        glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, buffer.framebuffer);
+        glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_RENDERBUFFER_EXT, buffer.color);
+        glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_DEPTH_ATTACHMENT_EXT, GL_RENDERBUFFER_EXT, buffer.depth);
+        glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_STENCIL_ATTACHMENT_EXT, GL_RENDERBUFFER_EXT, buffer.depth);
+        GLenum status = glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
+        log("aglSetPBuffer: %dx%d framebuffer %u, status 0x%x", buffer.width, buffer.height, buffer.framebuffer, status);
+    }
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, buffer.framebuffer);
+    glViewport(0, 0, buffer.width, buffer.height);
+    if (previous) [previous makeCurrentContext];
+    else [NSOpenGLContext clearCurrentContext];
+    c.ret(1);
+}
+B32_THUNK(_aglDestroyPBuffer) {
+    uint32_t handle = c.args.u32();
+    auto it = pixelBuffers.find(handle);
+    if (it == pixelBuffers.end()) return c.ret(0);
+    deleteFramebuffer(it->second);
+    pixelBuffers.erase(it);
+    c.heap.free(handle);
+    c.ret(1);
 }
 B32_THUNK(_aglGetVersion) {
     GuestAddr major = c.args.ptr(), minor = c.args.ptr();

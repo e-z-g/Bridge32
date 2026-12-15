@@ -2125,7 +2125,7 @@ void drawUserPanes(CWindow *w) {
 namespace {
 void eraseWindowPixels(CWindow *w);
 }
-// A guest window over the whole screen a full-screen picture stands for (Peggle Deluxe sizes its event window to
+// A guest window the size of the whole screen a full-screen picture stands for (Peggle Deluxe sizes its event window to
 // the 800 x 600 mode after CGLSetFullScreen and shows it) was under that picture on a real Mac, which took over the
 // display: it is shown, as the guest believes, and stays key (the guest's events come through it), but is drawn
 // clear and passes clicks to the windows below.
@@ -2133,7 +2133,9 @@ namespace {
 bool clearIfUnderFullScreen(CWindow *w) {
     if (!gameView || gameView.window == w->window || gameSize.width <= 0) return false;
     NSRect g = globalBounds(w);
-    if (g.origin.x > 0 || g.origin.y > 0 || g.size.width < gameSize.width || g.size.height < gameSize.height) return false;
+    // Wherever it is placed: Novashell (MindWall) shows its window of the mode's size at (50, 50), and it stayed grey
+    // over the picture.
+    if (g.size.width < gameSize.width || g.size.height < gameSize.height) return false;
     if (w->window.alphaValue == 0) return true;
     log("window %s covers the full-screen picture's %gx%g screen: drawn clear", w->window.title.UTF8String ?: "", gameSize.width,
         gameSize.height);

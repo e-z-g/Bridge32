@@ -202,6 +202,7 @@ private:
     std::unordered_map<std::string, size_t> librariesByPath_;  // index in libraries_
     std::recursive_mutex openLock_;
     std::unordered_map<std::string, GuestAddr> libraryExports_;
+    std::unordered_map<std::string, GuestAddr> weakDefinitions_;  // the first image's copy of each, which all bind to
     // Imports that found nothing when their image was bound, by symbol: where each went. A library built
     // for a flat namespace names no dependencies and counts on whichever image loads later to define what
     // it imports, so these are bound again as images arrive (bindPendingImports).

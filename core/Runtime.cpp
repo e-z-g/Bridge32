@@ -473,6 +473,9 @@ std::string Runtime::findGuestLibrary(const std::string &installName, const std:
 
 MachOLoader Runtime::makeLoader() {
     MachOLoader loader(*mem_, [this](const std::string &s) { return resolve(s); });
+    loader.onWeakDefinition = [this](const std::string &symbol, GuestAddr definition) {
+        return weakDefinitions_.emplace(symbol, definition).first->second;
+    };
     loader.onDylibs = [this](const std::vector<std::string> &dylibs, const std::vector<std::string> &rpaths, const std::string &path) {
         loadLinkedLibraries(dylibs, rpaths, path);
     };

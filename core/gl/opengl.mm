@@ -180,24 +180,6 @@ size_t valueCount(GLenum name) {
         return 1;
     }
 }
-// A glGet's answer has as many values as its name says, which the host knows and this doesn't: the values
-// it wrote are the ones that no longer hold the filler.
-template <typename T, typename Get> void getValues(Call &c, Get get) {
-    GLenum name = c.args.u32();
-    GuestAddr out = c.args.ptr();
-    constexpr size_t kMost = 32;
-    T values[kMost];
-    uint8_t filler[sizeof(T)];
-    std::memset(filler, 0xA5, sizeof filler);
-    for (T &value : values) std::memcpy(&value, filler, sizeof(T));
-    get(name, values);
-    GLint box[4];
-    if (b32::gl::retinaBox(name, box))
-        for (int i = 0; i < 4; i++) values[i] = T(box[i]);
-    size_t count = kMost;
-    while (count > 0 && std::memcmp(&values[count - 1], filler, sizeof(T)) == 0) count--;
-    if (out && count) c.mem.writeArray<T>(out, values, count);
-}
 }  // namespace
 
 #define B32_GL_FLOATS(name, count) \
@@ -247,9 +229,6 @@ B32_THUNK(_glClipPlane) {
     glClipPlane(plane, c.mem.readArray<GLdouble>(c.args.ptr(), 4).data());
 }
 
-B32_THUNK(_glGetFloatv) { getValues<GLfloat>(c, [](GLenum name, GLfloat *out) { glGetFloatv(name, out); }); }
-B32_THUNK(_glGetDoublev) { getValues<GLdouble>(c, [](GLenum name, GLdouble *out) { glGetDoublev(name, out); }); }
-B32_THUNK(_glGetIntegerv) { getValues<GLint>(c, [](GLenum name, GLint *out) { glGetIntegerv(name, out); }); }
 // void glGetTexParameteriv(target, pname, params), glGetTexLevelParameteriv(target, level, pname, params)
 B32_THUNK(_glGetTexParameteriv) {
     GLenum target = c.args.u32(), name = c.args.u32();
@@ -494,6 +473,35 @@ B32_THUNK(_glDrawRangeElements) {
     drawElements(c, mode, count, type, c.args.ptr());
 }
 #endif
+
+// glGetIntegerv, glGetFloatv and glGetDoublev, for every guest: the viewport and scissor box come back in the
+// program's units (retinaBox), and a big-endian guest's values are written in its byte order. The i386 build had
+// them from the table alone, whose answer was the host's box at the Retina scale: ClanLib saves the viewport and
+// sets it again each frame, and Paddle Wars' doubled every frame until it was 16384 wide.
+namespace {
+// A glGet's answer has as many values as its name says, which the host knows and this doesn't: the values
+// it wrote are the ones that no longer hold the filler.
+template <typename T, typename Get> void getValues(Call &c, Get get) {
+    GLenum name = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    constexpr size_t kMost = 32;
+    T values[kMost];
+    uint8_t filler[sizeof(T)];
+    std::memset(filler, 0xA5, sizeof filler);
+    for (T &value : values) std::memcpy(&value, filler, sizeof(T));
+    get(name, values);
+    GLint box[4];
+    if (b32::gl::retinaBox(name, box))
+        for (int i = 0; i < 4; i++) values[i] = T(box[i]);
+    size_t count = kMost;
+    while (count > 0 && std::memcmp(&values[count - 1], filler, sizeof(T)) == 0) count--;
+    if (out && count) c.mem.writeArray<T>(out, values, count);
+}
+
+}  // namespace
+B32_THUNK(_glGetFloatv) { getValues<GLfloat>(c, [](GLenum name, GLfloat *out) { glGetFloatv(name, out); }); }
+B32_THUNK(_glGetDoublev) { getValues<GLdouble>(c, [](GLenum name, GLdouble *out) { glGetDoublev(name, out); }); }
+B32_THUNK(_glGetIntegerv) { getValues<GLint>(c, [](GLenum name, GLint *out) { glGetIntegerv(name, out); }); }
 
 namespace {
 // A query made before any context is current (cocos2d for Mac reads the GL's strings and limits as its director

@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iterator>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace b32 {
 
@@ -402,6 +403,7 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
     // template instantiations, inline functions) are bound like imports but
     // resolve to the image itself.
     std::unordered_map<std::string, GuestAddr> &defined = image.exports;
+    std::unordered_set<std::string> weak;  // the definitions marked N_WEAK_DEF
     for (uint32_t i = 0; i < symtab.nsyms; i++) {
         struct nlist sym;
         sym = fetch<decltype(sym)>(slice + symtab.symoff + i * sizeof sym);
@@ -419,7 +421,9 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
 #if defined(B32_GUEST_ARM)
         if (sym.n_desc & N_ARM_THUMB_DEF) addr |= 1;
 #endif
-        defined.emplace(reinterpret_cast<const char *>(slice + symtab.stroff + sym.n_un.n_strx), addr);
+        const char *name = reinterpret_cast<const char *>(slice + symtab.stroff + sym.n_un.n_strx);
+        defined.emplace(name, addr);
+        if (sym.n_desc & N_WEAK_DEF) weak.insert(name);
     }
 
     // A slid image's own pointers move with it: rebase opcodes (iOS 4+) or
@@ -494,9 +498,14 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
         mem_.allowPageZero();
     }
 
+    // A weak definition is bound to the copy every image shares (onWeakDefinition): ClanLib's CL_Error type_info is
+    // defined in ClanCore and again in each program built on it, and a catch in the program matched the exception
+    // ClanCore threw only when both were one object (Paddle Wars' FileExists).
     auto targetOf = [&](const std::string &symbol) {
         auto own = defined.find(symbol);
-        return own != defined.end() ? own->second : resolve_(symbol);
+        if (own == defined.end()) return resolve_(symbol);
+        if (onWeakDefinition && weak.count(symbol)) return onWeakDefinition(symbol, own->second);
+        return own->second;
     };
     // An import is one the image doesn't define itself.
     auto noteImport = [&](const std::string &symbol, GuestAddr target, GuestAddr where, int64_t addend, bool jump) {
