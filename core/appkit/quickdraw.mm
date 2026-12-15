@@ -2495,7 +2495,16 @@ void showViewPort(Runtime &rt, GuestAddr port) {
     GuestMemory *mem = &rt.mem();
     dispatch_async(dispatch_get_main_queue(), ^{
         pending->store(false);
-        size_t bytes = size_t(vp.rowBytes) * vp.height;
+        // A view made smaller after its port was made (an SDL 1.2 game setting a smaller video mode in the same
+        // window: Fish Fillets' levels) shows the part of the pixels it now covers; the guest still writes rows of
+        // the port's rowBytes. Scaling the whole port into it shrank the picture and kept the old one's edges.
+        NSSize now = vp.view.bounds.size;
+        uint32_t width = vp.width, height = vp.height;
+        if (now.width >= 1 && now.height >= 1) {
+            width = std::min(width, uint32_t(now.width));
+            height = std::min(height, uint32_t(now.height));
+        }
+        size_t bytes = size_t(vp.rowBytes) * height;
         CFDataRef data = CFDataCreate(nullptr, mem->ptr<UInt8>(vp.base + vp.above * vp.rowBytes), CFIndex(bytes));
         CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
         CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
@@ -2504,7 +2513,7 @@ void showViewPort(Runtime &rt, GuestAddr port) {
 #else
         CGBitmapInfo info = kCGBitmapByteOrder32Little | CGBitmapInfo(kCGImageAlphaNoneSkipFirst);
 #endif
-        CGImageRef image = CGImageCreate(vp.width, vp.height, 8, 32, vp.rowBytes, space, info, provider, nullptr, false,
+        CGImageRef image = CGImageCreate(width, height, 8, 32, vp.rowBytes, space, info, provider, nullptr, false,
                                          kCGRenderingIntentDefault);
         vp.view.wantsLayer = YES;
         vp.view.layer.contentsGravity = kCAGravityResize;
