@@ -293,6 +293,8 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
             bool reservation = seg.vmaddr == 0 && seg.filesize == 0 && fixedName(seg.segname, 16) != "__PAGEZERO";
             if (reservation) log("segment %s: 0x0-0x%08x reserved for the program, left unmapped",
                                  fixedName(seg.segname, 16).c_str(), seg.vmsize);
+            if (seg.filesize == 0 && seg.vmsize && fixedName(seg.segname, 16) != "__PAGEZERO")
+                image.reserved.emplace_back(seg.vmaddr, seg.vmsize);
             if (seg.vmsize && seg.initprot && !reservation) {
                 mem_.map(seg.vmaddr, seg.vmsize);
                 if (seg.filesize) mem_.copyIn(seg.vmaddr, slice + seg.fileoff, seg.filesize);

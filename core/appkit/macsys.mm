@@ -956,6 +956,15 @@ B32_THUNK(_KLGetCurrentKeyboardLayout) {
     if (out) c.mem.write<uint32_t>(out, keyboardLayoutRef(c));
     c.ret(0);
 }
+// OSStatus KLGetKeyboardLayoutWithIdentifier(SInt32 identifier, KeyboardLayoutRef *): the one layout there is, whose
+// kKLIdentifier is 0 (below); another identifier fails with paramErr. Cider's macdrv asks for one.
+B32_THUNK(_KLGetKeyboardLayoutWithIdentifier) {
+    int32_t identifier = c.args.i32();
+    GuestAddr out = c.args.ptr();
+    if (identifier != 0) return c.ret(uint32_t(-50));
+    if (out) c.mem.write<uint32_t>(out, keyboardLayoutRef(c));
+    c.ret(0);
+}
 // OSStatus KLGetKeyboardLayoutProperty(KeyboardLayoutRef, KeyboardLayoutPropertyTag, const void **value):
 // kKLuchrData (1) is the host's layout; there is no 'KCHR' (0). The names (kKLLocalizedName 4, kKLName 5) and
 // kKLLanguageCode (9) are the host's current layout's, as CFStrings the guest doesn't own; kKLIdentifier (2),
@@ -2279,3 +2288,41 @@ B32_THUNK(_SRStartListening) { c.ret(kNoRecognition); }
 B32_THUNK(_SRStopListening) { c.ret(kNoRecognition); }
 B32_THUNK(_SRSetLanguageModel) { c.ret(kNoRecognition); }
 B32_THUNK(_SREmptyLanguageObject) { c.ret(kNoRecognition); }
+
+// --- DiskArbitration: a session with no disks -----------------------------------------------------------------
+// Cider's ntdll watches disks appear and go (DARegisterDiskAppearedCallback and the like) to give Windows drive
+// letters to discs. Here the session is real but never scheduled, so no callback runs and no disk appears; the
+// program reaches its folders through its drive mappings. The description keys are the host's, from the
+// framework loaded on first use.
+namespace {
+void *diskArbitration() {
+    static void *handle = dlopen("/System/Library/Frameworks/DiskArbitration.framework/DiskArbitration", RTLD_LAZY);
+    return handle;
+}
+}  // namespace
+// DASessionRef DASessionCreate(CFAllocatorRef)
+B32_THUNK(_DASessionCreate) {
+    using Create = CFTypeRef (*)(CFAllocatorRef);
+    auto create = diskArbitration() ? reinterpret_cast<Create>(dlsym(diskArbitration(), "DASessionCreate")) : nullptr;
+    CFTypeRef session = create ? create(kCFAllocatorDefault) : nullptr;
+    c.ret(session ? c.rt.bridge().toGuest((__bridge_transfer id)session) : 0);
+}
+B32_THUNK(_DARegisterDiskAppearedCallback) { c.ret(0); }
+B32_THUNK(_DARegisterDiskDisappearedCallback) { c.ret(0); }
+B32_THUNK(_DARegisterDiskDescriptionChangedCallback) { c.ret(0); }
+B32_THUNK(_DASessionScheduleWithRunLoop) { c.ret(0); }
+B32_THUNK(_DASessionUnscheduleFromRunLoop) { c.ret(0); }
+// DADiskRef DADiskCreateFromBSDName(CFAllocatorRef, DASessionRef, const char *): no disk is known.
+B32_THUNK(_DADiskCreateFromBSDName) { c.ret(0); }
+B32_THUNK(_DADiskCopyDescription) { c.ret(0); }
+B32_THUNK(_DADiskGetBSDName) { c.ret(0); }
+// void DADiskUnmount(DADiskRef, DADiskUnmountOptions, DADiskUnmountCallback, void *context): nothing is unmounted.
+B32_THUNK(_DADiskUnmount) { c.ret(0); }
+#define B32_DA_CONSTANT(name) \
+    B32_DATA(_##name, 4) {    \
+        diskArbitration();    \
+        objcConstant(rt, addr, #name); \
+    }
+B32_DA_CONSTANT(kDADiskDescriptionMatchVolumeMountable)
+B32_DA_CONSTANT(kDADiskDescriptionVolumePathKey)
+B32_DA_CONSTANT(kDADiskDescriptionWatchVolumePath)

@@ -32,6 +32,9 @@ struct Image {
     GuestAddr end = 0;        // first address past the image
     uint32_t cpuSubtype = 0;
     std::vector<Section> sections;
+    // Zero-filled segments other than __PAGEZERO (start, size): space the program keeps for its fixed mappings, as
+    // Cider's WINE (0 to 0x70000000) and WINE2 (0x7ffe0000, Windows' shared user data page).
+    std::vector<std::pair<GuestAddr, uint32_t>> reserved;
     std::vector<std::string> dylibs;
     std::vector<std::string> rpaths;  // LC_RPATH, as written (@loader_path and @executable_path unresolved)
     // LC_MAIN binaries are entered at main(argc, argv, envp, apple); older

@@ -1020,6 +1020,32 @@ B32_THUNK(_mmap) {
     static const bool traceVm = getenv("B32_TRACE_VM") != nullptr;
     if (traceVm)
         log("mmap(0x%08x, 0x%x, prot %d, flags 0x%x, fd %d, offset 0x%llx)", addr, length, prot, flags, fd, (long long)offset);
+    // A hint without MAP_FIXED is taken, as on a Mac, when it falls below the libraries on free pages: the fixed
+    // path below then maps them. In the high layout (Cider), a shared file mapping whose hint can't be taken goes to
+    // the first free stretch from 0x70000000, above Wine's reservation, which no other mapping uses: Cider's server
+    // maps its shared memory with a hint in Bridge32's stubs (0xf0000000), and the client maps the same memory with
+    // the server's address as its hint and reads the server's pointers in it, so both must have it at one address.
+    if (!(flags & MAP_FIXED) && length) {
+        constexpr uint64_t kPage = GuestMemory::kPageSize;
+        auto freeAt = [&](uint64_t at) {
+            if (at < 0x1000 || at % kPage || at + length > b32::layout::libraryBase()) return false;
+            for (uint64_t page = at; page < at + length; page += kPage)
+                if (c.mem.isMapped(GuestAddr(page))) return false;
+            return true;
+        };
+        bool sharedFile = (flags & MAP_SHARED) && !(flags & MAP_ANON) && fd >= 0;
+        if (addr && freeAt(addr)) {
+            flags |= MAP_FIXED;
+        } else if (sharedFile && b32::layout::highMemory()) {
+            for (uint64_t at = 0x70000000; at + length <= b32::layout::libraryBase(); at += kPage)
+                if (freeAt(at)) {
+                    addr = GuestAddr(at);
+                    flags |= MAP_FIXED;
+                    break;
+                }
+        }
+        if ((flags & MAP_FIXED) && traceVm) log("mmap: placed at 0x%08x", addr);
+    }
     if (flags & MAP_FIXED) {
         // Garbage collectors reserve a region with one mmap and commit pages
         // in it with MAP_FIXED. The region is already real guest memory, so
@@ -1060,11 +1086,17 @@ B32_THUNK(_mmap) {
         // Anonymous pages over part of a loaded image: Cider's libwine (map_dll) puts each built-in DLL's PE header
         // over a stretch the library reserves for it (`__wine_spec_pe_header`), MAP_FIXED at the address the
         // library's own descriptor gives. Those pages are the image's, so they are zeroed where they are.
+        // The same for a zero-filled segment the program keeps for such mappings (Cider's WINE2 at 0x7ffe0000, where
+        // Wine maps Windows' shared user data page).
         if (!mappingHolding(addr, length) && ((flags & MAP_ANON) || fd < 0) && length) {
             for (size_t i = 0; i < c.rt.imageCount(); i++) {
                 const Image &image = c.rt.imageAt(i);
-                if (addr >= image.base && uint64_t(addr) + length <= image.end && c.mem.isMapped(addr) &&
-                    c.mem.isMapped(addr + length - 1)) {
+                bool inReserved = false;
+                for (auto [start, size] : image.reserved)
+                    if (start && addr >= start && uint64_t(addr) + length <= uint64_t(start) + size) inReserved = true;
+                if (inReserved && !(c.mem.isMapped(addr) && c.mem.isMapped(addr + length - 1))) c.mem.map(addr, length);
+                if (((addr >= image.base && uint64_t(addr) + length <= image.end) || inReserved) &&
+                    c.mem.isMapped(addr) && c.mem.isMapped(addr + length - 1)) {
                     std::memset(c.mem.ptr<void>(addr), 0, length);
                     if (traceVm) log("mmap: 0x%08x+0x%x is inside a loaded image: zeroed there", addr, length);
                     c.ret(addr);
