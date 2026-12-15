@@ -8,6 +8,7 @@
 
 #include "core/Log.h"
 #include "core/Runtime.h"
+#include "core/objc/Bridge.h"
 #include "core/appkit/Carbon.h"
 #include "core/appkit/Fonts.h"
 #include "core/appkit/QuickDraw.h"
@@ -2148,6 +2149,20 @@ B32_THUNK(_GraphicsImportGetNaturalBounds) {
         return;
     }
     writeRect(c.rt, rect, 0, 0, int16_t(CGImageGetHeight(imp->image)), int16_t(CGImageGetWidth(imp->image)));
+    c.ret(0);
+}
+// ComponentResult GraphicsImportCreateCGImage(GraphicsImportComponent, CGImageRef *, UInt32 flags): the decoded
+// image, retained for the caller (Angband's tile pictures).
+B32_THUNK(_GraphicsImportCreateCGImage) {
+    GuestAddr instance = c.args.ptr(), out = c.args.ptr();
+    std::lock_guard guard(importersLock);
+    Importer *imp = importerFor(instance);
+    if (!out) return c.ret(uint32_t(kParamErr));
+    if (!imp || !decode(*imp)) {
+        c.mem.write<uint32_t>(out, 0);
+        return c.ret(uint32_t(kParamErr));
+    }
+    c.mem.write<uint32_t>(out, c.rt.bridge().toGuest((id)CGImageRetain(imp->image)));
     c.ret(0);
 }
 // ComponentResult GraphicsImportGetImageCount(GraphicsImportComponent, unsigned long *): the images ImageIO finds

@@ -2252,6 +2252,20 @@ B32_THUNK(_FrontWindow) {
     }
     c.ret(front ? front->handle : 0);
 }
+// WindowRef GetFrontWindowOfClass(WindowClass, Boolean mustBeVisible): the frontmost window of that class
+// (kAllWindowClasses 0xFFFFFFFF any), in AppKit's order; hidden ones after, when they may be (Angband).
+B32_THUNK(_GetFrontWindowOfClass) {
+    uint32_t windowClass = c.args.u32();
+    bool visible = (c.args.u32() & 0xff) != 0;
+    auto matches = [&](CWindow *w) { return windowClass == 0xFFFFFFFF || w->windowClass == windowClass; };
+    for (NSWindow *ns in NSApp.orderedWindows)
+        for (auto &[handle, window] : windows)
+            if (window->window == ns && matches(window) && (!visible || ns.visible)) return c.ret(handle);
+    if (!visible)
+        for (auto &[handle, window] : windows)
+            if (matches(window)) return c.ret(handle);
+    c.ret(0);
+}
 // WindowRef FrontNonFloatingWindow(void): the front window; there are no floating ones here.
 GuestAddr b32_frontWindow(Call &c);
 B32_THUNK(_FrontNonFloatingWindow) { c.ret(b32_frontWindow(c)); }
@@ -5265,6 +5279,16 @@ B32_THUNK(_DuplicateMenu) {
 }
 B32_THUNK(_EnableMenuItem) { itemArg(c).enabled = YES; }
 B32_THUNK(_DisableMenuItem) { itemArg(c).enabled = NO; }
+// void EnableAllMenuItems(MenuRef), DisableAllMenuItems(MenuRef): every item, the menu itself (its title) left as
+// it is (Angband greys a menu's items while a dialog is up).
+namespace {
+void enableAllItems(Call &c, bool enabled) {
+    if (CMenu *menu = menuOf(c.args.ptr()))
+        for (NSMenuItem *item in menu->menu.itemArray) item.enabled = enabled;
+}
+}  // namespace
+B32_THUNK(_EnableAllMenuItems) { enableAllItems(c, true); }
+B32_THUNK(_DisableAllMenuItems) { enableAllItems(c, false); }
 // void EnableMenuCommand(MenuRef, MenuCommand), DisableMenuCommand(...): the items with that command, in the menu or
 // (a null one) in every menu, the application menu's among them (a program enables Preferences so).
 namespace {
@@ -6498,6 +6522,11 @@ B32_THUNK(_FlushEventQueue) {
     c.args.ptr();
     c.ret(0);
 }
+// OSStatus SetFontInfoForSelection(OSType, UInt32 count, void *styles, HIObjectRef target): what the font panel
+// would show for the selection; there is no Carbon font panel here, so nothing is kept (Angband).
+B32_THUNK(_SetFontInfoForSelection) { c.ret(0); }
+// OSStatus FlushEventsMatchingListFromQueue(EventQueueRef, ItemCount, const EventTypeSpec *): as FlushEventQueue.
+B32_THUNK(_FlushEventsMatchingListFromQueue) { c.ret(0); }
 B32_THUNK(_ConvertEventRefToEventRecord) {
     GuestAddr handle = c.args.ptr(), record = c.args.ptr();
     auto it = events.find(handle);

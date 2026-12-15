@@ -239,6 +239,11 @@ NSAttributedString *layoutText(Call &c, const Layout &layout, uint32_t offset, u
     uint32_t count = length == kToTextEnd ? end - first : std::min(length, end - first);
     if (start) *start = first;
     std::vector<uint16_t> chars = layout.text && count ? c.mem.readArray<uint16_t>(layout.text + first * 2, count) : std::vector<uint16_t>();
+    // A tab is laid out as a space. ATSUI aligns tabs to stops only under a tab ruler (ATSUSetTabArray, which is not
+    // applied here); CoreText's default stops every 28 points made one tab as wide as three or four characters, and
+    // Angband, which takes the widest of characters 0-255 as its cell, drew its terminal 2242 points wide.
+    for (uint16_t &ch : chars)
+        if (ch == '\t') ch = ' ';
     NSString *string = [[[NSString alloc] initWithCharacters:chars.data() length:chars.size()] autorelease];
     NSMutableAttributedString *text = [[[NSMutableAttributedString alloc] initWithString:string] autorelease];
     for (const Run &run : layout.runs) {
@@ -1415,6 +1420,44 @@ B32_THUNK(_ATSUFindFontName) {
     if (out && maximum) c.mem.copyIn(out, bytes.bytes, std::min<size_t>(bytes.length, maximum));
     if (length) c.mem.write<uint32_t>(length, uint32_t(bytes.length));
     if (index) c.mem.write<uint32_t>(index, 0);
+    c.ret(kNoErr);
+}
+
+// OSStatus ATSUGetIndFontName(ATSUFontID, ItemCount index, ByteCount maximum, Ptr name, ByteCount *length,
+//                             FontNameCode *, FontPlatformCode *, FontScriptCode *, FontLanguageCode *): record index
+// of the face's 'name' table, its bytes as stored (encoded for its platform) and its name ID, platform, encoding and
+// language (Angband reads record 6 of its text font for the font's name).
+B32_THUNK(_ATSUGetIndFontName) {
+    uint32_t id = c.args.u32(), index = c.args.u32(), maximum = c.args.u32();
+    GuestAddr out = c.args.ptr(), length = c.args.ptr();
+    GuestAddr fields[4] = {c.args.ptr(), c.args.ptr(), c.args.ptr(), c.args.ptr()};
+    CFDataRef table = nullptr;
+    {
+        std::lock_guard guard(fontsLock);
+        if (!fontOf(id)) return c.ret(uint32_t(kInvalidFontStatus));
+        CTFontRef face = copyFace(id, 12, false);
+        table = CTFontCopyTable(face, kCTFontTableName, kCTFontTableOptionNoOptions);
+        CFRelease(face);
+    }
+    constexpr int32_t kATSUNoFontNameErr = -8905;
+    const uint8_t *t = table ? CFDataGetBytePtr(table) : nullptr;
+    size_t size = table ? CFDataGetLength(table) : 0;
+    auto be16 = [&](size_t at) { return at + 2 <= size ? uint32_t(t[at] << 8 | t[at + 1]) : 0u; };
+    uint32_t count = be16(2), strings = be16(4);
+    size_t record = 6 + size_t(index) * 12;
+    if (index >= count || record + 12 > size) {
+        if (table) CFRelease(table);
+        return c.ret(uint32_t(kATSUNoFontNameErr));
+    }
+    uint32_t platform = be16(record), encoding = be16(record + 2), language = be16(record + 4), code = be16(record + 6);
+    size_t bytes = be16(record + 8), at = strings + be16(record + 10);
+    if (at + bytes > size) bytes = at < size ? size - at : 0;
+    if (out && maximum) c.mem.copyIn(out, t + at, std::min<size_t>(bytes, maximum));
+    if (length) c.mem.write<uint32_t>(length, uint32_t(bytes));
+    uint32_t values[4] = {code, platform, encoding, language};
+    for (int i = 0; i < 4; i++)
+        if (fields[i]) c.mem.write<uint32_t>(fields[i], values[i]);
+    CFRelease(table);
     c.ret(kNoErr);
 }
 

@@ -905,6 +905,7 @@ namespace {
 struct TextState {
     CGFontRef font = nullptr;
     CGFloat size = 0;
+    CGFloat spacing = 0;  // CGContextSetCharacterSpacing's, added after each glyph
 };
 std::mutex textLock;
 std::unordered_map<CGContextRef, TextState> textStates;
@@ -921,6 +922,15 @@ B32_THUNK(_CGContextSetFont) {
     state.font = font;
 }
 
+// void CGContextSetCharacterSpacing(CGContextRef, CGFloat): kept for the glyphs placed here, which the host's own
+// spacing doesn't reach (Angband spaces Monaco's 8.4-point glyphs to its 9-point cells so).
+B32_THUNK(_CGContextSetCharacterSpacing) {
+    auto ctx = ref<CGContextRef>(c);
+    CGFloat spacing = cgf(c);
+    CGContextSetCharacterSpacing(ctx, spacing);
+    std::lock_guard guard(textLock);
+    textStates[ctx].spacing = spacing;
+}
 B32_THUNK(_CGContextSetFontSize) {
     auto ctx = ref<CGContextRef>(c);
     CGFloat size = cgf(c);
@@ -995,8 +1005,12 @@ B32_THUNK(_CGSSetWindowOpacity) { c.ret(0); }
 
 // void CGContextShowGlyphsAtPoint(CGContextRef, CGFloat x, CGFloat y, const CGGlyph glyphs[], size_t count)
 namespace {
-// Draws the glyphs from (x, y) and returns where the pen ends up.
-CGFloat showGlyphsAt(CGContextRef ctx, CGFloat x, CGFloat y, const CGGlyph *glyphs, size_t count) {
+// Draws the glyphs from the point (x, y) in user space and leaves the text position after them, as the old
+// CGContextShowGlyphsAtPoint did. The point becomes the text matrix's translation and the glyphs' positions are
+// their advances along the text's baseline, since CGContextShowGlyphsAtPositions takes positions in text space:
+// through a text matrix that flips y (Angband's [1 0 0 -1] over a flipped CTM), positions given in user space
+// put every glyph outside the context.
+void showGlyphsAt(CGContextRef ctx, CGFloat x, CGFloat y, const CGGlyph *glyphs, size_t count) {
     TextState state;
     {
         std::lock_guard guard(textLock);
@@ -1006,13 +1020,24 @@ CGFloat showGlyphsAt(CGContextRef ctx, CGFloat x, CGFloat y, const CGGlyph *glyp
     if (state.font) CGFontGetGlyphAdvances(state.font, glyphs, count, advances.data());
     CGFloat scale = state.font ? state.size / CGFontGetUnitsPerEm(state.font) : 0;
     std::vector<CGPoint> positions(count);
-    CGFloat pen = x;
+    CGFloat pen = 0;
     for (size_t i = 0; i < count; i++) {
-        positions[i] = CGPointMake(pen, y);
-        pen += advances[i] * scale;
+        positions[i] = CGPointMake(pen, 0);
+        pen += advances[i] * scale + state.spacing;
     }
+    CGContextSetTextPosition(ctx, x, y);
     CGContextShowGlyphsAtPositions(ctx, glyphs, positions.data(), count);
-    return pen;
+    CGAffineTransform t = CGContextGetTextMatrix(ctx);
+    CGContextSetTextPosition(ctx, x + t.a * pen, y + t.b * pen);
+    static const bool trace = getenv("B32_TRACE_TEXT") != nullptr;
+    if (trace) {
+        CGAffineTransform m = CGContextGetCTM(ctx);
+        CGRect clip = CGContextGetClipBoundingBox(ctx);
+        log("CGContext glyphs at (%.1f, %.1f): %zu, first %u, size %.1f, font %p; ctm [%.2f %.2f %.2f %.2f %.1f %.1f], "
+            "text [%.2f %.2f %.2f %.2f], clip %.0f,%.0f %.0fx%.0f",
+            x, y, count, count ? glyphs[0] : 0, state.size, state.font, m.a, m.b, m.c, m.d, m.tx, m.ty, t.a, t.b, t.c, t.d,
+            clip.origin.x, clip.origin.y, clip.size.width, clip.size.height);
+    }
 }
 }  // namespace
 
@@ -1047,7 +1072,7 @@ B32_THUNK(_CGContextShowGlyphs) {
     size_t count = c.args.u32();
     std::vector<CGGlyph> hostGlyphs = c.mem.readArray<CGGlyph>(glyphs, count);
     CGPoint at = CGContextGetTextPosition(ctx);
-    CGContextSetTextPosition(ctx, showGlyphsAt(ctx, at.x, at.y, hostGlyphs.data(), count), at.y);
+    showGlyphsAt(ctx, at.x, at.y, hostGlyphs.data(), count);
 }
 
 // --- transparency layers, masks, shadings, transformed paths ---------------------------------------

@@ -2415,14 +2415,6 @@ B32_THUNK(_GetPixDepth) {
     GuestAddr pm = handle ? c.mem.read<uint32_t>(handle) : 0;
     c.ret(pm ? uint32_t(int32_t(c.mem.read<int16_t>(pm + 32))) : 0);
 }
-// OSStatus QDBeginCGContext(CGrafPtr, CGContextRef *): no Quartz context over a port here. The caller is told so
-// (paramErr, a null context): REALbasic's DrawPicture then draws with QuickDraw.
-B32_THUNK(_QDBeginCGContext) {
-    c.args.ptr();
-    GuestAddr out = c.args.ptr();
-    if (out) c.mem.write<uint32_t>(out, 0);
-    c.ret(uint32_t(kParamErr));
-}
 // OSStatus CreateCGContextForPort(CGrafPtr, CGContextRef *): a Quartz bitmap context over the port's own 32-bit pixels,
 // the port rectangle's size, with Quartz's origin at its bottom left ("Handling Carbon Windows and Controls": the
 // origin at the bottom left of the context, its height the port's), clipped to the port's clip box. What is drawn
@@ -2449,9 +2441,8 @@ bool showPortContext(Runtime &rt, CGContextRef ctx, bool last) {
     return true;
 }
 }  // namespace b32::appkit
-B32_THUNK(_CreateCGContextForPort) {
-    GuestAddr port = c.args.ptr();
-    GuestAddr out = c.args.ptr();
+namespace {
+uint32_t makePortContext(Call &c, GuestAddr port, GuestAddr out, const char *caller) {
     if (out) c.mem.write<uint32_t>(out, 0);
     Surface ps;
     GuestAddr rect = port + b32::appkit::kPortRect;
@@ -2459,23 +2450,45 @@ B32_THUNK(_CreateCGContextForPort) {
     int pb = port ? c.mem.read<int16_t>(rect + 4) : 0, pr = port ? c.mem.read<int16_t>(rect + 6) : 0;
     if (!out || !surfaceForPort(c.rt, port, ps) || ps.depth != 32 || pb <= pt || pr <= pl || pt < ps.top || pl < ps.left ||
         pb > ps.bottom || pr > ps.right) {
-        if (getenv("B32_TRACE_BITMAPS")) log("CreateCGContextForPort(0x%08x): none", port);
-        return c.ret(uint32_t(kParamErr));
+        if (getenv("B32_TRACE_BITMAPS")) log("%s(0x%08x): none", caller, port);
+        return uint32_t(kParamErr);
     }
     GuestAddr data = ps.base + uint32_t(pt - ps.top) * ps.rowBytes + uint32_t(pl - ps.left) * 4;
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
     uint32_t info = kCGImageAlphaNoneSkipFirst | (ps.bgra ? kCGBitmapByteOrder32Little : kCGBitmapByteOrder32Big);
     CGContextRef ctx = CGBitmapContextCreate(c.mem.ptr<void>(data), size_t(pr - pl), size_t(pb - pt), 8, ps.rowBytes, space, info);
     CGColorSpaceRelease(space);
-    if (!ctx) return c.ret(uint32_t(kParamErr));
+    if (!ctx) return uint32_t(kParamErr);
     // The clip box, from the port's top-left coordinates to Quartz's bottom-left ones.
     CGContextClipToRect(ctx, CGRectMake(ps.clipLeft - pl, pb - ps.clipBottom, ps.clipRight - ps.clipLeft, ps.clipBottom - ps.clipTop));
     {
         std::lock_guard guard(portContextsLock);
         portContexts[ctx] = port;
     }
-    if (getenv("B32_TRACE_BITMAPS")) log("CreateCGContextForPort(0x%08x): %dx%d -> %p", port, pr - pl, pb - pt, ctx);
+    if (getenv("B32_TRACE_BITMAPS")) log("%s(0x%08x): %dx%d -> %p", caller, port, pr - pl, pb - pt, ctx);
     c.mem.write<uint32_t>(out, c.rt.bridge().toGuest((id)ctx));
+    return 0;
+}
+}  // namespace
+B32_THUNK(_CreateCGContextForPort) {
+    GuestAddr port = c.args.ptr();
+    c.ret(makePortContext(c, port, c.args.ptr(), "CreateCGContextForPort"));
+}
+// OSStatus QDBeginCGContext(CGrafPtr, CGContextRef *): the same context over the port's pixels (Angband draws its
+// terminal so); QDEndCGContext(CGrafPtr, CGContextRef *) shows what was drawn, releases the context and clears the
+// variable. A port of fewer than 32 bits gets paramErr and a null context, as before: REALbasic's DrawPicture then
+// draws with QuickDraw.
+B32_THUNK(_QDBeginCGContext) {
+    GuestAddr port = c.args.ptr();
+    c.ret(makePortContext(c, port, c.args.ptr(), "QDBeginCGContext"));
+}
+B32_THUNK(_QDEndCGContext) {
+    c.args.ptr();
+    GuestAddr variable = c.args.ptr();
+    GuestAddr guest = variable ? c.mem.read<uint32_t>(variable) : 0;
+    auto ctx = guest ? (CGContextRef)c.rt.bridge().toHost(guest) : nullptr;
+    if (ctx && b32::appkit::showPortContext(c.rt, ctx, true)) CGContextRelease(ctx);
+    if (variable) c.mem.write<uint32_t>(variable, 0);
     c.ret(0);
 }
 // OSStatus SyncCGContextOriginWithPort(CGContextRef, CGrafPtr): the context's origin moved for the port's SetOrigin
@@ -2496,8 +2509,6 @@ B32_THUNK(_SyncCGContextOriginWithPort) {
     CGContextTranslateCTM(ctx, -c.mem.read<int16_t>(rect + 2), c.mem.read<int16_t>(rect));
     c.ret(0);
 }
-// OSStatus QDEndCGContext(CGrafPtr, CGContextRef *)
-B32_THUNK(_QDEndCGContext) { c.ret(0); }
 B32_THUNK(_CopyDeepMask) {
     GuestAddr srcMap = c.args.ptr(), maskMap = c.args.ptr(), dstMap = c.args.ptr();
     GuestAddr srcRect = c.args.ptr(), maskRect = c.args.ptr(), dstRect = c.args.ptr();

@@ -279,6 +279,17 @@ B32_THUNK(_NavGetFile) {
     finishNavReply(c, reply, path, false);
     c.ret(0);
 }
+// OSErr NavChooseFile(AEDesc *defaultLocation, NavReplyRecord *, NavDialogOptions *, NavEventUPP, NavPreviewUPP,
+// NavObjectFilterUPP, NavTypeListHandle, void *): NavGetFile's panel and reply (Angband opens a savefile so).
+B32_THUNK(_NavChooseFile) {
+    c.args.ptr();
+    GuestAddr reply = c.args.ptr(), options = c.args.ptr();
+    if (!reply) return c.ret(uint32_t(int32_t(-50)));
+    std::string path = getenv("B32_AUTO_OK") ? std::string() : runPanel(false, optionText(c, options, kNavMessage), nil);
+    log("NavChooseFile: %s", path.empty() ? "cancelled" : path.c_str());
+    finishNavReply(c, reply, path, false);
+    c.ret(0);
+}
 // OSErr NavPutFile(AEDesc *defaultLocation, NavReplyRecord *, NavDialogOptions *, NavEventUPP, OSType fileType,
 // OSType fileCreator, void *): the save panel with the options' savedFileName; under B32_AUTO_OK that name in the
 // program's folder. The file isn't made: the program makes it from the FSSpec.
@@ -2058,11 +2069,9 @@ void b32::openProgramResources(Runtime &, const std::string &path) {
 // both share) and nlvlTo at 132 (levels down from there to the target), then tagged data from 150, tag 0 the
 // target's folder's name. The target is looked for under the shared folder, through that folder name where it
 // is one level below, else at the depth nlvlTo says; with no fromFile, at the record's POSIX path (tag 18).
-B32_THUNK(_ResolveAlias) {
-    GuestAddr from = c.args.ptr(), handle = c.args.ptr(), target = c.args.ptr(), changed = c.args.ptr();
-    GuestAddr alias = handle ? c.mem.read<uint32_t>(handle) : 0;
-    if (changed) c.mem.write<uint8_t>(changed, 0);
-    if (!alias || !target) return c.ret(uint32_t(kParamErr));
+namespace {
+// The path of the alias record's target as above, fromPath the file it is relative to ("" for none), or "".
+std::string resolveAliasPath(Call &c, const std::string &fromPath, GuestAddr alias) {
     auto be16 = [&](uint32_t at) { return uint16_t(c.mem.read<uint8_t>(alias + at) << 8 | c.mem.read<uint8_t>(alias + at + 1)); };
     uint16_t size = be16(4);
     std::string name = macRomanToUtf8(c.mem.ptr<char>(alias + 51), std::min<uint8_t>(c.mem.read<uint8_t>(alias + 50), 63));
@@ -2078,8 +2087,8 @@ B32_THUNK(_ResolveAlias) {
         at += 4 + length + (length & 1);
     }
     std::string found;
-    if (from && up >= 1 && up != 0xffff) {
-        std::string base = parentOf(specPath(c, from));
+    if (!fromPath.empty() && up >= 1 && up != 0xffff) {
+        std::string base = parentOf(fromPath);
         for (int i = 1; i < up; i++) base = parentOf(base);
         if (down <= 1) {
             found = base + "/" + name;
@@ -2100,10 +2109,33 @@ B32_THUNK(_ResolveAlias) {
     }
     if (found.empty() || !exists(found)) {
         log("ResolveAlias: %s not found", name.c_str());
-        return c.ret(uint32_t(kFnfErr));
+        return "";
     }
+    return found;
+}
+}  // namespace
+B32_THUNK(_ResolveAlias) {
+    GuestAddr from = c.args.ptr(), handle = c.args.ptr(), target = c.args.ptr(), changed = c.args.ptr();
+    GuestAddr alias = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (changed) c.mem.write<uint8_t>(changed, 0);
+    if (!alias || !target) return c.ret(uint32_t(kParamErr));
+    std::string found = resolveAliasPath(c, from ? specPath(c, from) : "", alias);
+    if (found.empty()) return c.ret(uint32_t(kFnfErr));
     writeSpec(c, target, found);
     c.ret(0);
+}
+// OSErr FSResolveAlias(const FSRef *fromFile, AliasHandle, FSRef *target, Boolean *wasChanged): the same, by FSRefs
+// (Angband's last savefile).
+B32_THUNK(_FSResolveAlias) {
+    GuestAddr from = c.args.ptr(), handle = c.args.ptr(), target = c.args.ptr(), changed = c.args.ptr();
+    GuestAddr alias = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (changed) c.mem.write<uint8_t>(changed, 0);
+    if (!alias || !target) return c.ret(uint32_t(kParamErr));
+    char fromPath[PATH_MAX] = "";
+    if (from) FSRefMakePath(fsRef(c, from), reinterpret_cast<uint8_t *>(fromPath), sizeof fromPath);
+    std::string found = resolveAliasPath(c, fromPath, alias);
+    if (found.empty()) return c.ret(uint32_t(kFnfErr));
+    c.ret(uint32_t(int32_t(refForSpecPath(found, fsRef(c, target)))));
 }
 // OSErr NewAlias(const FSSpec *fromFile, const FSSpec *target, AliasHandle *): a version 2 record (see ResolveAlias)
 // that names the target and holds its POSIX path (tag 18), its relative levels unknown (0xFFFF), so ResolveAlias
