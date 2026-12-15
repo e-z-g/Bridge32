@@ -147,6 +147,7 @@ void ThunkTable::dispatch(Runtime &rt, Cpu &cpu, uint32_t index) {
             log("thunk calls, last %llu:%s", (unsigned long long)countEvery, text.c_str());
         }
     }
+    deliverDueTimerSignal(cpu);
     fn = e->fn;
     name = e->name.c_str();
     forward = e->forward.load(std::memory_order_relaxed);

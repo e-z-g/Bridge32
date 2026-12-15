@@ -16,6 +16,9 @@
 #include <libproc.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <pthread.h>
+#include <mach/mach_time.h>
+#include <sys/time.h>
+#include <atomic>
 #include <unistd.h>
 
 #include <cmath>
@@ -455,20 +458,63 @@ B32_THUNK(_madvise) { c.ret(0); }
 // int posix_madvise(void *, size_t, int advice): advice only, as madvise (Royal Trouble).
 B32_THUNK(_posix_madvise) { c.ret(0); }
 B32_THUNK(_tcflush) { c.ret(0); }
-// Nothing delivers SIGALRM or the profiling signals to a guest.
-// int setitimer(int which, const struct itimerval *value, struct itimerval *ovalue): no signal but a guest fault
-// is ever delivered to the guest (libsystem.cpp's sigaction), so a timer that is armed would never fire. Arming one
-// fails (EINVAL) rather than seem to succeed: ZDoom (strife) then counts time by polling, where with a success it
-// waited for SIGALRM's handler to post a semaphore and hung. Disarming one succeeds; the old value is always zero.
+// int setitimer(int which, const struct itimerval *value, struct itimerval *ovalue)
+// ITIMER_REAL: SIGALRM is never delivered to a guest, so arming it fails (EINVAL) rather than seem to succeed. ZDoom
+// (strife) then counts time by polling, where with a success it waited for SIGALRM's handler to post a semaphore,
+// blocked in sem_wait where no signal could reach it, and hung.
+// ITIMER_VIRTUAL and ITIMER_PROF: armed. When a period has passed (in real time, standing for the process's CPU
+// time), SIGVTALRM or SIGPROF goes to the guest's handler at the next library call of the thread that armed it
+// (deliverDueTimerSignal). GHC's runtime stops when its ticker (ITIMER_VIRTUAL, every 20 ms) can't be set, and its
+// handler only sets flags for the scheduler (Endless Cavern). Disarming succeeds. The old value is always zero.
+namespace {
+std::atomic<bool> timerArmed{false};
+std::atomic<uint64_t> timerNext{0};  // mach_absolute_time ticks
+uint64_t timerPeriod = 0;
+int timerSignal = 0;
+pthread_t timerThread;
+uint64_t machTicks(uint64_t micros) {
+    static mach_timebase_info_data_t base = [] {
+        mach_timebase_info_data_t b;
+        mach_timebase_info(&b);
+        return b;
+    }();
+    return micros * 1000 * base.denom / base.numer;
+}
+}  // namespace
+void b32::deliverDueTimerSignal(Cpu &cpu) {
+    if (!timerArmed.load(std::memory_order_relaxed) || !pthread_equal(pthread_self(), timerThread)) return;
+    uint64_t now = mach_absolute_time(), next = timerNext.load(std::memory_order_relaxed);
+    if (now < next) return;
+    if (timerPeriod) timerNext.store(now + timerPeriod, std::memory_order_relaxed);
+    else timerArmed.store(false, std::memory_order_relaxed);
+    static int depth = 0;  // not again inside the handler's own library calls
+    if (depth) return;
+    ++depth;
+    cpu.deliverSignal(timerSignal);
+    --depth;
+}
 B32_THUNK(_setitimer) {
-    c.args.i32();
+    int which = c.args.i32();
     GuestAddr value = c.args.ptr(), old = c.args.ptr();
     if (old) for (int i = 0; i < 4; ++i) c.mem.write<uint32_t>(old + 4 * i, 0);
-    bool arms = value && (c.mem.read<uint32_t>(value + 8) || c.mem.read<uint32_t>(value + 12));
-    if (arms) {
+    // struct itimerval { struct timeval it_interval, it_value; }, each two 32-bit words here.
+    uint32_t interval = value ? c.mem.read<uint32_t>(value) * 1000000u + c.mem.read<uint32_t>(value + 4) : 0;
+    uint32_t first = value ? c.mem.read<uint32_t>(value + 8) * 1000000u + c.mem.read<uint32_t>(value + 12) : 0;
+    if (!first) {
+        if (which != ITIMER_REAL) timerArmed.store(false);
+        return c.ret(0);
+    }
+    if (which == ITIMER_REAL) {
         setGuestErrno(c, EINVAL);
         return c.ret(uint32_t(-1));
     }
+    timerSignal = which == ITIMER_VIRTUAL ? SIGVTALRM : SIGPROF;
+    timerPeriod = machTicks(interval);
+    timerThread = pthread_self();
+    timerNext.store(mach_absolute_time() + machTicks(first));
+    timerArmed.store(true);
+    log("setitimer(%s) every %u us: %s at the guest's library calls", which == ITIMER_VIRTUAL ? "ITIMER_VIRTUAL" : "ITIMER_PROF",
+        interval, which == ITIMER_VIRTUAL ? "SIGVTALRM" : "SIGPROF");
     c.ret(0);
 }
 // unsigned alarm(unsigned seconds): SIGALRM is never delivered to a guest (setitimer above), and alarm can't fail,

@@ -278,6 +278,9 @@ bool machLinkTaskCall(Call &c, uint32_t call, uint32_t task, GuestAddr address, 
 // (a fork child runs in the parent's place), so the Bridge32 that started this process is told instead
 // and reports it exited with status 0 to its waitpid.
 void noteForkChildWaits();
+// A virtual or profiling interval timer the guest armed (setitimer): its signal goes to the guest's handler at the
+// first library call the arming thread makes after each period ends. ThunkTable::dispatch asks before every call.
+void deliverDueTimerSignal(Cpu &cpu);
 // A shell command for the host's shell: as given, unless its first word names a program for the
 // guest's CPU, which then runs in a copy of the launcher (spawn.cpp, Mac guests).
 std::string hostShellCommand(const std::string &command);

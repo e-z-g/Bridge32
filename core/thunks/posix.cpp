@@ -872,6 +872,9 @@ B32_THUNK(_getdomainname) {
 }
 B32_THUNK(_atexit) { c.ret(0); }     // the process exits without running guest atexit handlers
 B32_THUNK(_signal) { c.ret(0); }     // SIG_DFL: guest signal handlers aren't installed
+// int siginterrupt(int sig, int flag): whether the signal interrupts a system call. No guest signal arrives during a
+// host call here, so either way holds (GHC's runtime, Endless Cavern).
+B32_THUNK(_siginterrupt) { c.ret(0); }
 B32_THUNK(_sigignore) { c.ret(0); }  // int sigignore(int): as signal(sig, SIG_IGN), which has no effect here either
 B32_THUNK(___fixunsdfdi) {
     double d = c.args.f64();
