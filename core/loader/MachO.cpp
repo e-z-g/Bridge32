@@ -550,9 +550,24 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
     // A weak definition is bound to the copy every image shares (onWeakDefinition): ClanLib's CL_Error type_info is
     // defined in ClanCore and again in each program built on it, and a catch in the program matched the exception
     // ClanCore threw only when both were one object (Paddle Wars' FileExists).
+    // Each undefined symbol's library ordinal, in a two-level image: the library (from 1, in load command order)
+    // the static linker found it in.
+    std::unordered_map<std::string, uint32_t> ordinalOf;
+    if ((header.flags & MH_TWOLEVEL) && resolveFrom)
+        for (uint32_t i = 0; i < symtab.nsyms; i++) {
+            struct nlist sym;
+            sym = fetch<decltype(sym)>(slice + symtab.symoff + i * sizeof sym);
+            if ((sym.n_type & N_STAB) || (sym.n_type & N_TYPE) != N_UNDF || !(sym.n_type & N_EXT)) continue;
+            uint32_t ordinal = GET_LIBRARY_ORDINAL(sym.n_desc);
+            if (ordinal >= 1 && ordinal <= image.dylibs.size()) ordinalOf.emplace(symbolName(i), ordinal);
+        }
     auto targetOf = [&](const std::string &symbol) {
         auto own = defined.find(symbol);
-        if (own == defined.end()) return resolve_(symbol);
+        if (own == defined.end()) {
+            if (auto it = ordinalOf.find(symbol); it != ordinalOf.end())
+                if (GuestAddr from = resolveFrom(symbol, image.dylibs[it->second - 1], path)) return from;
+            return resolve_(symbol);
+        }
         if (onWeakDefinition && weak.count(symbol)) return onWeakDefinition(symbol, own->second);
         return own->second;
     };

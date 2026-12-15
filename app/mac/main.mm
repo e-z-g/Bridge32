@@ -113,6 +113,10 @@ static void addGuestLibraries(b32::Runtime &rt) {
 // exec, fork and exec, or posix_spawn), a command-line tool more often than not. It runs as b32-run
 // would run it, with the wrapped app's frameworks to hand.
 int runStartedProgram(int argc, char **argv) {
+    // This process's own arguments (--b32-exec, the program's path and the guest's argv) are not files to open:
+    // AppKit sends application:openFile: for each path among them, and SDLMain adds those to the program's
+    // arguments (Savage XR's game, started with its starter's path as argv[0], read that path as console commands).
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"NSTreatUnknownArgumentsAsOpen" : @"NO"}];
     chooseLayoutFor(argv[2]);
     static b32::Runtime &rt = *new b32::Runtime(makeCpu);
     addGuestLibraries(rt);

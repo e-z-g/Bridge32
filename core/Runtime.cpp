@@ -468,6 +468,14 @@ std::string Runtime::findGuestLibrary(const std::string &installName, const std:
         return {};
     }
     std::string base = installName.substr(installName.rfind('/') + 1);
+    // A relative install name is the working folder's, as dyld opens it: Savage XR's game links ./libfmodex.dylib and
+    // is started from Contents/Resources, where that file is.
+    if (!installName.empty() && installName[0] != '/' && installName[0] != '@' && readable(installName))
+        if (char *full = ::realpath(installName.c_str(), nullptr)) {
+            std::string found = full;
+            std::free(full);
+            return found;
+        }
     // DYLD_LIBRARY_PATH as the guest set it (setenv goes to this process's environment), searched by the leaf name as
     // dyld does: Titanium Desktop's starter points it at its runtime folder, whose Poco libraries name the build
     // machine's folders (Number Pyramid).
@@ -527,6 +535,16 @@ MachOLoader Runtime::makeLoader() {
     };
     loader.onDylibs = [this](const std::vector<std::string> &dylibs, const std::vector<std::string> &rpaths, const std::string &path) {
         loadLinkedLibraries(dylibs, rpaths, path);
+    };
+    loader.resolveFrom = [this](const std::string &symbol, const std::string &dylib, const std::string &loaderPath) -> GuestAddr {
+        std::string path = findGuestLibrary(dylib, loaderPath);
+        if (path.empty()) return 0;
+        auto lib = librariesByPath_.find(path);
+        if (lib == librariesByPath_.end()) return 0;
+        const auto &exports = libraries_[lib->second].exports;
+        auto it = exports.find(symbol);
+        if (it == exports.end()) return 0;
+        return isConstructorOrDestructor(symbol) ? thisReturning(it->second) : it->second;
     };
     // An import that got a stub nothing stands behind is remembered, for the image that defines it.
     loader.onImport = [this](const std::string &symbol, GuestAddr target, GuestAddr where, int64_t addend, bool jump) {

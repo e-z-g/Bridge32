@@ -261,10 +261,15 @@ pid_t start(const std::string &path, const std::vector<std::string> &argv, const
     if (wrapped || program == launcher()) {
         if (!envp)
             for (char **e = environ; *e; e++) env.emplace_back(*e);
+        // An exec with no fork is this process going on as another program, and keeps B32_CLICKS and
+        // B32_CHILD_CLICKS as they are: Savage XR's starter becomes its updater so, and the updater's child, the
+        // game, has the child's clicks.
+        bool sameProcess = flags & POSIX_SPAWN_SETEXEC;
         std::vector<std::string> kept;
         for (auto &e : env) {
-            if (!e.compare(0, 11, "B32_CLICKS=")) continue;
-            if (!e.compare(0, 17, "B32_CHILD_CLICKS=")) kept.push_back("B32_CLICKS=" + e.substr(17));
+            if (sameProcess) kept.push_back(e);
+            else if (!e.compare(0, 11, "B32_CLICKS=")) continue;
+            else if (!e.compare(0, 17, "B32_CHILD_CLICKS=")) kept.push_back("B32_CLICKS=" + e.substr(17));
             else kept.push_back(e);
         }
         env = std::move(kept);
@@ -342,6 +347,14 @@ void endForkChild(Call &c, pid_t pid) {
 void exec(Call &c, const std::string &asked, const std::vector<std::string> &argv, const std::vector<std::string> *envp) {
     machLinkNoteRuntime(c.rt);
     std::string path = guestSibling(asked);
+    // A relative path is the working folder's, made absolute here, so the program's folder (its @executable_path
+    // libraries) is known in the new process: Savage XR's autoupdater starts the game as "silverback" from
+    // Contents/Resources, which has its GLib, SDL and FMOD.
+    if (!path.empty() && path[0] != '/')
+        if (char *cwd = ::getcwd(nullptr, 0)) {
+            path = std::string(cwd) + "/" + path;
+            std::free(cwd);
+        }
     if (traceSpawn) log("exec %s (%zu arguments)", path.c_str(), argv.size());
     if (path.empty() || ::access(path.c_str(), X_OK) != 0) {
         setGuestErrno(c, path.empty() ? ENOENT : errno);

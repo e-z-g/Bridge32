@@ -103,6 +103,11 @@ public:
     // use, the first definition of that name loaded, as dyld coalesces them. Unset, each image keeps its copy.
     std::function<GuestAddr(const std::string &symbol, GuestAddr definition)> onWeakDefinition;
 
+    // For a two-level image (MH_TWOLEVEL): the address of `symbol` in the library the image links as `dylib` (the
+    // install name its library ordinal gives) and loaded from `loader`'s folder, or 0 for the search by name. Two
+    // loaded libraries can export one name (OpenSSL 0.9.7's and LibreSSL's EVP_DigestFinal, with different contexts).
+    std::function<GuestAddr(const std::string &symbol, const std::string &dylib, const std::string &loader)> resolveFrom;
+
 private:
     GuestMemory &mem_;
     Resolver resolve_;

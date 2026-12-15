@@ -1257,6 +1257,21 @@ B32_THUNK(_CFBundleCopyExecutableURL) {
         url = CFBundleCopyExecutableURL(bundle);
     c.ret(url ? bridge(c).toGuest((id)url) : 0);
 }
+// CFURLRef CFBundleCopyBundleURL(CFBundleRef): for the main bundle, when the guest's program is not in a bundle's
+// Contents/MacOS, the program's folder, as CoreFoundation takes a program outside a bundle's MacOS folder: a program
+// started from Contents/Resources (Savage XR's autoupdater, a-u, run by the game's starter with execv) has that folder
+// as its main bundle, changes to it and opens au.cfg there. The host's main bundle there is the wrapped app.
+B32_THUNK(_CFBundleCopyBundleURL) {
+    auto bundle = (CFBundleRef)bridge(c).toHost(c.args.ptr());
+    CFURLRef url = nullptr;
+    if (bundle && bundle == CFBundleGetMainBundle()) {
+        NSString *program = @(c.rt.image().path.c_str()), *folder = program.stringByDeletingLastPathComponent;
+        if (![folder.lastPathComponent isEqualToString:@"MacOS"])
+            url = (CFURLRef)CFBridgingRetain([NSURL fileURLWithPath:folder isDirectory:YES]);
+    }
+    if (!url && bundle) url = CFBundleCopyBundleURL(bundle);
+    c.ret(url ? bridge(c).toGuest((id)url) : 0);
+}
 B32_THUNK(_CFBundleGetBundleWithIdentifier) {
     NSString *identifier = (NSString *)bridge(c).toHost(c.args.ptr());
     if (![identifier isKindOfClass:[NSString class]]) {
