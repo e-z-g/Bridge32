@@ -667,6 +667,10 @@ size_t Runtime::loadGuestLibrary(const std::string &path) {
     Image lib = makeLoader().load(path, base);
     for (const auto &[name, addr] : lib.exports) libraryExports_.emplace(name, addr);
     bindPendingImports(lib.exports);
+    // A library opened after the program, built for a flat namespace, may import the program's own data: a function
+    // is found at its first call (lateExport), but a pointer to data is bound only here. GameMaker's runner opens
+    // libYoYoGamepad.dylib, which reads GMGamePad::ms_ppGamePads, a common symbol of the runner (WizardWizard).
+    if (!image_.exports.empty()) bindPendingImports(image_.exports);
     if (lib.dyldSection) {
         mem_->write<uint32_t>(lib.dyldSection, thunks_->stubFor("__dyld_lazy_symbol_binding_entry_point"));
         mem_->write<uint32_t>(lib.dyldSection + 4, thunks_->stubFor("__dyld_func_lookup"));
