@@ -61,6 +61,11 @@ B32_THUNK(___cxa_guard_release) {
 B32_THUNK(___cxa_guard_abort) { guardLock.unlock(); }
 
 B32_THUNK(___cxa_atexit) { c.ret(0); }  // the process never runs static destructors
+// void __cxa_finalize(void *dso): runs nothing, as __cxa_atexit records nothing. libSystem has it, and GCC's
+// darwin-crt3.c atexit (built into programs of GCC 4.0's time) finds both through dlsym; with __cxa_finalize missing,
+// its atexit failed, and Cadog Adventures exited at "atexit(...)". With one that runs nothing, that code finds the
+// pair unusable and keeps its own list.
+B32_THUNK(___cxa_finalize) { c.args.ptr(); }
 // bool __cxa_uncaught_exception(void): no exception is ever in flight (throwing isn't supported).
 B32_THUNK(___cxa_uncaught_exception) { c.ret(0); }
 // char *__cxa_demangle(const char *mangled, char *buf, size_t *length, int *status): the host's demangler (the
