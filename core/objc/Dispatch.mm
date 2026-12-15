@@ -554,6 +554,7 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
     id recv = toHost(receiver);
     const char *name = selName(sel);
     SEL hsel = sel_registerName(name);
+    blocks::HostSendScope sendScope(name);  // for a guest block argument with no signature (Blocks.mm)
     // B32_TRACE_SENDS=1 logs every guest-to-host message.
     static const bool trace = getenv("B32_TRACE_SENDS") != nullptr;
     if (trace)

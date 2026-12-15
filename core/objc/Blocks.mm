@@ -83,6 +83,40 @@ GuestAddr guestDescriptorSlot(GuestAddr block, uint32_t offset) {
     return mem().read<uint32_t>(mem().read<uint32_t>(block + kDescriptor) + offset);
 }
 
+thread_local const char *hostSendSelector = nullptr;
+
+// The handlers of host methods a guest may pass a block with no signature (compilers before about 2011 wrote none, and
+// Unity 4's players were built so): GameKit's completion handlers, as its headers declare them. Called as void(void),
+// a handler read the stack as its arguments, and Big Top Ballet's photo handler took an NSEvent for its NSError.
+const char *knownHandlerSignature(const char *selector) {
+    static const std::unordered_map<std::string, const char *> handlers = {
+        // (NSError *)
+        {"authenticateWithCompletionHandler:", "v8@?0@4"},
+        {"reportScoreWithCompletionHandler:", "v8@?0@4"},
+        {"reportAchievementWithCompletionHandler:", "v8@?0@4"},
+        {"reportScores:withCompletionHandler:", "v8@?0@4"},
+        {"reportScores:withEligibleChallenges:withCompletionHandler:", "v8@?0@4"},
+        {"reportAchievements:withCompletionHandler:", "v8@?0@4"},
+        {"reportAchievements:withEligibleChallenges:withCompletionHandler:", "v8@?0@4"},
+        {"resetAchievementsWithCompletionHandler:", "v8@?0@4"},
+        // (NSViewController *, NSError *) on macOS 10.9 and later
+        {"setAuthenticateHandler:", "v12@?0@4@8"},
+        // (an object or array, NSError *)
+        {"loadPhotoForSize:withCompletionHandler:", "v12@?0@4@8"},
+        {"loadAchievementsWithCompletionHandler:", "v12@?0@4@8"},
+        {"loadAchievementDescriptionsWithCompletionHandler:", "v12@?0@4@8"},
+        {"loadScoresWithCompletionHandler:", "v12@?0@4@8"},
+        {"loadFriendsWithCompletionHandler:", "v12@?0@4@8"},
+        {"loadPlayersForIdentifiers:withCompletionHandler:", "v12@?0@4@8"},
+        {"loadLeaderboardsWithCompletionHandler:", "v12@?0@4@8"},
+        // (NSArray *categories, NSArray *titles, NSError *)
+        {"loadCategoriesWithCompletionHandler:", "v16@?0@4@8@12"},
+    };
+    if (!selector) return nullptr;
+    auto it = handlers.find(selector);
+    return it == handlers.end() ? nullptr : it->second;
+}
+
 // The guest block's type encoding, e.g. "v12@?0@4i8".
 std::string guestSignature(GuestAddr block) {
     uint32_t flags = mem().read<uint32_t>(block + kFlags);
@@ -90,6 +124,10 @@ std::string guestSignature(GuestAddr block) {
         GuestAddr descriptor = mem().read<uint32_t>(block + kDescriptor);
         GuestAddr slot = descriptor + 8 + ((flags & kHasCopyDispose) ? 8 : 0);
         if (GuestAddr signature = mem().read<uint32_t>(slot)) return mem().cstr(signature);
+    }
+    if (const char *known = knownHandlerSignature(hostSendSelector)) {
+        log("guest block at 0x%08x has no signature; calling it as -%s's handler, %s", block, hostSendSelector, known);
+        return known;
     }
     log("guest block at 0x%08x has no signature; calling it as void(void)", block);
     return "v4@?0";
@@ -309,6 +347,9 @@ bool blocks::isGuestBlock(Bridge &bridge, GuestAddr object) {
 bool blocks::isGuestStackBlock(Bridge &bridge, GuestAddr object) {
     return isGuestBlock(bridge, object) && bridge.runtime().mem().read<uint32_t>(object) == guestClasses().stack;
 }
+
+blocks::HostSendScope::HostSendScope(const char *selector) : previous(hostSendSelector) { hostSendSelector = selector; }
+blocks::HostSendScope::~HostSendScope() { hostSendSelector = previous; }
 
 id blocks::toHost(Bridge &bridge, GuestAddr object) {
     if (!isGuestBlock(bridge, object)) return nil;

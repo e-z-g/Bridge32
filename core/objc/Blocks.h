@@ -51,5 +51,13 @@ GuestAddr toGuest(Bridge &bridge, id object);
 GuestAddr copy(Bridge &bridge, GuestAddr block);
 void release(Bridge &bridge, GuestAddr block);
 
+// The selector of the guest-to-host send being served on this thread (Bridge::hostDispatch), for a guest block made
+// with no signature: a block handed to a host method whose handler's arguments are known is called with them.
+struct HostSendScope {
+    const char *previous;
+    explicit HostSendScope(const char *selector);
+    ~HostSendScope();
+};
+
 }  // namespace blocks
 }  // namespace b32::objc
