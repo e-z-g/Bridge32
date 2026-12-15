@@ -7772,9 +7772,70 @@ B32_THUNK(_SetDialogCancelItem) {
     setDefaultItem(d, int16_t(c.args.u32()), @"\e");
     c.ret(0);
 }
+namespace {
+bool hasButtonViews(CDialog *d) {
+    for (DItem &item : d->items)
+        if ([item.view isKindOfClass:NSButton.class] || [item.view isKindOfClass:NSTextField.class] && ((NSTextField *)item.view).editable)
+            return true;
+    return false;
+}
+// ModalDialog with a filter, for a dialog with no buttons or edit fields of its own, whose program draws it and finds
+// what was clicked in the filter (Spiderweb's games: their DITLs hold codes such as "1_0" that their dialog engine
+// reads, and the dialog is drawn from the filter's update event). As the Dialog Manager ran it: an update event for
+// the dialog first, then each event to the filter, Boolean (*)(DialogRef, EventRecord *, DialogItemIndex *), until it
+// answers true (another window's update events stay for the program's own loop); one it lets through ends the dialog when it is a click in an enabled item, or Return or Enter (item 1).
+int16_t runFilteredDialog(Call &c, CDialog *d, GuestAddr filter) {
+    GuestAddr record = c.heap.calloc(1, 16), hit = c.heap.calloc(1, 4), dialog = d->window->handle;
+    auto writeUpdate = [&](uint32_t window) {
+        NSPoint where = globalMouse();
+        c.mem.write<int16_t>(record, 6);
+        c.mem.write<uint32_t>(record + 2, window);
+        c.mem.write<uint32_t>(record + 6, uint32_t(NSProcessInfo.processInfo.systemUptime * 60));
+        c.mem.write<int16_t>(record + 10, int16_t(where.y));
+        c.mem.write<int16_t>(record + 12, int16_t(where.x));
+        c.mem.write<uint16_t>(record + 14, 0);
+    };
+    writeUpdate(dialog);
+    int16_t result = 0;
+    for (bool first = true; !result; first = false) {
+        // Only the dialog's own update events: a filter that leaves another window's alone (Spiderweb's) would get it
+        // again and again, its update region never emptied, and nothing else.
+        if (!first) {
+            if (!regionEmpty(c.mem, c.mem.read<uint32_t>(dialog + kUpdateRgn))) writeUpdate(dialog);
+            else fillEvent(c, record, 1.0 / 60);
+        }
+        c.mem.write<int16_t>(hit, 0);
+        if (uint8_t(c.cpu.call(filter, {dialog, record, hit}))) {
+            result = c.mem.read<int16_t>(hit);
+            if (!result) result = -1;  // true with no item: ends with 0 below
+            break;
+        }
+        if (dialogOrder.empty() || dialogOrder.back() != d) break;  // the filter closed it
+        int16_t what = c.mem.read<int16_t>(record);
+        if (what == 3 || what == 5) {
+            uint8_t key = uint8_t(c.mem.read<uint32_t>(record + 2));
+            if (key == '\r' || key == 3) result = 1;
+        } else if (what == 1) {
+            NSRect g = globalBounds(d->window);
+            NSPoint local = NSMakePoint(c.mem.read<int16_t>(record + 12) - g.origin.x, c.mem.read<int16_t>(record + 10) - g.origin.y);
+            for (size_t i = 0; i < d->items.size(); i++)
+                if (!(d->items[i].type & kItemDisabled) && NSPointInRect(local, d->items[i].rect)) result = int16_t(i + 1);
+        }
+    }
+    c.heap.free(record);
+    c.heap.free(hit);
+    return result < 0 ? 0 : result;
+}
+}  // namespace
 // void ModalDialog(ModalFilterUPP, DialogItemIndex *itemHit): runs the frontmost dialog.
 B32_THUNK(_ModalDialog) {
     GuestAddr filter = c.args.ptr(), hit = c.args.ptr();
+    CDialog *front = dialogOrder.empty() ? nullptr : dialogOrder.back();
+    if (filter && front && !hasButtonViews(front)) {
+        int16_t item = runFilteredDialog(c, front, filter);
+        if (hit) c.mem.write<int16_t>(hit, item);
+        return;
+    }
     static bool warned = false;
     if (filter && !warned) {
         warned = true;
@@ -7788,6 +7849,19 @@ B32_THUNK(_ModalDialog) {
 B32_THUNK(_CountDITL) {
     CDialog *d = dialogOf(c.args.ptr());
     c.ret(d ? uint32_t(d->items.size()) : 0);
+}
+// void ShortenDITL(DialogRef, DialogItemIndex count): the dialog's last count items taken off it (Blades of Avernum).
+B32_THUNK(_ShortenDITL) {
+    CDialog *d = dialogOf(c.args.ptr());
+    int count = int16_t(c.args.u32());
+    if (!d || count <= 0) return;
+    while (count-- > 0 && !d->items.empty()) {
+        DItem &item = d->items.back();
+        if (CControl *control = controlOf(item.handle)) [control->label removeFromSuperview];
+        [item.view removeFromSuperview];
+        dialogItemHandles.erase(item.handle);
+        d->items.pop_back();
+    }
 }
 // HideDialogItem(DialogRef, item), ShowDialogItem, SetDialogItem(DialogRef, item, type, Handle, const Rect *), on the
 // dialog's views; HiliteControl(ControlRef, part) for a control that is a view (classicui.mm's thunk asks). A hidden

@@ -1080,6 +1080,28 @@ B32_THUNK(_TextWidth) {
     [string release];
     c.ret(uint32_t(int32_t(std::lround(width))));
 }
+// void MeasureText(short count, const void *text, void *charLocs): count + 1 shorts, the left edge of each of the Mac Roman
+// text's characters in the port's font and then the text's width (Blades of Avernum).
+B32_THUNK(_MeasureText) {
+    int16_t count = int16_t(c.args.i32());
+    GuestAddr text = c.args.ptr(), locs = c.args.ptr();
+    if (!locs) return;
+    c.mem.write<int16_t>(locs, 0);
+    if (!text || count <= 0) return;
+    NSString *string = [[NSString alloc] initWithBytes:c.mem.ptr<char>(text) length:NSUInteger(count) encoding:NSMacOSRomanStringEncoding];
+    CTFontRef font = portFont();
+    NSAttributedString *attributed = [[NSAttributedString alloc] initWithString:string ?: @"" attributes:@{(id)kCTFontAttributeName : (__bridge id)font}];
+    CTLineRef line = CTLineCreateWithAttributedString((CFAttributedStringRef)attributed);
+    double width = CTLineGetTypographicBounds(line, nullptr, nullptr, nullptr);
+    // Mac Roman is one byte a character, one UTF-16 unit each.
+    for (int16_t i = 1; i < count; i++)
+        c.mem.write<int16_t>(locs + uint32_t(i) * 2, int16_t(std::lround(CTLineGetOffsetForStringIndex(line, i, nullptr))));
+    c.mem.write<int16_t>(locs + uint32_t(count) * 2, int16_t(std::lround(width)));
+    CFRelease(line);
+    CFRelease(font);
+    [attributed release];
+    [string release];
+}
 // void GetFontName(short family, Str255 name)
 B32_THUNK(_GetFontName) {
     int16_t family = int16_t(c.args.i32());

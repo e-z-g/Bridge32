@@ -1922,6 +1922,8 @@ B32_THUNK(_LongDateString) {
 B32_THUNK(_GetTextEncodingBase) { c.ret(c.args.u32() & 0xffff); }
 // long SetCurrentA5(void): 68k's application globals register, which has no meaning here; 0 (Argonaut - 2149).
 B32_THUNK(_SetCurrentA5) { c.ret(0); }
+// long SetA5(long newA5): the same register set, the old value 0 (Blades of Avernum).
+B32_THUNK(_SetA5) { c.ret(0); }
 // void InstallDebugAssertOutputHandler(DebugAssertOutputHandlerUPP): assertion messages are never sent to it
 // (Singleplayer).
 B32_THUNK(_InstallDebugAssertOutputHandler) { c.args.ptr(); }

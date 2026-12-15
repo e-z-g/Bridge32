@@ -2560,6 +2560,12 @@ B32_THUNK(_GetResInfo) {
     if (nameOut)
         for (int i = 0; i <= name[0]; i++) c.mem.write<uint8_t>(nameOut + uint32_t(i), name[i]);
 }
+// short GetResAttrs(Handle): the attributes of the host's resource the guest's handle is a copy of, 0 for a handle
+// that is none (Blades of Avernum asks before replacing its preferences resource).
+B32_THUNK(_GetResAttrs) {
+    Handle host = hostHandleOf(c.args.ptr());
+    c.ret(host ? uint32_t(uint16_t(GetResAttrs(host))) : 0u);
+}
 // void SetResInfo(Handle, ResID, ConstStr255Param name): the host's resource the guest's handle is a copy of, renumbered
 // or renamed (a null name leaves the name) (CrossCards).
 B32_THUNK(_SetResInfo) {
@@ -2872,6 +2878,8 @@ GuestAddr guestResource(Call &c, uint32_t type, int16_t id) { return toGuestHand
 }  // namespace b32::appkit
 // PicHandle GetPicture(short id): the 'PICT' resource of that id. PaletteHandle GetNewPalette(short id): the
 // 'pltt' resource, as a palette is only handed back to SetPalette here.
+// PatHandle GetPattern(short id): the 'PAT ' resource of that id, 8 bytes of a one-bit pattern (Blades of Avernum).
+B32_THUNK(_GetPattern) { c.ret(toGuestHandle(c, GetResource('PAT ', ResID(int16_t(c.args.u32()))))); }
 B32_THUNK(_GetPicture) { c.ret(toGuestHandle(c, GetResource('PICT', ResID(int16_t(c.args.u32()))))); }
 B32_THUNK(_GetNewPalette) { c.ret(toGuestHandle(c, GetResource('pltt', ResID(int16_t(c.args.u32()))))); }
 // StringHandle GetString(short id): the 'STR ' resource of that id.
