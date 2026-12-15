@@ -1680,9 +1680,16 @@ GuestAddr Bridge::mutableBytes(id data) {
     if (auto it = mutableBuffers_.find(data); it != mutableBuffers_.end() && it->second.cls != object_getClass(data)) {
         mutableBuffers_.erase(it);  // a stale entry (see syncMutableBytes): this is another object
     }
+    GuestAddr previous = 0;
     if (auto it = mutableBuffers_.find(data); it != mutableBuffers_.end()) {
         if (it->second.length == length) return it->second.guest;
-        // Resized on the host: a new buffer (the old one is freed with the data).
+        // Resized on the host: a new buffer. The one before is kept, for a program that keeps writing through the
+        // pointer it had (on a Mac a growing data often stays in place); any older one is freed now. Keeping them all
+        // until the data went made an inflate loop that grows its data a step at a time and asks for mutableBytes after
+        // each step hold every size it passed through (The Fall Trilogy: 2.4 GB in 9,244 copies, the guest heap
+        // exhausted).
+        if (GuestAddr older = it->second.previous) releaseOwnedBuffer(data, older);
+        previous = it->second.guest;
         mutableBuffers_.erase(it);
     } else {
         static char sentinelKey;
@@ -1693,8 +1700,19 @@ GuestAddr Bridge::mutableBytes(id data) {
         [sentinel release];
     }
     GuestAddr guest = guestBytes(mutableData.bytes, length, data);
-    mutableBuffers_[data] = {guest, length, object_getClass(data)};
+    mutableBuffers_[data] = {guest, length, object_getClass(data), previous};
     return guest;
+}
+
+// A buffer guestBytes made for `owner`, freed before the owner goes and taken off its list.
+void Bridge::releaseOwnedBuffer(id owner, GuestAddr buffer) {
+    B32GuestBuffers *buffers = objc_getAssociatedObject(owner, &buffersKey);
+    if (!buffers) return;
+    auto &list = *buffers->buffers;
+    if (auto at = std::find(list.begin(), list.end(), buffer); at != list.end()) {
+        list.erase(at);
+        rt_.heap().free(buffer);
+    }
 }
 
 void Bridge::syncMutableBytes(id data) {

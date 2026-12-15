@@ -374,9 +374,11 @@ private:
         GuestAddr guest;
         uint32_t length;
         Class cls;  // the data's class: another class at the address means the data is gone and the entry stale
+        GuestAddr previous = 0;  // the buffer before the last resize, kept for a pointer held across one resize
     };
     std::unordered_map<id, MutableBuffer> mutableBuffers_;  // NSMutableData -> its guest buffer
     void syncMutableBytes(id data);
+    void releaseOwnedBuffer(id owner, GuestAddr buffer);
 
 public:
     void forgetMutableBytesOf(id data);  // for the sentinel
