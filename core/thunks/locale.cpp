@@ -120,6 +120,15 @@ B32_THUNK(_strtod_l) {
     setEnd(c, endptr, str, s, end);
     c.retF64(value);
 }
+// float strtof_l(const char *, char **, locale_t): in the C locale, as strtod_l (Royal Trouble).
+B32_THUNK(_strtof_l) {
+    GuestAddr str = c.args.ptr(), endptr = c.args.ptr();
+    const char *s = c.mem.cstr(str);
+    char *end;
+    float value = ::strtof_l(s, &end, LC_C_LOCALE);
+    setEnd(c, endptr, str, s, end);
+    c.retF32(value);
+}
 
 // long double is double on 32-bit iOS.
 B32_THUNK(_strtold) {

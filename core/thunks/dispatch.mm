@@ -12,6 +12,7 @@
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "MainQueue.h"
+#include "core/objc/Blocks.h"
 #include "core/objc/Bridge.h"
 
 #import <Foundation/Foundation.h>
@@ -329,4 +330,180 @@ B32_THUNK(_dispatch_queue_get_specific) {
 B32_THUNK(_dispatch_get_specific) {
     auto key = reinterpret_cast<const void *>(uintptr_t(c.args.ptr()));
     c.ret(uint32_t(uintptr_t(dispatch_get_specific(key))));
+}
+
+// --- object contexts and finalizers --------------------------------------------------------------
+// dispatch_set_context, dispatch_get_context and dispatch_set_finalizer_f: the guest's context and finalizer, both
+// guest words, are kept in a record that is the host object's context, and the host's finalizer runs the guest's
+// with the context when the object goes (Royal Trouble's).
+namespace {
+struct GuestContext {
+    GuestAddr context = 0, finalizer = 0;
+};
+void finalizeGuest(void *data) {
+    auto *held = static_cast<GuestContext *>(data);
+    if (held->finalizer) Runtime::threadCpu().call(held->finalizer, {held->context});
+    delete held;
+}
+GuestContext *contextRecord(dispatch_object_t object) {
+    auto *held = static_cast<GuestContext *>(dispatch_get_context(object));
+    if (!held) {
+        held = new GuestContext;
+        dispatch_set_context(object, held);
+        dispatch_set_finalizer_f(object, finalizeGuest);
+    }
+    return held;
+}
+}  // namespace
+// void dispatch_set_context(dispatch_object_t, void *context)
+B32_THUNK(_dispatch_set_context) {
+    auto obj = object<dispatch_object_t>(c);
+    GuestAddr context = c.args.ptr();
+    if (obj) contextRecord(obj)->context = context;
+}
+// void *dispatch_get_context(dispatch_object_t)
+B32_THUNK(_dispatch_get_context) {
+    auto obj = object<dispatch_object_t>(c);
+    auto *held = obj ? static_cast<GuestContext *>(dispatch_get_context(obj)) : nullptr;
+    c.ret(held ? held->context : 0);
+}
+// void dispatch_set_finalizer_f(dispatch_object_t, dispatch_function_t)
+B32_THUNK(_dispatch_set_finalizer_f) {
+    auto obj = object<dispatch_object_t>(c);
+    GuestAddr finalizer = c.args.ptr();
+    if (obj) contextRecord(obj)->finalizer = finalizer;
+}
+
+// void dispatch_apply_f(size_t iterations, dispatch_queue_t, void *context, void (*work)(void *, size_t))
+B32_THUNK(_dispatch_apply_f) {
+    size_t iterations = c.args.u32();
+    auto queue = object<dispatch_queue_t>(c);
+    GuestAddr context = c.args.ptr(), work = c.args.ptr();
+    dispatch_apply(iterations, queue, ^(size_t i) { Runtime::threadCpu().call(work, {context, uint32_t(i)}); });
+}
+
+// --- dispatch data and I/O -------------------------------------------------------------------------
+// Dispatch data objects are the host's, proxied. Their bytes are in host memory, so wherever the guest is handed a
+// buffer (dispatch_data_create_map, dispatch_data_apply) they are copied into a guest block first, which the data
+// object that owns it frees when it goes. A guest handler or applier block is copied to the guest heap and its invoke
+// called with guest words: the bridge's own block conversion would hand it host pointers (Royal Trouble reads its
+// files with dispatch_read).
+namespace {
+// The guest's invoke of a copied guest block, called with `args` after the block itself; the low byte of the result.
+uint32_t invokeGuestBlock(GuestMemory &mem, GuestAddr block, std::initializer_list<uint32_t> args) {
+    std::vector<uint32_t> all{block};
+    all.insert(all.end(), args);
+    return uint32_t(Runtime::threadCpu().call(mem.read<uint32_t>(block + 12), all));
+}
+// A host dispatch data object over a new guest block holding `data`'s bytes, and that block.
+dispatch_data_t mapIntoGuest(Call &c, dispatch_data_t data, GuestAddr &block) {
+    size_t size = dispatch_data_get_size(data);
+    block = c.heap.alloc(uint32_t(std::max<size_t>(size, 1)));
+    if (!block) fatal("dispatch data: no guest memory for %zu bytes", size);
+    GuestMemory *mem = &c.mem;
+    GuestAddr at = block;
+    dispatch_data_apply(data, ^bool(dispatch_data_t, size_t offset, const void *bytes, size_t length) {
+        mem->copyIn(at + GuestAddr(offset), bytes, length);
+        return true;
+    });
+    GuestHeap *heap = &c.heap;
+    GuestAddr owned = block;
+    return dispatch_data_create(c.mem.ptr<void>(block), size, nullptr, ^{ heap->free(owned); });
+}
+}  // namespace
+
+// dispatch_data_t dispatch_data_create(const void *buffer, size_t size, dispatch_queue_t, dispatch_block_t destructor):
+// the bytes are copied, and a destructor block (the default is 0) is run on the queue at once, since the buffer is
+// no longer used.
+B32_THUNK(_dispatch_data_create) {
+    GuestAddr buffer = c.args.ptr();
+    uint32_t size = c.args.u32();
+    auto queue = object<dispatch_queue_t>(c);
+    GuestAddr destructor = c.args.ptr();
+    dispatch_data_t data = dispatch_data_create(size ? c.mem.ptr<void>(buffer) : nullptr, size, nullptr,
+                                                DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    if (destructor) {
+        dispatch_block_t done = (dispatch_block_t)objc::blocks::toHost(bridge(c), destructor);
+        dispatch_async(queue ?: dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), done);
+    }
+    c.ret(guest(c, data));
+}
+B32_THUNK(_dispatch_data_get_size) { c.ret(uint32_t(dispatch_data_get_size(object<dispatch_data_t>(c)))); }
+// dispatch_data_t dispatch_data_create_subrange(dispatch_data_t, size_t offset, size_t length)
+B32_THUNK(_dispatch_data_create_subrange) {
+    auto data = object<dispatch_data_t>(c);
+    uint32_t offset = c.args.u32(), length = c.args.u32();
+    c.ret(guest(c, dispatch_data_create_subrange(data, offset, length)));
+}
+// dispatch_data_t dispatch_data_create_concat(dispatch_data_t, dispatch_data_t)
+B32_THUNK(_dispatch_data_create_concat) {
+    auto first = object<dispatch_data_t>(c);
+    auto second = object<dispatch_data_t>(c);
+    c.ret(guest(c, dispatch_data_create_concat(first, second)));
+}
+// dispatch_data_t dispatch_data_copy_region(dispatch_data_t, size_t location, size_t *offset)
+B32_THUNK(_dispatch_data_copy_region) {
+    auto data = object<dispatch_data_t>(c);
+    uint32_t location = c.args.u32();
+    GuestAddr offsetOut = c.args.ptr();
+    size_t offset = 0;
+    dispatch_data_t region = dispatch_data_copy_region(data, location, &offset);
+    if (offsetOut) c.mem.write<uint32_t>(offsetOut, uint32_t(offset));
+    c.ret(guest(c, region));
+}
+// dispatch_data_t dispatch_data_create_map(dispatch_data_t, const void **buffer, size_t *size): one region in guest
+// memory.
+B32_THUNK(_dispatch_data_create_map) {
+    auto data = object<dispatch_data_t>(c);
+    GuestAddr bufferOut = c.args.ptr(), sizeOut = c.args.ptr();
+    GuestAddr block = 0;
+    dispatch_data_t map = mapIntoGuest(c, data, block);
+    if (bufferOut) c.mem.write<uint32_t>(bufferOut, block);
+    if (sizeOut) c.mem.write<uint32_t>(sizeOut, uint32_t(dispatch_data_get_size(map)));
+    c.ret(guest(c, map));
+}
+// bool dispatch_data_apply(dispatch_data_t, bool (^applier)(dispatch_data_t region, size_t offset, const void *buffer,
+// size_t size)): the whole object as one region, in guest memory.
+B32_THUNK(_dispatch_data_apply) {
+    auto data = object<dispatch_data_t>(c);
+    GuestAddr applier = c.args.ptr();
+    if (dispatch_data_get_size(data) == 0) return c.ret(1);
+    GuestAddr block = 0;
+    dispatch_data_t map = mapIntoGuest(c, data, block);
+    GuestAddr copy = objc::blocks::copy(bridge(c), applier);
+    uint32_t more = invokeGuestBlock(c.mem, copy, {guest(c, map), 0, block, uint32_t(dispatch_data_get_size(map))});
+    objc::blocks::release(bridge(c), copy);
+    [map release];
+    c.ret(more & 0xFF ? 1 : 0);
+}
+namespace {
+// A dispatch_read or dispatch_write handler, void (^)(dispatch_data_t data, int error): the guest block, copied, and
+// a host block that calls it with the data object's guest word.
+void (^ioHandler(Call &c, GuestAddr handler))(dispatch_data_t, int) {
+    GuestAddr copy = objc::blocks::copy(bridge(c), handler);
+    objc::Bridge *br = &bridge(c);
+    GuestMemory *mem = &c.mem;
+    return [^(dispatch_data_t data, int error) {
+        invokeGuestBlock(*mem, copy, {data ? br->toGuest(data) : 0, uint32_t(error)});
+        objc::blocks::release(*br, copy);
+    } copy];
+}
+}  // namespace
+// void dispatch_read(dispatch_fd_t, size_t length, dispatch_queue_t, void (^handler)(dispatch_data_t, int))
+B32_THUNK(_dispatch_read) {
+    int fd = c.args.i32();
+    uint32_t length = c.args.u32();
+    auto queue = object<dispatch_queue_t>(c);
+    auto handler = ioHandler(c, c.args.ptr());
+    dispatch_read(fd, length == 0xFFFFFFFF ? SIZE_MAX : length, queue, handler);
+    [handler release];
+}
+// void dispatch_write(dispatch_fd_t, dispatch_data_t, dispatch_queue_t, void (^handler)(dispatch_data_t, int))
+B32_THUNK(_dispatch_write) {
+    int fd = c.args.i32();
+    auto data = object<dispatch_data_t>(c);
+    auto queue = object<dispatch_queue_t>(c);
+    auto handler = ioHandler(c, c.args.ptr());
+    dispatch_write(fd, data, queue, handler);
+    [handler release];
 }

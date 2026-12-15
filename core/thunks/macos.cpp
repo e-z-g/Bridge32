@@ -452,6 +452,8 @@ B32_THUNK(_getpriority) {
 B32_THUNK(_setpriority) { c.ret(0); }
 B32_THUNK(_umask) { c.ret(::umask(mode_t(c.args.u32()))); }
 B32_THUNK(_madvise) { c.ret(0); }
+// int posix_madvise(void *, size_t, int advice): advice only, as madvise (Royal Trouble).
+B32_THUNK(_posix_madvise) { c.ret(0); }
 B32_THUNK(_tcflush) { c.ret(0); }
 // Nothing delivers SIGALRM or the profiling signals to a guest.
 // int setitimer(int which, const struct itimerval *value, struct itimerval *ovalue): no signal but a guest fault
