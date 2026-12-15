@@ -10,7 +10,9 @@
 
 #include <CommonCrypto/CommonDigest.h>
 #include <runetype.h>
+#include <poll.h>
 #include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <net/if.h>
 #include <mach/mach_time.h>
@@ -393,6 +395,19 @@ B32_THUNK(_read) {
     int fd = c.args.i32();
     GuestAddr buf = c.args.ptr();
     uint32_t size = c.args.u32();
+    // A fork child runs while its parent waits (fork is vfork here, spawn.cpp), so an empty pipe stays empty: only the
+    // parent could fill it. The read ends the child's input, as the parent's last close would. OpenLieroX's
+    // teeStdoutInit forks a child that copies the pipe to a log until the end. Its parent then writes into the pipe
+    // with no reader, and SIGPIPE is ignored so that such a write fails with EPIPE.
+    if (forkChild) {
+        struct stat st;
+        pollfd ready = {fd, POLLIN, 0};
+        if (::fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode) && ::poll(&ready, 1, 0) == 0) {
+            log("read(%d) in a fork child: an empty pipe the waiting parent alone can fill, read as its end", fd);
+            ::signal(SIGPIPE, SIG_IGN);
+            return c.ret(0);
+        }
+    }
     ssize_t n = ::read(fd, c.mem.ptr<void>(buf), size);
     int error = errno;
     if (getenv("B32_TRACE_FILES")) log("read(%d, %u) = %zd", fd, size, n);
