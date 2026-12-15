@@ -160,7 +160,7 @@ Cpu &Runtime::threadCpu() {
     // Attached threads take stack slots from the top down; guest threads
     // created with pthread_create take them from the bottom up.
     uint32_t slot = layout::kMaxThreads - 1 - uint32_t(rt.attachedCpus_.size());
-    if (slot < layout::kMaxThreads / 2) fatal("too many host threads calling into the guest");
+    if (slot < layout::kMaxThreads - layout::kHostThreadSlots) fatal("too many host threads calling into the guest");
     auto cpu = rt.newCpu();
     GuestAddr stackBottom = layout::kStackBase + slot * layout::kStackSize;
     rt.mem_->map(stackBottom, layout::kStackSize);

@@ -1586,6 +1586,28 @@ B32_THUNK(_MPBlockCopy) {
 namespace {
 constexpr uint32_t kBootstrapUnknownService = 1102;
 }
+// kern_return_t bootstrap_create_server(mach_port_t bp, cmd_t server_cmd, uid_t, boolean_t on_demand,
+// mach_port_t *server_port) and kern_return_t bootstrap_create_service(mach_port_t bp, name_t, mach_port_t *sp):
+// launchd no longer starts servers declared this way, and a guest command could not run as a host server anyway.
+// Both fail with BOOTSTRAP_NOT_PRIVILEGED (1100, servers/bootstrap.h), an answer the header documents. Breakpad's
+// OnDemandServer::Initialize declares its crash inspector this way and goes on without it (Roblox).
+B32_THUNK(_bootstrap_create_server) {
+    c.args.u32();
+    std::string command = c.mem.cstr(c.args.ptr());
+    c.args.u32(), c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    log("bootstrap_create_server(%s): not privileged", command.c_str());
+    c.ret(1100u);
+}
+B32_THUNK(_bootstrap_create_service) {
+    c.args.u32();
+    std::string service = c.mem.cstr(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    log("bootstrap_create_service(%s): not privileged", service.c_str());
+    c.ret(1100u);
+}
 // kern_return_t bootstrap_look_up(mach_port_t bp, const name_t service_name, mach_port_t *sp)
 // Steam's ipcserver is the one host service a guest reaches: its messages are simple (no descriptors),
 // so they read the same in a 32-bit guest, and libsteam_api asks it for Steam's folder before loading

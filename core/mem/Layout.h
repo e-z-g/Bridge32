@@ -27,10 +27,15 @@ constexpr GuestAddr kSharedRegionBase = 0x90000000;
 constexpr uint32_t kSharedRegionSize = 0x20000000;
 constexpr GuestAddr kStackBase = 0xD0000000;  // stacks grow down from the top of each slot
 constexpr uint32_t kStackSize = 1 << 20;
-constexpr uint32_t kMaxThreads = 64;
+// Stack slots, kStackBase up to the exception stack: slot 0 is the main thread, the top kHostThreadSlots are host
+// threads calling into the guest (Runtime::threadCpu), and the rest are threads the guest starts. Roblox's
+// ContentProvider starts a pool of 128 loader threads.
+constexpr uint32_t kMaxThreads = 256;
+constexpr uint32_t kHostThreadSlots = 64;
 // The stack a Mach exception server's handler runs on (X86Cpu::raiseMachException), one at a time.
 constexpr GuestAddr kExceptionStackBase = 0xE0000000;
 constexpr uint32_t kExceptionStackSize = 0x00040000;
+static_assert(kStackBase + kMaxThreads * kStackSize <= kExceptionStackBase, "the stacks run into the exception stack");
 // The process's local descriptor table (i386_set_ldt: SBCL's per-thread storage, selected by %fs, and Wine's
 // selectors), every CPU's LDTR.
 constexpr GuestAddr kLdtBase = 0xE0040000;

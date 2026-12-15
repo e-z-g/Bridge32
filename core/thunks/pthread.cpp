@@ -58,13 +58,13 @@ thread_local HostThreadHandle hostThreadHandle;
 
 uint32_t takeSlot() {
     std::lock_guard guard(threadsLock);
-    // The top half of the slots belongs to host threads attached by Runtime::threadCpu.
-    for (uint32_t i = 1; i < layout::kMaxThreads / 2; i++)
+    // The top kHostThreadSlots slots belong to host threads attached by Runtime::threadCpu.
+    for (uint32_t i = 1; i < layout::kMaxThreads - layout::kHostThreadSlots; i++)
         if (!slotsUsed[i]) {
             slotsUsed[i] = true;
             return i;
         }
-    fatal("more than %u guest threads", layout::kMaxThreads - 1);
+    fatal("more than %u guest threads", layout::kMaxThreads - layout::kHostThreadSlots - 1);
 }
 
 // A guest mutex as old iOS mutexes behaved: any thread may unlock it (some
@@ -191,6 +191,20 @@ void createThread(Call &c, bool suspended) {
     // The guest's pthread_t is an opaque pointer; give it a small block.
     GuestAddr handle = c.heap.calloc(1, 16);
     auto *thread = new Thread{takeSlot(), {}, 0, false};
+    static const bool trace = getenv("B32_TRACE_THREADS") != nullptr;
+    if (trace) {
+        // The callers above, through the i386 frame pointers (ebp, then the saved ebp and return address).
+        std::string callers;
+        uint32_t bp = c.cpu.reg(5);
+        for (int i = 0; i < 14 && bp && c.mem.isMapped(bp) && c.mem.isMapped(bp + 7); i++) {
+            char word[16];
+            std::snprintf(word, sizeof word, " 0x%08x", c.mem.read<uint32_t>(bp + 4));
+            callers += word;
+            bp = c.mem.read<uint32_t>(bp);
+        }
+        log("pthread_create: slot %u, start 0x%08x, argument 0x%08x, from 0x%08x, callers%s", thread->slot, start, arg,
+            c.cpu.returnAddress(), callers.c_str());
+    }
     {
         std::lock_guard guard(threadsLock);
         threads[handle] = thread;
@@ -198,13 +212,14 @@ void createThread(Call &c, bool suspended) {
     std::shared_ptr<StartGate> gate = suspended ? std::make_shared<StartGate>() : nullptr;
     Runtime &rt = c.rt;
     std::lock_guard guard(threadsLock);
-    thread->host = std::thread([&rt, thread, handle, start, arg, gate, stackTop] {
+    thread->host = std::thread([&rt, thread, handle, start, arg, gate, stackTop, trace = trace] {
         selfHandle = handle;
         if (gate) {
             std::unique_lock wait(gate->lock);
             gate->opened.wait(wait, [&] { return gate->open; });
         }
         thread->result = rt.runThread(thread->slot, start, arg, stackTop);
+        if (trace) log("pthread_create: slot %u finished", thread->slot);
         std::lock_guard guard(threadsLock);
         slotsUsed[thread->slot] = false;
         ports.erase(handle);
