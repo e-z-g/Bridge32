@@ -11,6 +11,7 @@
 #include "core/objc/Dispatch.h"
 
 #import <Foundation/Foundation.h>
+#include <CFNetwork/CFNetwork.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -956,6 +957,35 @@ B32_THUNK(_CFSocketCreateWithNative) {
     CFSocketContext hostContext = {0, guestSocket(c, callout, context), nullptr, nullptr, nullptr};
     CFSocketRef s = CFSocketCreateWithNative(nullptr, sock, types, socketEvent, &hostContext);
     c.ret(s ? bridge(c).toGuest((id)s) : 0);
+}
+// CFSocketRef CFSocketCreateWithSocketSignature(CFAllocatorRef, const CFSocketSignature *, CFOptionFlags, CFSocketCallBack,
+//     const CFSocketContext *): the guest's signature is { SInt32 family, type, protocol; CFDataRef address }, 16
+// bytes. The socket is made and bound to the address (Emma and the Inventor).
+B32_THUNK(_CFSocketCreateWithSocketSignature) {
+    c.args.ptr();
+    GuestAddr signature = c.args.ptr();
+    CFOptionFlags types = c.args.u32();
+    GuestAddr callout = c.args.ptr(), context = c.args.ptr();
+    GuestAddr address = c.mem.read<uint32_t>(signature + 12);
+    CFSocketSignature host = {c.mem.read<int32_t>(signature), c.mem.read<int32_t>(signature + 4),
+                              c.mem.read<int32_t>(signature + 8), address ? (CFDataRef)bridge(c).toHost(address) : nullptr};
+    CFSocketContext hostContext = {0, guestSocket(c, callout, context), nullptr, nullptr, nullptr};
+    CFSocketRef s = CFSocketCreateWithSocketSignature(nullptr, &host, types, socketEvent, &hostContext);
+    c.ret(s ? bridge(c).toGuest((id)s) : 0);
+}
+// Boolean CFHostStartInfoResolution(CFHostRef, CFHostInfoType, CFStreamError *): resolved here and now, as with no
+// client set. The guest's CFStreamError is { CFIndex domain; SInt32 error }, two 32-bit words.
+B32_THUNK(_CFHostStartInfoResolution) {
+    auto host = (CFHostRef)bridge(c).toHost(c.args.ptr());
+    auto info = CFHostInfoType(c.args.i32());
+    GuestAddr errorOut = c.args.ptr();
+    CFStreamError error = {0, 0};
+    Boolean done = host ? CFHostStartInfoResolution(host, info, &error) : false;
+    if (errorOut) {
+        c.mem.write<int32_t>(errorOut, int32_t(error.domain));
+        c.mem.write<int32_t>(errorOut + 4, error.error);
+    }
+    c.ret(uint32_t(done));
 }
 // CFSocketError CFSocketSetAddress(CFSocketRef, CFDataRef address): the address's bytes are a sockaddr, laid out
 // the same for the guest and the host.

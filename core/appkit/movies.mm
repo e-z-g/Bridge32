@@ -610,6 +610,21 @@ B32_THUNK(_MCDoAction) {
 // Bridge::stubForName). A movie that is sound only plays on an AVAudioPlayer (Mr Dork 2's music); one with a picture
 // on an AVPlayer, shown by a QTMovieView it is given to (core/appkit/compat.mm) and posting QTMovieDidEndNotification
 // at its end (Clandestiny's background loop). The rest of QTKit (visual contexts, editing) isn't here.
+// QTKit's QTTime as the guest lays it out: { long long timeValue; long timeScale; long flags }, 16 bytes. The bridge
+// converts it field by field, and it reads a host `q` as the guest's 32-bit long (a 64-bit host encodes long so),
+// so the time value is two 32-bit halves, low first.
+struct B32QTTime {
+    uint32_t valueLow, valueHigh;
+    int32_t timeScale;
+    int32_t flags;
+};
+static B32QTTime b32QTTime(long long value, int32_t scale, int32_t flags = 0) {
+    return B32QTTime{uint32_t(uint64_t(value)), uint32_t(uint64_t(value) >> 32), scale, flags};
+}
+static B32QTTime b32QTTime(CMTime t) {
+    if (CMTIME_IS_INDEFINITE(t) || !CMTIME_IS_VALID(t)) return b32QTTime(0, 600, 1);  // kQTTimeIsIndefinite
+    return b32QTTime(t.value, t.timescale);
+}
 @interface B32Compat_QTMovie : NSObject {
     AVAudioPlayer *player_;
     AVPlayer *video_;
@@ -703,6 +718,27 @@ B32_THUNK(_MCDoAction) {
     else if (rate > 0) [player_ play];
     else [player_ pause];
 }
+// -duration, -currentTime and -setCurrentTime: in QTKit's QTTime, which the guest lays out as B32QTTime.
+- (B32QTTime)duration {
+    if (video_) return b32QTTime(video_.currentItem.asset.duration);
+    return b32QTTime(llround(player_.duration * 600), 600);
+}
+// At its end a movie's time is its duration exactly, as QTKit's was. AVPlayer's time there is in another time scale
+// and need not match to the nanosecond, and the end notification comes through the main queue, which a program
+// polling on the main thread keeps waiting. Emma and the Inventor polls until QTTimeCompare(duration, currentTime) is
+// equal before going on from each movie.
+- (B32QTTime)currentTime {
+    if (video_ && (ended_ || CMTimeCompare(video_.currentTime, video_.currentItem.asset.duration) >= 0)) return [self duration];
+    if (video_) return b32QTTime(video_.currentTime);
+    return b32QTTime(llround(player_.currentTime * 600), 600);
+}
+- (void)setCurrentTime:(B32QTTime)time {
+    long long value = (long long)(uint64_t(time.valueHigh) << 32 | time.valueLow);
+    double seconds = time.timeScale ? double(value) / time.timeScale : 0;
+    if (video_) [video_ seekToTime:CMTimeMakeWithSeconds(seconds, 600)];
+    player_.currentTime = seconds;
+    ended_ = NO;
+}
 // QTMovieLoopsAttribute ("QTMovieLoopsAttribute") as a number: whether it plays over again for ever.
 - (void)setAttribute:(id)value forKey:(NSString *)key {
     if ([key isEqualToString:@"QTMovieLoopsAttribute"]) player_.numberOfLoops = [value boolValue] ? -1 : 0;
@@ -712,3 +748,32 @@ B32_THUNK(_MCDoAction) {
     return nil;
 }
 @end
+
+// QTTime QTMakeTime(long long timeValue, long timeScale)
+B32_THUNK(_QTMakeTime) {
+    StructResult out(c, 16);
+    uint64_t value = c.args.u64();
+    uint32_t scale = c.args.u32();
+    c.mem.write<uint64_t>(out, value);
+    c.mem.write<uint32_t>(out + 8, scale);
+    c.mem.write<uint32_t>(out + 12, 0);
+}
+// NSComparisonResult QTTimeCompare(QTTime, QTTime): both by value, 16 bytes each; compared as seconds, an
+// indefinite time (flags bit 0) after every other.
+B32_THUNK(_QTTimeCompare) {
+    double seconds[2];
+    bool indefinite[2];
+    for (int i = 0; i < 2; i++) {
+        int64_t value = int64_t(c.args.u64());
+        int32_t scale = c.args.i32();
+        uint32_t flags = c.args.u32();
+        indefinite[i] = flags & 1;
+        seconds[i] = scale ? double(value) / scale : 0;
+    }
+    int result = indefinite[0] != indefinite[1] ? (indefinite[0] ? 1 : -1)
+                 : seconds[0] < seconds[1]      ? -1
+                 : seconds[0] > seconds[1]      ? 1
+                                                : 0;
+    c.ret(uint32_t(result));
+}
+
