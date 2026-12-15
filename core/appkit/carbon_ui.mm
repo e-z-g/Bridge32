@@ -423,6 +423,9 @@ extern double lastClassicPull;
 // loop run rather than pulling events itself. No beep either way.
 - (void)keyDown:(NSEvent *)event { deliverKey(self, event, event.isARepeat ? kKeyRepeat : kKeyDown); }
 - (void)keyUp:(NSEvent *)event { deliverKey(self, event, kKeyUp); }
+// A modifier key alone is kEventRawKeyModifiersChanged: ClanLib turns its modifiers into key presses (MindWall's
+// menu selects with "control").
+- (void)flagsChanged:(NSEvent *)event { deliverKey(self, event, kModifiersChanged); }
 - (void)mouseDown:(NSEvent *)event { deliverMouse(self, event, kMouseDown); }
 - (void)mouseUp:(NSEvent *)event { deliverMouse(self, event, kMouseUp); }
 - (void)rightMouseDown:(NSEvent *)event { deliverMouse(self, event, kMouseDown); }
@@ -1153,7 +1156,8 @@ struct PumpedEvent {
     uint16_t modifiers = 0;
     NSPoint where = NSZeroPoint;
     // For the guest that pulls events itself: any mouse event, moves included, as the Carbon event its
-    // view would have had (ReceiveNextEvent hands it over; anyone else releases it).
+    // view would have had, or a modifier key's kEventRawKeyModifiersChanged (ReceiveNextEvent hands it over; anyone
+    // else releases it).
     GuestAddr mouse = 0;
 };
 
@@ -1180,6 +1184,7 @@ NSPoint globalMouse() { return quartzToGuest(quartzMouse()); }
 // When the guest last pulled an event itself.
 double lastGuestPull = 0;
 
+GuestAddr keyboardEvent(NSEvent *event, uint32_t kind);
 PumpedEvent pumpOne(double seconds, bool handedToGuest = true) {
     if (!NSThread.isMainThread) {
         // A guest that runs its event loop on a thread of its own (Torque's Improviso): AppKit hands out events
@@ -1240,6 +1245,10 @@ PumpedEvent pumpOne(double seconds, bool handedToGuest = true) {
                 NSView *view = gameView && gameView.window == event.window ? gameView : event.window.contentView;
                 out.mouse = mouseEvent(view, event, kind);
             }
+            // A modifier key alone has no EventRecord, but a guest pulling Carbon events gets
+            // kEventRawKeyModifiersChanged for it, in the same field: ClanLib's handler turns the modifiers into key
+            // presses (MindWall's menu selects with "control").
+            if (event.type == NSEventTypeFlagsChanged) out.mouse = keyboardEvent(event, kModifiersChanged);
         }
         handingEventToGuest = handedToGuest;
         [NSApp sendEvent:event];
@@ -1329,6 +1338,12 @@ unichar carbonCharacter(unichar c) {
 // The Carbon keyboard event for an AppKit key event.
 GuestAddr keyboardEvent(NSEvent *event, uint32_t kind) {
     GuestAddr carbon = makeEvent(runtime(), kClassKeyboard, kind);
+    // A modifiers-changed event has the modifiers alone (and AppKit raises an exception for a flags-changed event's
+    // characters).
+    if (kind == kModifiersChanged) {
+        setParam<uint32_t>(carbon, kModifiersParam, carbonModifiers(event.modifierFlags));
+        return carbon;
+    }
     NSString *chars = event.charactersIgnoringModifiers;
     setParam<uint32_t>(carbon, kKeyCodeParam, event.keyCode);
     setParam<uint8_t>(carbon, kMacCharParam, chars.length ? uint8_t(carbonCharacter([chars characterAtIndex:0])) : 0);
@@ -1352,7 +1367,7 @@ void deliverKey(NSView *view, NSEvent *event, uint32_t kind) {
     if (getenv("B32_TRACE_EVENTS"))
         log("key event %u (key %u) in %s to target 0x%08x: %d", kind, event.keyCode, object_getClassName(view), target, result);
     // A key press nobody took as a key becomes text: the characters typed, with the key event they came from.
-    NSString *typed = event.characters;
+    NSString *typed = kind == kModifiersChanged ? nil : event.characters;
     if (result == kEventNotHandled && kind != kKeyUp && typed.length && !(event.modifierFlags & NSEventModifierFlagCommand)) {
         GuestAddr text = makeEvent(rt, kClassTextInput, kTextInputUnicodeForKeyEvent);
         std::vector<unichar> units(typed.length);
@@ -6374,6 +6389,7 @@ B32_OVERRIDE_WHEN(isEvent, "_eventRef") {
         break;
     case NSEventTypeKeyDown: carbon = keyboardEvent(event, event.isARepeat ? kKeyRepeat : kKeyDown); break;
     case NSEventTypeKeyUp: carbon = keyboardEvent(event, kKeyUp); break;
+    case NSEventTypeFlagsChanged: carbon = keyboardEvent(event, kModifiersChanged); break;
     default: break;
     }
     if (carbon) {

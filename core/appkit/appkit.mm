@@ -200,6 +200,19 @@ void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta) {
 }
 void postKey(NSEventType type, uint16_t code) {
     NSWindow *w = inputWindow();
+    // A modifier key (Command 55, Shift 56, Caps Lock 57, Option 58, Control 59) alone is a flags-changed event, with
+    // its flag set while held, as AppKit gives it.
+    static const NSEventModifierFlags kModifierFlags[] = {NSEventModifierFlagCommand, NSEventModifierFlagShift,
+                                                          NSEventModifierFlagCapsLock, NSEventModifierFlagOption,
+                                                          NSEventModifierFlagControl};
+    if (code >= 55 && code <= 59) {
+        NSEventModifierFlags flags = type == NSEventTypeKeyDown ? kModifierFlags[code - 55] : 0;
+        NSEvent *e = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint modifierFlags:flags
+                                     timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil
+                                    characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:code];
+        [NSApp postEvent:e atStart:NO];
+        return;
+    }
     // The characters a US keyboard gives for the key: programs reading -characters (Unity) see the key.
     static NSDictionary<NSNumber *, NSString *> *byCode = [@{
         @36 : @"\r", @49 : @" ", @53 : @"\x1b", @48 : @"\t", @51 : @"\x7f",
