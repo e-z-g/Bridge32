@@ -451,6 +451,139 @@ B32_THUNK(_DMGetGDeviceByDisplayID) {
     if (out) c.mem.write<uint32_t>(out, handle);
     c.ret(0);
 }
+// --- DrawSprocket ---------------------------------------------------------------------------------
+// Mac OS X's DrawSprocket (to 10.6) offered a display's modes as contexts. Here the contexts are the Display
+// Manager's list, each size in 16 and then 32-bit color. A context is a guest word holding its place in the list.
+// Reserving one asks for its size, which the picture is scaled to; the screen is never switched. Torque's Mac
+// platform reads its resolutions from them (Darkwind).
+namespace {
+struct DSpMode {
+    uint32_t width, height, depth;
+};
+std::vector<DSpMode> &dspModes() {
+    static std::vector<DSpMode> modes = [] {
+        std::vector<DSpMode> list;
+        for (NSDictionary *mode in modeList(CGMainDisplayID()))
+            for (uint32_t depth : {16u, 32u})
+                list.push_back({uint32_t([mode[@"Width"] unsignedLongValue]), uint32_t([mode[@"Height"] unsignedLongValue]), depth});
+        return list;
+    }();
+    return modes;
+}
+std::vector<GuestAddr> dspContexts;
+GuestAddr dspContext(Call &c, size_t index) {
+    if (dspContexts.empty()) {
+        for (size_t i = 0; i < dspModes().size(); i++) {
+            GuestAddr context = c.heap.calloc(1, 4);
+            c.mem.write<uint32_t>(context, uint32_t(i));
+            dspContexts.push_back(context);
+        }
+    }
+    return index < dspContexts.size() ? dspContexts[index] : 0;
+}
+// The context's place in the list, or -1 for an address that is none.
+int dspIndex(Call &c, GuestAddr context) {
+    dspContext(c, 0);
+    auto it = std::find(dspContexts.begin(), dspContexts.end(), context);
+    return it == dspContexts.end() ? -1 : int(it - dspContexts.begin());
+}
+// The DSpContextAttributes of a mode (72 bytes: Fixed frequency, then UInt32s and OptionBits, pageCount at 48 and
+// the Boolean gameMustConfirmSwitch at 55).
+void writeDSpAttributes(Call &c, GuestAddr out, const DSpMode &mode) {
+    for (uint32_t i = 0; i < 72; i += 4) c.mem.write<uint32_t>(out + i, 0);
+    c.mem.write<uint32_t>(out + 0, 60u << 16);  // frequency
+    c.mem.write<uint32_t>(out + 4, mode.width);
+    c.mem.write<uint32_t>(out + 8, mode.height);
+    uint32_t mask = mode.depth == 16 ? 1u << 4 : 1u << 5;  // kDSpDepthMask_16, kDSpDepthMask_32
+    c.mem.write<uint32_t>(out + 32, mask);                  // backBufferDepthMask
+    c.mem.write<uint32_t>(out + 36, mask);                  // displayDepthMask
+    c.mem.write<uint32_t>(out + 40, mode.depth);            // backBufferBestDepth
+    c.mem.write<uint32_t>(out + 44, mode.depth);            // displayBestDepth
+    c.mem.write<uint32_t>(out + 48, 1);                     // pageCount
+}
+// The smallest listed mode that holds the size asked for, in the depth asked for (32 unless it is 16), else the
+// largest.
+size_t dspBest(Call &c, GuestAddr desired) {
+    uint32_t width = c.mem.read<uint32_t>(desired + 4), height = c.mem.read<uint32_t>(desired + 8);
+    uint32_t depth = c.mem.read<uint32_t>(desired + 44) == 16 ? 16 : 32;
+    const auto &modes = dspModes();
+    size_t best = modes.size();
+    for (size_t i = 0; i < modes.size(); i++) {
+        if (modes[i].depth != depth || modes[i].width < width || modes[i].height < height) continue;
+        if (best == modes.size() || modes[i].width * modes[i].height < modes[best].width * modes[best].height) best = i;
+    }
+    return best == modes.size() ? modes.size() - (depth == 32 ? 1 : 2) : best;
+}
+}  // namespace
+// OSStatus DSpStartup(void) and DSpShutdown(void)
+B32_THUNK(_DSpStartup) { c.ret(0); }
+B32_THUNK(_DSpShutdown) { c.ret(0); }
+// NumVersion DSpGetVersion(void): 1.99 final, BCD as NumVersion is. Torque stops on 1.98 and earlier.
+B32_THUNK(_DSpGetVersion) { c.ret(0x01998000); }
+// OSStatus DSpGetFirstContext(DisplayIDType, DSpContextReference *out)
+B32_THUNK(_DSpGetFirstContext) {
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, dspContext(c, 0));
+    c.ret(0);
+}
+// OSStatus DSpGetNextContext(DSpContextReference current, DSpContextReference *out): kDSpContextNotFoundErr after
+// the last.
+B32_THUNK(_DSpGetNextContext) {
+    int index = dspIndex(c, c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    GuestAddr next = index < 0 ? 0 : dspContext(c, size_t(index) + 1);
+    if (out) c.mem.write<uint32_t>(out, next);
+    c.ret(next ? 0 : kDSpContextNotFoundErr);
+}
+// OSStatus DSpContext_GetAttributes(DSpContextReferenceConst, DSpContextAttributesPtr out)
+B32_THUNK(_DSpContext_GetAttributes) {
+    int index = dspIndex(c, c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (index < 0) return c.ret(kDSpInvalidContextErr);
+    if (out) writeDSpAttributes(c, out, dspModes()[size_t(index)]);
+    c.ret(0);
+}
+// OSStatus DSpContext_GetDisplayID(DSpContextReferenceConst, DisplayIDType *out): the Display Manager's one display
+// (0x100, as DMGetDisplayIDByGDevice gives).
+B32_THUNK(_DSpContext_GetDisplayID) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0x100);
+    c.ret(0);
+}
+// OSStatus DSpFindBestContext(DSpContextAttributesPtr desired, DSpContextReference *out)
+B32_THUNK(_DSpFindBestContext) {
+    GuestAddr desired = c.args.ptr(), out = c.args.ptr();
+    if (!desired) return c.ret(kDSpInvalidAttributesErr);
+    if (out) c.mem.write<uint32_t>(out, dspContext(c, dspBest(c, desired)));
+    c.ret(0);
+}
+// OSStatus DSpFindBestContextOnDisplayID(DSpContextAttributesPtr desired, DSpContextReference *out, DisplayIDType)
+B32_THUNK(_DSpFindBestContextOnDisplayID) { thunk__DSpFindBestContext(c); }
+// OSStatus DSpContext_Reserve(DSpContextReference, DSpContextAttributesPtr desired): the size the game asked for
+// is the size its full-screen picture is scaled from.
+B32_THUNK(_DSpContext_Reserve) {
+    int index = dspIndex(c, c.args.ptr());
+    GuestAddr desired = c.args.ptr();
+    if (index < 0) return c.ret(kDSpInvalidContextErr);
+    uint32_t width = desired ? c.mem.read<uint32_t>(desired + 4) : 0, height = desired ? c.mem.read<uint32_t>(desired + 8) : 0;
+    if (!width || !height) width = dspModes()[size_t(index)].width, height = dspModes()[size_t(index)].height;
+    appkit::setRequestedDisplaySize(int(width), int(height));
+    c.ret(0);
+}
+// OSStatus DSpContext_Release(DSpContextReference) and DSpContext_SetState(DSpContextReference, DSpContextState)
+B32_THUNK(_DSpContext_Release) { c.ret(0); }
+B32_THUNK(_DSpContext_SetState) { c.ret(0); }
+// OSStatus DSpProcessEvent(EventRecord *, Boolean *outEventWasProcessed): no event is DrawSprocket's.
+B32_THUNK(_DSpProcessEvent) {
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint8_t>(out, 0);
+    c.ret(0);
+}
+// OSStatus DSpSetBlankingColor(const RGBColor *)
+B32_THUNK(_DSpSetBlankingColor) { c.ret(0); }
 // CFDictionaryRef CGDisplayBestModeForParameters(display, bitsPerPixel, width, height, boolean_t *exactMatch):
 // the screen never changes; what it is is the best there is.
 B32_THUNK(_CGDisplayBestModeForParameters) {
