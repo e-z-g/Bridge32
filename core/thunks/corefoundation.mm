@@ -355,6 +355,9 @@ B32_THUNK(_CFURLCreateWithFileSystemPath) {
     if (!path) return c.ret(0);
     if (getenv("B32_TRACE_PATHS")) log("CFURLCreateWithFileSystemPath(\"%s\", style %d)", path.UTF8String, style);
     if (style == 1) {
+        // An empty HFS path makes no URL (CoreFoundation's answer on macOS 26). FMOD Ex tests a sound in memory
+        // as a file this way, and posixFromHFS would have made it the volume list, /Volumes (dive).
+        if (!path.length) return c.ret(0);
         path = posixFromHFS(path);
         style = kCFURLPOSIXPathStyle;
     }

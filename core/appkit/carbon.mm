@@ -182,7 +182,7 @@ B32_THUNK(_CFURLGetFSRef) {
     NSURL *url = object(c);
     if ([url isKindOfClass:[NSURL class]] && url.baseURL) url = url.absoluteURL;
     Boolean ok = CFURLGetFSRef((CFURLRef)url, fsRef(c, c.args.ptr()));
-    if (!ok) log("CFURLGetFSRef(%s) failed", [url description].UTF8String);
+    if (!ok || getenv("B32_TRACE_FSREF")) log("CFURLGetFSRef(%s) %s", [url description].UTF8String, ok ? "found" : "failed");
     c.ret(ok);
 }
 // The allocator argument is a guest value the host can't use; the default is fine.
