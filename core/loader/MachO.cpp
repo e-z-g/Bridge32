@@ -667,11 +667,16 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
         }
         GuestAddr where = relocBase + rel.r_address;
         uint32_t stored = mem_.read<uint32_t>(where);
-        if (prebound) {
-            struct nlist sym;
-            sym = fetch<decltype(sym)>(slice + symtab.symoff + rel.r_symbolnum * sizeof sym);
-            stored -= sym.n_value;
+        struct nlist sym;
+        sym = fetch<decltype(sym)>(slice + symtab.symoff + rel.r_symbolnum * sizeof sym);
+        // A symbol the linker made private to this image, as with the symbol pointers above: the image's own. Fish
+        // Fillets' SDL_mixer has MikMod built in, its driver table's VC1_Init and VC_* among its external relocations.
+        if ((sym.n_type & N_TYPE) == N_SECT && !(sym.n_type & N_EXT)) {
+            if (prebound) stored -= sym.n_value;
+            mem_.write<uint32_t>(where, uint32_t(sym.n_value + slide + stored));
+            continue;
         }
+        if (prebound) stored -= sym.n_value;
         bind(where, symbolName(rel.r_symbolnum), int32_t(stored));
     }
 
