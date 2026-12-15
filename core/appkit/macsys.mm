@@ -893,13 +893,6 @@ B32_THUNK(_HideMenuBar) {
 B32_THUNK(_ShowMenuBar) { [NSMenu setMenuBarVisible:YES]; }
 B32_THUNK(_UpdateSystemActivity) { c.ret(0); }
 
-// CVDisplayLink: an error, which callers treat as "use the mode's refresh rate".
-B32_THUNK(_CVDisplayLinkCreateWithCGDisplay) {
-    c.args.u32();
-    c.mem.write<uint32_t>(c.args.ptr(), 0);
-    c.ret(uint32_t(-6660));  // kCVReturnError
-}
-
 // A real display link whose callback runs guest code, on the link's thread.
 namespace {
 struct GuestLinkCallback {
@@ -931,6 +924,24 @@ B32_THUNK(_CVDisplayLinkCreateWithActiveCGDisplays) {
     CVReturn result = CVDisplayLinkCreateWithActiveCGDisplays(&link);
     c.mem.write<uint32_t>(out, link ? hostHandle(link) : 0);
     c.ret(uint32_t(result));
+}
+// CVReturn CVDisplayLinkCreateWithCGDisplay(CGDirectDisplayID, CVDisplayLinkRef *): a real link, as for the active
+// displays (The Fall Trilogy shows its videos' frames from its callback). A display the host has no link for gets a
+// link for the active displays.
+B32_THUNK(_CVDisplayLinkCreateWithCGDisplay) {
+    CGDirectDisplayID display = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    CVDisplayLinkRef link = nullptr;
+    CVReturn result = CVDisplayLinkCreateWithCGDisplay(display, &link);
+    if (!link) result = CVDisplayLinkCreateWithActiveCGDisplays(&link);
+    c.mem.write<uint32_t>(out, link ? hostHandle(link) : 0);
+    c.ret(uint32_t(result));
+}
+// CVReturn CVDisplayLinkSetCurrentCGDisplay(CVDisplayLinkRef, CGDirectDisplayID)
+B32_THUNK(_CVDisplayLinkSetCurrentCGDisplay) {
+    CVDisplayLinkRef link = linkArg(c);
+    CGDirectDisplayID display = c.args.u32();
+    c.ret(uint32_t(link ? CVDisplayLinkSetCurrentCGDisplay(link, display) : kCVReturnInvalidArgument));
 }
 // CVReturn CVDisplayLinkSetOutputCallback(link, callback, context)
 B32_THUNK(_CVDisplayLinkSetOutputCallback) {
@@ -2399,6 +2410,7 @@ B32_THUNK(_IOBluetoothLocalDeviceAvailable) { c.ret(0); }
 @implementation B32Compat_QTCaptureVideoPreviewOutput
 @end
 B32_DATA(_QTMediaTypeVideo, 4) { rt.mem().write<uint32_t>(addr, rt.bridge().toGuest(@"vide")); }
+B32_DATA(_QTMediaTypeSound, 4) { rt.mem().write<uint32_t>(addr, rt.bridge().toGuest(@"soun")); }
 B32_DATA(_QTMediaTypeMuxed, 4) { rt.mem().write<uint32_t>(addr, rt.bridge().toGuest(@"muxx")); }
 
 // --- Speech Recognition Manager -------------------------------------------------------------------------------------

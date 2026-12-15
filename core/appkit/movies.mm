@@ -21,6 +21,10 @@
 #import <CoreVideo/CoreVideo.h>
 
 #include <AudioToolbox/AudioToolbox.h>
+#include <OpenGL/OpenGL.h>
+#include <OpenGL/gl.h>
+#include <OpenGL/glext.h>
+#include <mach/mach_time.h>
 
 #include <algorithm>
 #include <cmath>
@@ -63,13 +67,21 @@ std::unordered_map<GuestAddr, MoviePicture *> pictures;
 
 // A pixel buffer visual context (QTPixelBufferContextCreate): the pixel format and size its images are given in (0 for
 // the movie's natural size), and the latest frame the movie's clock has reached, as decoded (BGRA).
+// An OpenGL texture context (QTOpenGLTextureContextCreate) hands them out as textures in its CGL context instead. A
+// QTMovie's frames come from an AVPlayerItemVideoOutput on its player (SetMovieVisualContext with the movie's
+// quickTimeMovie: The Fall Trilogy's videos).
 struct VisualContext {
     OSType format = kCVPixelFormatType_32ARGB;
     int width = 0, height = 0;
     CVPixelBufferRef latest = nullptr;
     bool fresh = false;
+    CGLContextObj cgl = nullptr;              // an OpenGL texture context's
+    AVPlayerItemVideoOutput *output = nil;    // a QTMovie's frames
+    AVPlayerItem *item = nil;                 // the item the output is on
 };
 std::unordered_map<GuestAddr, VisualContext *> visualContexts;  // under moviesLock
+// -[QTMovie quickTimeMovie]'s handles: the AVPlayer of the QTMovie behind each (nil for a movie that is sound only).
+std::unordered_map<GuestAddr, AVPlayer *> qtMoviePlayers;  // under moviesLock
 
 AVAudioPlayer *playerOf(GuestAddr movie) {
     std::lock_guard guard(moviesLock);
@@ -557,6 +569,23 @@ B32_THUNK(_PutMovieIntoTypedHandle) {
 // format and size its attributes ask for (kQTVisualContextPixelBufferAttributesKey: a dictionary with
 // kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey and kCVPixelBufferHeightKey), 32-bit ARGB at the movie's
 // size when they don't. A movie draws into one when NewMovieFromProperties names it (Armado's intro).
+// A visual context as the guest sees it: a host object, so that CFRelease releases it as QTVisualContextRelease
+// does. Its dealloc ends the context.
+@interface B32VisualContext : NSObject {
+@public
+    GuestAddr handle;
+}
+@end
+namespace {
+GuestAddr newVisualContextHandle(Call &c, VisualContext *context) {
+    B32VisualContext *box = [[B32VisualContext alloc] init];
+    GuestAddr handle = c.rt.bridge().toGuest(box);
+    box->handle = handle;
+    std::lock_guard guard(moviesLock);
+    visualContexts[handle] = context;
+    return handle;
+}
+}  // namespace
 B32_DATA(_kQTVisualContextPixelBufferAttributesKey, 4) {
     rt.mem().write<uint32_t>(addr, rt.bridge().toGuest(@"QTVisualContextPixelBufferAttributesKey"));
 }
@@ -578,11 +607,7 @@ B32_THUNK(_QTPixelBufferContextCreate) {
         if (NSNumber *n = buffer[(id)kCVPixelBufferWidthKey]; [n isKindOfClass:[NSNumber class]]) context->width = n.intValue;
         if (NSNumber *n = buffer[(id)kCVPixelBufferHeightKey]; [n isKindOfClass:[NSNumber class]]) context->height = n.intValue;
     }
-    GuestAddr handle = c.heap.calloc(1, 16);
-    {
-        std::lock_guard guard(moviesLock);
-        visualContexts[handle] = context;
-    }
+    GuestAddr handle = newVisualContextHandle(c, context);
     log("QTPixelBufferContextCreate: '%.4s' %dx%d", (const char *)&context->format, context->width, context->height);
     if (out) c.mem.write<uint32_t>(out, handle);
     c.ret(0);
@@ -593,17 +618,206 @@ VisualContext *visualContextOf(GuestAddr handle) {
     auto it = visualContexts.find(handle);
     return it == visualContexts.end() ? nullptr : it->second;
 }
-// Runs the clock of each movie drawing into the context.
+// Runs the clock of each movie drawing into the context, and takes a QTMovie's frame for now when it is new.
 void taskContext(Call &c, GuestAddr handle) {
     std::vector<MoviePicture *> due;
+    AVPlayerItemVideoOutput *output = nil;
     {
         std::lock_guard guard(moviesLock);
         for (auto &[m, p] : pictures)
             if (p->context == handle) due.push_back(p);
+        if (auto it = visualContexts.find(handle); it != visualContexts.end()) output = [[it->second->output retain] autorelease];
     }
     for (MoviePicture *p : due) task(c, p);
+    if (!output) return;
+    CMTime now = [output itemTimeForMachAbsoluteTime:int64_t(mach_absolute_time())];
+    if (![output hasNewPixelBufferForItemTime:now]) return;
+    CVPixelBufferRef frame = [output copyPixelBufferForItemTime:now itemTimeForDisplay:nullptr];
+    if (!frame) return;
+    std::lock_guard guard(moviesLock);
+    auto it = visualContexts.find(handle);
+    if (it == visualContexts.end()) return CVPixelBufferRelease(frame);
+    if (it->second->latest) CVPixelBufferRelease(it->second->latest);
+    it->second->latest = frame;
+    it->second->fresh = true;
+}
+// Takes a context's output off its player item.
+void detachOutput(VisualContext *v) {
+    if (v->output && v->item) [v->item removeOutput:v->output];
+    [v->output release], v->output = nil;
+    [v->item release], v->item = nil;
 }
 }  // namespace
+@implementation B32VisualContext
+- (void)dealloc {
+    VisualContext *context = nullptr;
+    {
+        std::lock_guard guard(moviesLock);
+        if (auto it = visualContexts.find(handle); it != visualContexts.end()) context = it->second, visualContexts.erase(it);
+        for (auto &[m, p] : pictures)
+            if (p->context == handle) p->context = 0;
+        if (context) detachOutput(context);
+    }
+    if (context && context->latest) CVPixelBufferRelease(context->latest);
+    delete context;
+    [super dealloc];
+}
+@end
+namespace {
+}  // namespace
+// A CVOpenGLTexture as an OpenGL texture context gives it: one frame, made a rectangle texture (rows top first, so
+// flipped: the upper left corner is at 0,0) when the guest first asks for its name or target. That is on the thread
+// that draws, with the guest's context current there (The Fall Trilogy takes its frames on its display link's
+// thread and draws them on the main thread); with none current, the visual context's CGL context is used.
+@interface B32GLTexture : NSObject {
+@public
+    CVPixelBufferRef frame;
+    GLuint name;
+    GLenum target;
+    int width, height;
+    CGLContextObj cgl;       // the visual context's
+    CGLContextObj uploaded;  // the context the texture was made in
+}
+@end
+@implementation B32GLTexture
+- (void)dealloc {
+    if (frame) CVPixelBufferRelease(frame);
+    [super dealloc];
+}
+@end
+namespace {
+// Runs `work` with `cgl` current, then makes the context that was current before current again.
+template <typename F> void withContext(CGLContextObj cgl, F work) {
+    CGLContextObj before = CGLGetCurrentContext();
+    if (before != cgl) CGLSetCurrentContext(cgl);
+    work();
+    if (before != cgl) CGLSetCurrentContext(before);
+}
+B32GLTexture *newTexture(CGLContextObj cgl, CVPixelBufferRef frame) {
+    if (CVPixelBufferGetPixelFormatType(frame) != kCVPixelFormatType_32BGRA) return nil;
+    B32GLTexture *texture = [[B32GLTexture alloc] init];
+    texture->frame = CVPixelBufferRetain(frame);
+    texture->target = GL_TEXTURE_RECTANGLE_ARB;
+    texture->width = int(CVPixelBufferGetWidth(frame));
+    texture->height = int(CVPixelBufferGetHeight(frame));
+    texture->cgl = cgl;
+    return texture;
+}
+void upload(B32GLTexture *texture) {
+    if (texture->name || !texture->frame) return;
+    CGLContextObj into = CGLGetCurrentContext() ?: texture->cgl;
+    if (!into) return;
+    CVPixelBufferRef frame = texture->frame;
+    CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
+    withContext(into, [&] {
+        GLint bound = 0, rowLength = 0, alignment = 4, skipRows = 0, skipPixels = 0, clientStorage = 0, unpackBuffer = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE_ARB, &bound);
+        glGetIntegerv(GL_UNPACK_ROW_LENGTH, &rowLength);
+        glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+        glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skipRows);
+        glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skipPixels);
+        glGetIntegerv(GL_UNPACK_CLIENT_STORAGE_APPLE, &clientStorage);
+        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpackBuffer);
+        if (unpackBuffer) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, GLint(CVPixelBufferGetBytesPerRow(frame) / 4));
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+        glPixelStorei(GL_UNPACK_CLIENT_STORAGE_APPLE, GL_FALSE);
+        glGenTextures(1, &texture->name);
+        glBindTexture(GL_TEXTURE_RECTANGLE_ARB, texture->name);
+        glTexParameteri(GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_RECTANGLE_ARB, 0, GL_RGBA8, texture->width, texture->height, 0, GL_BGRA,
+                     GL_UNSIGNED_INT_8_8_8_8_REV, CVPixelBufferGetBaseAddress(frame));
+        glBindTexture(GL_TEXTURE_RECTANGLE_ARB, GLuint(bound));
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, rowLength);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, skipRows);
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, skipPixels);
+        glPixelStorei(GL_UNPACK_CLIENT_STORAGE_APPLE, clientStorage);
+        if (unpackBuffer) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, GLuint(unpackBuffer));
+    });
+    CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
+    texture->uploaded = into;
+}
+B32GLTexture *guestTexture(Call &c) {
+    id texture = c.rt.bridge().toHost(c.args.ptr());
+    return [texture isKindOfClass:[B32GLTexture class]] ? (B32GLTexture *)texture : nil;
+}
+}  // namespace
+// OSStatus QTOpenGLTextureContextCreate(CFAllocatorRef, CGLContextObj, CGLPixelFormatObj, CFDictionaryRef,
+// QTVisualContextRef *): a visual context whose images are textures in that CGL context.
+B32_THUNK(_QTOpenGLTextureContextCreate) {
+    c.args.ptr();
+    CGLContextObj cgl = b32::appkit::cglFromGuest(c.args.u32());
+    c.args.ptr(), c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    if (!cgl) return c.ret(uint32_t(int32_t(-50)));
+    auto *context = new VisualContext;
+    context->format = kCVPixelFormatType_32BGRA;
+    context->cgl = cgl;
+    GuestAddr handle = newVisualContextHandle(c, context);
+    log("QTOpenGLTextureContextCreate: CGL context %p", (void *)cgl);
+    if (out) c.mem.write<uint32_t>(out, handle);
+    c.ret(0);
+}
+// OSStatus SetMovieVisualContext(Movie, QTVisualContextRef): the movie's frames go to the context (none for 0). A
+// QTMovie's (its quickTimeMovie) through a video output on its player; a Movie Toolbox movie's by its own clock.
+B32_THUNK(_SetMovieVisualContext) {
+    GuestAddr movie = c.args.ptr();
+    GuestAddr handle = c.args.ptr();
+    std::lock_guard guard(moviesLock);
+    if (auto it = qtMoviePlayers.find(movie); it != qtMoviePlayers.end()) {
+        AVPlayerItem *item = it->second.currentItem;
+        for (auto &[h, v] : visualContexts)
+            if (v->item && v->item == item) detachOutput(v);
+        auto ctx = visualContexts.find(handle);
+        if (ctx != visualContexts.end() && item) {
+            VisualContext *v = ctx->second;
+            detachOutput(v);
+            v->output = [[AVPlayerItemVideoOutput alloc]
+                initWithPixelBufferAttributes:@{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)}];
+            v->item = [item retain];
+            [item addOutput:v->output];
+        }
+        return c.ret(0);
+    }
+    if (auto it = pictures.find(movie); it != pictures.end()) it->second->context = handle;
+    c.ret(0);
+}
+// GLuint CVOpenGLTextureGetName(CVOpenGLTextureRef), GLenum CVOpenGLTextureGetTarget(CVOpenGLTextureRef),
+// Boolean CVOpenGLTextureIsFlipped(CVOpenGLTextureRef)
+B32_THUNK(_CVOpenGLTextureGetName) {
+    B32GLTexture *t = guestTexture(c);
+    if (t) upload(t);
+    c.ret(t ? t->name : 0);
+}
+B32_THUNK(_CVOpenGLTextureGetTarget) {
+    B32GLTexture *t = guestTexture(c);
+    c.ret(t ? t->target : 0);
+}
+B32_THUNK(_CVOpenGLTextureIsFlipped) { c.ret(guestTexture(c) ? 1 : 0); }
+// void CVOpenGLTextureGetCleanTexCoords(CVOpenGLTextureRef, GLfloat lowerLeft[2], lowerRight[2], upperRight[2],
+// upperLeft[2]): a rectangle texture's coordinates are in pixels; the rows are top first.
+B32_THUNK(_CVOpenGLTextureGetCleanTexCoords) {
+    B32GLTexture *t = guestTexture(c);
+    float w = t ? float(t->width) : 0, h = t ? float(t->height) : 0;
+    const float corners[4][2] = {{0, h}, {w, h}, {w, 0}, {0, 0}};
+    for (const auto &corner : corners)
+        if (GuestAddr p = c.args.ptr()) c.mem.write<float>(p, corner[0]), c.mem.write<float>(p + 4, corner[1]);
+}
+// void CVOpenGLTextureRelease(CVOpenGLTextureRef): the texture is deleted in its context.
+B32_THUNK(_CVOpenGLTextureRelease) {
+    B32GLTexture *t = guestTexture(c);
+    if (!t) return;
+    if (t->name && t->uploaded) withContext(t->uploaded, [&] { glDeleteTextures(1, &t->name); });
+    t->name = 0;
+    [t release];
+}
 // void QTVisualContextTask(QTVisualContextRef)
 B32_THUNK(_QTVisualContextTask) { taskContext(c, c.args.ptr()); }
 // Boolean QTVisualContextIsNewImageAvailable(QTVisualContextRef, const CVTimeStamp *): a frame not yet copied out.
@@ -628,6 +842,13 @@ B32_THUNK(_QTVisualContextCopyImageForTime) {
         if (context && context->latest) frame = CVPixelBufferRetain(context->latest), context->fresh = false;
     }
     if (!frame) return c.ret(uint32_t(int32_t(-50)));  // paramErr: nothing to give
+    if (context->cgl) {
+        B32GLTexture *texture = newTexture(context->cgl, frame);
+        CVPixelBufferRelease(frame);
+        if (!texture) return c.ret(uint32_t(int32_t(-50)));
+        if (out) c.mem.write<uint32_t>(out, c.rt.bridge().toGuest(texture));
+        return c.ret(0);
+    }
     int srcW = int(CVPixelBufferGetWidth(frame)), srcH = int(CVPixelBufferGetHeight(frame));
     int w = context->width > 0 ? context->width : srcW, h = context->height > 0 ? context->height : srcH;
     OSType format = context->format;
@@ -666,20 +887,17 @@ B32_THUNK(_QTVisualContextCopyImageForTime) {
     if (out) c.mem.write<uint32_t>(out, c.rt.bridge().toGuest((id)image));
     c.ret(0);
 }
-// void QTVisualContextRelease(QTVisualContextRef)
+// void QTVisualContextRelease(QTVisualContextRef), QTVisualContextRef QTVisualContextRetain(QTVisualContextRef): a
+// context is a host object, released by CFRelease as well (The Fall Trilogy).
 B32_THUNK(_QTVisualContextRelease) {
+    id box = c.rt.bridge().toHost(c.args.ptr());
+    if ([box isKindOfClass:[B32VisualContext class]]) [box release];
+}
+B32_THUNK(_QTVisualContextRetain) {
     GuestAddr handle = c.args.ptr();
-    VisualContext *context = nullptr;
-    {
-        std::lock_guard guard(moviesLock);
-        if (auto it = visualContexts.find(handle); it != visualContexts.end()) context = it->second, visualContexts.erase(it);
-        for (auto &[m, p] : pictures)
-            if (p->context == handle) p->context = 0;
-    }
-    if (!context) return;
-    if (context->latest) CVPixelBufferRelease(context->latest);
-    delete context;
-    c.heap.free(handle);
+    id box = c.rt.bridge().toHost(handle);
+    if ([box isKindOfClass:[B32VisualContext class]]) [box retain];
+    c.ret(handle);
 }
 // TimeScale GetMovieTimeScale(Movie): QuickTime's default, as every time here is given in.
 B32_THUNK(_GetMovieTimeScale) {
@@ -897,10 +1115,39 @@ static B32QTTime b32QTTime(CMTime t) {
     if (CMTIME_IS_INDEFINITE(t) || !CMTIME_IS_VALID(t)) return b32QTTime(0, 600, 1);  // kQTTimeIsIndefinite
     return b32QTTime(t.value, t.timescale);
 }
+// QTKit's QTTrack, one of a movie's tracks as tracksOfMediaType: and tracks give them: whether it is enabled, which
+// for a movie with a picture switches the AVPlayerItemTrack. There is no QuickTime media behind it (media is nil).
+@interface B32Compat_QTTrack : NSObject {
+    AVPlayerItemTrack *track_;
+    BOOL enabled_;
+}
+@end
+@implementation B32Compat_QTTrack
+- (id)initWithTrack:(AVPlayerItemTrack *)track {
+    if ((self = [super init])) {
+        track_ = [track retain];
+        enabled_ = track ? track.enabled : YES;
+    }
+    return self;
+}
+- (void)dealloc {
+    [track_ release];
+    [super dealloc];
+}
+- (BOOL)isEnabled { return enabled_; }
+- (void)setEnabled:(BOOL)enabled {
+    enabled_ = enabled;
+    track_.enabled = enabled;
+}
+- (id)media { return nil; }
+- (id)attributeForKey:(NSString *)key { return nil; }
+@end
+
 @interface B32Compat_QTMovie : NSObject {
     AVAudioPlayer *player_;
     AVPlayer *video_;
     id endObserver_;
+    GuestAddr quickTimeMovie_;  // quickTimeMovie's handle, made when first asked for
 @public
     BOOL ended_;  // played to its end (AVPlayer's time can stop short of the duration there)
 }
@@ -942,6 +1189,15 @@ static B32QTTime b32QTTime(CMTime t) {
     return self;
 }
 - (void)dealloc {
+    if (quickTimeMovie_) {
+        {
+            std::lock_guard guard(moviesLock);
+            qtMoviePlayers.erase(quickTimeMovie_);
+            for (auto &[h, v] : visualContexts)
+                if (v->item && v->item == video_.currentItem) detachOutput(v);
+        }
+        objc::Bridge::shared()->runtime().heap().free(quickTimeMovie_);
+    }
     if (endObserver_) [[NSNotificationCenter defaultCenter] removeObserver:endObserver_];
     [endObserver_ release];
     [video_ pause];
@@ -952,6 +1208,15 @@ static B32QTTime b32QTTime(CMTime t) {
 }
 // The AVPlayer of a movie with a picture, for QTMovieView; nil for one that is sound only.
 - (AVPlayer *)b32VideoPlayer { return video_; }
+// The Movie Toolbox's Movie for this QTMovie: a small guest block that SetMovieVisualContext knows by it.
+- (unsigned int)quickTimeMovie {
+    if (!quickTimeMovie_) {
+        quickTimeMovie_ = objc::Bridge::shared()->runtime().heap().calloc(1, 16);
+        std::lock_guard guard(moviesLock);
+        qtMoviePlayers[quickTimeMovie_] = video_;
+    }
+    return quickTimeMovie_;
+}
 // Played at its end, a movie with a picture starts again from the beginning (Clandestiny loops its background so).
 - (void)play {
     if (video_) {
@@ -1019,6 +1284,21 @@ static B32QTTime b32QTTime(CMTime t) {
     if ([key isEqualToString:@"QTMovieLoopsAttribute"]) return @(player_.numberOfLoops < 0);
     return nil;
 }
+// QTKit's media types are AVFoundation's four-letter codes ("vide", "soun"). A movie that is sound only has one sound
+// track. The Fall Trilogy counts the sound tracks of its videos and chooses among them by language when there are two
+// or more.
+- (NSArray *)tracksOfMediaType:(NSString *)type {
+    NSMutableArray *tracks = [NSMutableArray array];
+    if (video_) {
+        for (AVPlayerItemTrack *t in video_.currentItem.tracks)
+            if (!type || [t.assetTrack.mediaType isEqualToString:type])
+                [tracks addObject:[[[B32Compat_QTTrack alloc] initWithTrack:t] autorelease]];
+    } else if (player_ && (!type || [type isEqualToString:AVMediaTypeAudio])) {
+        [tracks addObject:[[[B32Compat_QTTrack alloc] initWithTrack:nil] autorelease]];
+    }
+    return tracks;
+}
+- (NSArray *)tracks { return [self tracksOfMediaType:nil]; }
 @end
 
 // QTTime QTMakeTime(long long timeValue, long timeScale)
