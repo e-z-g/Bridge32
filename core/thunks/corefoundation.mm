@@ -1228,7 +1228,8 @@ B32_THUNK(_CFDictionaryGetCountOfKey) {
 
 // CFBundleRef CFBundleGetBundleWithIdentifier(CFStringRef): the host's, or else one of the guest's own frameworks
 // with that identifier (Ogre finds its RenderSystem_GL.bundle in Ogre.framework's Resources: Tiny Tumblers), from
-// the wrapped app's frameworks and those beside its program. Kept, as Get bundles are.
+// the wrapped app's frameworks and those beside its program, then those of the images loaded. Kept, as Get bundles
+// are.
 // CFURLRef CFBundleCopyAuxiliaryExecutableURL(CFBundleRef, CFStringRef name): a wrapped app's own programs are in
 // Contents/B32Guest/MacOS, not beside the host's Bridge32 (py2app's bootstrap looks for its "python": gw0rp).
 B32_THUNK(_CFBundleCopyAuxiliaryExecutableURL) {
@@ -1281,6 +1282,21 @@ B32_THUNK(_CFBundleGetBundleWithIdentifier) {
                 }
             }
             if (bundle) break;
+        }
+        // A framework the guest has loaded, wherever it is, as CoreFoundation finds it: Secret Maryo Chronicles keeps
+        // CEGUI.framework in Contents/Resources, and CEGUI finds its parser plug-ins in that framework's Resources.
+        for (size_t i = 0; !bundle && i < c.rt.imageCount(); i++) {
+            NSString *path = @(c.rt.imageAt(i).path.c_str());
+            NSRange framework = [path rangeOfString:@".framework/" options:NSBackwardsSearch];
+            if (framework.location == NSNotFound) continue;
+            // The framework, or its version folder (Versions/A, whose Resources/Info.plist makes it a bundle too) in
+            // a copy that lost the framework's links, as Secret Maryo Chronicles' did.
+            for (NSString *root in @[[path substringToIndex:NSMaxRange(framework) - 1], path.stringByDeletingLastPathComponent]) {
+                NSBundle *candidate = [NSBundle bundleWithPath:root];
+                if (![candidate.bundleIdentifier isEqualToString:identifier]) continue;
+                bundle = candidate;
+                break;
+            }
         }
         if (bundle) found[identifier] = bundle;
     }

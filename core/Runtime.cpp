@@ -383,7 +383,40 @@ std::string Runtime::findGuestLibrary(const std::string &installName, const std:
                 closedir(d);
             }
         }
-        if (count != 1) return {};
+        if (count != 1) {
+            // A framework's link in the middle of the path, X.framework/Resources for X.framework/Versions/A/Resources
+            // (Secret Maryo Chronicles' CEGUI plug-in links its expat through CEGUI.framework/Resources), read through
+            // the framework's one version.
+            std::string rebuilt;
+            size_t from = 0;
+            bool changed = false;
+            for (size_t at; (at = path.find(".framework/", from)) != std::string::npos;) {
+                size_t compStart = at + std::strlen(".framework/"), compEnd = path.find('/', compStart);
+                if (compEnd == std::string::npos) break;
+                std::string framework = rebuilt + path.substr(from, compStart - from);
+                std::string comp = path.substr(compStart, compEnd - compStart);
+                rebuilt = framework + comp;
+                from = compEnd;
+                if (comp == "Versions" || access((framework + comp).c_str(), F_OK) == 0) continue;
+                std::string versions = framework + "Versions", only;
+                int withComp = 0;
+                if (DIR *d = opendir(versions.c_str())) {
+                    while (dirent *e = readdir(d)) {
+                        std::string name = e->d_name;
+                        if (name == "." || name == ".." || name == "Current") continue;
+                        if (access((versions + "/" + name + "/" + comp).c_str(), F_OK) == 0) only = name, withComp++;
+                    }
+                    closedir(d);
+                }
+                if (withComp != 1) return {};
+                rebuilt = versions + "/" + only + "/" + comp;
+                changed = true;
+            }
+            rebuilt += path.substr(from);
+            if (!changed || !readable(rebuilt)) return {};
+            log("%s is missing (a lost link?): %s used", path.c_str(), rebuilt.c_str());
+            return rebuilt;
+        }
         log("%s is missing (a lost link?): %s used", path.c_str(), found.c_str());
         return found;
     };
