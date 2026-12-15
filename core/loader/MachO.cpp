@@ -296,6 +296,12 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
             if (seg.filesize == 0 && seg.vmsize && fixedName(seg.segname, 16) != "__PAGEZERO")
                 image.reserved.emplace_back(seg.vmaddr, seg.vmsize);
             if (seg.vmsize && seg.initprot && !reservation) {
+                // A main program whose __TEXT starts at address 0 has no __PAGEZERO, which only shows here, before
+                // the check below the commands (Goban, linked so in 2007 for i386 and PowerPC).
+                if (seg.vmaddr < 0x1000 && header.filetype == MH_EXECUTE && fixedName(seg.segname, 16) != "__PAGEZERO") {
+                    log("segment %s at 0x%08x: the program has page zero", fixedName(seg.segname, 16).c_str(), seg.vmaddr);
+                    mem_.allowPageZero();
+                }
                 mem_.map(seg.vmaddr, seg.vmsize);
                 if (seg.filesize) mem_.copyIn(seg.vmaddr, slice + seg.fileoff, seg.filesize);
             }

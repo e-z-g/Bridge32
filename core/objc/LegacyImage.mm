@@ -276,6 +276,9 @@ void Bridge::setupLegacyImage(const Image &image) {
         for (uint32_t off = 0; off + kProtocolSize <= protocols->size; off += kProtocolSize) {
             GuestAddr proto = protocols->addr + off;
             GuestAddr ext = mem.read<uint32_t>(proto + kProtocolExt);
+            // A small number there is no extension's address: SenFoundation (2007) has 2 in each of its protocols,
+            // read through page zero in Goban, which maps it, into Goban's code.
+            if (ext < 0x1000) ext = 0;
             GuestAddr modern = rt_.heap().calloc(1, kModernProtocolSize);
             mem.write<uint32_t>(modern + 4, mem.read<uint32_t>(proto + 4));
             mem.write<uint32_t>(modern + 8, makeLegacyProtocolList(mem.read<uint32_t>(proto + kProtocolList)));

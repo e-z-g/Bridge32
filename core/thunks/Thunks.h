@@ -283,6 +283,9 @@ void noteForkChildWaits();
 std::string hostShellCommand(const std::string &command);
 // Opens an application bundle as `open` would, a guest's one in a copy of the launcher (spawn.cpp, Mac guests).
 pid_t openApplication(const std::string &bundle);
+// The launcher and the arguments before the program's own that run `path` in a copy of it, when `path` is a program
+// for the guest's CPU; false for any other (spawn.cpp, Mac guests). -[NSTask launch] uses them.
+bool guestProgramLaunch(const std::string &path, std::string &launcher, std::vector<std::string> &leading);
 // Makes the calling thread a fork child; `resumeParent` returns from fork in the parent (spawn.cpp).
 void beginForkChild(Call &c, std::function<void(Call &, uint32_t pid)> resumeParent);
 

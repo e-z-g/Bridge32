@@ -6,6 +6,7 @@
 #include "core/Runtime.h"
 #include "core/thunks/Format.h"
 #include "core/thunks/CTable.h"
+#include "core/thunks/Thunks.h"
 #include "core/appkit/Carbon.h"
 
 #import <Foundation/Foundation.h>
@@ -1026,6 +1027,40 @@ B32_OVERRIDE_WHEN(tracingFileManager, "fileExistsAtPath:") {
     b32::log("fileExistsAtPath(%s) = %d", [path description].UTF8String, exists);
     o.c.ret(exists ? 1u : 0u);
 }
+
+// --- NSTask -----------------------------------------------------------------------------------------------------
+// A task whose launch path is a program for the guest's CPU runs it in a copy of the launcher, as posix_spawn does
+// (core/thunks/spawn.cpp): macOS can't start an i386 or PowerPC program. Goban talks to GNU Go, the gnugo beside it in
+// Contents/MacOS, through an NSTask's pipes, and the task never started.
+#if defined(B32_GUEST_MAC)
+namespace {
+bool isTask(id receiver) { return [receiver isKindOfClass:[NSTask class]]; }
+void routeTaskToLauncher(id task) {
+    NSString *path = [task launchPath];
+    if (!path) return;
+    std::string launcher;
+    std::vector<std::string> leading;
+    if (!b32::guestProgramLaunch(path.UTF8String, launcher, leading)) return;
+    NSMutableArray *arguments = [NSMutableArray array];
+    for (const std::string &a : leading) [arguments addObject:@(a.c_str())];
+    if (NSArray *given = [task arguments]) [arguments addObjectsFromArray:given];
+    [task setLaunchPath:@(launcher.c_str())];
+    [task setArguments:arguments];
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isTask, "launch") {
+    routeTaskToLauncher(o.receiver);
+    send(o);
+}
+B32_OVERRIDE_WHEN(isTask, "launchAndReturnError:") {
+    routeTaskToLauncher(o.receiver);
+    GuestAddr errorOut = o.args.ptr();
+    NSError *error = nil;
+    BOOL ok = [o.receiver launchAndReturnError:&error];
+    if (errorOut) o.c.mem.write<uint32_t>(errorOut, error ? o.bridge.toGuest(error) : 0);
+    o.c.ret(ok ? 1u : 0u);
+}
+#endif
 
 // --- CGL objects across the bridge ------------------------------------------------------------------------------
 // A guest holds a CGL context or pixel format as the handle the CGL thunks gave it (core/appkit/agl.mm: hostHandle),

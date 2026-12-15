@@ -473,6 +473,14 @@ pid_t b32::openApplication(const std::string &bundle) {
     return start("/usr/bin/open", {"/usr/bin/open", bundle}, nullptr, nullptr);
 }
 
+bool b32::guestProgramLaunch(const std::string &path, std::string &program, std::vector<std::string> &leading) {
+    if (!runsAsGuest(path)) return false;
+    program = launcher();
+    leading = {"--b32-exec", path, path};  // the program's argv[0] is its path, as NSTask gives it
+    if (traceSpawn) log("NSTask %s: run in a copy of the launcher", path.c_str());
+    return true;
+}
+
 std::string b32::hostShellCommand(const std::string &command) {
     // The first word, unquoted as the shell would: plain, or in single or double quotes.
     size_t i = command.find_first_not_of(" \t");
