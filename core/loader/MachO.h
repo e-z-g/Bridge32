@@ -84,6 +84,9 @@ public:
     // The libraries an image links and cannot run without (LC_LOAD_DYLIB, LC_REEXPORT_DYLIB; not the weak ones), as
     // their install names give them.
     static std::vector<std::string> requiredDylibs(const std::string &path);
+    // Whether the file's slice for the guest (or the file, if thin) is a stub library (MH_DYLIB_STUB: an SDK's
+    // link-time copy, with no code), which dyld does not load. Reads only the headers.
+    static bool isStub(const std::string &path);
 
     // Called with the image's linked libraries after its load commands are
     // read and before anything is bound, with the image's run-path search

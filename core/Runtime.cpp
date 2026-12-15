@@ -455,10 +455,26 @@ std::string Runtime::findGuestLibrary(const std::string &installName, const std:
         for (const auto &dir : guestLibraryDirs_)
             if (readable(dir + "/" + rest)) return dir + "/" + rest;
     }
+    // A system library named by an older name that Mac OS X 10.6 kept as a link (its SDK's usr/lib): BZFlag links
+    // libcurl.3.dylib, and the guest library folders have libcurl.4.dylib.
+    static const std::unordered_map<std::string, std::string> systemLinks = {
+        {"libcurl.2.dylib", "libcurl.4.dylib"}, {"libcurl.3.dylib", "libcurl.4.dylib"}};
+    if (installName.rfind("/usr/lib/", 0) == 0)
+        if (auto link = systemLinks.find(base); link != systemLinks.end()) {
+            bool shipped = false;
+            for (const auto &dir : guestLibraryDirs_) shipped = shipped || (readable(dir + "/" + base) && !MachOLoader::isStub(dir + "/" + base));
+            if (!shipped) base = link->second;
+        }
     // libstdc++.6.dylib may be there as its versioned file, libstdc++.6.0.9.dylib.
     std::string stem = base.substr(0, base.rfind(".dylib")) + ".";
     for (const auto &dir : guestLibraryDirs_) {
         std::string exact = dir + "/" + base;
+        // A stub library (MH_DYLIB_STUB, an SDK's link-time copy with no code), which dyld does not load, is passed
+        // over: BZFlag's copy has stubs of libcurl.3 and libcrypto.0.9.7 in its Frameworks folder.
+        if (access(exact.c_str(), R_OK) == 0 && MachOLoader::isStub(exact)) {
+            log("%s is a stub library, with no code; passed over", exact.c_str());
+            continue;
+        }
         if (access(exact.c_str(), R_OK) == 0) return exact;
         if (DIR *d = opendir(dir.c_str())) {
             std::string found;

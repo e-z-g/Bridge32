@@ -235,6 +235,32 @@ std::vector<MachOLoader::Segment> MachOLoader::segments(const std::string &path,
     return out;
 }
 
+bool MachOLoader::isStub(const std::string &path) {
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint32_t words[2 + 5 * 8] = {};
+    size_t got = std::fread(words, 4, sizeof words / 4, f);
+    uint32_t headerAt = 0;
+    bool found = got >= 4;
+    if (found && words[0] == 0xbebafeca) {  // fat, big-endian
+        found = false;
+        uint32_t count = __builtin_bswap32(words[1]);
+        for (uint32_t i = 0; i < count && i < 8 && 2 + i * 5 + 2 < got; i++)
+            if (__builtin_bswap32(words[2 + i * 5]) == uint32_t(kGuestCpuType)) {
+                headerAt = __builtin_bswap32(words[2 + i * 5 + 2]);
+                found = true;
+                break;
+            }
+    }
+    uint32_t header[4] = {};
+    if (found) found = std::fseek(f, long(headerAt), SEEK_SET) == 0 && std::fread(header, 4, 4, f) == 4;
+    std::fclose(f);
+    if (!found) return false;
+    if (header[0] == 0xfeedface) return header[3] == MH_DYLIB_STUB;
+    if (header[0] == 0xcefaedfe) return __builtin_bswap32(header[3]) == MH_DYLIB_STUB;  // a big-endian (PowerPC) header
+    return false;
+}
+
 std::vector<std::string> MachOLoader::requiredDylibs(const std::string &path) {
     std::vector<uint8_t> file = readFile(path);
     auto [sliceOffset, sliceSize] = pickSlice(file);
