@@ -223,6 +223,113 @@ B32_THUNK(_StandardGetFile) {
 }
 // void StandardGetFilePreview(FileFilterUPP, short, ConstSFTypeListPtr, StandardFileReply *): as StandardGetFile.
 B32_THUNK(_StandardGetFilePreview) { thunk__StandardGetFile(c); }
+
+// --- Navigation Services' first calls (NavGetFile, NavPutFile) -----------------------------------------------------
+// The same panels as the Standard File Package's. NavReplyRecord (256 bytes, packed to 2, the 10.6 SDK's i386 layout
+// from tools/apple-docs/i386layout.py): version 0, validRecord 2, replacing 3, selection 6 (an AEDescList), keyScript
+// 14, saveFileName 24 (a CFStringRef, left null). The selection here is a 'list' descriptor whose handle holds a count
+// (4 bytes) and then that many FSSpecs (70 bytes each), which AECountItems and AEGetNthPtr read back. NavDialogOptions
+// (2048 bytes): dialogOptionFlags 2, location 6, clientName 10, windowTitle 266, savedFileName 1034, message 1290, each
+// a Str255 (Blades of Avernum's saved parties).
+namespace {
+constexpr uint32_t kNavReplySize = 256, kNavSelection = 6, kNavOptionsSize = 2048, kNavSavedName = 1034, kNavMessage = 1290;
+constexpr uint32_t kSpecSize = 70, kListType = 'list';
+void finishNavReply(Call &c, GuestAddr reply, const std::string &path, bool replacing) {
+    for (uint32_t i = 0; i < kNavReplySize; i++) c.mem.write<uint8_t>(reply + i, 0);
+    c.mem.write<uint32_t>(reply + kNavSelection, 'null');
+    if (path.empty()) return;
+    c.mem.write<uint8_t>(reply + 2, 1);
+    c.mem.write<uint8_t>(reply + 3, replacing ? 1 : 0);
+    GuestAddr block = c.heap.calloc(1, 4 + kSpecSize), handle = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(block, 1);
+    writeSpec(c, block + 4, path);
+    c.mem.write<uint32_t>(handle, block);
+    c.mem.write<uint32_t>(reply + kNavSelection, kListType);
+    c.mem.write<uint32_t>(reply + kNavSelection + 4, handle);
+}
+NSString *optionText(Call &c, GuestAddr options, uint32_t offset) {
+    return options ? @(pascalString(c, options + offset).c_str()) : nil;
+}
+// The data of a 'list' descriptor made above, else 0.
+GuestAddr navListData(Call &c, GuestAddr desc) {
+    if (!desc || c.mem.read<uint32_t>(desc) != kListType) return 0;
+    GuestAddr handle = c.mem.read<uint32_t>(desc + 4);
+    return handle ? c.mem.read<uint32_t>(handle) : 0;
+}
+}  // namespace
+// OSErr NavGetDefaultDialogOptions(NavDialogOptions *): version 0, kNavDefaultNavDlogOptions (0xE4), location (-1, -1).
+B32_THUNK(_NavGetDefaultDialogOptions) {
+    GuestAddr out = c.args.ptr();
+    if (!out) return c.ret(uint32_t(int32_t(-50)));
+    for (uint32_t i = 0; i < kNavOptionsSize; i++) c.mem.write<uint8_t>(out + i, 0);
+    c.mem.write<uint32_t>(out + 2, 0xE4);
+    c.mem.write<int16_t>(out + 6, -1);
+    c.mem.write<int16_t>(out + 8, -1);
+    c.ret(0);
+}
+// OSErr NavGetFile(AEDesc *defaultLocation, NavReplyRecord *, NavDialogOptions *, NavEventUPP, NavPreviewUPP,
+// NavObjectFilterUPP, NavTypeListHandle, void *): the open panel; cancelled under B32_AUTO_OK. A cancel is noErr with
+// validRecord false, as Navigation Services gave it.
+B32_THUNK(_NavGetFile) {
+    c.args.ptr();
+    GuestAddr reply = c.args.ptr(), options = c.args.ptr();
+    if (!reply) return c.ret(uint32_t(int32_t(-50)));
+    std::string path = getenv("B32_AUTO_OK") ? std::string() : runPanel(false, optionText(c, options, kNavMessage), nil);
+    log("NavGetFile: %s", path.empty() ? "cancelled" : path.c_str());
+    finishNavReply(c, reply, path, false);
+    c.ret(0);
+}
+// OSErr NavPutFile(AEDesc *defaultLocation, NavReplyRecord *, NavDialogOptions *, NavEventUPP, OSType fileType,
+// OSType fileCreator, void *): the save panel with the options' savedFileName; under B32_AUTO_OK that name in the
+// program's folder. The file isn't made: the program makes it from the FSSpec.
+B32_THUNK(_NavPutFile) {
+    c.args.ptr();
+    GuestAddr reply = c.args.ptr(), options = c.args.ptr();
+    if (!reply) return c.ret(uint32_t(int32_t(-50)));
+    NSString *name = optionText(c, options, kNavSavedName);
+    std::string path;
+    if (getenv("B32_AUTO_OK")) path = programFolder() + "/" + (name.length ? std::string(name.UTF8String) : std::string("untitled"));
+    else path = runPanel(true, optionText(c, options, kNavMessage), name);
+    log("NavPutFile: %s", path.empty() ? "cancelled" : path.c_str());
+    struct stat st{};
+    finishNavReply(c, reply, path, !path.empty() && ::stat(path.c_str(), &st) == 0);
+    c.ret(0);
+}
+B32_THUNK(_NavDisposeReply) {
+    if (GuestAddr reply = c.args.ptr()) c.mem.write<uint32_t>(reply + kNavSelection, 'null'), c.mem.write<uint32_t>(reply + kNavSelection + 4, 0);
+    c.ret(0);
+}
+// OSErr AECountItems(const AEDescList *, long *count): a NavReplyRecord's selection made above; errAEWrongDataType
+// (-1703) for any other descriptor.
+B32_THUNK(_AECountItems) {
+    GuestAddr desc = c.args.ptr(), count = c.args.ptr();
+    GuestAddr data = navListData(c, desc);
+    if (!data) return c.ret(uint32_t(int32_t(-1703)));
+    if (count) c.mem.write<int32_t>(count, c.mem.read<int32_t>(data));
+    c.ret(0);
+}
+// OSErr AEGetNthPtr(const AEDescList *, long index, DescType desired, AEKeyword *, DescType *typeCode, void *data,
+// Size maximum, Size *actual): item index (from 1) of such a selection as an FSSpec ('fss ', or '****' for any);
+// errAEDescNotFound (-1701) past the end, errAECoercionFail (-1700) for another type.
+B32_THUNK(_AEGetNthPtr) {
+    GuestAddr desc = c.args.ptr();
+    int32_t index = c.args.i32();
+    uint32_t desired = c.args.u32();
+    GuestAddr keyword = c.args.ptr(), typeCode = c.args.ptr(), out = c.args.ptr();
+    int32_t maximum = c.args.i32();
+    GuestAddr actual = c.args.ptr();
+    GuestAddr data = navListData(c, desc);
+    if (!data) return c.ret(uint32_t(int32_t(-1703)));
+    if (index < 1 || index > c.mem.read<int32_t>(data)) return c.ret(uint32_t(int32_t(-1701)));
+    if (desired != 'fss ' && desired != '****') return c.ret(uint32_t(int32_t(-1700)));
+    GuestAddr spec = data + 4 + uint32_t(index - 1) * kSpecSize;
+    if (out && maximum > 0)
+        for (uint32_t i = 0; i < std::min<uint32_t>(kSpecSize, uint32_t(maximum)); i++) c.mem.write<uint8_t>(out + i, c.mem.read<uint8_t>(spec + i));
+    if (keyword) c.mem.write<uint32_t>(keyword, '****');
+    if (typeCode) c.mem.write<uint32_t>(typeCode, 'fss ');
+    if (actual) c.mem.write<int32_t>(actual, int32_t(kSpecSize));
+    c.ret(0);
+}
 #if defined(B32_GUEST_PPC)
 void b32::pefFileSpec(Runtime &rt, Cpu &cpu, GuestAddr spec, const std::string &path) {
     Call c{rt, cpu, rt.mem(), rt.heap(), Args(cpu), "CFragInitBlock"};

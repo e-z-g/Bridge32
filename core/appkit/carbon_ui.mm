@@ -1763,6 +1763,19 @@ void invalidate(Call &c, CWindow *w, int top, int left, int bottom, int right) {
     if (regionEmpty(c.mem, handle)) b32::appkit::setRegionRecord(c, handle, rect);
     else b32::appkit::setRegionRecord(c, handle, b32::appkit::combineRegionRecords(0 /* union */, b32::appkit::regionRecordOf(c, handle), rect));
 }
+// A window going away (disposed or hidden): its place added to the update region of each shown window it covered, as
+// the Window Manager did, so that the program redraws what was under it. Blades of Avernum's dialogs are drawn into the
+// screen's pixels over its main window, and stayed there after DisposeDialog until this.
+void exposeUnder(Call &c, CWindow *gone) {
+    if (!gone) return;
+    NSRect r = globalBounds(gone);
+    for (auto &[handle, w] : windows) {
+        if (w == gone || !w->window.visible) continue;
+        NSRect both = NSIntersectionRect(r, globalBounds(w));
+        if (NSIsEmptyRect(both)) continue;
+        invalidate(c, w, int(NSMinY(both)), int(NSMinX(both)), int(NSMaxY(both)), int(NSMaxX(both)));
+    }
+}
 // An update begun (BeginUpdate, or the standard window handler's drawing of one): the window's port draws only inside
 // its update region, in the port's local coordinates, as the narrowed visRgn keeps it, and GetPortVisibleRegion
 // answers that region; nothing narrows when the region is empty. Ended (EndUpdate): the port draws everywhere again
@@ -2039,6 +2052,7 @@ B32_THUNK(_ReleaseWindow) {
 namespace {
 void disposeWindow(Call &c, GuestAddr handle) {
     if (CWindow *w = windowOf(handle)) {
+        if (w->window.visible) exposeUnder(c, w);
         runOnMainThread(^{ [w->window orderOut:nil]; });
         w->window.delegate = nil;
         for (CControl *control : w->controls) {
@@ -2150,6 +2164,7 @@ void showWindowNow(Call &c, CWindow *w) {
     if (w) drawUserPanes(w);
 }
 void hideWindowNow(Call &c, CWindow *w) {
+    if (w && w->window.visible) exposeUnder(c, w);
     if (w) runOnMainThread(^{ [w->window orderOut:nil]; });
     linkWindows(c);
 }
@@ -7653,8 +7668,9 @@ void setDefaultItem(CDialog *d, int item, NSString *key) {
         if ([it->view isKindOfClass:NSButton.class]) ((NSButton *)it->view).keyEquivalent = key;
 }
 
-void disposeDialog(CDialog *d) {
+void disposeDialog(Call &c, CDialog *d) {
     CWindow *w = d->window;
+    if (w->window.visible) exposeUnder(c, w);
     [w->window orderOut:nil];
     w->window.delegate = nil;
     for (DItem &item : d->items) dialogItemHandles.erase(item.handle);
@@ -7722,7 +7738,7 @@ void runAlert(Call &c, AlertIcon icon) {
     int16_t hit;
     do hit = runDialog(d);
     while (hit && (itemOf(d, hit)->type & ~kItemDisabled) != kButtonItem);
-    disposeDialog(d);
+    disposeDialog(c, d);
     c.ret(uint32_t(hit));
 }
 
@@ -7749,7 +7765,7 @@ B32_THUNK(_GetNewDialog) {
     c.ret(d->window->handle);
 }
 B32_THUNK(_DisposeDialog) {
-    if (CDialog *d = dialogOf(c.args.ptr())) disposeDialog(d);
+    if (CDialog *d = dialogOf(c.args.ptr())) disposeDialog(c, d);
 }
 // WindowRef GetDialogWindow(DialogRef): a dialog is its window. A standard alert is the host's,
 // with no Carbon window behind it.
@@ -7805,7 +7821,8 @@ int16_t runFilteredDialog(Call &c, CDialog *d, GuestAddr filter) {
             else fillEvent(c, record, 1.0 / 60);
         }
         c.mem.write<int16_t>(hit, 0);
-        if (uint8_t(c.cpu.call(filter, {dialog, record, hit}))) {
+        bool answered = uint8_t(c.cpu.call(filter, {dialog, record, hit}));
+        if (answered) {
             result = c.mem.read<int16_t>(hit);
             if (!result) result = -1;  // true with no item: ends with 0 below
             break;
