@@ -344,6 +344,19 @@ B32_THUNK(_CGColorSpaceCreateCalibratedRGB) {
     for (int a = 0; a < 4; a++)
         for (int i = 0; in[a] && i < counts[a]; i++) values[a][i] = c.mem.read<float>(in[a] + uint32_t(i) * 4);
     if (!in[0]) return c.ret(0);
+    // A singular matrix (Mystical Island's SDL_image passes nine 1.0s) makes a space that CGBitmapContextCreate
+    // refuses here and on 10.13, so every image SDL_image loads stayed empty. Device RGB in its place leaves the
+    // image's bytes as they are, which is what the texture loader expects.
+    if (in[3]) {
+        const CGFloat *m = values[3];
+        double det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) +
+                     m[2] * (m[3] * m[7] - m[4] * m[6]);
+        if (std::fabs(det) < 1e-6) {
+            static bool told = false;
+            if (!told) log("CGColorSpaceCreateCalibratedRGB: a singular matrix, so device RGB"), told = true;
+            return c.ret(c.rt.bridge().toGuest((id)CGColorSpaceCreateDeviceRGB()));
+        }
+    }
     CGColorSpaceRef space = CGColorSpaceCreateCalibratedRGB(values[0], in[1] ? values[1] : nullptr, in[2] ? values[2] : nullptr,
                                                             in[3] ? values[3] : nullptr);
     c.ret(c.rt.bridge().toGuest((id)space));
