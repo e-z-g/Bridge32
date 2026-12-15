@@ -191,6 +191,7 @@ B32_THUNK(_getsockopt) {
 
 // int select(int, fd_set *, fd_set *, fd_set *, struct timeval *)
 B32_THUNK(_select) {
+    noteForkChildWaits();
     int n = c.args.i32();
     auto *readSet = static_cast<fd_set *>(hostPtr(c, c.args.ptr()));
     auto *writeSet = static_cast<fd_set *>(hostPtr(c, c.args.ptr()));
@@ -416,6 +417,7 @@ using namespace b32;
 
 // int select(int, fd_set *, fd_set *, fd_set *, struct timeval *)
 B32_THUNK(_select) {
+    noteForkChildWaits();
     int n = c.args.i32();
     GuestAddr sets[3] = {c.args.ptr(), c.args.ptr(), c.args.ptr()};
     GuestAddr timeout = c.args.ptr();

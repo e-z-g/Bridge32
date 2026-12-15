@@ -174,9 +174,17 @@ std::unordered_map<uint32_t, std::shared_ptr<StartGate>> startGates;
 
 // pthread_create, and pthread_create_suspended_np ("Like pthread_create(), but leaves the thread suspended", the
 // 10.4u pthread.h), whose thread runs no guest code until thread_resume of its Mach port.
+// pthread_attr_t is 40 bytes in the guest (a signature word and 36 opaque bytes). pthread_attr_init clears it and
+// pthread_attr_setstack writes kAttrStack, the stack's address and its size into it; the rest is ignored.
+constexpr uint32_t kAttrStack = 0x42333253;  // "B32S"
+GuestAddr attrStackTop(Call &c, GuestAddr attr) {
+    if (!attr || c.mem.read<uint32_t>(attr + 4) != kAttrStack) return 0;
+    return c.mem.read<uint32_t>(attr + 8) + c.mem.read<uint32_t>(attr + 12);
+}
+
 void createThread(Call &c, bool suspended) {
     GuestAddr out = c.args.ptr();
-    c.args.ptr();  // attributes: stack size and detach state are ignored
+    GuestAddr stackTop = attrStackTop(c, c.args.ptr());  // only a stack the guest gave is used
     GuestAddr start = c.args.ptr();
     GuestAddr arg = c.args.ptr();
 
@@ -190,13 +198,13 @@ void createThread(Call &c, bool suspended) {
     std::shared_ptr<StartGate> gate = suspended ? std::make_shared<StartGate>() : nullptr;
     Runtime &rt = c.rt;
     std::lock_guard guard(threadsLock);
-    thread->host = std::thread([&rt, thread, handle, start, arg, gate] {
+    thread->host = std::thread([&rt, thread, handle, start, arg, gate, stackTop] {
         selfHandle = handle;
         if (gate) {
             std::unique_lock wait(gate->lock);
             gate->opened.wait(wait, [&] { return gate->open; });
         }
-        thread->result = rt.runThread(thread->slot, start, arg);
+        thread->result = rt.runThread(thread->slot, start, arg, stackTop);
         std::lock_guard guard(threadsLock);
         slotsUsed[thread->slot] = false;
         ports.erase(handle);
@@ -787,8 +795,22 @@ B32_THUNK(_pthread_once) {
     c.ret(0);
 }
 
-// Attributes: threads get default stacks and are always joinable.
-B32_THUNK(_pthread_attr_init) { c.ret(0); }
+// Attributes: threads get default stacks, unless given one, and are always joinable.
+B32_THUNK(_pthread_attr_init) {
+    if (GuestAddr attr = c.args.ptr()) std::memset(c.mem.ptr<void>(attr), 0, 40);
+    c.ret(0);
+}
+// int pthread_attr_setstack(pthread_attr_t *, void *stackaddr, size_t stacksize): the stack's lowest address and
+// size. Cider's ntdll gives each Windows thread the stack it allocated beside its TEB.
+B32_THUNK(_pthread_attr_setstack) {
+    GuestAddr attr = c.args.ptr(), stack = c.args.ptr();
+    uint32_t size = c.args.u32();
+    if (!attr || !stack || !size) return c.ret(EINVAL);
+    c.mem.write<uint32_t>(attr + 4, kAttrStack);
+    c.mem.write<uint32_t>(attr + 8, stack);
+    c.mem.write<uint32_t>(attr + 12, size);
+    c.ret(0);
+}
 B32_THUNK(_pthread_attr_destroy) { c.ret(0); }
 B32_THUNK(_pthread_attr_setstacksize) { c.ret(0); }
 B32_THUNK(_pthread_attr_setdetachstate) { c.ret(0); }

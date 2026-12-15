@@ -583,13 +583,23 @@ B32_THUNK(_task_get_special_port) {
     if (out) c.mem.write<uint32_t>(out, port);
     c.ret(uint32_t(kr));
 }
-// kern_return_t bootstrap_register(mach_port_t bootstrap, name_t, mach_port_t): long deprecated, and nothing here
-// looks a name up again, so nothing is registered and the answer is success. Allegro 4's osx_bootstrap_ok registers
+// kern_return_t bootstrap_register(mach_port_t bootstrap, name_t, mach_port_t): long deprecated, so the host's
+// bootstrap server isn't told; in a process another guest process started, the name goes to that process, whose
+// bootstrap_look_up finds it (machlink.cpp: Cider's wineserver). Either way the answer is success. Allegro 4's osx_bootstrap_ok registers
 // "bootstrap-ok-test" to learn whether it may use NSApplication (src/macosx/system.m, 4.4 branch) and won't start
 // unless it can (Liquid War, Garden of Coloured Lights, Zelda Classic, Wizball and others).
 B32_THUNK(_bootstrap_register) {
     c.args.u32();
-    log("bootstrap_register(%s): not registered; success", c.mem.cstr(c.args.ptr()));
+    std::string name = c.mem.cstr(c.args.ptr());
+    [[maybe_unused]] uint32_t port = c.args.u32();
+#if defined(B32_GUEST_MAC)
+    machLinkNoteRuntime(c.rt);
+    if (machLinkRegister(name, port)) {
+        log("bootstrap_register(%s): told the process that started this one", name.c_str());
+        return c.ret(0);
+    }
+#endif
+    log("bootstrap_register(%s): not registered; success", name.c_str());
     c.ret(0);
 }
 B32_THUNK(_mach_thread_self) { c.ret(mach_thread_self()); }
@@ -618,6 +628,9 @@ B32_THUNK(_task_threads) {
 
 B32_THUNK(_thread_suspend) {
     uint32_t port = c.args.u32();
+#if defined(B32_GUEST_MAC)
+    if (machLinkThreadCall(c, kLinkThreadSuspend, port, 0, 0, 0)) return;  // another process's thread
+#endif
     Cpu *cpu = guestThread(port);
     // A guest thread that has just ended, which a collector's list still holds: there is nothing to stop. Boehm's,
     // in Unity's Mono, aborted on the failure ("thread_suspend failed": Expendabros), where on the Mac the thread
@@ -637,6 +650,9 @@ B32_THUNK(_thread_suspend) {
 
 B32_THUNK(_thread_resume) {
     uint32_t port = c.args.u32();
+#if defined(B32_GUEST_MAC)
+    if (machLinkThreadCall(c, kLinkThreadResume, port, 0, 0, 0)) return;
+#endif
     Cpu *cpu = guestThread(port);
     uint32_t endedSp;
     if (!cpu && Cpu::endedThread(port, endedSp)) {
@@ -659,6 +675,9 @@ B32_THUNK(_thread_get_state) {
     Cpu *cpu = guestThread(port);
     int flavor = c.args.i32();
     GuestAddr state = c.args.ptr(), countOut = c.args.ptr();
+#if defined(B32_GUEST_MAC)
+    if (machLinkThreadCall(c, kLinkThreadGetState, port, uint32_t(flavor), state, countOut)) return;
+#endif
 #if defined(B32_GUEST_MAC) && !defined(B32_GUEST_PPC)
     // A thread in a Mach exception: the state it faulted in (SBCL's catch_exception_raise).
     if (machexc::getState(c.mem, port, flavor, state, countOut)) return c.ret(KERN_SUCCESS);
@@ -813,7 +832,13 @@ B32_THUNK(_vm_deallocate) {
     }
     c.ret(KERN_SUCCESS);
 }
-B32_THUNK(_vm_protect) { c.ret(KERN_SUCCESS); }
+B32_THUNK(_vm_protect) {
+#if defined(B32_GUEST_MAC)
+    uint32_t task = c.args.u32();
+    if (machLinkTaskCall(c, kLinkVmProtect, task, 0, 0, 0, 0)) return;
+#endif
+    c.ret(KERN_SUCCESS);
+}
 namespace {
 // The first run of mapped guest pages at or after `address`, split where an image's __TEXT starts and ends (read
 // and execute there, read and write elsewhere), for mach_vm_region and vm_region. xnu's osfmk/man/vm_region.html:
@@ -874,10 +899,17 @@ B32_THUNK(_mach_vm_region) {
 //     mach_msg_type_number_t *, mach_port_t *): the same with 32-bit addresses. Virtual Programming's kernel32
 // (Spec Ops: The Line) answers VirtualQuery with it for memory outside its own reservation.
 B32_THUNK(_vm_region) {
-    c.args.u32();
+    [[maybe_unused]] uint32_t task = c.args.u32();
     GuestAddr addressInOut = c.args.ptr(), sizeOut = c.args.ptr();
     int32_t flavor = c.args.i32();
     GuestAddr info = c.args.ptr(), countInOut = c.args.ptr(), objectOut = c.args.ptr();
+#if defined(B32_GUEST_MAC)
+    if (machLinkTaskCall(c, kLinkVmRegion, task, addressInOut, 0, info, sizeOut)) {  // another process's memory
+        if (countInOut) c.mem.write<uint32_t>(countInOut, 8);
+        if (objectOut) c.mem.write<uint32_t>(objectOut, 0);
+        return;
+    }
+#endif
     uint64_t address = c.mem.read<uint32_t>(addressInOut), size = 0;
     kern_return_t result = describeRegion(c, address, size, flavor, info, countInOut, objectOut);
     if (result == KERN_SUCCESS) {
@@ -1025,6 +1057,21 @@ B32_THUNK(_mmap) {
                 fresh = !reused;
             }
         }
+        // Anonymous pages over part of a loaded image: Cider's libwine (map_dll) puts each built-in DLL's PE header
+        // over a stretch the library reserves for it (`__wine_spec_pe_header`), MAP_FIXED at the address the
+        // library's own descriptor gives. Those pages are the image's, so they are zeroed where they are.
+        if (!mappingHolding(addr, length) && ((flags & MAP_ANON) || fd < 0) && length) {
+            for (size_t i = 0; i < c.rt.imageCount(); i++) {
+                const Image &image = c.rt.imageAt(i);
+                if (addr >= image.base && uint64_t(addr) + length <= image.end && c.mem.isMapped(addr) &&
+                    c.mem.isMapped(addr + length - 1)) {
+                    std::memset(c.mem.ptr<void>(addr), 0, length);
+                    if (traceVm) log("mmap: 0x%08x+0x%x is inside a loaded image: zeroed there", addr, length);
+                    c.ret(addr);
+                    return;
+                }
+            }
+        }
         if (!mappingHolding(addr, length)) {
             if (!c.heap.allocAt(addr, length)) {
                 setGuestErrno(c, ENOMEM);
@@ -1098,10 +1145,13 @@ B32_THUNK(_munmap) {
 // kern_return_t vm_read_overwrite(vm_map_t, vm_address_t address, vm_size_t size,
 //                                 vm_address_t data, vm_size_t *outsize)
 B32_THUNK(_vm_read_overwrite) {
-    c.args.u32();
+    [[maybe_unused]] uint32_t task = c.args.u32();
     GuestAddr from = c.args.ptr();
     uint32_t size = c.args.u32();
     GuestAddr to = c.args.ptr(), outSize = c.args.ptr();
+#if defined(B32_GUEST_MAC)
+    if (machLinkTaskCall(c, kLinkVmRead, task, from, size, to, outSize)) return;  // another process's memory
+#endif
     if (!c.mem.isMapped(from) || !c.mem.isMapped(from + size - 1)) {
         c.ret(KERN_INVALID_ADDRESS);
         return;

@@ -5,6 +5,8 @@
 
 #include "Format.h"
 #include "Thunks.h"
+
+#include <sys/attr.h>
 #include "core/Log.h"
 #include "core/Runtime.h"
 
@@ -379,6 +381,37 @@ void statDescriptor(Call &c, bool inode64) {
 }
 }  // namespace
 
+#if defined(B32_GUEST_MAC) && !defined(B32_GUEST_BIG_ENDIAN)  // a big-endian guest's buffer would need converting
+// int getattrlist(const char *path, struct attrlist *, void *buffer, size_t size, unsigned int options): the host's,
+// when the attributes asked for are laid out alike in a 32-bit guest (struct attrlist is, and so are the 32-bit
+// counts, attrreference_t and the fixed-size attributes); the common times, a struct timespec (16 bytes on the host, 8
+// in the guest), fail with EINVAL. Cider's ntdll asks for ATTR_CMN_NAME, the name as the volume spells it.
+namespace {
+int getAttributes(Call &c, std::string path, GuestAddr list, GuestAddr buffer, uint32_t size, uint32_t options) {
+    constexpr uint32_t kCommonTimes = ATTR_CMN_CRTIME | ATTR_CMN_MODTIME | ATTR_CMN_CHGTIME | ATTR_CMN_ACCTIME |
+                                      ATTR_CMN_BKUPTIME;
+    auto *attrs = c.mem.ptr<struct attrlist>(list);
+    if (attrs->commonattr & kCommonTimes) {
+        log("getattrlist(%s): attributes 0x%x with times not carried", path.c_str(), attrs->commonattr);
+        errno = EINVAL;
+        return -1;
+    }
+    return ::getattrlist(hfsName(path.c_str()).c_str(), attrs, c.mem.ptr<void>(buffer), size, options);
+}
+}  // namespace
+B32_THUNK(_getattrlist) {
+    std::string path = c.mem.cstr(c.args.ptr());
+    GuestAddr list = c.args.ptr(), buffer = c.args.ptr();
+    uint32_t size = c.args.u32(), options = c.args.u32();
+    retErrno(c, getAttributes(c, path, list, buffer, size, options));
+}
+B32_THUNK(_getattrlist$UNIX2003) {
+    std::string path = c.mem.cstr(c.args.ptr());
+    GuestAddr list = c.args.ptr(), buffer = c.args.ptr();
+    uint32_t size = c.args.u32(), options = c.args.u32();
+    retErrno(c, getAttributes(c, path, list, buffer, size, options));
+}
+#endif
 B32_THUNK(_stat) { statPath(c, ::stat, kPlainInode64); }
 B32_THUNK(_lstat) { statPath(c, ::lstat, kPlainInode64); }
 B32_THUNK(_fstat) { statDescriptor(c, kPlainInode64); }
@@ -1297,6 +1330,7 @@ B32_THUNK(_ioctl) {
 // struct pollfd { int fd; short events, revents; }: 8 bytes in the guest, whose
 // byte order the host's isn't.
 B32_THUNK(_poll) {
+    noteForkChildWaits();
     GuestAddr guestFds = c.args.ptr();
     nfds_t count = c.args.u32();
     int timeout = c.args.i32();

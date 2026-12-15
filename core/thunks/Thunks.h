@@ -239,12 +239,45 @@ struct ForkChild {
     // (EBADF) on a close of a descriptor that isn't open, and a child that closes every descriptor up to a limit
     // before exec (Mono's Process.Start) closes many that aren't; such a close fails here as it would on a Mac.
     std::set<int> closed, opened;
+    // It called setsid, and whether the process that started this one was told that it daemonized (spawn.cpp).
+    bool sessionStarted = false, toldStarter = false;
     bool hasDescriptor(int fd) const {
         return opened.count(fd) || (!closed.count(fd) && fd >= 0 && ::fcntl(fd, F_GETFD) != -1);
     }
 };
 // The calling thread's fork child, if it is one now (libsystem.cpp).
 extern thread_local ForkChild *forkChild;
+// Mach between a guest process and the guest processes it starts (machlink.cpp, Mac guests): names registered,
+// simple messages, and the thread and vm calls made on a port that stands for the other process's thread or task.
+enum MachLinkCall : uint32_t {
+    kLinkThreadSuspend = 1,
+    kLinkThreadResume,
+    kLinkThreadAbort,
+    kLinkThreadTerminate,
+    kLinkThreadGetState,
+    kLinkThreadSetState,
+    kLinkVmRead,
+    kLinkVmWrite,
+    kLinkVmRegion,
+    kLinkVmProtect,
+};
+void machLinkNoteRuntime(Runtime &rt);
+// A socket pair for a child: the parent's end is returned and the child's set in childEnd; -1 on failure.
+int machLinkForChild(int &childEnd);
+void machLinkChildStarted(int parentEnd);
+bool machLinkRegister(const std::string &name, uint32_t port);
+bool machLinkLookUp(const std::string &name, uint32_t &port);
+// Each returns false when the port isn't one of the link's, and the caller goes on as before.
+bool machLinkSend(Call &c, GuestAddr message, int32_t &result);
+bool machLinkThreadCall(Call &c, uint32_t call, uint32_t port, uint32_t flavor, GuestAddr state, GuestAddr count);
+bool machLinkTaskCall(Call &c, uint32_t call, uint32_t task, GuestAddr address, uint32_t size, GuestAddr data,
+                      GuestAddr sizeOut);
+// Called as the guest starts waiting in poll, select or kevent (spawn.cpp). A fork child that started a
+// session and waits without having started a program is a daemon: `if (fork()) exit(0); setsid();` and
+// its main loop, as Wine's server starts itself. The parent's half, which exits at once, never runs here
+// (a fork child runs in the parent's place), so the Bridge32 that started this process is told instead
+// and reports it exited with status 0 to its waitpid.
+void noteForkChildWaits();
 // A shell command for the host's shell: as given, unless its first word names a program for the
 // guest's CPU, which then runs in a copy of the launcher (spawn.cpp, Mac guests).
 std::string hostShellCommand(const std::string &command);

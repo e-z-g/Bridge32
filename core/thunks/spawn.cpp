@@ -206,6 +206,21 @@ bool openedGuestApp(const std::string &path, const std::vector<std::string> &arg
     return false;
 }
 
+// Each guest program started here in a copy of the launcher gets the write end of a pipe as B32_STARTER_PIPE,
+// on which it says that it became a daemon (noteForkChildWaits, below). The read ends, by the child's pid.
+std::mutex starterLock;
+std::map<pid_t, int> starterPipes;
+// In the child, the inherited end moves above the descriptors a guest uses, closed on exec, as Bridge32 starts.
+[[maybe_unused]] const bool starterPipeMoved = [] {
+    const char *fd = getenv("B32_STARTER_PIPE");
+    if (!fd) return false;
+    int from = std::atoi(fd), to = ::fcntl(from, F_DUPFD_CLOEXEC, 900);
+    if (to < 0) return false;
+    ::close(from);
+    setenv("B32_STARTER_PIPE", std::to_string(to).c_str(), 1);
+    return true;
+}();
+
 // Starts `path` with `argv`, in `envp` (the guest's own environment, plus Bridge32's settings) or
 // the host's environment. The pid, or -errno.
 pid_t start(const std::string &path, const std::vector<std::string> &argv, const std::vector<std::string> *envp,
@@ -255,6 +270,25 @@ pid_t start(const std::string &path, const std::vector<std::string> &argv, const
         env = std::move(kept);
         envp = &env;
     }
+    // A guest program in a copy of the launcher is joined to this one for Mach (machlink.cpp).
+    int linkChild = -1, linkParent = -1;
+    if (program == launcher() && envp && !(flags & POSIX_SPAWN_SETEXEC)) linkParent = machLinkForChild(linkChild);
+    if (linkParent >= 0) {
+        std::vector<std::string> kept;
+        for (auto &e : env)
+            if (e.compare(0, 14, "B32_MACH_LINK=")) kept.push_back(e);
+        kept.push_back("B32_MACH_LINK=" + std::to_string(linkChild));
+        env = std::move(kept);
+    }
+    int starter[2] = {-1, -1};
+    if (program == launcher() && envp && ::pipe(starter) == 0) {
+        ::fcntl(starter[0], F_SETFD, FD_CLOEXEC);
+        std::vector<std::string> kept;
+        for (auto &e : env)
+            if (e.compare(0, 17, "B32_STARTER_PIPE=")) kept.push_back(e);
+        kept.push_back("B32_STARTER_PIPE=" + std::to_string(starter[1]));
+        env = std::move(kept);
+    }
     std::vector<char *> envPointers = pointers(env);
 
     if (traceSpawn) {
@@ -273,6 +307,20 @@ pid_t start(const std::string &path, const std::vector<std::string> &argv, const
     int rc = ::posix_spawn(&pid, program.c_str(), actions, &attr, argp.data(), envp ? envPointers.data() : environ);
     posix_spawnattr_destroy(&attr);
     if (traceSpawn) log("spawned %s: %s", program.c_str(), rc ? std::strerror(rc) : std::to_string(pid).c_str());
+    if (linkParent >= 0) {
+        ::close(linkChild);
+        if (rc) ::close(linkParent);
+        else machLinkChildStarted(linkParent);
+    }
+    if (starter[1] >= 0) {
+        ::close(starter[1]);
+        if (rc) {
+            ::close(starter[0]);
+        } else {
+            std::lock_guard guard(starterLock);
+            starterPipes[pid] = starter[0];
+        }
+    }
     return rc ? -rc : pid;
 }
 
@@ -292,6 +340,7 @@ void endForkChild(Call &c, pid_t pid) {
 }
 
 void exec(Call &c, const std::string &asked, const std::vector<std::string> &argv, const std::vector<std::string> *envp) {
+    machLinkNoteRuntime(c.rt);
     std::string path = guestSibling(asked);
     if (traceSpawn) log("exec %s (%zu arguments)", path.c_str(), argv.size());
     if (path.empty() || ::access(path.c_str(), X_OK) != 0) {
@@ -327,8 +376,56 @@ pid_t waitFor(Call &c, pid_t pid, GuestAddr status, int options) {
             return done;
         }
     }
+    // A child that said it became a daemon is reported as exited with status 0, as the half of its fork that
+    // exits would have been; the process itself goes on.
+    auto daemonized = [&](pid_t &which) {
+        std::lock_guard guard(starterLock);
+        for (auto it = starterPipes.begin(); it != starterPipes.end(); ++it) {
+            if (pid != -1 && it->first != pid) continue;
+            char said = 0;
+            int flags = ::fcntl(it->second, F_GETFL);
+            ::fcntl(it->second, F_SETFL, flags | O_NONBLOCK);
+            ssize_t n = ::read(it->second, &said, 1);
+            ::fcntl(it->second, F_SETFL, flags);
+            if (n == 1 && said == 'd') {
+                which = it->first;
+                ::close(it->second);
+                starterPipes.erase(it);
+                return true;
+            }
+            if (n == 0) {  // it ended without saying so: waitpid reports it
+                ::close(it->second);
+                starterPipes.erase(it);
+                return false;
+            }
+        }
+        return false;
+    };
+    bool watched;
+    {
+        std::lock_guard guard(starterLock);
+        watched = pid == -1 ? !starterPipes.empty() : starterPipes.count(pid) > 0;
+    }
     int st = 0;
-    pid_t result = ::waitpid(pid, &st, options);
+    pid_t result;
+    for (;;) {
+        pid_t which = 0;
+        if (watched && daemonized(which)) {
+            if (traceSpawn) log("waitpid: %d became a daemon, reported as exited with status 0", which);
+            if (status) c.mem.write<int32_t>(status, 0);
+            return which;
+        }
+        result = ::waitpid(pid, &st, watched ? (options | WNOHANG) : options);
+        if (result != 0 || !watched || (options & WNOHANG)) break;
+        ::usleep(20000);
+    }
+    if (result > 0) {
+        std::lock_guard guard(starterLock);
+        if (auto it = starterPipes.find(result); it != starterPipes.end()) {
+            ::close(it->second);
+            starterPipes.erase(it);
+        }
+    }
     if (result > 0 && status) c.mem.write<int32_t>(status, st);
     return result;
 }
@@ -538,3 +635,15 @@ B32_SPAWN_ATTRIBUTE(_posix_spawnattr_setpgroup)
 B32_SPAWN_ATTRIBUTE(_posix_spawnattr_setsigmask)
 B32_SPAWN_ATTRIBUTE(_posix_spawnattr_setsigdefault)
 #undef B32_SPAWN_ATTRIBUTE
+
+void b32::noteForkChildWaits() {
+    ForkChild *child = forkChild;
+    if (!child || !child->sessionStarted || child->toldStarter) return;
+    child->toldStarter = true;
+    const char *fd = getenv("B32_STARTER_PIPE");
+    if (!fd) return;
+    char said = 'd';
+    int to = std::atoi(fd);
+    if (::write(to, &said, 1) == 1) ::close(to);
+    if (traceSpawn) log("a fork child that started a session now waits: told the starter it became a daemon");
+}

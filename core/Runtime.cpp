@@ -224,12 +224,12 @@ std::unique_ptr<Cpu> Runtime::newCpu() {
     return cpu;
 }
 
-uint32_t Runtime::runThread(uint32_t slot, GuestAddr fn, GuestAddr arg) {
+uint32_t Runtime::runThread(uint32_t slot, GuestAddr fn, GuestAddr arg, GuestAddr stackTop) {
     if (slot == 0 || slot >= layout::kMaxThreads) fatal("bad guest thread slot %u", slot);
     std::unique_ptr<Cpu> cpu = newCpu();
     GuestAddr stackBottom = layout::kStackBase + slot * layout::kStackSize;
     if (!mem_->isMapped(stackBottom)) mem_->map(stackBottom, layout::kStackSize);
-    cpu->setSp(stackBottom + layout::kStackSize - 16);
+    cpu->setSp(stackTop ? ((stackTop & ~15u) - 16) : stackBottom + layout::kStackSize - 16);
     currentCpuForThread = cpu.get();
     cpu->bindToCurrentThread();
     void *pool = objc_autoreleasePoolPush();

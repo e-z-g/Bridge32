@@ -184,6 +184,7 @@ B32_THUNK(_thread_set_state) {
     int flavor = c.args.i32();
     GuestAddr state = c.args.ptr();
     uint32_t count = c.args.u32();
+    if (machLinkThreadCall(c, kLinkThreadSetState, thread, uint32_t(flavor), state, count)) return;
 #if !defined(B32_GUEST_PPC)
     if (machexc::setState(c.mem, thread, flavor, state, count)) return c.ret(KERN_SUCCESS);
 #else
@@ -210,6 +211,9 @@ B32_THUNK(_mach_msg) {
     auto *msg = static_cast<mach_msg_header_t *>(c.mem.ptr<void>(at));
     uint32_t option = c.args.u32(), sendSize = c.args.u32(), receiveSize = c.args.u32(), name = c.args.u32();
     uint32_t timeout = c.args.u32(), notify = c.args.u32();
+    // A message for another guest process's port (machlink.cpp).
+    int32_t linked;
+    if ((option & MACH_SEND_MSG) && !(option & MACH_RCV_MSG) && machLinkSend(c, at, linked)) return c.ret(uint32_t(linked));
 #if defined(B32_GUEST_BIG_ENDIAN)
     auto *words = reinterpret_cast<uint32_t *>(msg);
     for (int i = 0; i < 6; i++) words[i] = __builtin_bswap32(words[i]);
@@ -490,21 +494,26 @@ B32_THUNK(_proc_pidpath) {
     c.ret(uint32_t(path.size()));
 }
 
-// Environment: the host's, as guest strings, built once.
-B32_THUNK(__NSGetEnviron) {
+// Environment: the host's, as guest strings, built once: a list, and a word that points at it, which
+// _NSGetEnviron returns and is the environ variable libSystem exports (Cider's ntdll reads environ).
+namespace {
+GuestAddr environHolder(Runtime &rt) {
     static std::mutex lock;
     static GuestAddr holder = 0;
     std::lock_guard guard(lock);
     if (!holder) {
         size_t count = 0;
         while (environ[count]) count++;
-        GuestAddr list = c.heap.calloc(uint32_t(count) + 1, 4);
-        for (size_t i = 0; i < count; i++) c.mem.write<uint32_t>(list + uint32_t(i) * 4, c.rt.internString(environ[i]));
-        holder = c.heap.calloc(1, 4);
-        c.mem.write<uint32_t>(holder, list);
+        GuestAddr list = rt.heap().calloc(uint32_t(count) + 1, 4);
+        for (size_t i = 0; i < count; i++) rt.mem().write<uint32_t>(list + uint32_t(i) * 4, rt.internString(environ[i]));
+        holder = rt.heap().calloc(1, 4);
+        rt.mem().write<uint32_t>(holder, list);
     }
-    c.ret(holder);
+    return holder;
 }
+}  // namespace
+B32_THUNK(__NSGetEnviron) { c.ret(environHolder(c.rt)); }
+B32_DATA(_environ, 4) { rt.mem().write<uint32_t>(addr, rt.mem().read<uint32_t>(environHolder(rt))); }
 
 // int getmntinfo(struct statfs **list, int flags): the mounted volumes, in the
 // plain i386 struct statfs (272 bytes; see libsystem.cpp's _statfs). Disc
@@ -933,6 +942,7 @@ B32_THUNK(_libiconv_set_relocation_prefix) {}
 B32_THUNK(_kqueue) { retErrno(c, ::kqueue()); }
 // int kevent(kq, changes, nchanges, events, nevents, const struct timespec *timeout)
 B32_THUNK(_kevent) {
+    noteForkChildWaits();
     int kq = c.args.i32();
     GuestAddr changesAddr = c.args.ptr();
     int nchanges = c.args.i32();
@@ -1582,6 +1592,14 @@ B32_THUNK(_bootstrap_look_up) {
     c.args.u32();
     std::string service = c.mem.cstr(c.args.ptr());
     GuestAddr out = c.args.ptr();
+    // A name a guest process this one started registered (machlink.cpp: Cider's wineserver).
+    machLinkNoteRuntime(c.rt);
+    uint32_t linked = 0;
+    if (machLinkLookUp(service, linked)) {
+        log("bootstrap_look_up(%s): registered by a process this one started", service.c_str());
+        if (out) c.mem.write<uint32_t>(out, linked);
+        return c.ret(0);
+    }
     if (service != "com.valvesoftware.steam.ipctool") return c.ret(kBootstrapUnknownService);
     mach_port_t port = MACH_PORT_NULL;
     kern_return_t kr = ::bootstrap_look_up(bootstrap_port, service.c_str(), &port);
