@@ -13,6 +13,10 @@
 #include <algorithm>
 #include <clocale>
 #include <fnmatch.h>
+#include <memory>
+#include <mutex>
+#include <regex.h>
+#include <unordered_map>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
@@ -562,6 +566,92 @@ B32_THUNK(_fnmatch) {
     const char *pattern = c.mem.cstr(c.args.ptr());
     const char *string = c.mem.cstr(c.args.ptr());
     c.ret(uint32_t(::fnmatch(pattern, string, c.args.i32())));
+}
+
+// POSIX regular expressions (regcomp, regexec, regerror, regfree). An i386 regex_t is 16 bytes: re_magic, re_nsub,
+// re_endp and a pointer to the library's private parts, where the host's is 32. The compiled expression is the
+// host's, kept here under a number written in that last field; regmatch_t (two 64-bit offsets) and the flag values
+// are the same in both. PlaneShift's launcher compiles one at its start.
+namespace {
+struct GuestRegex {
+    regex_t host;
+    bool noSub;
+};
+std::mutex regexLock;
+std::unordered_map<uint32_t, std::unique_ptr<GuestRegex>> regexes;
+uint32_t nextRegex = 1;
+GuestRegex *findRegex(b32::Call &c, GuestAddr preg) {
+    if (!preg) return nullptr;
+    std::lock_guard<std::mutex> guard(regexLock);
+    auto it = regexes.find(c.mem.read<uint32_t>(preg + 12));
+    return it == regexes.end() ? nullptr : it->second.get();
+}
+}  // namespace
+
+// int regcomp(regex_t *preg, const char *pattern, int cflags)
+B32_THUNK(_regcomp) {
+    GuestAddr preg = c.args.ptr(), pattern = c.args.ptr();
+    int flags = c.args.i32();
+    auto r = std::make_unique<GuestRegex>();
+    r->noSub = flags & REG_NOSUB;
+    const char *text = c.mem.cstr(pattern);
+    if (flags & REG_PEND) r->host.re_endp = text + (c.mem.read<uint32_t>(preg + 8) - pattern);
+    int error = ::regcomp(&r->host, text, flags);
+    if (error == 0) {
+        c.mem.write<uint32_t>(preg, uint32_t(r->host.re_magic));
+        c.mem.write<uint32_t>(preg + 4, uint32_t(r->host.re_nsub));
+        std::lock_guard<std::mutex> guard(regexLock);
+        uint32_t id = nextRegex++;
+        c.mem.write<uint32_t>(preg + 12, id);
+        regexes.emplace(id, std::move(r));
+    }
+    c.ret(uint32_t(error));
+}
+// int regexec(const regex_t *preg, const char *string, size_t nmatch, regmatch_t pmatch[], int eflags)
+B32_THUNK(_regexec) {
+    GuestAddr preg = c.args.ptr(), string = c.args.ptr();
+    uint32_t count = c.args.u32();
+    GuestAddr matches = c.args.ptr();
+    int flags = c.args.i32();
+    GuestRegex *r = findRegex(c, preg);
+    if (!r) return c.ret(uint32_t(REG_BADPAT));
+    bool wanted = !r->noSub && matches && count;
+    std::vector<regmatch_t> found(std::max<uint32_t>(count, 1));
+    // REG_STARTEND: the string runs from pmatch[0].rm_so to rm_eo and need not end in a zero.
+    if ((flags & REG_STARTEND) && matches)
+        found[0] = {c.mem.read<int64_t>(matches), c.mem.read<int64_t>(matches + 8)};
+    const char *text = (flags & REG_STARTEND) ? c.mem.ptr<const char>(string) : c.mem.cstr(string);
+    int error = ::regexec(&r->host, text, wanted ? count : 0, wanted ? found.data() : nullptr, flags);
+    if (error == 0 && wanted)
+        for (uint32_t i = 0; i < count; i++) {
+            c.mem.write<int64_t>(matches + 16 * i, found[i].rm_so);
+            c.mem.write<int64_t>(matches + 16 * i + 8, found[i].rm_eo);
+        }
+    c.ret(uint32_t(error));
+}
+// size_t regerror(int errcode, const regex_t *preg, char *errbuf, size_t errbuf_size)
+B32_THUNK(_regerror) {
+    int error = c.args.i32();
+    GuestRegex *r = findRegex(c, c.args.ptr());
+    GuestAddr buffer = c.args.ptr();
+    uint32_t size = c.args.u32();
+    char *out = buffer && size ? c.mem.ptr<char>(buffer) : nullptr;
+    c.ret(uint32_t(::regerror(error, r ? &r->host : nullptr, out, out ? size : 0)));
+}
+// void regfree(regex_t *preg)
+B32_THUNK(_regfree) {
+    GuestAddr preg = c.args.ptr();
+    if (!preg) return;
+    std::unique_ptr<GuestRegex> r;
+    {
+        std::lock_guard<std::mutex> guard(regexLock);
+        auto it = regexes.find(c.mem.read<uint32_t>(preg + 12));
+        if (it == regexes.end()) return;
+        r = std::move(it->second);
+        regexes.erase(it);
+    }
+    ::regfree(&r->host);
+    c.mem.write<uint32_t>(preg, 0);
 }
 
 // char *ecvt(double, int ndigit, int *decpt, int *sign) and fcvt: the digits
