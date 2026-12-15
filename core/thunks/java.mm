@@ -93,11 +93,14 @@ B32_THUNK(_launchJavaApplication) {
         args.push_back("-cp");
         args.push_back([classPath componentsJoinedByString:@":"].UTF8String);
     }
-    // With no WorkingDirectory, the folder that holds the bundle. Apple's JavaApplicationStub changes to bundle/.. when
-    // the Info.plist has no Java dictionary (its i386 code, read in Project; Orbit's copy), and Project; Orbit, with no
-    // WorkingDirectory, loads media/*.png from a folder beside its bundle. The sample launcher above used the bundle.
+    // With no WorkingDirectory, the com.apple.mrj.application.workingdirectory property, else $APP_PACKAGE/.., the
+    // folder that contains the bundle, as Apple's JavaApplicationLauncher.framework (10.13.6) does; the sample launcher
+    // above used the bundle. Project; Orbit loads media/*.png from a folder beside its bundle.
+    NSString *mrjCwd = [java[@"Properties"] isKindOfClass:NSDictionary.class]
+                           ? java[@"Properties"][@"com.apple.mrj.application.workingdirectory"] : nil;
     NSString *cwd = java[@"WorkingDirectory"] ? expand(java[@"WorkingDirectory"], java, bundle)
-                                              : bundle.stringByDeletingLastPathComponent;
+                  : mrjCwd ? expand(mrjCwd, java, bundle)
+                           : bundle.stringByDeletingLastPathComponent;
     args.push_back(std::string("-Duser.dir=") + cwd.UTF8String + "/");
     NSDictionary *properties = java[@"Properties"];
     if ([properties isKindOfClass:[NSDictionary class]])
