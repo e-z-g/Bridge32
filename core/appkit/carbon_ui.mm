@@ -97,6 +97,7 @@ struct CControl {
     bool drawQueued = false;  // marked to be drawn (HIViewSetNeedsDisplay), its draw waiting on the main run loop
 };
 struct CWindow {
+    int references = 1;  // the creator's; RetainWindow and CFRetain add one each, ReleaseWindow and CFRelease take one
     GuestAddr handle, target;
     NSWindow *window;
     NSView *content;
@@ -2012,7 +2013,10 @@ namespace {
 void disposeWindow(Call &c, GuestAddr handle);
 }
 B32_THUNK(_DisposeWindow) { disposeWindow(c, c.args.ptr()); }
-// OSStatus ReleaseWindow(WindowRef): the window is let go of once, which no one else holds here: disposed.
+// OSStatus RetainWindow(WindowRef), ReleaseWindow(WindowRef): one reference more or less; the window is disposed when
+// the last goes. ItemCount GetWindowRetainCount(WindowRef). Qt 4 retains its root window with CFRetain for each widget
+// made on it and releases it with ReleaseWindow when a widget is destroyed; disposed at the first release, the root
+// window was gone for the next widget (Kakuro Nichiyou).
 // OSStatus GetWindowProxyIcon(WindowRef, IconRef *): no window has a proxy icon here (errWindowDoesNotHaveProxy).
 B32_THUNK(_GetWindowProxyIcon) {
     c.args.ptr();
@@ -2051,8 +2055,40 @@ B32_THUNK(_UnregisterIconRef) {
     c.ret(0);
 }
 B32_THUNK(_ReleaseWindow) {
-    disposeWindow(c, c.args.ptr());
+    GuestAddr handle = c.args.ptr();
+    CWindow *w = windowOf(handle);
+    if (!w) return c.ret(uint32_t(-5600));  // errInvalidWindowRef
+    if (--w->references <= 0) disposeWindow(c, handle);
     c.ret(0);
+}
+// OSStatus GetWindowActivationScope(WindowRef, WindowActivationScope *), SetWindowActivationScope(WindowRef,
+// WindowActivationScope): the scope isn't kept; every window is kWindowActivationScopeAll (2), as a document window
+// is by default (Qt 4: Kakuro Nichiyou).
+B32_THUNK(_GetWindowActivationScope) {
+    GuestAddr handle = c.args.ptr(), out = c.args.ptr();
+    if (!windowOf(handle)) return c.ret(uint32_t(-5600));
+    if (out) c.mem.write<uint32_t>(out, 2);
+    c.ret(0);
+}
+B32_THUNK(_SetWindowActivationScope) { c.ret(windowOf(c.args.ptr()) ? 0u : uint32_t(-5600)); }
+B32_THUNK(_RetainWindow) {
+    CWindow *w = windowOf(c.args.ptr());
+    if (!w) return c.ret(uint32_t(-5600));
+    w->references++;
+    c.ret(0);
+}
+B32_THUNK(_GetWindowRetainCount) {
+    CWindow *w = windowOf(c.args.ptr());
+    c.ret(w ? uint32_t(std::max(w->references, 0)) : 0u);
+}
+// CFRetain and CFRelease of a window (core/thunks/coregraphics.mm): as RetainWindow and ReleaseWindow. Views and menus
+// are left as they are, their lives DisposeControl's and DisposeMenu's.
+void b32::appkit::retainCarbonObject(Call &c, uint32_t handle) {
+    if (CWindow *w = windowOf(handle)) w->references++;
+}
+void b32::appkit::releaseCarbonObject(Call &c, uint32_t handle) {
+    if (CWindow *w = windowOf(handle))
+        if (--w->references <= 0) disposeWindow(c, handle);
 }
 namespace {
 void disposeWindow(Call &c, GuestAddr handle) {
@@ -3840,6 +3876,52 @@ B32_THUNK(_HIViewGetSuperview) {
         if (auto it = controlByView.find(v); it != controlByView.end()) return c.ret(it->second->handle);
     c.ret(control->window ? rootViewOf(c, control->window)->handle : 0);
 }
+// HIViewRef HIViewGetFirstSubview(HIViewRef), HIViewGetNextView(HIViewRef): the views made here in the view's NSView
+// children, in their order, and the one after a view among its siblings (Qt 4 walks a window's views so: Kakuro
+// Nichiyou).
+namespace {
+uint32_t controlAmong(NSArray<NSView *> *views, NSUInteger from) {
+    for (NSUInteger i = from; i < views.count; i++)
+        if (auto it = controlByView.find(views[i]); it != controlByView.end()) return it->second->handle;
+    return 0;
+}
+}  // namespace
+B32_THUNK(_HIViewGetFirstSubview) {
+    CControl *control = controlOf(c.args.ptr());
+    if (!control || !control->view) return c.ret(0);
+    __block NSArray<NSView *> *children = nil;
+    NSView *view = (NSView *)control->view;
+    runOnMainThread(^{ children = [view.subviews copy]; });
+    uint32_t first = controlAmong(children, 0);
+    [children release];
+    c.ret(first);
+}
+B32_THUNK(_HIViewGetNextView) {
+    CControl *control = controlOf(c.args.ptr());
+    if (!control || !control->view) return c.ret(0);
+    __block NSArray<NSView *> *siblings = nil;
+    NSView *view = (NSView *)control->view;
+    runOnMainThread(^{ siblings = [view.superview.subviews copy]; });
+    NSUInteger at = [siblings indexOfObjectIdenticalTo:view];
+    uint32_t next = at == NSNotFound ? 0 : controlAmong(siblings, at + 1);
+    [siblings release];
+    c.ret(next);
+}
+// Boolean HIViewIsVisible(HIViewRef): shown, with its window, as HIView.h has it ("the view and all its ancestors").
+B32_THUNK(_HIViewIsVisible) {
+    CControl *control = controlOf(c.args.ptr());
+    if (!control || !control->view) return c.ret(0);
+    __block bool visible = false;
+    NSView *view = (NSView *)control->view;
+    runOnMainThread(^{ visible = view.window && view.window.visible && !view.hiddenOrHasHiddenAncestor; });
+    c.ret(visible ? 1 : 0);
+}
+// OSStatus HIViewGetFeatures(HIViewRef, HIViewFeatures *): none, as GetControlFeatures (a UInt64 on i386).
+B32_THUNK(_HIViewGetFeatures) {
+    GuestAddr handle = c.args.ptr(), out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0), c.mem.write<uint32_t>(out + 4, 0);
+    c.ret(controlOf(handle) || b32::appkit::classicIsControl(handle) ? 0u : uint32_t(-30599));
+}
 // OSStatus GetBestControlRect(ControlRef, Rect *, SInt16 *baseLineOffset): the control at AppKit's fitting size from
 // its place; the baseline from the bottom, by its font (negative) (Singleplayer, AlterAeon).
 B32_THUNK(_GetBestControlRect) {
@@ -3995,6 +4077,23 @@ B32_THUNK(_HIViewSetNeedsDisplay) {
     if (control) runOnMainThread(^{ ((NSView *)control->view).needsDisplay = YES; });
     c.ret(control ? 0 : uint32_t(kControlNotFound));
 }
+// OSStatus HIViewScrollRect(HIViewRef, const HIRect *, CGFloat dx, CGFloat dy): nothing is moved; the whole view is
+// drawn again, as HIViewSetNeedsDisplay (Qt 4's scrolling: Kakuro Nichiyou).
+B32_THUNK(_HIViewScrollRect) {
+    CControl *control = controlOf(c.args.ptr());
+    if (control) {
+        queueOwnDraw(control);
+        runOnMainThread(^{ ((NSView *)control->view).needsDisplay = YES; });
+    }
+    c.ret(control ? 0 : uint32_t(kControlNotFound));
+}
+// OSStatus HIViewReshapeStructure(HIViewRef): a view's structure region isn't kept here, so there is nothing to
+// recompute. OSStatus HIViewSetDrawingEnabled(HIViewRef, Boolean): views always draw here. Boolean
+// HIViewGetNeedsDisplay(HIViewRef): false, as marked views are drawn when the run loop next turns (Qt 4: Kakuro
+// Nichiyou).
+B32_THUNK(_HIViewReshapeStructure) { c.ret(0); }
+B32_THUNK(_HIViewSetDrawingEnabled) { c.ret(0); }
+B32_THUNK(_HIViewGetNeedsDisplay) { c.ret(0); }
 // OSStatus HIViewSetNeedsDisplayInRect(HIViewRef, const HIRect *, Boolean): as HIViewSetNeedsDisplay, the whole view.
 B32_THUNK(_HIViewSetNeedsDisplayInRect) {
     CControl *control = controlOf(c.args.ptr());

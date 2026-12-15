@@ -123,6 +123,10 @@ std::string guestProgramFolder();
 // Whether a handle is a Carbon window, control (HIView) or menu made here: on a Mac each is a CF type (an HIObject),
 // which programs retain and release with CFRetain and CFRelease.
 bool isCarbonObject(uint32_t handle);
+// CFRetain and CFRelease of such an object: a window's reference count, the window disposed when the last goes
+// (carbon_ui.mm).
+void retainCarbonObject(Call &c, uint32_t handle);
+void releaseCarbonObject(Call &c, uint32_t handle);
 // A Quartz context CreateCGContextForPort made over a port's pixels: the port shown again (false for any other
 // context); `last` for a release, which forgets it once its last reference goes.
 bool showPortContext(Runtime &rt, CGContextRef ctx, bool last);

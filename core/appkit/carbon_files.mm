@@ -3279,3 +3279,100 @@ B32_THUNK(_GetIndString) {
         p += size_t(p[0]) + 1;
     }
 }
+
+// --- the Collection Manager -------------------------------------------------------------------------------------------
+// A collection is a guest handle with its items (tag, id, data) kept on the host. GetTheme(Collection) adds nothing,
+// as there is no Appearance Manager theme to describe, so Qt 4's qt_mac_get_style_name finds no kThemeNameTag item
+// and keeps its default (Kakuro Nichiyou).
+namespace {
+struct CollectionItem {
+    uint32_t tag;
+    int32_t id;
+    std::vector<uint8_t> data;
+};
+std::mutex collectionsLock;
+std::unordered_map<GuestAddr, std::vector<CollectionItem>> collections;
+constexpr int32_t kCollectionItemNotFoundErr = -5751, kCollectionIndexRangeErr = -5752;
+}  // namespace
+// Collection NewCollection(void)
+B32_THUNK(_NewCollection) {
+    GuestAddr handle = c.heap.calloc(1, 16);
+    std::lock_guard guard(collectionsLock);
+    collections[handle];
+    c.ret(handle);
+}
+// void DisposeCollection(Collection)
+B32_THUNK(_DisposeCollection) {
+    GuestAddr handle = c.args.ptr();
+    {
+        std::lock_guard guard(collectionsLock);
+        if (!collections.erase(handle)) return;
+    }
+    c.heap.free(handle);
+}
+// OSErr AddCollectionItem(Collection, CollectionTag, SInt32 id, SInt32 itemSize, const void *itemData): an item of
+// the same tag and id is replaced.
+B32_THUNK(_AddCollectionItem) {
+    GuestAddr handle = c.args.ptr();
+    uint32_t tag = c.args.u32();
+    int32_t id = c.args.i32(), size = c.args.i32();
+    GuestAddr data = c.args.ptr();
+    std::vector<uint8_t> bytes(size > 0 ? size_t(size) : 0);
+    if (data && !bytes.empty()) std::memcpy(bytes.data(), c.mem.ptr<uint8_t>(data), bytes.size());
+    std::lock_guard guard(collectionsLock);
+    auto it = collections.find(handle);
+    if (it == collections.end()) return c.ret(uint32_t(int32_t(-50)));
+    for (CollectionItem &item : it->second)
+        if (item.tag == tag && item.id == id) {
+            item.data = std::move(bytes);
+            return c.ret(0);
+        }
+    it->second.push_back({tag, id, std::move(bytes)});
+    c.ret(0);
+}
+// OSErr GetCollectionItem(Collection, CollectionTag, SInt32 id, SInt32 *itemSize, void *itemData): itemSize gives the
+// most bytes wanted in itemData and receives the item's size.
+B32_THUNK(_GetCollectionItem) {
+    GuestAddr handle = c.args.ptr();
+    uint32_t tag = c.args.u32();
+    int32_t id = c.args.i32();
+    GuestAddr sizeAt = c.args.ptr(), data = c.args.ptr();
+    std::lock_guard guard(collectionsLock);
+    auto it = collections.find(handle);
+    if (it == collections.end()) return c.ret(uint32_t(int32_t(-50)));
+    for (const CollectionItem &item : it->second)
+        if (item.tag == tag && item.id == id) {
+            int32_t wanted = sizeAt ? c.mem.read<int32_t>(sizeAt) : int32_t(item.data.size());
+            if (data && wanted > 0) c.mem.copyIn(data, item.data.data(), uint32_t(std::min<size_t>(size_t(wanted), item.data.size())));
+            if (sizeAt) c.mem.write<int32_t>(sizeAt, int32_t(item.data.size()));
+            return c.ret(0);
+        }
+    c.ret(uint32_t(kCollectionItemNotFoundErr));
+}
+// SInt32 CountCollectionItems(Collection)
+B32_THUNK(_CountCollectionItems) {
+    GuestAddr handle = c.args.ptr();
+    std::lock_guard guard(collectionsLock);
+    auto it = collections.find(handle);
+    c.ret(it == collections.end() ? 0u : uint32_t(it->second.size()));
+}
+// OSErr GetIndexedCollectionItem(Collection, SInt32 index, SInt32 *itemSize, void *itemData): the index counts from 1.
+B32_THUNK(_GetIndexedCollectionItem) {
+    GuestAddr handle = c.args.ptr();
+    int32_t index = c.args.i32();
+    GuestAddr sizeAt = c.args.ptr(), data = c.args.ptr();
+    std::lock_guard guard(collectionsLock);
+    auto it = collections.find(handle);
+    if (it == collections.end()) return c.ret(uint32_t(int32_t(-50)));
+    if (index < 1 || size_t(index) > it->second.size()) return c.ret(uint32_t(kCollectionIndexRangeErr));
+    const CollectionItem &item = it->second[size_t(index - 1)];
+    int32_t wanted = sizeAt ? c.mem.read<int32_t>(sizeAt) : int32_t(item.data.size());
+    if (data && wanted > 0) c.mem.copyIn(data, item.data.data(), uint32_t(std::min<size_t>(size_t(wanted), item.data.size())));
+    if (sizeAt) c.mem.write<int32_t>(sizeAt, int32_t(item.data.size()));
+    c.ret(0);
+}
+// OSStatus GetTheme(Collection): nothing added (above).
+B32_THUNK(_GetTheme) {
+    c.args.ptr();
+    c.ret(0);
+}

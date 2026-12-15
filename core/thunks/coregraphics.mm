@@ -41,12 +41,16 @@ CGPoint point(Call &c) {
 
 // --- CoreFoundation memory management -------------------------------------------------
 
-// A Carbon window, view or menu (an HIObject, a CF type on a Mac) is left as it is: its life is DisposeWindow's and the
-// like here. Qt 4 retains its desktop window (QWidgetPrivate::create_sys: QtMutatris).
+// A Carbon window, view or menu (an HIObject, a CF type on a Mac) is counted by the Carbon code: a window's references
+// as RetainWindow and ReleaseWindow keep them, views and menus left as they are. Qt 4 retains its desktop window
+// (QWidgetPrivate::create_sys: QtMutatris, Kakuro Nichiyou).
 __attribute__((weak)) bool b32::appkit::isCarbonObject(uint32_t) { return false; }
+__attribute__((weak)) void b32::appkit::retainCarbonObject(Call &, uint32_t) {}
+__attribute__((weak)) void b32::appkit::releaseCarbonObject(Call &, uint32_t) {}
 B32_THUNK(_CFRetain) {
     GuestAddr obj = c.args.ptr();
-    if (!b32::appkit::isCarbonObject(obj)) CFRetain((CFTypeRef)c.rt.bridge().toHost(obj));
+    if (b32::appkit::isCarbonObject(obj)) b32::appkit::retainCarbonObject(c, obj);
+    else CFRetain((CFTypeRef)c.rt.bridge().toHost(obj));
     c.ret(obj);
 }
 // A context over a QuickDraw port (CreateCGContextForPort) shows what was drawn into it when it is released, flushed or
@@ -54,7 +58,7 @@ B32_THUNK(_CFRetain) {
 __attribute__((weak)) bool b32::appkit::showPortContext(b32::Runtime &, CGContextRef, bool) { return false; }
 B32_THUNK(_CFRelease) {
     GuestAddr obj = c.args.ptr();
-    if (b32::appkit::isCarbonObject(obj)) return;
+    if (b32::appkit::isCarbonObject(obj)) return b32::appkit::releaseCarbonObject(c, obj);
     CFTypeRef ref = (CFTypeRef)c.rt.bridge().toHost(obj);
     if (ref && CFGetTypeID(ref) == CGContextGetTypeID()) b32::appkit::showPortContext(c.rt, (CGContextRef)ref, true);
     CFRelease(ref);
@@ -678,6 +682,48 @@ B32_THUNK(_CGContextSetTextPosition) {
     CGContextSetTextPosition(ctx, x, cgf(c));
 }
 // CGPoint CGContextGetTextPosition(CGContextRef), returned through r0
+// CGPoint CGContextConvertPointToUserSpace(CGContextRef, CGPoint) and ...ToDeviceSpace, CGSize ...SizeTo..., CGRect
+// ...RectTo...: the host's conversions, with the guest's floats (Qt 4: Kakuro Nichiyou).
+B32_THUNK(_CGContextConvertPointToUserSpace) {
+    StructResult out(c, 8);
+    auto ctx = ref<CGContextRef>(c);
+    CGPoint p = CGContextConvertPointToUserSpace(ctx, point(c));
+    c.mem.write<float>(out, float(p.x)), c.mem.write<float>(out + 4, float(p.y));
+}
+B32_THUNK(_CGContextConvertPointToDeviceSpace) {
+    StructResult out(c, 8);
+    auto ctx = ref<CGContextRef>(c);
+    CGPoint p = CGContextConvertPointToDeviceSpace(ctx, point(c));
+    c.mem.write<float>(out, float(p.x)), c.mem.write<float>(out + 4, float(p.y));
+}
+B32_THUNK(_CGContextConvertSizeToUserSpace) {
+    StructResult out(c, 8);
+    auto ctx = ref<CGContextRef>(c);
+    CGPoint in = point(c);
+    CGSize z = CGContextConvertSizeToUserSpace(ctx, CGSizeMake(in.x, in.y));
+    c.mem.write<float>(out, float(z.width)), c.mem.write<float>(out + 4, float(z.height));
+}
+B32_THUNK(_CGContextConvertSizeToDeviceSpace) {
+    StructResult out(c, 8);
+    auto ctx = ref<CGContextRef>(c);
+    CGPoint in = point(c);
+    CGSize z = CGContextConvertSizeToDeviceSpace(ctx, CGSizeMake(in.x, in.y));
+    c.mem.write<float>(out, float(z.width)), c.mem.write<float>(out + 4, float(z.height));
+}
+B32_THUNK(_CGContextConvertRectToUserSpace) {
+    StructResult out(c, 16);
+    auto ctx = ref<CGContextRef>(c);
+    CGRect r = CGContextConvertRectToUserSpace(ctx, rect(c));
+    const float f[4] = {float(r.origin.x), float(r.origin.y), float(r.size.width), float(r.size.height)};
+    for (int i = 0; i < 4; i++) c.mem.write<float>(out + 4 * i, f[i]);
+}
+B32_THUNK(_CGContextConvertRectToDeviceSpace) {
+    StructResult out(c, 16);
+    auto ctx = ref<CGContextRef>(c);
+    CGRect r = CGContextConvertRectToDeviceSpace(ctx, rect(c));
+    const float f[4] = {float(r.origin.x), float(r.origin.y), float(r.size.width), float(r.size.height)};
+    for (int i = 0; i < 4; i++) c.mem.write<float>(out + 4 * i, f[i]);
+}
 B32_THUNK(_CGContextGetTextPosition) {
     StructResult out(c, 8);
     CGPoint at = CGContextGetTextPosition(ref<CGContextRef>(c));

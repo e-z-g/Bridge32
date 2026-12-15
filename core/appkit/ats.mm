@@ -188,6 +188,8 @@ struct Layout {
     GuestAddr records = 0;  // the glyph records ATSUDirectGetLayoutDataArrayPtrFromTextLayout hands out
     uint32_t refCon = 0;    // ATSUSetTextLayoutRefCon's
     uint32_t recordCapacity = 0;
+    GuestAddr deltas[4] = {};  // ATSUDirectGetLayoutDataArrayPtr's selectors 0 to 3 (below)
+    uint32_t deltaCapacity[4] = {};
     GuestAddr context = 0;  // kATSUCGContextTag: a CGContext to draw into, in its own coordinates, not the port
     GuestAddr overrideUPP = 0;  // kATSULayoutOperationOverrideTag's callback and the operations it is for
     uint32_t overrideSelector = 0;
@@ -936,6 +938,8 @@ B32_THUNK(_ATSUDisposeTextLayout) {
         return;
     }
     if (it->second.records) c.heap.free(it->second.records);
+    for (GuestAddr delta : it->second.deltas)
+        if (delta) c.heap.free(delta);
     layouts.erase(it);
     c.ret(kNoErr);
 }
@@ -1547,7 +1551,8 @@ B32_THUNK(_ATSUMeasureTextImage) {
 }
 
 // OSStatus ATSUDirectGetLayoutDataArrayPtrFromTextLayout(ATSUTextLayout, UniCharArrayOffset line,
-//     ATSUDirectDataSelector, void **data, ItemCount *count): the glyph records (selector 100), one an
+//     ATSUDirectDataSelector, void **data, ItemCount *count): the deltas and style indexes (selectors 0 to 3, all 0)
+// and the glyph records (selector 100), one an
 // ATSLayoutRecord of 14 bytes (glyph 0, flags 2, the character's byte offset in the line 6, the glyph's
 // position as a Fixed 10), and a terminator after the last. The array is the layout's until it is laid out
 // again.
@@ -1579,7 +1584,7 @@ void layoutRecords(Call &c, uint32_t handle, uint32_t lineOffset, uint32_t selec
         c.ret(uint32_t(kInvalidLayoutStatus));
         return;
     }
-    if (selector != kLayoutRecords) {
+    if (selector != kLayoutRecords && selector > 3) {
         if (dataOut) c.mem.write<uint32_t>(dataOut, 0);
         if (countOut) c.mem.write<uint32_t>(countOut, 0);
         c.ret(uint32_t(kParamErr));
@@ -1614,6 +1619,22 @@ void layoutRecords(Call &c, uint32_t handle, uint32_t lineOffset, uint32_t selec
     double width = CTLineGetTypographicBounds(line, nullptr, nullptr, nullptr);
     CFRelease(line);
     records.push_back({0xFFFF, kTerminator, uint32_t(chars.size() * 2), int32_t(std::lround(width * 65536))});
+    if (selector <= 3) {
+        // The advance and baseline deltas (Fixed), the device deltas (SInt16) and the style indexes (UInt16), one a
+        // record: all 0, as nothing is moved off its position and every glyph is drawn in its run's style. Qt 4 asks
+        // for the baseline deltas with create set, and filled in no glyphs when refused (Kakuro Nichiyou).
+        uint32_t size = (selector <= 1 ? 4 : 2) * uint32_t(records.size());
+        if (size > layout.deltaCapacity[selector]) {
+            if (layout.deltas[selector]) c.heap.free(layout.deltas[selector]);
+            layout.deltas[selector] = c.heap.calloc(1, size);
+            layout.deltaCapacity[selector] = size;
+        }
+        for (uint32_t i = 0; i < size; i++) c.mem.write<uint8_t>(layout.deltas[selector] + i, 0);
+        if (dataOut) c.mem.write<uint32_t>(dataOut, layout.deltas[selector]);
+        if (countOut) c.mem.write<uint32_t>(countOut, uint32_t(records.size()));
+        c.ret(kNoErr);
+        return;
+    }
     uint32_t bytes = uint32_t(records.size()) * kRecordSize;
     if (bytes > layout.recordCapacity) {
         if (layout.records) c.heap.free(layout.records);
