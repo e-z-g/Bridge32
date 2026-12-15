@@ -602,6 +602,17 @@ void Runtime::loadLinkedLibraries(const std::vector<std::string> &dylibs, const 
             // with the framework's name in small letters: _glut...): International Snooker 2012, which glut.mm was
             // written for, stops under High Sierra's GLUT ("redisplay needed for window 1, but no display callback":
             // the window is drawn before glutMainLoop here), while kiki, which calls glutSolidCube, runs on it.
+            // A framework macOS no longer has at all, Python 2.5 (Blender 2.49's player, Dead Cyborg), runs from its
+            // guest copy whatever the program calls.
+            if (!copy.empty() && !dlopen(d.c_str(), RTLD_LAZY | RTLD_GLOBAL)) {
+                if (librariesSeen_.count(d)) continue;
+                librariesSeen_[d] = true;
+                if (!librariesByPath_.count(copy)) {
+                    log("%s: not on this Mac, so the guest's build, %s", d.c_str(), copy.c_str());
+                    loadGuestLibrary(copy);
+                }
+                continue;
+            }
             if (!copy.empty()) {
                 std::string prefix = "_" + base;
                 for (char &ch : prefix) ch = char(std::tolower((unsigned char)ch));
