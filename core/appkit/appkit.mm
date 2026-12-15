@@ -529,6 +529,39 @@ B32_OVERRIDE_WHEN(isView, "getRectsBeingDrawn:count:") {
     if (rectsOut) o.c.mem.write<uint32_t>(rectsOut, count > 0 ? block : 0);
     if (countOut) o.c.mem.write<uint32_t>(countOut, uint32_t(count));
 }
+// +[NSColor colorWithColorSpace:(NSColorSpace *) components:(const CGFloat *) count:(NSInteger)] and
+// -[NSColor getComponents:(CGFloat *)]: arrays of CGFloats, floats in the guest. The generic path widens a single
+// CGFloat behind a pointer, so the host read the guest's four floats as two doubles and every color was garbage
+// (StarCraft Launcher's labels, drawn white, came out invisible).
+namespace {
+bool isColorClass(id receiver) { return object_isClass(receiver) && [(Class)receiver isSubclassOfClass:[NSColor class]]; }
+bool isColor(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSColor class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isColorClass, "colorWithColorSpace:components:count:") {
+    id space = o.bridge.toHost(o.args.ptr());
+    GuestAddr components = o.args.ptr();
+    int32_t count = o.args.i32();
+    std::vector<CGFloat> values(size_t(std::clamp(count, 0, 64)));
+    for (size_t i = 0; i < values.size(); i++) values[i] = components ? o.c.mem.read<float>(components + uint32_t(i) * 4) : 0;
+    NSColor *color = [space isKindOfClass:[NSColorSpace class]]
+                         ? [(Class)o.receiver colorWithColorSpace:space components:values.data() count:NSInteger(values.size())]
+                         : nil;
+    o.c.ret(o.bridge.toGuest(color));
+}
+B32_OVERRIDE_WHEN(isColor, "getComponents:") {
+    GuestAddr out = o.args.ptr();
+    NSColor *color = (NSColor *)o.receiver;
+    NSInteger count = 0;
+    @try {
+        count = color.numberOfComponents;
+    } @catch (NSException *) {
+        count = 0;
+    }
+    if (!out || count <= 0 || count > 64) return;
+    std::vector<CGFloat> values(static_cast<size_t>(count), 0.0);
+    [color getComponents:values.data()];
+    for (NSInteger i = 0; i < count; i++) o.c.mem.write<float>(out + uint32_t(i) * 4, float(values[size_t(i)]));
+}
 // -[NSNib initWithContentsOfURL:] (deprecated in 10.8) now throws "Deprecated in 10.8." The nib's data, flat or a
 // nib folder's keyedobjects.nib, goes to -initWithNibData:bundle: with the bundle the nib is in. Adobe AIR's runtime
 // loads its MainMenu.nib this way.

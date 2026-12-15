@@ -17,6 +17,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace b32;
@@ -763,3 +764,67 @@ B32_THUNK(_SecTransformExecute) {
     c.ret(result ? c.rt.bridge().toGuest((id)result) : 0);
 }
 #pragma clang diagnostic pop
+
+// --- Authorization Services: no privileges -------------------------------------------------------------------------
+// A guest program is never given administrator rights. AuthorizationCreate gives a reference that holds nothing;
+// AuthorizationCopyRights fails, with errAuthorizationInteractionNotAllowed (-60007) when the program allowed no
+// interaction (a check whether rights are already held) and errAuthorizationDenied (-60005) when it did;
+// AuthorizationExecuteWithPrivileges is denied. AuthorizationFree lets the reference go. StarCraft Launcher checks
+// for system.privilege.admin without interaction at startup.
+namespace {
+std::mutex authorizationsLock;
+std::unordered_set<GuestAddr> authorizations;
+}  // namespace
+// OSStatus AuthorizationCreate(const AuthorizationRights *, const AuthorizationEnvironment *, AuthorizationFlags,
+// AuthorizationRef *): rights asked for here are not given (errAuthorizationDenied), and no reference is made then.
+B32_THUNK(_AuthorizationCreate) {
+    GuestAddr rights = c.args.ptr();
+    c.args.ptr();
+    uint32_t flags = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    if (rights && c.mem.read<uint32_t>(rights) > 0) {
+        log("AuthorizationCreate: rights requested, denied");
+        return c.ret(uint32_t(int32_t(flags & 1 ? -60005 : -60007)));
+    }
+    GuestAddr ref = c.heap.calloc(1, 16);
+    {
+        std::lock_guard guard(authorizationsLock);
+        authorizations.insert(ref);
+    }
+    if (out) c.mem.write<uint32_t>(out, ref);
+    c.ret(0);
+}
+// OSStatus AuthorizationCopyRights(AuthorizationRef, const AuthorizationRights *, const AuthorizationEnvironment *,
+// AuthorizationFlags, AuthorizationRights **)
+B32_THUNK(_AuthorizationCopyRights) {
+    GuestAddr ref = c.args.ptr();
+    c.args.ptr(), c.args.ptr();
+    uint32_t flags = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    {
+        std::lock_guard guard(authorizationsLock);
+        if (!authorizations.count(ref)) return c.ret(uint32_t(int32_t(-60002)));  // errAuthorizationInvalidRef
+    }
+    log("AuthorizationCopyRights: denied");
+    c.ret(uint32_t(int32_t(flags & 1 ? -60005 : -60007)));
+}
+// OSStatus AuthorizationExecuteWithPrivileges(AuthorizationRef, const char *tool, AuthorizationFlags, char *const *,
+// FILE **)
+B32_THUNK(_AuthorizationExecuteWithPrivileges) {
+    c.args.ptr();
+    const char *tool = c.mem.cstr(c.args.ptr());
+    log("AuthorizationExecuteWithPrivileges(%s): denied", tool ? tool : "");
+    c.ret(uint32_t(int32_t(-60005)));
+}
+// OSStatus AuthorizationFree(AuthorizationRef, AuthorizationFlags)
+B32_THUNK(_AuthorizationFree) {
+    GuestAddr ref = c.args.ptr();
+    {
+        std::lock_guard guard(authorizationsLock);
+        if (!authorizations.erase(ref)) return c.ret(uint32_t(int32_t(-60002)));
+    }
+    c.heap.free(ref);
+    c.ret(0);
+}
