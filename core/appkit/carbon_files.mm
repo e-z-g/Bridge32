@@ -234,18 +234,26 @@ B32_THUNK(_StandardGetFilePreview) { thunk__StandardGetFile(c); }
 namespace {
 constexpr uint32_t kNavReplySize = 256, kNavSelection = 6, kNavOptionsSize = 2048, kNavSavedName = 1034, kNavMessage = 1290;
 constexpr uint32_t kSpecSize = 70, kListType = 'list';
-void finishNavReply(Call &c, GuestAddr reply, const std::string &path, bool replacing) {
+// The paths of each selection list's items, by the list's data block, for AEGetNthPtr's FSRefs.
+std::mutex navListsLock;
+std::unordered_map<GuestAddr, std::vector<std::string>> navListPaths;
+void finishNavReply(Call &c, GuestAddr reply, const std::vector<std::string> &paths, bool replacing) {
     for (uint32_t i = 0; i < kNavReplySize; i++) c.mem.write<uint8_t>(reply + i, 0);
     c.mem.write<uint32_t>(reply + kNavSelection, 'null');
-    if (path.empty()) return;
+    if (paths.empty()) return;
     c.mem.write<uint8_t>(reply + 2, 1);
     c.mem.write<uint8_t>(reply + 3, replacing ? 1 : 0);
-    GuestAddr block = c.heap.calloc(1, 4 + kSpecSize), handle = c.heap.calloc(1, 4);
-    c.mem.write<uint32_t>(block, 1);
-    writeSpec(c, block + 4, path);
+    GuestAddr block = c.heap.calloc(1, 4 + kSpecSize * uint32_t(paths.size())), handle = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(block, uint32_t(paths.size()));
+    for (size_t i = 0; i < paths.size(); i++) writeSpec(c, block + 4 + kSpecSize * uint32_t(i), paths[i]);
     c.mem.write<uint32_t>(handle, block);
     c.mem.write<uint32_t>(reply + kNavSelection, kListType);
     c.mem.write<uint32_t>(reply + kNavSelection + 4, handle);
+    std::lock_guard guard(navListsLock);
+    navListPaths[block] = paths;
+}
+void finishNavReply(Call &c, GuestAddr reply, const std::string &path, bool replacing) {
+    finishNavReply(c, reply, path.empty() ? std::vector<std::string>() : std::vector<std::string>{path}, replacing);
 }
 NSString *optionText(Call &c, GuestAddr options, uint32_t offset) {
     return options ? @(pascalString(c, options + offset).c_str()) : nil;
@@ -307,9 +315,223 @@ B32_THUNK(_NavPutFile) {
     c.ret(0);
 }
 B32_THUNK(_NavDisposeReply) {
-    if (GuestAddr reply = c.args.ptr()) c.mem.write<uint32_t>(reply + kNavSelection, 'null'), c.mem.write<uint32_t>(reply + kNavSelection + 4, 0);
+    if (GuestAddr reply = c.args.ptr()) {
+        if (GuestAddr data = navListData(c, reply + kNavSelection)) {
+            std::lock_guard guard(navListsLock);
+            navListPaths.erase(data);
+        }
+        c.mem.write<uint32_t>(reply + kNavSelection, 'null'), c.mem.write<uint32_t>(reply + kNavSelection + 4, 0);
+    }
     c.ret(0);
 }
+
+// --- Navigation Services' dialog objects (NavCreateGetFileDialog and the rest, Carbon's later model) -----------------
+// A dialog is a guest handle with a host record of what its creation options gave. NavDialogRun shows the panel modally
+// whatever modality was asked for, records the user's action, and then calls the program's event function with
+// kNavCBStart, kNavCBUserAction and kNavCBTerminate, as a window-modal dialog would after its sheet closed. Real
+// Studio's framework instead waits for NavDialogGetUserAction to give a non-zero action. NavDialogCreationOptions (66
+// bytes, packed to 2): version 0, optionFlags 2, location 6, clientName 10, windowTitle 14, actionButtonLabel 18,
+// cancelButtonLabel 22, saveFileName 26, message 30, preferenceKey 34, popupExtension 38, modality 42, parentWindow
+// 46. NavCBRec (254 bytes): version 0, context 2, window 6, customRect 10, previewRect 18, eventData 26, userAction 32.
+// A put dialog's reply gives the chosen folder as the selection and the file's name as saveFileName (offset 24).
+namespace {
+constexpr uint32_t kNavCBRecSize = 254;
+enum class NavKind { getFile, chooseFile, chooseFolder, chooseObject, putFile };
+struct NavDialog {
+    NavKind kind;
+    uint32_t flags = 0;
+    NSString *title = nil, *message = nil, *button = nil, *saveName = nil;
+    GuestAddr eventProc = 0, user = 0;
+    uint32_t action = 0;  // kNavUserAction...
+    std::vector<std::string> chosen;
+};
+std::mutex navDialogsLock;
+std::unordered_map<GuestAddr, NavDialog *> navDialogs;
+NavDialog *navDialogOf(GuestAddr handle) {
+    std::lock_guard guard(navDialogsLock);
+    auto it = navDialogs.find(handle);
+    return it == navDialogs.end() ? nullptr : it->second;
+}
+NSString *creationText(Call &c, GuestAddr options, uint32_t offset) {
+    if (!options) return nil;
+    id text = c.rt.bridge().toHost(c.mem.read<uint32_t>(options + offset));
+    return [text isKindOfClass:[NSString class]] ? [text copy] : nil;
+}
+// OSStatus NavCreate...Dialog(...): the record, and its handle written to the last argument.
+void createNavDialog(Call &c, NavKind kind, GuestAddr options, GuestAddr eventProc, GuestAddr user, GuestAddr out) {
+    auto *dialog = new NavDialog{kind};
+    if (options) {
+        dialog->flags = c.mem.read<uint32_t>(options + 2);
+        dialog->title = creationText(c, options, 14);
+        dialog->button = creationText(c, options, 18);
+        dialog->saveName = creationText(c, options, 26);
+        dialog->message = creationText(c, options, 30);
+    }
+    dialog->eventProc = eventProc, dialog->user = user;
+    GuestAddr handle = c.heap.calloc(1, 16);
+    {
+        std::lock_guard guard(navDialogsLock);
+        navDialogs[handle] = dialog;
+    }
+    if (out) c.mem.write<uint32_t>(out, handle);
+    c.ret(0);
+}
+// The panel for a dialog, run modally on the main thread; the paths chosen, none when cancelled.
+std::vector<std::string> runNavPanel(NavDialog *dialog) {
+    __block std::vector<std::string> chosen;
+    void (^work)(void) = ^{
+        bool save = dialog->kind == NavKind::putFile;
+        NSSavePanel *panel = save ? [NSSavePanel savePanel] : [NSOpenPanel openPanel];
+        if (dialog->title.length) panel.title = dialog->title;
+        if (dialog->message.length) panel.message = dialog->message;
+        if (dialog->button.length) panel.prompt = dialog->button;
+        if (save && dialog->saveName.length) panel.nameFieldStringValue = dialog->saveName;
+        if (!save) {
+            auto *open = (NSOpenPanel *)panel;
+            open.canChooseFiles = dialog->kind != NavKind::chooseFolder;
+            open.canChooseDirectories = dialog->kind == NavKind::chooseFolder || dialog->kind == NavKind::chooseObject;
+            open.allowsMultipleSelection = (dialog->flags & 0x80) != 0;  // kNavAllowMultipleFiles
+        }
+        NSModalResponse response = [panel runModal];
+        if (response != NSModalResponseOK) return;
+        if (save) {
+            if (panel.URL) chosen.push_back(panel.URL.fileSystemRepresentation);
+        } else {
+            for (NSURL *url in ((NSOpenPanel *)panel).URLs) chosen.push_back(url.fileSystemRepresentation);
+        }
+    };
+    if (pthread_main_np()) work();
+    else dispatch_sync(dispatch_get_main_queue(), work);
+    return chosen;
+}
+}  // namespace
+// NavCreateGetFileDialog(options, NavTypeListHandle, NavEventUPP, NavPreviewUPP, NavObjectFilterUPP, void *, NavDialogRef *)
+B32_THUNK(_NavCreateGetFileDialog) {
+    GuestAddr options = c.args.ptr();
+    c.args.ptr();
+    GuestAddr eventProc = c.args.ptr();
+    c.args.ptr(), c.args.ptr();
+    GuestAddr user = c.args.ptr(), out = c.args.ptr();
+    createNavDialog(c, NavKind::getFile, options, eventProc, user, out);
+}
+// NavCreateChooseFileDialog: the same arguments as NavCreateGetFileDialog.
+B32_THUNK(_NavCreateChooseFileDialog) {
+    GuestAddr options = c.args.ptr();
+    c.args.ptr();
+    GuestAddr eventProc = c.args.ptr();
+    c.args.ptr(), c.args.ptr();
+    GuestAddr user = c.args.ptr(), out = c.args.ptr();
+    createNavDialog(c, NavKind::chooseFile, options, eventProc, user, out);
+}
+// NavCreateChooseFolderDialog(options, NavEventUPP, NavObjectFilterUPP, void *, NavDialogRef *)
+B32_THUNK(_NavCreateChooseFolderDialog) {
+    GuestAddr options = c.args.ptr(), eventProc = c.args.ptr();
+    c.args.ptr();
+    GuestAddr user = c.args.ptr(), out = c.args.ptr();
+    createNavDialog(c, NavKind::chooseFolder, options, eventProc, user, out);
+}
+// NavCreateChooseObjectDialog(options, NavEventUPP, NavPreviewUPP, NavObjectFilterUPP, void *, NavDialogRef *)
+B32_THUNK(_NavCreateChooseObjectDialog) {
+    GuestAddr options = c.args.ptr(), eventProc = c.args.ptr();
+    c.args.ptr(), c.args.ptr();
+    GuestAddr user = c.args.ptr(), out = c.args.ptr();
+    createNavDialog(c, NavKind::chooseObject, options, eventProc, user, out);
+}
+// NavCreatePutFileDialog(options, OSType type, OSType creator, NavEventUPP, void *, NavDialogRef *)
+B32_THUNK(_NavCreatePutFileDialog) {
+    GuestAddr options = c.args.ptr();
+    c.args.u32(), c.args.u32();
+    GuestAddr eventProc = c.args.ptr(), user = c.args.ptr(), out = c.args.ptr();
+    createNavDialog(c, NavKind::putFile, options, eventProc, user, out);
+}
+// OSStatus NavDialogRun(NavDialogRef): under B32_AUTO_OK an open dialog is cancelled and a save goes to the program's
+// folder under the dialog's file name.
+B32_THUNK(_NavDialogRun) {
+    GuestAddr handle = c.args.ptr();
+    NavDialog *dialog = navDialogOf(handle);
+    if (!dialog) return c.ret(uint32_t(int32_t(-50)));
+    bool save = dialog->kind == NavKind::putFile;
+    if (getenv("B32_AUTO_OK")) {
+        dialog->chosen.clear();
+        if (save) dialog->chosen.push_back(programFolder() + "/" + (dialog->saveName.length ? std::string(dialog->saveName.UTF8String) : std::string("untitled")));
+    } else {
+        dialog->chosen = runNavPanel(dialog);
+    }
+    if (dialog->chosen.empty()) dialog->action = 1;  // kNavUserActionCancel
+    else if (save) dialog->action = 3;                // kNavUserActionSaveAs
+    else if (dialog->kind == NavKind::getFile) dialog->action = 2;  // kNavUserActionOpen
+    else dialog->action = 4;                          // kNavUserActionChoose
+    if (save && !dialog->chosen.empty()) dialog->saveName = @(dialog->chosen[0].c_str()).lastPathComponent;
+    log("NavDialogRun: %s", dialog->chosen.empty() ? "cancelled" : dialog->chosen[0].c_str());
+    if (GuestAddr proc = dialog->eventProc) {
+        GuestAddr record = c.heap.calloc(1, kNavCBRecSize);
+        c.mem.write<uint32_t>(record + 2, handle);
+        for (uint32_t message : {2u, 12u, 3u}) {  // kNavCBStart, kNavCBUserAction, kNavCBTerminate
+            c.mem.write<uint32_t>(record + 32, message == 12 ? dialog->action : 0);
+            c.cpu.call(proc, {message, record, dialog->user});
+        }
+        c.heap.free(record);
+    }
+    c.ret(0);
+}
+// NavUserAction NavDialogGetUserAction(NavDialogRef)
+B32_THUNK(_NavDialogGetUserAction) {
+    NavDialog *dialog = navDialogOf(c.args.ptr());
+    c.ret(dialog ? dialog->action : 0);
+}
+// OSStatus NavDialogGetReply(NavDialogRef, NavReplyRecord *): version 1; userCanceledErr after a cancel.
+B32_THUNK(_NavDialogGetReply) {
+    NavDialog *dialog = navDialogOf(c.args.ptr());
+    GuestAddr reply = c.args.ptr();
+    if (!dialog || !reply) return c.ret(uint32_t(int32_t(-50)));
+    if (dialog->chosen.empty()) {
+        finishNavReply(c, reply, std::vector<std::string>(), false);
+        return c.ret(uint32_t(int32_t(-128)));
+    }
+    if (dialog->kind == NavKind::putFile) {
+        std::string path = dialog->chosen[0];
+        struct stat st{};
+        bool exists = ::stat(path.c_str(), &st) == 0;
+        finishNavReply(c, reply, std::string(@(path.c_str()).stringByDeletingLastPathComponent.fileSystemRepresentation), exists);
+        c.mem.write<uint32_t>(reply + 24, c.rt.bridge().toGuest(@(path.c_str()).lastPathComponent));
+    } else {
+        finishNavReply(c, reply, dialog->chosen, false);
+    }
+    c.mem.write<uint16_t>(reply, 1);
+    c.ret(0);
+}
+// CFStringRef NavDialogGetSaveFileName(NavDialogRef)
+B32_THUNK(_NavDialogGetSaveFileName) {
+    NavDialog *dialog = navDialogOf(c.args.ptr());
+    c.ret(dialog && dialog->saveName ? c.rt.bridge().toGuest(dialog->saveName) : 0);
+}
+// OSStatus NavDialogSetSaveFileName(NavDialogRef, CFStringRef)
+B32_THUNK(_NavDialogSetSaveFileName) {
+    NavDialog *dialog = navDialogOf(c.args.ptr());
+    id text = c.rt.bridge().toHost(c.args.ptr());
+    if (dialog && [text isKindOfClass:[NSString class]]) dialog->saveName = [text copy];
+    c.ret(0);
+}
+// void NavDialogDispose(NavDialogRef)
+B32_THUNK(_NavDialogDispose) {
+    GuestAddr handle = c.args.ptr();
+    NavDialog *dialog = nullptr;
+    {
+        std::lock_guard guard(navDialogsLock);
+        if (auto it = navDialogs.find(handle); it != navDialogs.end()) dialog = it->second, navDialogs.erase(it);
+    }
+    if (!dialog) return;
+    delete dialog;
+    c.heap.free(handle);
+}
+// WindowRef NavDialogGetWindow(NavDialogRef): no Carbon window stands for the panel.
+B32_THUNK(_NavDialogGetWindow) { c.ret(0); }
+// OSErr NavCustomControl(NavDialogRef, NavCustomControlMessage, void *): accepted and ignored.
+B32_THUNK(_NavCustomControl) { c.ret(0); }
+// UInt32 NavLibraryVersion(void): 3.0.
+B32_THUNK(_NavLibraryVersion) { c.ret(0x03008000u); }
+// Boolean NavServicesAvailable(void)
+B32_THUNK(_NavServicesAvailable) { c.ret(1); }
 // OSErr AECountItems(const AEDescList *, long *count): a NavReplyRecord's selection made above; errAEWrongDataType
 // (-1703) for any other descriptor.
 B32_THUNK(_AECountItems) {
@@ -332,6 +554,19 @@ B32_THUNK(_AEGetNthPtr) {
     GuestAddr data = navListData(c, desc);
     if (!data) return c.ret(uint32_t(int32_t(-1703)));
     if (index < 1 || index > c.mem.read<int32_t>(data)) return c.ret(uint32_t(int32_t(-1701)));
+    if (desired == 'fsrf') {  // typeFSRef: made from the item's path
+        std::string path;
+        {
+            std::lock_guard guard(navListsLock);
+            if (auto it = navListPaths.find(data); it != navListPaths.end() && size_t(index) <= it->second.size()) path = it->second[index - 1];
+        }
+        if (path.empty()) return c.ret(uint32_t(int32_t(-1700)));
+        if (out && maximum >= 80) FSPathMakeRef(reinterpret_cast<const UInt8 *>(path.c_str()), fsRef(c, out), nullptr);
+        if (keyword) c.mem.write<uint32_t>(keyword, '****');
+        if (typeCode) c.mem.write<uint32_t>(typeCode, 'fsrf');
+        if (actual) c.mem.write<int32_t>(actual, 80);
+        return c.ret(0);
+    }
     if (desired != 'fss ' && desired != '****') return c.ret(uint32_t(int32_t(-1700)));
     GuestAddr spec = data + 4 + uint32_t(index - 1) * kSpecSize;
     if (out && maximum > 0)

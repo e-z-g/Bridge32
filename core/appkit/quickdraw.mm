@@ -2563,3 +2563,14 @@ void showAfterCopyInto(Runtime &rt, GuestAddr dstBase) {
 void showViewPortIfAny(Runtime &rt, GuestAddr port) {
     if (!b32::appkit::showCarbonWindowPort(rt, port)) showViewPort(rt, port);
 }
+// OSStatus QDGetDirtyRegion(CGrafPtr, RgnHandle): the whole port, as no dirty region is recorded here; every flush shows
+// the port entire (QDFlushPortBuffer). OSStatus QDSetDirtyRegion(CGrafPtr, RgnHandle): nothing to record (Picture
+// Puzzle's Real Studio framework).
+B32_THUNK(_QDGetDirtyRegion) {
+    GuestAddr port = c.args.ptr(), region = c.args.ptr();
+    if (!port || !region) return c.ret(uint32_t(int32_t(-50)));
+    GuestAddr r = port + b32::appkit::kPortRect;
+    setRectRegion(c, region, c.mem.read<int16_t>(r), c.mem.read<int16_t>(r + 2), c.mem.read<int16_t>(r + 4), c.mem.read<int16_t>(r + 6));
+    c.ret(0);
+}
+B32_THUNK(_QDSetDirtyRegion) { c.ret(0); }

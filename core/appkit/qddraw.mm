@@ -2637,3 +2637,18 @@ B32_THUNK(_InsetRect) {
     c.mem.write<int16_t>(r + 4, int16_t(c.mem.read<int16_t>(r + 4) - dv));
     c.mem.write<int16_t>(r + 6, int16_t(c.mem.read<int16_t>(r + 6) - dh));
 }
+// OSStatus ClipCGContextToRegion(CGContextRef, const Rect *portRect, RgnHandle): the context's clip narrowed to the
+// region's rectangles, the context's origin at the bottom left of portRect with no flip (Quickdraw.h). Real Studio's
+// framework finds it with CFBundleGetFunctionPointerForName and calls it without checking (Picture Puzzle).
+B32_THUNK(_ClipCGContextToRegion) {
+    auto ctx = (CGContextRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr portRect = c.args.ptr(), rgn = c.args.ptr();
+    if (!ctx || !portRect || !rgn) return c.ret(uint32_t(int32_t(-50)));
+    int left = c.mem.read<int16_t>(portRect + 2), bottom = c.mem.read<int16_t>(portRect + 4);
+    std::vector<CGRect> rects;
+    for (auto &q : b32::appkit::regionRects(c.mem, rgn))
+        rects.push_back(CGRectMake(q[1] - left, bottom - q[2], q[3] - q[1], q[2] - q[0]));
+    if (rects.empty()) CGContextClipToRect(ctx, CGRectZero);
+    else CGContextClipToRects(ctx, rects.data(), rects.size());
+    c.ret(0);
+}
