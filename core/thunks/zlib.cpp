@@ -100,6 +100,9 @@ B32_THUNK(_deflateReset) {
     GuestAddr g = c.args.ptr();
     z_stream *z = hostStream(g);
     if (!z) return c.ret(uint32_t(Z_STREAM_ERROR));
+    // The buffers the guest set before the reset are read first, or the store below would put back the ones from
+    // before (libtiff's ZIPPreEncode sets next_out and avail_out, then resets: Adanaxis's texture cache).
+    load(c, g, z);
     int rc = ::deflateReset(z);
     store(c, g, z);
     c.ret(uint32_t(rc));

@@ -16,6 +16,7 @@
 #include "core/Runtime.h"
 #if defined(B32_GUEST_PPC) || defined(B32_GUEST_MAC)
 #include "core/appkit/Carbon.h"
+#include "core/thunks/CTable.h"
 #import <Foundation/Foundation.h>
 #include <objc/message.h>
 #include <pthread.h>
@@ -197,6 +198,17 @@ struct HostIvarMirror {
 };
 
 // '^{__CFString=}' and friends: opaque CF-style struct pointers are objects.
+// CGL's context and pixel format: the guest holds a handle for each (a context's record, CGLChoosePixelFormat's
+// handle), and the host gets the object behind it (Quinn's +[CIContext contextWithCGLContext:pixelFormat:options:],
+// whose context had been copied as the record's struct, its dispatch table of guest addresses read as a pointer).
+// 1 for a context, 2 for a pixel format, 0 for neither.
+int cglKind(const Type &t) {
+    if (t.code != '^' || !t.pointee || !t.pointee->isStruct()) return 0;
+    if (t.pointee->name == "_CGLContextObject") return 1;
+    if (t.pointee->name == "_CGLPixelFormatObject") return 2;
+    return 0;
+}
+
 bool isCFRef(const Type &t) {
     if (t.code != '^' || !t.pointee || !t.pointee->isStruct() || !t.pointee->fields.empty()) return false;
     const std::string &n = t.pointee->name;
@@ -668,6 +680,15 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
         }
         storage[i].resize(std::max<size_t>(t.hostSize(), 8));
         if (!bytes) bytes = argumentBytes(t, words);
+#if defined(B32_GUEST_PPC) || defined(B32_GUEST_MAC)
+        if (int kind = cglKind(t)) {
+            uint32_t handle = gload<uint32_t>(bytes);
+            void *object = kind == 1 ? (void *)b32::appkit::cglFromGuest(handle) : handle ? hostPointer(handle) : nullptr;
+            std::memcpy(storage[i].data(), &object, sizeof object);
+            values[i] = storage[i].data();
+            continue;
+        }
+#endif
         if (t.code == '^' && !passesThrough(t) && !isCFRef(t)) {
             // Copy in/out through a host temporary laid out for the host.
             GuestAddr p = gload<uint32_t>(bytes);
@@ -789,6 +810,13 @@ afterCall:
     }
     // Zones have long been ignored (allocWithZone: takes any zone as the default one), and NULL is the default
     // zone, so a guest that asks an object for its zone gets that.
+#if defined(B32_GUEST_PPC) || defined(B32_GUEST_MAC)
+    if (int kind = cglKind(r)) {
+        void *object = *reinterpret_cast<void **>(result);
+        c.ret(!object ? 0 : kind == 1 ? b32::appkit::guestCGLHandle((CGLContextObj)object) : hostHandle(object));
+        return;
+    }
+#endif
     if (r.code == '^' && r.pointee && r.pointee->isStruct() && r.pointee->name == "_NSZone") {
         c.ret(0);
         return;
@@ -1122,6 +1150,15 @@ void trampolineEntry(ffi_cif *cif, void *ret, void **args, void *user) {
     std::vector<double> floats;  // for a guest with registers for them
     for (size_t i = 2; i < sig.args.size(); i++) {
         const Type &type = sig.args[i];
+#if defined(B32_GUEST_PPC) || defined(B32_GUEST_MAC)
+        // A CGL context or pixel format the host passes (a CAOpenGLLayer subclass's -copyCGLContextForPixelFormat:
+        // and -drawInCGLContext:pixelFormat:forLayerTime:displayTime:, Flash Player's in Snowball) as the guest's handle.
+        if (int kind = cglKind(type)) {
+            void *object = *static_cast<void **>(args[i]);
+            words.push_back(!object ? 0 : kind == 1 ? b32::appkit::guestCGLHandle((CGLContextObj)object) : hostHandle(object));
+            continue;
+        }
+#endif
         if (GuestAddr buffer = bounceIn(bridge, t->sel, sig, args, i, bounces)) {
             words.push_back(buffer);
             continue;
@@ -1174,6 +1211,14 @@ void trampolineEntry(ffi_cif *cif, void *ret, void **args, void *user) {
             std::memset(guest, 0, 4);
         }
     }
+#if defined(B32_GUEST_PPC) || defined(B32_GUEST_MAC)
+    if (int kind = cglKind(rt_)) {
+        uint32_t handle = gload<uint32_t>(guest);
+        void *object = kind == 1 ? (void *)b32::appkit::cglFromGuest(handle) : handle ? hostPointer(handle) : nullptr;
+        std::memcpy(ret, &object, sizeof object);
+        return;
+    }
+#endif
     alignas(16) uint8_t host[256] = {};
     bridge.toHostValue(rt_, guest, host);
     // libffi wants small integer results widened to a full ffi_arg.

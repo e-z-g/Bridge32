@@ -1039,6 +1039,9 @@ B32_OVERRIDE_WHEN(tracingFileManager, "fileExistsAtPath:") {
 __attribute__((weak)) CGLContextObj b32::appkit::cglFromGuest(uint32_t handle) {
     return handle ? (CGLContextObj)b32::hostPointer(handle) : nullptr;
 }
+__attribute__((weak)) uint32_t b32::appkit::guestCGLHandle(CGLContextObj context) {
+    return context ? b32::hostHandle(context) : 0;
+}
 B32_OVERRIDE("initWithCGLContextObj:") {
     void *object = b32::appkit::cglFromGuest(o.args.u32());
     returnObject(o, send(o, object));

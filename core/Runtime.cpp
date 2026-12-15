@@ -351,6 +351,42 @@ void loadHostLibrary(const std::string &path) {
 
 std::string Runtime::findGuestLibrary(const std::string &installName, const std::string &loader) const {
     auto readable = [](const std::string &path) { return access(path.c_str(), R_OK) == 0; };
+    // A copy of an app that lost its symbolic links (on ADDL6TB: Vertigo's Cg.framework has only Versions/1.0/Cg,
+    // Adanaxis only libSDL-1.2.0.11.0.dylib where it links libSDL-1.2.0.dylib) has the file the link pointed at:
+    // a framework's one version, or the one file named as the library with more version numbers. dyld would stop
+    // on such a copy; here the file is used, and logged.
+    auto relinked = [&](const std::string &path) -> std::string {
+        size_t slash = path.rfind('/');
+        if (slash == std::string::npos) return {};
+        std::string dir = path.substr(0, slash), leaf = path.substr(slash + 1), found;
+        int count = 0;
+        size_t framework = path.rfind("/" + leaf + ".framework/");
+        if (framework != std::string::npos) {
+            std::string versions = path.substr(0, framework) + "/" + leaf + ".framework/Versions";
+            if (DIR *d = opendir(versions.c_str())) {
+                while (dirent *e = readdir(d)) {
+                    std::string name = e->d_name;
+                    if (name == "." || name == ".." || name == "Current") continue;
+                    if (readable(versions + "/" + name + "/" + leaf)) found = versions + "/" + name + "/" + leaf, count++;
+                }
+                closedir(d);
+            }
+        } else if (leaf.size() > 6 && leaf.compare(leaf.size() - 6, 6, ".dylib") == 0) {
+            std::string stem = leaf.substr(0, leaf.size() - 6) + ".";
+            if (DIR *d = opendir(dir.c_str())) {
+                while (dirent *e = readdir(d)) {
+                    std::string name = e->d_name;
+                    if (name.size() > stem.size() + 6 && name.compare(0, stem.size(), stem) == 0 &&
+                        name.compare(name.size() - 6, 6, ".dylib") == 0)
+                        found = dir + "/" + name, count++;
+                }
+                closedir(d);
+            }
+        }
+        if (count != 1) return {};
+        log("%s is missing (a lost link?): %s used", path.c_str(), found.c_str());
+        return found;
+    };
     std::string loaderDir = loader.empty() ? mainDir_ : loader.substr(0, loader.rfind('/'));
     // DYLD_FRAMEWORK_PATH as the guest set it, searched first for a framework, from Name.framework on, as dyld does
     // (an @executable_path name too): Titanium Desktop's starter points it at its runtime folder, which holds
@@ -371,10 +407,12 @@ std::string Runtime::findGuestLibrary(const std::string &installName, const std:
     if (installName.rfind("@loader_path/", 0) == 0) {
         std::string path = loaderDir + installName.substr(std::strlen("@loader_path"));
         if (readable(path)) return path;
+        if (std::string found = relinked(path); !found.empty()) return found;
     }
     if (installName.rfind("@executable_path/", 0) == 0) {
         std::string path = mainDir_ + installName.substr(std::strlen("@executable_path"));
         if (readable(path)) return path;
+        if (std::string found = relinked(path); !found.empty()) return found;
     }
     // @rpath, in the run-path folders of the images loading it, innermost first.
     if (installName.rfind("@rpath/", 0) == 0) {
