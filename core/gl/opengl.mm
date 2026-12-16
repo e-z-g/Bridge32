@@ -1037,7 +1037,9 @@ B32_THUNK(_CGLFlushDrawable) {
     b32::gl::anaglyphBeforePresent();
     countPresent();
     snapshotIfAsked();
-    c.ret(uint32_t(CGLFlushDrawable(b32::appkit::cglFromGuest(c.args.u32()))));
+    CGLContextObj context = b32::appkit::cglFromGuest(c.args.u32());
+    b32::appkit::showPendingFullScreen(context);
+    c.ret(uint32_t(CGLFlushDrawable(context)));
     b32::gl::retinaAfterPresent();
 }
 

@@ -831,6 +831,7 @@ B32_THUNK(_CGDataProviderCreateWithURL) {
 namespace {
 std::atomic<int> displayCaptures{0};
 }
+bool b32::appkit::displaysCaptured() { return displayCaptures > 0; }
 B32_THUNK(_CGDisplayCaptureWithOptions) { displayCaptures++; c.ret(0); }
 B32_THUNK(_CGDisplayIsCaptured) { c.ret(displayCaptures > 0 ? 1u : 0u); }
 B32_THUNK(_CGCaptureAllDisplays) { displayCaptures++; c.ret(0); }

@@ -118,6 +118,15 @@ void pumpForPresent();
 // A guest's CGLContextObj (a context record CGLCreateContext made, an AGL context's record, or a host handle) as the
 // host's, and the other way.
 CGLContextObj cglFromGuest(uint32_t handle);
+// Whether the guest holds a display captured (CGDisplayCapture, CGCaptureAllDisplays) (macsys.mm).
+bool displaysCaptured();
+// A full-screen CGL context made while no display is captured reads the screen (Apple's OpenGLScreenCapture way):
+// glReadPixels from its front buffer gives the guest's screen picture, until it first flushes, when it is shown full
+// screen (agl.mm). True when the read was answered so.
+bool readScreenForContext(Call &c, CGLContextObj context, int x, int y, int width, int height, unsigned format,
+                          unsigned type, void *pixels);
+// Called before a context's first flush: a screen-reading context is shown full screen.
+void showPendingFullScreen(CGLContextObj context);
 // The folder of the guest program's own file (Contents/MacOS, or B32Guest/MacOS in an older wrapper).
 std::string guestProgramFolder();
 // Whether a handle is a Carbon window, control (HIView) or menu made here: on a Mac each is a CF type (an HIObject),

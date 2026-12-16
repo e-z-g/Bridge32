@@ -12,6 +12,7 @@
 #include <OpenGL/glext.h>
 
 #include <cstring>
+#include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -634,6 +635,7 @@ B32_THUNK(_CGLCreateContext) {
     c.mem.write<uint32_t>(out, record);
     c.ret(uint32_t(error));
 }
+namespace { void forgetScreenReader(CGLContextObj cgl); }
 B32_THUNK(_CGLDestroyContext) {
     uint32_t handle = c.args.u32();
     CGLContextObj context = b32::appkit::cglFromGuest(handle);
@@ -644,7 +646,7 @@ B32_THUNK(_CGLDestroyContext) {
         [cglWrappers() removeObjectForKey:[NSValue valueWithPointer:context]];
         c.heap.free(handle);
     }
-    if (context) CGLDestroyContext(context);
+    if (context) forgetScreenReader(context), CGLDestroyContext(context);
     c.ret(0);
 }
 // The rest of CGL's context calls a Wine port makes (TransGaming's Cider: GTA Vice City), on the host's context
@@ -754,10 +756,16 @@ B32_THUNK(_CGLGetParameter) {
 // CGLError CGLSetFullScreen(CGLContextObj) and CGLSetFullScreenOnDisplay(ctx, displayMask): a context
 // can no longer take over a display, so the context draws into the full-screen view instead, as an
 // AGL one does (aglSetFullScreen), at the size of the mode the game switched to.
+//
+// Made while no display is captured, the context reads the screen instead: Apple's OpenGLScreenCapture sample (and
+// Picture Puzzle's plug-in, cutting its picture into pieces) makes a full-screen context, sets the front buffer to read
+// and calls glReadPixels, which gave what the screen showed. Such a context gets no view until it first flushes, so
+// no black full-screen window covers the guest's, and until then glReadPixels from its front buffer gives the guest's
+// screen picture (the screen's pixel map, where the guest's windows are drawn).
 namespace {
-void setCGLFullScreen(Call &c) {
-    CGLContextObj cgl = b32::appkit::cglFromGuest(c.args.u32());
-    if (!cgl) return c.ret(uint32_t(kCGLBadContext));
+std::mutex screenReadersLock;
+std::set<CGLContextObj> screenReaders;
+void showFullScreen(CGLContextObj cgl) {
     // An NSOpenGLContext over the same CGL context, kept as long as the guest runs, to hold the view.
     NSMutableDictionary<NSValue *, NSOpenGLContext *> *wrappers = cglWrappers();
     NSValue *key = [NSValue valueWithPointer:cgl];
@@ -773,9 +781,76 @@ void setCGLFullScreen(Call &c) {
     }
     [context update];
     log("CGLSetFullScreen %d x %d", width, height);
+}
+void setCGLFullScreen(Call &c) {
+    CGLContextObj cgl = b32::appkit::cglFromGuest(c.args.u32());
+    if (!cgl) return c.ret(uint32_t(kCGLBadContext));
+    if (!b32::appkit::displaysCaptured()) {
+        std::lock_guard guard(screenReadersLock);
+        screenReaders.insert(cgl);
+        return c.ret(uint32_t(kCGLNoError));
+    }
+    showFullScreen(cgl);
     c.ret(uint32_t(kCGLNoError));
 }
+bool isScreenReader(CGLContextObj cgl) {
+    std::lock_guard guard(screenReadersLock);
+    return screenReaders.count(cgl) != 0;
+}
+void forgetScreenReader(CGLContextObj cgl) {
+    std::lock_guard guard(screenReadersLock);
+    screenReaders.erase(cgl);
+}
 }  // namespace
+void b32::appkit::showPendingFullScreen(CGLContextObj cgl) {
+    if (!cgl || !isScreenReader(cgl)) return;
+    forgetScreenReader(cgl);
+    showFullScreen(cgl);
+}
+// The guest's screen picture into glReadPixels's buffer: BGRA or RGBA bytes (GL_UNSIGNED_BYTE, or for BGRA
+// GL_UNSIGNED_INT_8_8_8_8_REV, the same bytes on a little-endian guest), rows from the bottom, the pack row length and
+// alignment kept, and black outside the screen.
+bool b32::appkit::readScreenForContext(Call &c, CGLContextObj cgl, int x, int y, int width, int height, unsigned format,
+                                       unsigned type, void *pixels) {
+    if (!cgl || !pixels || width <= 0 || height <= 0 || !isScreenReader(cgl)) return false;
+    GLint readBuffer = 0;
+    glGetIntegerv(GL_READ_BUFFER, &readBuffer);
+    if (readBuffer != GL_FRONT) return false;
+    bool bgra = format == GL_BGRA && (type == GL_UNSIGNED_INT_8_8_8_8_REV || type == GL_UNSIGNED_BYTE);
+    bool rgba = format == GL_RGBA && type == GL_UNSIGNED_BYTE;
+    if (!bgra && !rgba) return false;
+    GuestMemory &mem = c.mem;
+    GuestAddr map = mem.read<uint32_t>(screenPixMap(c.rt));
+    GuestAddr base = map ? mem.read<uint32_t>(map) : 0;
+    if (!base) return false;
+    uint32_t rowBytes = mem.read<uint16_t>(map + 4) & 0x3FFF;
+    int top = mem.read<int16_t>(map + 6), left = mem.read<int16_t>(map + 8);
+    int bottom = mem.read<int16_t>(map + 10), right = mem.read<int16_t>(map + 12);
+    GLint rowLength = 0, alignment = 4;
+    glGetIntegerv(GL_PACK_ROW_LENGTH, &rowLength);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+    size_t stride = size_t(rowLength > 0 ? rowLength : width) * 4;
+    if (alignment > 1) stride = (stride + alignment - 1) / alignment * alignment;
+    const uint8_t *screen = mem.ptr<uint8_t>(base);
+    int height0 = bottom - top;
+    for (int j = 0; j < height; j++) {
+        uint8_t *row = static_cast<uint8_t *>(pixels) + size_t(j) * stride;
+        int sy = top + (height0 - 1 - (y + j));  // GL's rows count up from the screen's bottom
+        for (int i = 0; i < width; i++) {
+            int sx = left + x + i;
+            uint8_t *out = row + size_t(i) * 4;
+            if (sy < top || sy >= bottom || sx < left || sx >= right) {
+                out[0] = out[1] = out[2] = 0, out[3] = 255;
+                continue;
+            }
+            const uint8_t *p = screen + size_t(sy - top) * rowBytes + size_t(sx - left) * 4;  // B, G, R, x
+            if (bgra) out[0] = p[0], out[1] = p[1], out[2] = p[2];
+            else out[0] = p[2], out[1] = p[1], out[2] = p[0];
+            out[3] = 255;
+        }
+    }
+    return true;
+}
 B32_THUNK(_CGLSetFullScreen) { setCGLFullScreen(c); }
 B32_THUNK(_CGLSetFullScreenOnDisplay) { setCGLFullScreen(c); }
 // CGLError CGLQueryRendererInfo(display mask, CGLRendererInfoObj *out, GLint *count)

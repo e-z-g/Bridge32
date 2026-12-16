@@ -408,6 +408,7 @@ RETINA_THUNK(_glReadPixels) {
     GLsizei width = c.args.i32(), height = c.args.i32();
     GLenum format = c.args.u32(), type = c.args.u32();
     void *pixels = packPointer(c, c.args.ptr());
+    if (b32::appkit::readScreenForContext(c, CGLGetCurrentContext(), x, y, width, height, format, type, pixels)) return;
     int scale = readScale();
     if (scale > 1 && isDepthOrStencil(format)) {
         dropToOne("the program reads the screen's depth or stencil");
