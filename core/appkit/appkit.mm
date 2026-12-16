@@ -503,6 +503,21 @@ bool assumeActive(id receiver) {
 }
 }  // namespace
 B32_OVERRIDE_WHEN(assumeActive, "isActive") { o.c.ret(1u); }
+// The application does become active for a moment when it starts and then resigns, as another is in front. Each
+// resign is answered with a new NSApplicationDidBecomeActiveNotification: BlitzMax's application delegate turns the
+// resign into EVENT_APPSUSPEND, and CounterStrike2D took no clicks while suspended.
+namespace {
+__attribute__((constructor)) void reactivateAfterResign() {
+    if (!getenv("B32_ASSUME_ACTIVE")) return;
+    [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil
+                                                usingBlock:^(NSNotification *) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (NSApp.active) return;
+            [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidBecomeActiveNotification object:NSApp];
+        });
+    }];
+}
+}  // namespace
 // With it, the frontmost visible window says it is key and main, as it would be in the active application: G5's KD
 // layer (Stand O'Food 3) waits while its window isn't key, and PTK while it isn't main.
 namespace {
