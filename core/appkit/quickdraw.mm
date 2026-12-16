@@ -2450,7 +2450,13 @@ struct ViewPort {
 std::mutex viewPortsLock;
 std::unordered_map<GuestAddr, ViewPort> viewPorts;        // port -> its view and pixels
 std::unordered_map<void *, GuestAddr> portOfView;          // NSView * -> port
-std::unordered_map<GuestAddr, std::atomic<bool> *> showPending;  // port -> a layer update already queued
+// A port's pixels as copied at the guest's flush, waiting for the main thread to put them in the view; a block is queued
+// only while none is waiting, and it shows the newest copy.
+struct PendingPicture {
+    std::mutex lock;
+    CFDataRef data = nullptr;
+};
+std::unordered_map<GuestAddr, PendingPicture *> showPending;  // port -> its picture waiting to be shown
 
 bool isQuickDrawView(id receiver) {
     static Class quickDrawView = objc_getClass("NSQuickDrawView");
@@ -2478,7 +2484,7 @@ GuestAddr viewPortOf(Runtime &rt, NSView *view) {
     GuestAddr port = newWorldPort(rt, viewMap, portRect);
     viewPorts[port] = {view, base, width, height, rowBytes, above};
     portOfView[(__bridge void *)view] = port;
-    showPending[port] = new std::atomic<bool>(false);
+    showPending[port] = new PendingPicture;
     [view retain];
     log("NSQuickDrawView port 0x%08x: %ux%u, %u rows of window frame above", port, width, height, above);
     return port;
@@ -2492,10 +2498,12 @@ GuestAddr viewPortWithBase(GuestAddr base) {
     return 0;
 }
 
-// Puts a view port's pixels in its view, on the main thread; one update queued at a time.
+// Puts a view port's pixels in its view. They are copied here, when the guest flushes, and shown on the main thread:
+// copied there instead, they were whatever the guest had drawn since, and Kuklomenos, which erases each frame by
+// drawing it again in black after SDL_Flip, showed an empty field most of the time.
 void showViewPort(Runtime &rt, GuestAddr port) {
     ViewPort vp;
-    std::atomic<bool> *pending;
+    PendingPicture *pending;
     {
         std::lock_guard guard(viewPortsLock);
         auto it = viewPorts.find(port);
@@ -2503,10 +2511,23 @@ void showViewPort(Runtime &rt, GuestAddr port) {
         vp = it->second;
         pending = showPending[port];
     }
-    if (pending->exchange(true)) return;
-    GuestMemory *mem = &rt.mem();
+    CFDataRef copied = CFDataCreate(nullptr, rt.mem().ptr<UInt8>(vp.base + vp.above * vp.rowBytes),
+                                    CFIndex(size_t(vp.rowBytes) * vp.height));
+    {
+        std::lock_guard guard(pending->lock);
+        bool queued = pending->data != nullptr;
+        if (queued) CFRelease(pending->data);
+        pending->data = copied;
+        if (queued) return;
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
-        pending->store(false);
+        CFDataRef data;
+        {
+            std::lock_guard guard(pending->lock);
+            data = pending->data;
+            pending->data = nullptr;
+        }
+        if (!data) return;
         // A view made smaller after its port was made (an SDL 1.2 game setting a smaller video mode in the same
         // window: Fish Fillets' levels) shows the part of the pixels it now covers; the guest still writes rows of
         // the port's rowBytes. Scaling the whole port into it shrank the picture and kept the old one's edges.
@@ -2516,8 +2537,6 @@ void showViewPort(Runtime &rt, GuestAddr port) {
             width = std::min(width, uint32_t(now.width));
             height = std::min(height, uint32_t(now.height));
         }
-        size_t bytes = size_t(vp.rowBytes) * height;
-        CFDataRef data = CFDataCreate(nullptr, mem->ptr<UInt8>(vp.base + vp.above * vp.rowBytes), CFIndex(bytes));
         CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
         CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
 #if defined(B32_GUEST_BIG_ENDIAN)
