@@ -2555,6 +2555,9 @@ B32_THUNK(_GetFrontProcess) {
     c.ret(0);
 }
 B32_THUNK(_SetFrontProcess) { c.ret(0); }
+// OSStatus SetFrontProcessWithOptions(const ProcessSerialNumber *, OptionBits): as SetFrontProcess (Qt 4 on a click
+// in its window: Kakuro Nichiyou).
+B32_THUNK(_SetFrontProcessWithOptions) { c.ret(0); }
 // OSErr ShowHideProcess(const ProcessSerialNumber *, Boolean visible): the program's windows stay as they are.
 B32_THUNK(_ShowHideProcess) {
     c.args.ptr();

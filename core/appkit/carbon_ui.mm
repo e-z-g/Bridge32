@@ -2620,8 +2620,7 @@ B32_THUNK(_HIViewSetZOrder) {
     c.ret(0);
 }
 namespace {
-void drawViewWithContext(Call &c, CControl *control);
-void subtree(CControl *top, std::vector<CControl *> &out);
+void drawViewWithContext(Call &c, CControl *control, NSRect clip = NSZeroRect);
 // A view of the program's own class marked to be drawn is drawn by its handlers, with the views in it, when the main
 // run loop next comes round, as HIToolbox drew a compositing window's invalid views from its event loop: Qt 4's
 // Carbon widgets mark their views (HIViewSetNeedsDisplayInRegion) and draw only on the kEventControlDraw that
@@ -2636,33 +2635,41 @@ bool hasOwnDrawHandler(CControl *control) {
             if (cls == kClassControl && kind == 4) return true;
     return false;
 }
-// The views stacked above a view that overlap it, each with the shown views in it, bottom to top, of those drawn by
-// handlers of their own. They are drawn again after the view, which draws straight into the window's pixels, as
-// HIToolbox composited a window's views in their order: Kakuro Nichiyou's editor spin box, under its scroll area,
-// drew its text field over the logo each time the field's cursor blinked.
-void addShownViews(NSView *v, std::vector<NSView *> &out) {
-    if (v.hidden) return;
-    out.push_back(v);
-    for (NSView *sub in v.subviews) addShownViews(sub, out);
-}
-void ownViewsAbove(CControl *top, std::vector<CControl *> &out) {
-    NSView *view = top->view, *content = top->window ? top->window->content : nil;
-    if (!view || !content) return;
-    __block std::vector<NSView *> views;
-    runOnMainThread(^{
-        NSRect mine = [view convertRect:view.bounds toView:content];
-        for (NSView *v = view; v != content && v.superview; v = v.superview) {
-            NSArray *siblings = v.superview.subviews;
-            for (NSUInteger j = [siblings indexOfObjectIdenticalTo:v] + 1; j < siblings.count; j++) {
-                NSView *s = siblings[j];
-                if (!s.hidden && NSIntersectsRect([s convertRect:s.bounds toView:content], mine)) addShownViews(s, views);
-            }
-        }
-    });
-    for (NSView *v : views) {
-        auto it = controlByView.find((void *)v);
-        if (it != controlByView.end() && (it->second->ownClass || hasOwnDrawHandler(it->second))) out.push_back(it->second);
+// The shown views over a rect of a window's content, bottom to top in the order they are stacked, each with the part
+// of the rect it shows (content coordinates): a hidden view and the views in it are left out, and a view shows only
+// within the views it is in.
+void addViewsInRect(NSView *v, NSRect visible, NSView *content, NSRect r, std::vector<std::pair<NSView *, NSRect>> &out) {
+    for (NSView *sub in v.subviews) {
+        if (sub.hidden) continue;
+        NSRect shown = NSIntersectionRect(visible, [sub convertRect:sub.bounds toView:content]);
+        NSRect part = NSIntersectionRect(shown, r);
+        if (NSIsEmptyRect(part)) continue;
+        out.push_back({sub, part});
+        addViewsInRect(sub, shown, content, r, out);
     }
+}
+// A rect of a window's content drawn again by the views over it that draw with handlers of their own, bottom to top,
+// each clipped to the rect, as HIToolbox composited the invalid part of a window. The views draw straight into the
+// window's pixels, so a view drawn alone covered the views stacked above it (Kakuro Nichiyou's editor spin box, under
+// its scroll area, drew over the logo each time its text field's cursor blinked) and left no background behind a
+// view that draws none (the status bar's text over its last message).
+void drawWindowRect(Call &c, CWindow *w, NSRect r) {
+    NSView *content = w->content;
+    if (!content) return;
+    __block std::vector<std::pair<NSView *, NSRect>> found;
+    runOnMainThread(^{ addViewsInRect(content, content.bounds, content, r, found); });
+    for (auto &[v, part] : found) {
+        auto it = controlByView.find((void *)v);
+        if (it == controlByView.end()) continue;
+        CControl *k = it->second;
+        if (k->window == w && (k->ownClass || hasOwnDrawHandler(k))) drawViewWithContext(c, k, part);
+    }
+}
+NSRect contentRectOf(CControl *control) {
+    __block NSRect r = NSZeroRect;
+    NSView *view = control->view, *content = control->window ? control->window->content : nil;
+    if (view && content) runOnMainThread(^{ r = [view convertRect:view.bounds toView:content]; });
+    return r;
 }
 void queueOwnDraw(CControl *control) {
     if (control->drawQueued || !(control->ownClass || hasOwnDrawHandler(control))) return;
@@ -2673,14 +2680,24 @@ void queueOwnDraw(CControl *control) {
         Runtime &rt = b32::objc::Bridge::shared()->runtime();
         Cpu &cpu = Runtime::threadCpu();
         Call c{rt, cpu, rt.mem(), rt.heap(), Args(cpu), "kEventControlDraw"};
-        std::vector<CControl *> views;
-        subtree(control, views);
-        for (CControl *v : views)
-            if (![(NSView *)v->view isHidden]) drawViewWithContext(c, v);
-        std::vector<CControl *> above;
-        ownViewsAbove(control, above);
-        for (CControl *v : above) drawViewWithContext(c, v);
+        drawWindowRect(c, control->window, contentRectOf(control));
         showWindowPixels(rt, control->window);
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+// The whole of a compositing window's content drawn again when the main run loop next comes round.
+void queueWindowDraw(GuestAddr handle) {
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+        CWindow *w = windowOf(handle);
+        if (!w || !w->content) return;
+        Runtime &rt = b32::objc::Bridge::shared()->runtime();
+        Cpu &cpu = Runtime::threadCpu();
+        Call c{rt, cpu, rt.mem(), rt.heap(), Args(cpu), "kEventControlDraw"};
+        __block NSRect all;
+        NSView *content = w->content;
+        runOnMainThread(^{ all = content.bounds; });
+        drawWindowRect(c, w, all);
+        showWindowPixels(rt, w);
     });
     CFRunLoopWakeUp(CFRunLoopGetMain());
 }
@@ -3015,6 +3032,10 @@ void setWindowBoundsNow(Call &c, CWindow *w, NSRect rect) {
         });
         b32::appkit::syncWindowPort(c.rt, w->handle);  // the port follows
         sendBoundsChanged(c, w, before);
+        // A compositing window's views are drawn again when its size changes, as HIToolbox invalidated its content.
+        // Qt 4 marks only the views it changes, and the margins Kakuro Nichiyou's window gained when a puzzle opened
+        // stayed black.
+        if (w->compositing && !NSEqualSizes(before.size, globalBounds(w).size)) queueWindowDraw(w->handle);
     }
     c.ret(0);
 }
@@ -4105,6 +4126,47 @@ B32_THUNK(_HIViewGetSubviewHit) {
     if (out && it != controlByView.end()) c.mem.write<uint32_t>(out, it->second->handle);
     c.ret(0);
 }
+// OSStatus HIViewGetViewForMouseEvent(HIViewRef, EventRef, HIViewRef *out): the deepest shown view in the given one
+// under the event's mouse location (kEventParamMouseLocation, global; the mouse's place now when the event has
+// none), or the given view itself. Qt 4 asks it for each click (Kakuro Nichiyou's cells).
+namespace {
+NSView *deepestControlView(NSView *v, NSPoint p) {  // p in v's coordinates
+    for (NSView *sub in v.subviews.reverseObjectEnumerator) {
+        if (sub.hidden || !NSPointInRect(p, sub.frame)) continue;
+        if (NSView *found = deepestControlView(sub, [v convertPoint:p toView:sub])) return found;
+    }
+    return controlByView.count((void *)v) ? v : nil;
+}
+}  // namespace
+B32_THUNK(_HIViewGetViewForMouseEvent) {
+    CControl *control = controlOf(c.args.ptr());
+    GuestAddr eventRef = c.args.ptr(), out = c.args.ptr();
+    if (!control || !control->view) return c.ret(uint32_t(kControlNotFound));
+    NSPoint where = globalMouse();
+    if (auto it = events.find(eventRef); it != events.end()) {
+        auto &params = it->second->params;
+        if (auto p = params.find(kMouseLocationParam); p != params.end() && p->second.size() == 8) {
+            uint32_t words[2];
+            std::memcpy(words, p->second.data(), 8);
+            float xy[2];
+            for (int i = 0; i < 2; i++) {
+                words[i] = GuestMemory::inGuestOrder(words[i]);
+                std::memcpy(&xy[i], &words[i], 4);
+            }
+            where = NSMakePoint(xy[0], xy[1]);
+        }
+    }
+    __block NSView *hit = nil;
+    if (CWindow *w = control->window) {
+        NSRect g = globalBounds(w);
+        NSPoint inContent = NSMakePoint(where.x - g.origin.x, where.y - g.origin.y);
+        NSView *view = control->view, *content = w->content;
+        runOnMainThread(^{ hit = deepestControlView(view, [view convertPoint:inContent fromView:content]); });
+    }
+    auto it = hit ? controlByView.find((void *)hit) : controlByView.end();
+    if (out) c.mem.write<uint32_t>(out, it != controlByView.end() ? it->second->handle : control->handle);
+    c.ret(0);
+}
 // OSStatus HIViewSetFrame(HIViewRef, const HIRect *), HIViewSetVisible(HIViewRef, Boolean), HIViewSetNeedsDisplay(
 // HIViewRef, Boolean)
 B32_THUNK(_HIViewSetFrame) {
@@ -4187,22 +4249,10 @@ B32_THUNK(_HIViewSetNeedsDisplayInRegion) {
 }
 namespace {
 constexpr uint32_t kCGContextParam = fourCC("cntx"), kRgnHandleParam = fourCC("rgnh");
-// The controls in a view's subtree, the view first, in the order their NSViews are stacked.
-void subtree(CControl *top, std::vector<CControl *> &out) {
-    out.push_back(top);
-    if (!top->window) return;
-    __block std::vector<NSView *> children;
-    NSView *view = top->view;
-    runOnMainThread(^{
-        for (NSView *child in view.subviews) children.push_back(child);
-    });
-    for (NSView *child : children)
-        for (CControl *control : top->window->controls)
-            if (control->view == child && control != top) subtree(control, out);
-}
 // kEventControlDraw (4) for a view with handlers of its own, with a CGContext over its place in the screen's pixels:
-// origin at the view's top left, y down, as HIToolbox gives a compositing view. The region is the view's bounds.
-void drawViewWithContext(Call &c, CControl *control) {
+// origin at the view's top left, y down, as HIToolbox gives a compositing view. The context is clipped to the part to
+// draw, the clip given (content coordinates) or the whole view, and the region is that part.
+void drawViewWithContext(Call &c, CControl *control, NSRect clip) {
     CWindow *w = control->window;
     if (!w || !control->target) return;
     GuestMemory &mem = c.mem;
@@ -4233,9 +4283,14 @@ void drawViewWithContext(Call &c, CControl *control) {
     if (!ctx) return;
     CGContextTranslateCTM(ctx, vx - cx, ch + (cy - vy));
     CGContextScaleCTM(ctx, 1, -1);
+    // The part to draw, in the view's coordinates: the clip given (content coordinates), or the whole view.
+    NSRect part = NSIsEmptyRect(clip) ? NSMakeRect(0, 0, vw, vh) : NSOffsetRect(clip, -frame.origin.x, -frame.origin.y);
+    part = NSIntegralRect(NSIntersectionRect(part, NSMakeRect(0, 0, vw, vh)));
+    if (NSIsEmptyRect(part)) return CGContextRelease(ctx);
+    CGContextClipToRect(ctx, part);
     GuestAddr region = c.heap.calloc(1, 10), rgn = c.heap.calloc(1, 4);
     mem.write<uint32_t>(rgn, region);
-    const int16_t box[5] = {10, 0, 0, int16_t(vh), int16_t(vw)};
+    const int16_t box[5] = {10, int16_t(NSMinY(part)), int16_t(NSMinX(part)), int16_t(NSMaxY(part)), int16_t(NSMaxX(part))};
     mem.writeArray<int16_t>(region, box, 5);
     GuestAddr guestContext = c.rt.bridge().toGuest((id)ctx);
     GuestAddr event = makeEvent(c.rt, kClassControl, 4);
@@ -4251,13 +4306,10 @@ void drawViewWithContext(Call &c, CControl *control) {
 B32_THUNK(_HIViewRender) {
     CControl *control = controlOf(c.args.ptr());
     if (!control) return c.ret(uint32_t(kControlNotFound));
-    std::vector<CControl *> views;
-    subtree(control, views);
-    for (CControl *v : views) drawViewWithContext(c, v);
-    std::vector<CControl *> above;
-    ownViewsAbove(control, above);
-    for (CControl *v : above) drawViewWithContext(c, v);
-    if (control->window) showWindowPixels(c.rt, control->window);
+    if (control->window) {
+        drawWindowRect(c, control->window, contentRectOf(control));
+        showWindowPixels(c.rt, control->window);
+    }
     c.ret(0);
 }
 // OSErr GetRootControl(WindowRef, ControlRef *): the root view, as HIViewGetRoot.

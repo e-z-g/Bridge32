@@ -344,6 +344,7 @@ struct NavDialog {
     GuestAddr eventProc = 0, user = 0;
     uint32_t action = 0;  // kNavUserAction...
     std::vector<std::string> chosen;
+    std::string location;  // the folder the panel starts in, from kNavCtlSetLocation
 };
 std::mutex navDialogsLock;
 std::unordered_map<GuestAddr, NavDialog *> navDialogs;
@@ -386,6 +387,7 @@ std::vector<std::string> runNavPanel(NavDialog *dialog) {
         if (dialog->message.length) panel.message = dialog->message;
         if (dialog->button.length) panel.prompt = dialog->button;
         if (save && dialog->saveName.length) panel.nameFieldStringValue = dialog->saveName;
+        if (!dialog->location.empty()) panel.directoryURL = [NSURL fileURLWithPath:@(dialog->location.c_str()) isDirectory:YES];
         if (!save) {
             auto *open = (NSOpenPanel *)panel;
             open.canChooseFiles = dialog->kind != NavKind::chooseFolder;
@@ -445,13 +447,20 @@ B32_THUNK(_NavCreatePutFileDialog) {
     createNavDialog(c, NavKind::putFile, options, eventProc, user, out);
 }
 // OSStatus NavDialogRun(NavDialogRef): under B32_AUTO_OK an open dialog is cancelled and a save goes to the program's
-// folder under the dialog's file name.
+// folder under the dialog's file name. B32_AUTO_OPEN=PATH, for test runs, answers an open dialog with that file (a
+// relative path from the folder the dialog starts in); scripted clicks do not reach the open panel, which macOS shows
+// from another process.
 B32_THUNK(_NavDialogRun) {
     GuestAddr handle = c.args.ptr();
     NavDialog *dialog = navDialogOf(handle);
     if (!dialog) return c.ret(uint32_t(int32_t(-50)));
     bool save = dialog->kind == NavKind::putFile;
-    if (getenv("B32_AUTO_OK")) {
+    const char *autoOpen = getenv("B32_AUTO_OPEN");
+    if (autoOpen && *autoOpen && !save) {
+        std::string path = autoOpen;
+        if (path[0] != '/' && !dialog->location.empty()) path = dialog->location + "/" + path;
+        dialog->chosen = {path};
+    } else if (getenv("B32_AUTO_OK")) {
         dialog->chosen.clear();
         if (save) dialog->chosen.push_back(programFolder() + "/" + (dialog->saveName.length ? std::string(dialog->saveName.UTF8String) : std::string("untitled")));
     } else {
@@ -526,8 +535,22 @@ B32_THUNK(_NavDialogDispose) {
 }
 // WindowRef NavDialogGetWindow(NavDialogRef): no Carbon window stands for the panel.
 B32_THUNK(_NavDialogGetWindow) { c.ret(0); }
-// OSErr NavCustomControl(NavDialogRef, NavCustomControlMessage, void *): accepted and ignored.
-B32_THUNK(_NavCustomControl) { c.ret(0); }
+// OSErr NavCustomControl(NavDialogRef, NavCustomControlMessage, void *): kNavCtlSetLocation (8) with an AEDesc of an
+// FSRef ('fsrf') sets the folder the panel starts in (Qt 4's file dialogs: Kakuro Nichiyou's Puzzles folder); the
+// other messages are accepted and ignored.
+B32_THUNK(_NavCustomControl) {
+    GuestAddr handle = c.args.ptr();
+    uint32_t message = c.args.u32();
+    GuestAddr parms = c.args.ptr();
+    NavDialog *dialog = navDialogOf(handle);
+    if (dialog && message == 8 && parms && c.mem.read<uint32_t>(parms) == 'fsrf') {
+        GuestAddr data = c.mem.read<uint32_t>(parms + 4);
+        GuestAddr ref = data ? c.mem.read<uint32_t>(data) : 0;
+        char path[PATH_MAX];
+        if (ref && FSRefMakePath(fsRef(c, ref), reinterpret_cast<uint8_t *>(path), sizeof path) == noErr) dialog->location = path;
+    }
+    c.ret(0);
+}
 // UInt32 NavLibraryVersion(void): 3.0.
 B32_THUNK(_NavLibraryVersion) { c.ret(0x03008000u); }
 // Boolean NavServicesAvailable(void)
