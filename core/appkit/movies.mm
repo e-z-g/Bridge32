@@ -1116,7 +1116,14 @@ static B32QTTime b32QTTime(CMTime t) {
     return b32QTTime(t.value, t.timescale);
 }
 // QTKit's QTTrack, one of a movie's tracks as tracksOfMediaType: and tracks give them: whether it is enabled, which
-// for a movie with a picture switches the AVPlayerItemTrack. There is no QuickTime media behind it (media is nil).
+// for a movie with a picture switches the AVPlayerItemTrack. The track stands for its QTMedia too, and its
+// quickTimeMedia is a token with the track's Mac OS language code in it, for GetMediaLanguage (Destination Treasure
+// Island enables the sound track of its intro movie in the game's language). A track with no language has none (0).
+// CFLocaleGetLanguageRegionEncodingForLocaleIdentifier is exported by today's CoreFoundation but in no header; it
+// gives Script.h's codes for ISO 639 codes ("fra" French, 1).
+static const uint32_t kMediaLanguageToken = 0x4D4C0000;  // 'ML', the language in the low 16 bits
+extern "C" Boolean CFLocaleGetLanguageRegionEncodingForLocaleIdentifier(CFStringRef, LangCode *, RegionCode *, ScriptCode *,
+                                                                        CFStringEncoding *);
 @interface B32Compat_QTTrack : NSObject {
     AVPlayerItemTrack *track_;
     BOOL enabled_;
@@ -1139,9 +1146,25 @@ static B32QTTime b32QTTime(CMTime t) {
     enabled_ = enabled;
     track_.enabled = enabled;
 }
-- (id)media { return nil; }
+- (id)media { return track_ ? self : nil; }
+- (uint32_t)quickTimeMedia {
+    NSString *language = track_.assetTrack.languageCode;
+    if (!language.length || [language isEqualToString:@"und"]) return 0;
+    LangCode code = 0;
+    RegionCode region;
+    ScriptCode script;
+    CFStringEncoding encoding;
+    if (!CFLocaleGetLanguageRegionEncodingForLocaleIdentifier((CFStringRef)language, &code, &region, &script, &encoding))
+        return 0;
+    return kMediaLanguageToken | uint16_t(code);
+}
 - (id)attributeForKey:(NSString *)key { return nil; }
 @end
+// short GetMediaLanguage(Media): the language a QTTrack's quickTimeMedia token holds, English (0) for any other.
+B32_THUNK(_GetMediaLanguage) {
+    uint32_t media = c.args.u32();
+    c.ret((media & 0xFFFF0000) == kMediaLanguageToken ? media & 0xFFFF : 0);
+}
 
 @interface B32Compat_QTMovie : NSObject {
     AVAudioPlayer *player_;

@@ -396,12 +396,18 @@ B32_THUNK(_CGDisplaySetDisplayMode) {
     c.ret(0);
 }
 // CGError CGDisplaySwitchToMode(display, CFDictionaryRef mode): the screen stays as it is, and the game's
-// picture is scaled to it from the size it asked for.
+// picture is scaled to it from the size it asked for. A mode of another size than the screen's is emulated, as
+// CGDisplaySetDisplayMode's is: Destination Treasure Island sizes its window from the main screen's frame after
+// the switch, and drew its 1280 x 800 in a corner of a window the screen's size.
 B32_THUNK(_CGDisplaySwitchToMode) {
-    c.args.u32();
+    CGDirectDisplayID display = c.args.u32();
     NSDictionary *mode = bridge(c).toHost(c.args.ptr());
     NSNumber *width = mode[@"Width"], *height = mode[@"Height"];
     if (width && height) appkit::setRequestedDisplaySize(width.intValue, height.intValue);
+    if (width && height) {
+        bool same = size_t(width.intValue) == CGDisplayPixelsWide(display) && size_t(height.intValue) == CGDisplayPixelsHigh(display);
+        appkit::setEmulatedDisplayMode(same ? 0 : width.intValue, same ? 0 : height.intValue);
+    }
     {
         std::lock_guard guard(paletteModeLock);
         bool eight = [mode isKindOfClass:[NSDictionary class]] && [mode[@"BitsPerPixel"] intValue] == 8 && width && height;

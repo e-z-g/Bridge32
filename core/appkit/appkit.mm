@@ -977,6 +977,30 @@ B32_OVERRIDE_WHEN_SUPER(isWindow, "setContentSize:") {
     else
         [window setContentSize:size];
 }
+// The same for a borderless window given the mode's size as its frame: Destination Treasure Island switches to 1280 x
+// 800 with CGDisplaySwitchToMode and sets its window's frame to the main screen's.
+B32_OVERRIDE_WHEN_SUPER(isWindow, "setFrame:display:") {
+    NSWindow *window = (NSWindow *)o.receiver;
+    NSRect frame;
+    frame.origin.x = o.args.structFloat();
+    frame.origin.y = o.args.structFloat();
+    frame.size.width = o.args.structFloat();
+    frame.size.height = o.args.structFloat();
+    BOOL display = BOOL(o.args.u32() & 0xFF);
+    int width, height;
+    if (b32::appkit::emulatedDisplaySize(width, height) && int(frame.size.width) == width &&
+        int(frame.size.height) == height && (window.styleMask & NSWindowStyleMaskTitled) == 0) {
+        if (window != b32::appkit::emulatedDisplayWindow()) log("window %p stands for the emulated %d x %d display", window, width, height);
+        b32::appkit::setEmulatedDisplayWindow(window);
+        frame = (window.screen ?: NSScreen.mainScreen).frame;
+    } else if (window == b32::appkit::emulatedDisplayWindow()) {
+        b32::appkit::setEmulatedDisplayWindow(nil);
+    }
+    if (o.superClass)
+        ((void (*)(id, SEL, NSRect, BOOL))class_getMethodImplementation(o.superClass, o.sel))(window, o.sel, frame, display);
+    else
+        [window setFrame:frame display:display];
+}
 B32_OVERRIDE_WHEN_SUPER(isEmulatedDisplayWindow, "setFrameOrigin:", "setFrameTopLeftPoint:", "center") {}
 B32_OVERRIDE_WHEN_SUPER(isEmulatedDisplayWindow, "frame") {
     int width, height;
@@ -1125,11 +1149,12 @@ B32_OVERRIDE_WHEN(isWindow, "windowRef") { o.c.ret(b32::appkit::windowRefForCoco
 // private _frame (4 bytes into the object) so that -frame reports the mode. Run on the guest's 16-byte proxy of the
 // host screen, it wrote past the proxy into the next heap block: Super Crate Box's new NSOpenGLContext proxy got the
 // mode's height (640.0) as its isa. The screen keeps its frame: a mode here is a view of that size, never a display
-// change.
+// change. -setOutdatedFrame: is the same store in Destination Treasure Island's NSScreen (TigerBugFixAdditions)
+// category (0x7397f), and it overwrote the isa of the borderless window's proxy beside the screen's with 800.0.
 namespace {
 bool isScreen(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSScreen class]]; }
 }  // namespace
-B32_OVERRIDE_OVER_GUEST(isScreen, "setFrame:") {}
+B32_OVERRIDE_OVER_GUEST(isScreen, "setFrame:", "setOutdatedFrame:") {}
 // -[NSScreen frame] and -visibleFrame of the main screen while a game has a full-screen picture: the display it
 // believes it has, as a real display switched to the mode would report. Irrlicht's Mac device in full screen (Puzzle
 // Moppet, CGLSetFullScreen at 1024 x 768) turns +[NSEvent mouseLocation] into its own coordinates against the screen's
@@ -1664,8 +1689,11 @@ B32_OVERRIDE_WHEN(isBitmapRep, "bitmapData") { o.c.ret(planesFor(o)->planes[0]);
 // -[NSBitmapImageRep initWithFocusedViewRect:]: what the focused view or image holds in the rect, as the AppKit
 // of 10.6 gave it: one pixel a point, 8-bit RGBA with the alpha last. Today's is the backing's own (two pixels
 // a point on a Retina screen, 16-bit floats), which a program reading bytes itself takes apart wrongly
-// (cocos2d for Mac reads every fourth byte as a label's alpha: its text came out on black boxes).
+// (cocos2d for Mac reads every fourth byte as a label's alpha: its text came out on black boxes). In a flipped
+// context 10.13 gave the rows top first, as they are seen, and today's AppKit gives them bottom first; they are
+// turned over (Destination Treasure Island's menu words, drawn in an image set flipped, came out upside down).
 B32_OVERRIDE_WHEN(isBitmapRep, "initWithFocusedViewRect:") {
+    bool flipped = NSGraphicsContext.currentContext.isFlipped;
     NSRect rect;
     rect.origin.x = o.args.structFloat();
     rect.origin.y = o.args.structFloat();
@@ -1681,6 +1709,12 @@ B32_OVERRIDE_WHEN(isBitmapRep, "initWithFocusedViewRect:") {
     NSGraphicsContext *context = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
     NSGraphicsContext.currentContext = context;
     context.imageInterpolation = NSImageInterpolationHigh;
+    if (flipped) {
+        NSAffineTransform *turn = [NSAffineTransform transform];
+        [turn translateXBy:0 yBy:h];
+        [turn scaleXBy:1 yBy:-1];
+        [turn concat];
+    }
     [backing drawInRect:NSMakeRect(0, 0, w, h) fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1 respectFlipped:NO hints:nil];
     [context flushGraphics];
     [NSGraphicsContext restoreGraphicsState];

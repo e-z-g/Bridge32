@@ -1000,7 +1000,21 @@ B32_OVERRIDE_WHEN(isOpenGLContext, "setFullScreen") {
     log("-[NSOpenGLContext setFullScreen]: %d x %d", width, height);
 }
 // A context drawing in the window that stands for an emulated display mode (appkit::setEmulatedDisplayMode) draws
-// at the mode's size, scaled to the window; any other gets its view's own size back.
+// at the mode's size, scaled to the window; any other gets its view's own size back. Done at -update and after
+// -setView: (Destination Treasure Island sets its context's view once its window stands for the display, and never
+// sends -update).
+namespace {
+void fitToEmulatedDisplay(NSOpenGLContext *context);
+}
+B32_OVERRIDE_WHEN_SUPER(isOpenGLContext, "setView:") {
+    NSOpenGLContext *context = (NSOpenGLContext *)o.receiver;
+    NSView *view = o.bridge.toHost(o.args.ptr());
+    if (o.superClass)
+        ((void (*)(id, SEL, id))class_getMethodImplementation(o.superClass, o.sel))(context, o.sel, view);
+    else
+        [context setView:view];
+    fitToEmulatedDisplay(context);
+}
 B32_OVERRIDE_WHEN_SUPER(isOpenGLContext, "update") {
     NSOpenGLContext *context = (NSOpenGLContext *)o.receiver;
     // A guest subclass's -update that sends it to super (SDL 2.0.3's SDLOpenGLContext) gets NSOpenGLContext's.
@@ -1008,6 +1022,10 @@ B32_OVERRIDE_WHEN_SUPER(isOpenGLContext, "update") {
         ((void (*)(id, SEL))class_getMethodImplementation(o.superClass, o.sel))(context, o.sel);
     else
         [context update];
+    fitToEmulatedDisplay(context);
+}
+namespace {
+void fitToEmulatedDisplay(NSOpenGLContext *context) {
     int width, height;
     bool emulated = context.view && context.view.window == b32::appkit::emulatedDisplayWindow() &&
                     b32::appkit::emulatedDisplaySize(width, height);
@@ -1024,6 +1042,7 @@ B32_OVERRIDE_WHEN_SUPER(isOpenGLContext, "update") {
         [scaled removeObjectForKey:context];
     }
 }
+}  // namespace
 B32_OVERRIDE_WHEN(isOpenGLContext, "flushBuffer") {
     b32::appkit::announceKeyWindowsOnce();
     b32::gl::anaglyphBeforePresent();
