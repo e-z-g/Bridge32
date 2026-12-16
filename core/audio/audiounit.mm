@@ -22,6 +22,7 @@
 
 #include <cstring>
 #include <map>
+#include <tuple>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -691,6 +692,29 @@ B32_THUNK(_AUGraphSetNodeInputCallback) {
     auto *callback = new Callback{data ? c.mem.read<uint32_t>(data) : 0, data ? c.mem.read<uint32_t>(data + 4) : 0};
     AURenderCallbackStruct host = {callback->proc ? callGuest : nullptr, callback};
     c.ret(uint32_t(AUGraphSetNodeInputCallback(graph, node, input, &host)));
+}
+
+// OSStatus AUGraphAddRenderNotify(AUGraph, AURenderCallback, void *refCon): a guest function called before and after
+// each render of the graph's output node, with the same arguments (Broken Sword 2 Remastered). The callback is kept
+// by graph, function and refCon, for AUGraphRemoveRenderNotify.
+namespace {
+std::map<std::tuple<AUGraph, GuestAddr, GuestAddr>, Callback *> graphNotifications;
+}
+B32_THUNK(_AUGraphAddRenderNotify) {
+    AUGraph graph = graphFor(c.args.u32());
+    GuestAddr proc = c.args.ptr(), refCon = c.args.ptr();
+    Callback *&notification = graphNotifications[{graph, proc, refCon}];
+    if (!notification) notification = new Callback{proc, refCon};
+    c.ret(uint32_t(AUGraphAddRenderNotify(graph, callGuest, notification)));
+}
+// OSStatus AUGraphRemoveRenderNotify(AUGraph, AURenderCallback, void *refCon). The callback stays allocated, as the
+// host may be rendering with it.
+B32_THUNK(_AUGraphRemoveRenderNotify) {
+    AUGraph graph = graphFor(c.args.u32());
+    GuestAddr proc = c.args.ptr(), refCon = c.args.ptr();
+    auto it = graphNotifications.find({graph, proc, refCon});
+    if (it == graphNotifications.end()) return c.ret(uint32_t(int32_t(kAudioUnitErr_InvalidParameter)));
+    c.ret(uint32_t(AUGraphRemoveRenderNotify(graph, callGuest, it->second)));
 }
 
 // --- AudioFormat: what the system knows about formats ------------------------------------------

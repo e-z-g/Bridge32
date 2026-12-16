@@ -2167,15 +2167,10 @@ B32_FF(_FFReleaseDevice)
 
 // --- HAL converters: not reached by playback through AudioUnit (AudioObject properties are in hal.mm) ---
 
-constexpr uint32_t kAudioUnspecified = 'what';
 B32_THUNK(_AudioObjectAddPropertyListener) { c.ret(0); }
 B32_THUNK(_AudioObjectRemovePropertyListener) { c.ret(0); }
-// The PowerPC guest's converters are core/audio/audioqueue.mm's.
-#if !defined(B32_GUEST_BIG_ENDIAN)
-B32_THUNK(_AudioConverterNew) { c.ret(kAudioUnspecified); }
-B32_THUNK(_AudioConverterDispose) { c.ret(0); }
-B32_THUNK(_AudioConverterFillComplexBuffer) { c.ret(kAudioUnspecified); }
-#endif
+// The converters, for both guests, are core/audio/audioqueue.mm's. Stubs here answering 'what' had been registered
+// first and hid them from i386 guests (Broken Sword 2 Remastered's bundled OpenAL made no converter and played nothing).
 
 // --- image loading (SDL_image): a sequential provider's callbacks are guest code -------
 
