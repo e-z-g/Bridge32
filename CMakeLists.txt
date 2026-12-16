@@ -49,7 +49,9 @@ else()
         # (uc_reg_read and uc_reg_write cost more than a short host call);
         # unicorn-sysenter lets its sysenter hook serve short calls inside a block.
         # unicorn-temps-limit ends a block before its temporaries fill TCG's array, whose
-        # overflow wrecked the op lists beside it. The last
+        # overflow wrecked the op lists beside it. unicorn-rotl-zero makes the arm64 host's
+        # rotation left by a constant 0 a rotation by 0 (it was one by the register's width,
+        # an encoding the host refuses with SIGILL). The last
         # is the PowerPC target's: a running time base, the AltiVec registers, XER's
         # carry, and a per-target helper name.
         set(B32_UNICORN_PATCHES unicorn-parallel:B32_CF_PARALLEL:qemu/include/exec/exec-all.h
@@ -60,7 +62,8 @@ else()
                                 unicorn-ram-offset:B32_RAM_OFFSET:qemu/exec.c
                                 unicorn-env:B32_ENV_PTR:uc.c
                                 unicorn-sysenter:B32_SYSENTER:qemu/target/i386/seg_helper.c
-                                unicorn-temps-limit:B32_TEMPS_LIMIT:qemu/accel/tcg/translator.c)
+                                unicorn-temps-limit:B32_TEMPS_LIMIT:qemu/accel/tcg/translator.c
+                                unicorn-rotl-zero:B32_ROTL_ZERO:qemu/tcg/aarch64/tcg-target.inc.c)
         if(B32_GUEST_ARCH STREQUAL "ppc")
             list(APPEND B32_UNICORN_PATCHES unicorn-ppc:B32_PPC:qemu/target/ppc/timebase_helper.c)
         endif()

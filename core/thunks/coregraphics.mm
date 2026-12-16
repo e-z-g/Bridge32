@@ -957,6 +957,41 @@ B32_THUNK(_CGFontGetGlyphBBoxes) {
     c.ret(ok);
 }
 
+// CGPathRef CGFontGetGlyphPath(CGFontRef, const CGAffineTransform *, int, CGGlyph), a private call Cairo's Quartz
+// fonts look up with dlsym and need: without it Cairo made no font at all, and Wesnoth's text was all empty boxes
+// ("failed to create cairo scaled font"). The glyph's outline in em units under the transform, for the caller to
+// release. CoreText gives the same outline as the host's own private call, checked on this Mac, but nothing for a
+// glyph with no outline, where the private call gives an empty path: an empty path is answered then.
+B32_THUNK(_CGFontGetGlyphPath) {
+    auto font = ref<CGFontRef>(c);
+    GuestAddr matrix = c.args.ptr();
+    c.args.u32();
+    CGGlyph glyph = CGGlyph(c.args.u32());
+    CGAffineTransform t = CGAffineTransformIdentity;
+    if (matrix) {
+        float v[6];
+        for (int i = 0; i < 6; i++) v[i] = c.mem.read<float>(matrix + uint32_t(i) * 4);
+        t = CGAffineTransformMake(v[0], v[1], v[2], v[3], v[4], v[5]);
+    }
+    CGPathRef path = nullptr;
+    if (font) {
+        CTFontRef ct = CTFontCreateWithGraphicsFont(font, 1.0, nullptr, nullptr);
+        if (ct) {
+            path = CTFontCreatePathForGlyph(ct, glyph, &t);
+            CFRelease(ct);
+        }
+    }
+    if (!path) path = CGPathCreateMutable();
+    c.ret(c.rt.bridge().toGuest((id)path));
+}
+// CGRect CGFontGetFontBBox(CGFontRef): through r0. Cairo sizes a font's extents from it when it is there.
+B32_THUNK(_CGFontGetFontBBox) {
+    StructResult out(c, 16);
+    CGRect r = CGFontGetFontBBox(ref<CGFontRef>(c));
+    const float f[4] = {float(r.origin.x), float(r.origin.y), float(r.size.width), float(r.size.height)};
+    c.mem.writeArray<float>(out, f, 4);
+}
+
 // CGContextShowGlyphsAtPoint is gone from the macOS SDK; it's drawn with
 // CGContextShowGlyphsAtPositions, laying glyphs out by their advances in the
 // font and size the guest set on the context (which CG doesn't hand back).
