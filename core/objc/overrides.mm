@@ -711,6 +711,27 @@ bool isBundle(id receiver) { return [receiver isKindOfClass:[NSBundle class]]; }
 }  // namespace
 B32_OVERRIDE_WHEN(isBundle, "release") {}
 
+// --- file URLs' "localhost" ------------------------------------------------------------------------
+// Foundation's release notes for OS X v10.9 (reference/apple-docs/type7/TP40016592.txt): file URLs made from paths
+// no longer hold the host "localhost", and -host answers nil. On macOS 10.13 (the 2011 MacBook) a test program
+// still got "file://localhost/Users/" from -absoluteString and "localhost" from -host, built against the 10.6 SDK
+// as i386 or x86_64, with its SDK field set to 10.13 and with 10.9's Foundation and CoreFoundation versions in its
+// load commands; only the system's own Python got "file:///Users/". Monster Shooter The Lost Levels cuts its intro
+// movie's path from -absoluteString after "localhost", without checking the search, and threw NSRangeException
+// here. The guest gets the old form from those two messages; the URL itself is not changed.
+namespace {
+bool isHostlessFileURL(id receiver) {
+    if (![receiver isKindOfClass:[NSURL class]]) return false;
+    NSURL *url = receiver;
+    return url.isFileURL && !url.host.length && [url.absoluteString hasPrefix:@"file:///"];
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isHostlessFileURL, "absoluteString") {
+    NSString *string = [static_cast<NSURL *>(o.receiver) absoluteString];
+    returnObject(o, [@"file://localhost/" stringByAppendingString:[string substringFromIndex:8]]);
+}
+B32_OVERRIDE_WHEN(isHostlessFileURL, "host") { returnObject(o, @"localhost"); }
+
 // --- sorting with a guest comparison function -------------------------------------------------------
 // -sortedArrayUsingFunction:context: and friends take an NSInteger (*)(id, id, void *), which here is
 // guest code: it's called on the guest's CPU with the two objects and the context as they are.
