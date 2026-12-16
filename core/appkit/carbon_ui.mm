@@ -2636,6 +2636,34 @@ bool hasOwnDrawHandler(CControl *control) {
             if (cls == kClassControl && kind == 4) return true;
     return false;
 }
+// The views stacked above a view that overlap it, each with the shown views in it, bottom to top, of those drawn by
+// handlers of their own. They are drawn again after the view, which draws straight into the window's pixels, as
+// HIToolbox composited a window's views in their order: Kakuro Nichiyou's editor spin box, under its scroll area,
+// drew its text field over the logo each time the field's cursor blinked.
+void addShownViews(NSView *v, std::vector<NSView *> &out) {
+    if (v.hidden) return;
+    out.push_back(v);
+    for (NSView *sub in v.subviews) addShownViews(sub, out);
+}
+void ownViewsAbove(CControl *top, std::vector<CControl *> &out) {
+    NSView *view = top->view, *content = top->window ? top->window->content : nil;
+    if (!view || !content) return;
+    __block std::vector<NSView *> views;
+    runOnMainThread(^{
+        NSRect mine = [view convertRect:view.bounds toView:content];
+        for (NSView *v = view; v != content && v.superview; v = v.superview) {
+            NSArray *siblings = v.superview.subviews;
+            for (NSUInteger j = [siblings indexOfObjectIdenticalTo:v] + 1; j < siblings.count; j++) {
+                NSView *s = siblings[j];
+                if (!s.hidden && NSIntersectsRect([s convertRect:s.bounds toView:content], mine)) addShownViews(s, views);
+            }
+        }
+    });
+    for (NSView *v : views) {
+        auto it = controlByView.find((void *)v);
+        if (it != controlByView.end() && (it->second->ownClass || hasOwnDrawHandler(it->second))) out.push_back(it->second);
+    }
+}
 void queueOwnDraw(CControl *control) {
     if (control->drawQueued || !(control->ownClass || hasOwnDrawHandler(control))) return;
     control->drawQueued = true;
@@ -2649,6 +2677,9 @@ void queueOwnDraw(CControl *control) {
         subtree(control, views);
         for (CControl *v : views)
             if (![(NSView *)v->view isHidden]) drawViewWithContext(c, v);
+        std::vector<CControl *> above;
+        ownViewsAbove(control, above);
+        for (CControl *v : above) drawViewWithContext(c, v);
         showWindowPixels(rt, control->window);
     });
     CFRunLoopWakeUp(CFRunLoopGetMain());
@@ -4223,6 +4254,9 @@ B32_THUNK(_HIViewRender) {
     std::vector<CControl *> views;
     subtree(control, views);
     for (CControl *v : views) drawViewWithContext(c, v);
+    std::vector<CControl *> above;
+    ownViewsAbove(control, above);
+    for (CControl *v : above) drawViewWithContext(c, v);
     if (control->window) showWindowPixels(c.rt, control->window);
     c.ret(0);
 }
@@ -4324,7 +4358,10 @@ B32_THUNK(_SetControlCommandID) {
     else b32::appkit::classicSetControlCommand(handle, command);
     c.ret(0);
 }
-// OSStatus GetControlRegion(ControlRef, ControlPartCode, RgnHandle): the control's rect, whatever the part.
+// OSStatus GetControlRegion(ControlRef, ControlPartCode, RgnHandle): the control's rect, whatever the part. In a
+// compositing window the rect is in the view's coordinates, its top left at 0,0; elsewhere it is the frame in
+// the port. Qt 4 adds the view's place in the window to the region and subtracts it again when it clips to it, so a
+// frame there clipped every view by its offset in its parent (Kakuro Nichiyou's logo).
 B32_THUNK(_GetControlRegion) {
     GuestAddr handle = c.args.ptr();
     c.args.u32();
@@ -4332,6 +4369,7 @@ B32_THUNK(_GetControlRegion) {
     int top = 0, left = 0, bottom = 0, right = 0;
     if (CControl *control = controlOf(handle)) {
         NSRect f = ((NSView *)control->view).frame;
+        if (control->window && control->window->compositing) f.origin = NSZeroPoint;
         top = int(f.origin.y), left = int(f.origin.x), bottom = int(NSMaxY(f)), right = int(NSMaxX(f));
     } else if (!b32::appkit::classicControlRect(c, handle, top, left, bottom, right)) {
         return c.ret(uint32_t(-30599));  // controlHandleInvalidErr
