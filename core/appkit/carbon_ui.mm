@@ -1562,8 +1562,27 @@ void pumpCarbonEvents(double seconds) { pumpOne(seconds, false); }
 // timers hold their call until the next pump the program asked for (Depths of Peril installs its frame timer, shows
 // a first frame and only then makes the objects the timer uses).
 bool presentPumping = false;
+namespace {
+// The main run loop's nesting depth and when its outermost level last turned (timers or sources about to run).
+// A guest that returns to the run loop between frames (Unity 2.5 from NSApplicationMain, its player loop on a
+// timer) has its events handled there, between frames; one handled at the present landed in the middle of Unity's
+// frame, after its scripts had looked for clicks and just before InputEndFrame cleared them (A Tack!, iminacave).
+int runLoopDepth = 0;
+double lastOuterTurn = -10;
+__attribute__((constructor)) void watchRunLoopTurns() {
+    CFRunLoopObserverRef observer = CFRunLoopObserverCreateWithHandler(
+        nullptr, kCFRunLoopEntry | kCFRunLoopExit | kCFRunLoopBeforeTimers | kCFRunLoopBeforeSources, true, 0,
+        ^(CFRunLoopObserverRef, CFRunLoopActivity activity) {
+            if (activity == kCFRunLoopEntry) runLoopDepth++;
+            else if (activity == kCFRunLoopExit) runLoopDepth--;
+            else if (runLoopDepth == 1) lastOuterTurn = NSProcessInfo.processInfo.systemUptime;
+        });
+    CFRunLoopAddObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
+}
+}  // namespace
 void pumpForPresent() {
     if (NSProcessInfo.processInfo.systemUptime - lastGuestPull < 1) return;
+    if (NSProcessInfo.processInfo.systemUptime - lastOuterTurn < 0.5) return;
     presentPumping = true;
     pumpOne(0, false);
     presentPumping = false;

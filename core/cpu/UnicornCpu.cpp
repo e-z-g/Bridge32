@@ -202,7 +202,9 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
                           std::lock_guard guard(countsLock);
                           n = ++counts[address];
                       }
-                      if (only.index < 0 && n > 20 && n % 100) return;
+                      // B32_TRACE_PCS_ALL=1: every hit, for the order of calls around one event.
+                      static const bool all = getenv("B32_TRACE_PCS_ALL") != nullptr;
+                      if (!all && only.index < 0 && n > 20 && n % 100) return;
                       // The return address and the first four stack arguments (a cdecl function's first
                       // instruction), each followed by the text it points to when it points to text (8 or 16 bit).
                       uint32_t esp = 0, words[5] = {};
