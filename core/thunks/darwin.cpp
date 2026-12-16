@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+#include <sys/random.h>
 
 #include <algorithm>
 #include <atomic>
@@ -1201,6 +1202,10 @@ B32_THUNK(_fork) {  // i386's is in core/arch
     c.ret(uint32_t(-1));
 }
 #endif
+// int pthread_atfork(prepare, parent, child): accepted, and the handlers are never run. A guest's fork child is a new
+// launcher process that runs the child's code from the fork on (i386: core/arch), so no handler state would
+// carry over. High Sierra's libcrypto (LibreSSL's arc4random, under libcurl) registers one (SuperTuxKart).
+B32_THUNK(_pthread_atfork) { c.ret(0); }
 B32_THUNK(_getloadavg) { c.ret(uint32_t(-1)); }
 B32_THUNK(_backtrace) { c.ret(0); }
 B32_THUNK(_sigaltstack) { c.ret(0); }
@@ -1213,6 +1218,15 @@ B32_THUNK(_random) { c.ret(uint32_t(random())); }
 B32_THUNK(_arc4random_buf) {
     GuestAddr buf = c.args.ptr();
     arc4random_buf(c.mem.ptr<void>(buf), c.args.u32());
+}
+// int getentropy(void *buf, size_t length): the host's, at most 256 bytes (EIO above), as High Sierra's libcrypto
+// (LibreSSL, a guest library for libcurl) seeds itself (SuperTuxKart).
+B32_THUNK(_getentropy) {
+    GuestAddr buf = c.args.ptr();
+    uint32_t length = c.args.u32();
+    int rc = getentropy(c.mem.ptr<void>(buf), length);
+    if (rc != 0) setGuestErrno(c, errno);
+    c.ret(uint32_t(rc));
 }
 B32_THUNK(_isdigit) { c.ret(uint32_t(std::isdigit(c.args.i32()))); }
 B32_THUNK(_isalpha) { c.ret(uint32_t(std::isalpha(c.args.i32()))); }
