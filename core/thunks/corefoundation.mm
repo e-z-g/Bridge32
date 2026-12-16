@@ -1548,14 +1548,24 @@ B32_THUNK(_CFAutorelease) {
 // Boolean CFURLCreateDataAndPropertiesFromResource(CFAllocatorRef, CFURLRef, CFDataRef *data,
 //     CFDictionaryRef *properties, CFArrayRef desiredProperties, SInt32 *errorCode)
 // Long deprecated, but games still read files with it. Only the data is
-// fetched; properties come back NULL.
+// fetched; properties come back NULL. The host's own call is made: it still fetches an http address, which
+// -[NSData dataWithContentsOfURL:] refuses here (Cocoa error 256 for Antares' scenario download,
+// http://downloads.arescentral.org/Ares/Ares-1.2.0.zip, which redirects to Google's storage). NSData is tried when it
+// fails.
 B32_THUNK(_CFURLCreateDataAndPropertiesFromResource) {
     c.args.ptr();
     CFURLRef url = (CFURLRef)bridge(c).toHost(c.args.ptr());
     GuestAddr dataOut = c.args.ptr(), propertiesOut = c.args.ptr();
     c.args.ptr();
     GuestAddr errorOut = c.args.ptr();
-    NSData *data = url ? [NSData dataWithContentsOfURL:(__bridge NSURL *)url] : nil;
+    CFDataRef fetched = nullptr;
+    SInt32 fetchError = 0;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (url) CFURLCreateDataAndPropertiesFromResource(nullptr, url, &fetched, nullptr, nullptr, &fetchError);
+#pragma clang diagnostic pop
+    NSData *data = [(NSData *)fetched autorelease];
+    if (!data && url) data = [NSData dataWithContentsOfURL:(__bridge NSURL *)url];
     if (dataOut) c.mem.write<uint32_t>(dataOut, data ? bridge(c).toGuest((id)CFBridgingRetain(data)) : 0);
     if (propertiesOut) c.mem.write<uint32_t>(propertiesOut, 0);
     if (errorOut) c.mem.write<int32_t>(errorOut, data ? 0 : kCFURLResourceNotFoundError);

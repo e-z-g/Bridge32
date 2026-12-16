@@ -550,6 +550,19 @@ B32_THUNK(_ExtAudioFileOpen) {
     c.ret(uint32_t(status));
 }
 
+// OSStatus ExtAudioFileWrapAudioFileID(AudioFileID, Boolean forWriting, ExtAudioFileRef *): an AudioFile the guest
+// opened (Antares' sounds, through AudioFileOpenWithCallbacks, whose reads run the guest's callbacks) decoded through
+// an ExtAudioFile.
+B32_THUNK(_ExtAudioFileWrapAudioFileID) {
+    AudioFileID audio = audioFile(c.args.u32());
+    Boolean forWriting = Boolean(c.args.u32() & 0xFF);
+    GuestAddr out = c.args.ptr();
+    ExtAudioFileRef file = nullptr;
+    OSStatus status = ExtAudioFileWrapAudioFileID(audio, forWriting, &file);
+    if (out) c.mem.write<uint32_t>(out, file ? hostHandle(file) : 0);
+    c.ret(uint32_t(status));
+}
+
 B32_THUNK(_ExtAudioFileDispose) {
     ExtAudioFileRef file = extAudioFile(c.args.u32());
     OSStatus status = ExtAudioFileDispose(file);
