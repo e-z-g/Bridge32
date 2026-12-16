@@ -116,6 +116,9 @@ inline void enterSandbox(NSString *bundlePath) {
         profile += ")))";
     }
     profile += ")\n";
+    // B32_SANDBOX_OFFLINE=1: no connections out over IP, for a test run of a program as it is with no network
+    // (CountRun's score server answers with an error page the game draws as its table).
+    if (getenv("B32_SANDBOX_OFFLINE")) profile += "(deny network-outbound (remote ip))\n";
 
     char *error = nullptr;
     if (sandbox_init(profile.c_str(), 0, &error) != 0) {
