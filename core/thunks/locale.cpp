@@ -209,7 +209,16 @@ constexpr uint32_t kCLocale = 0xC10CA1E0;
 
 B32_THUNK(_newlocale) { c.ret(kCLocale); }
 B32_THUNK(_freelocale) { c.ret(0); }
-B32_THUNK(_uselocale) { c.ret(kCLocale); }
+// locale_t uselocale(locale_t): the thread's locale before, LC_GLOBAL_LOCALE (-1) for a thread that set none, and
+// the new one kept unless it is NULL. GNU libintl's _nl_locale_name_thread_unsafe (AssaultCube's INTL.framework)
+// skips LC_GLOBAL_LOCALE and otherwise reads Apple's locale_t structure at the address, which the token isn't.
+B32_THUNK(_uselocale) {
+    static thread_local uint32_t current = 0xFFFFFFFF;
+    uint32_t locale = c.args.u32();
+    uint32_t before = current;
+    if (locale) current = locale;
+    c.ret(before);
+}
 B32_THUNK(_duplocale) { c.ret(kCLocale); }
 B32_THUNK(____mb_cur_max_l) { c.ret(1); }
 

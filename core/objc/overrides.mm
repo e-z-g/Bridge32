@@ -1067,6 +1067,18 @@ void routeTaskToLauncher(id task) {
     if (NSArray *given = [task arguments]) [arguments addObjectsFromArray:given];
     [task setLaunchPath:@(launcher.c_str())];
     [task setArguments:arguments];
+    // The child's scripted input is B32_CHILD_CLICKS, not this run's B32_CLICKS (a launcher's clicks), as for
+    // posix_spawn and -[NSWorkspace launchApplication:] (AssaultCube's launcher starts its game so).
+    NSMutableDictionary *environment = [([task environment] ?: NSProcessInfo.processInfo.environment) mutableCopy];
+    for (NSString *key in NSProcessInfo.processInfo.environment)
+        if ([key hasPrefix:@"B32_"] && !environment[key]) environment[key] = NSProcessInfo.processInfo.environment[key];
+    [environment removeObjectForKey:@"B32_CLICKS"];
+    if (NSString *child = environment[@"B32_CHILD_CLICKS"]) {
+        environment[@"B32_CLICKS"] = child;
+        [environment removeObjectForKey:@"B32_CHILD_CLICKS"];
+    }
+    [task setEnvironment:environment];
+    [environment release];
 }
 }  // namespace
 B32_OVERRIDE_WHEN(isTask, "launch") {
