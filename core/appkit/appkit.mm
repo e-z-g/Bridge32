@@ -851,7 +851,27 @@ bool assumeActiveWindow(id receiver) {
     static const bool on = getenv("B32_ASSUME_ACTIVE") != nullptr;
     return on && !object_isClass(receiver) && [receiver isKindOfClass:[NSWindow class]];
 }
+// A window that does become key for a moment and then resigns, as the background application is passed over, would
+// leave SDL 1.2 without input focus whenever the resign came after the announcement (Mouse House's clicks were taken
+// in one run of three). Each resign is answered with a new announcement.
+void reannounceAfterResign() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidResignKeyNotification object:nil queue:nil
+                                                    usingBlock:^(NSNotification *note) {
+            NSWindow *window = note.object;
+            if (!window.visible) return;
+            // Only while the application is in the background: an active one's resign is real (another of its
+            // windows became key).
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (NSApp.active) return;
+                [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:window];
+            });
+        }];
+    });
+}
 void announceKey(NSWindow *window) {
+    reannounceAfterResign();
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:window];
     });
@@ -861,6 +881,7 @@ void b32::appkit::announceKeyWindowsOnce() {
     static const bool on = getenv("B32_ASSUME_ACTIVE") != nullptr;
     static std::atomic<bool> done{false};
     if (!on || done.exchange(true)) return;
+    reannounceAfterResign();
     dispatch_async(dispatch_get_main_queue(), ^{
         for (NSWindow *window in NSApp.windows)
             [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:window];
