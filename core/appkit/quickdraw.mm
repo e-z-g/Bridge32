@@ -564,7 +564,7 @@ B32_THUNK(_NewGWorld) {
     GuestAddr bounds = c.args.ptr();
     GuestAddr ctab = c.args.ptr();
     c.args.ptr();
-    c.args.u32();
+    uint32_t flags = c.args.u32();
     // 0 is the screen's depth, and 24 is held as 32 bits a pixel: Rats and Spears makes 24-bit GWorlds and writes four
     // bytes a pixel into them, and with three its fill of one ran past its end into a window record.
     if (depth == 0 || depth == 24) depth = 32;
@@ -576,7 +576,19 @@ B32_THUNK(_NewGWorld) {
     // rowBytes and takes each row as 16 bytes past its pixels (4 more pixels at 32 bits, 8 at 16).
     if (depth >= 16) bytes = (bytes + 15) / 16 * 16 + 16;
     GuestAddr buffer = c.heap.calloc(std::max<uint32_t>(height, 1), std::max<uint32_t>(bytes, 4));
-    GuestAddr port = newWorldPort(c.rt, newPixMapHandle(c.rt, buffer, bytes, bounds, depth, ctab), bounds);
+    GuestAddr pixmap = newPixMapHandle(c.rt, buffer, bytes, bounds, depth, ctab);
+    // kNativeEndianPixMap (1 << 8): pixels in the CPU's byte order, 'BGRA' at 32 bits and 'L555' at 16 on Intel
+    // (Universal Binary Programming Guidelines, "GWorlds"). Avernum 5 sets it and masks its pixels with 0x00FFFFFF
+    // to clear the alpha byte, which in ARGB order cleared blue instead.
+#if !defined(B32_GUEST_BIG_ENDIAN)
+    if (flags & 0x100) {
+        if (depth == 32) markHostOrder(c.rt, pixmap);
+        else if (depth == 16) c.mem.write<uint32_t>(c.mem.read<uint32_t>(pixmap) + 38, 'L555');
+    }
+#else
+    (void)flags;
+#endif
+    GuestAddr port = newWorldPort(c.rt, pixmap, bounds);
     c.mem.write<uint32_t>(out, port);
     c.ret(0);
 }
