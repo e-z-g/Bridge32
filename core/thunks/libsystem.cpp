@@ -138,10 +138,12 @@ bool sysctlAnswer(Call &c, const std::string &name, GuestAddr out, GuestAddr len
         reply(build, uint32_t(std::strlen(build) + 1));
     } else if (name == "hw.pagesize") {
         replyInt(4096);
+#if !defined(B32_GUEST_MAC)
     } else if (name == "hw.cpufrequency") {
         replyInt(1000000000);
-#if defined(B32_GUEST_MAC)
-    } else if (name == "hw.cpufrequency_max") {
+#else
+    } else if (name == "hw.cpufrequency" || name == "hw.cpufrequency_max") {
+        // Both as the clock speed (Façade reads hw.cpufrequency, and at 1 GHz said the Mac was too slow).
         // What a 2004 or 2006-era game wants to see of its Mac (a 1.25 GHz G4,
         // a 2.4 GHz Core 2); 32 or 64 bits as asked.
 #if defined(B32_GUEST_PPC)
