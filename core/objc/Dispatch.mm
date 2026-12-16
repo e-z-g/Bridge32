@@ -292,6 +292,15 @@ static bool namesDouble(std::string_view keyword) {
 static void markCGFloats(Signature &sig, const char *selName) {
     std::string_view name(selName);
     if (sig.ret.code == 'd' && !namesDouble(name)) sig.ret.cgfloat = true;
+    // NSAffineTransformStruct is six CGFloats, which the host encodes as an anonymous struct ({?=dddddd}) that its
+    // name can't mark. Read as six doubles, -setTransformStruct: took its translation from past the guest's 24 bytes,
+    // and every castle path Ballerburg turned with it came back millions of points away (16 December 2026).
+    if (name == "transformStruct" || name == "setTransformStruct:") {
+        Type &value = name == "transformStruct" ? sig.ret : sig.args[sig.args.size() - 1];
+        if (value.isStruct())
+            for (auto &f : value.fields)
+                if (f.code == 'd') f.cgfloat = true;
+    }
     size_t start = 0;
     for (size_t i = 2; i < sig.args.size(); i++) {
         size_t colon = name.find(':', start);

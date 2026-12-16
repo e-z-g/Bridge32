@@ -200,6 +200,9 @@ void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta) {
 }
 void postKey(NSEventType type, uint16_t code) {
     NSWindow *w = inputWindow();
+    // A sheet over the window takes the keys, as it is the key window (Ballerburg's cannon sheet, whose Fire is its
+    // Return button: the key went to the castle window under it).
+    while (w.attachedSheet) w = w.attachedSheet;
     // A modifier key (Command 55, Shift 56, Caps Lock 57, Option 58, Control 59) alone is a flags-changed event, with
     // its flag set while held, as AppKit gives it.
     static const NSEventModifierFlags kModifierFlags[] = {NSEventModifierFlagCommand, NSEventModifierFlagShift,
@@ -1383,6 +1386,26 @@ B32_OVERRIDE_WHEN(isImage, "unlockFocus") {
     [image unlockFocus];
 }
 
+// -copy and -copyWithZone: of an instance of a program's NSImage subclass: the host's copy, with the subclass's
+// variables copied byte for byte, nothing they point to retained, as NSCopyObject copies. Ballerburg's BallerImage
+// keeps its bitmap in a variable of its own, adds no copy method, and tests for hits in copies of its images: with the
+// variable left at zero in the copy, the first cannon shot read pixels at address 2 (16 December 2026).
+B32_OVERRIDE_WHEN(isImage, "copy", "copyWithZone:") {
+    if (!std::strcmp(o.name, "copyWithZone:")) o.args.ptr();
+    NSImage *copy = [o.receiver copy];
+    GuestAddr guestCopy = o.bridge.toGuest(copy);
+    ClassInfo *cls = o.bridge.classOf(o.guestReceiver);
+    if (guestCopy && cls && cls->isGuest && o.bridge.classOf(guestCopy) == cls) {
+        uint32_t first = cls->instanceSize;
+        for (ClassInfo *k = cls; k && k->isGuest; k = k->super)
+            for (const GuestIvar &ivar : k->ivars)
+                if (ivar.offsetVar) first = std::min(first, o.c.mem.read<uint32_t>(ivar.offsetVar));
+        if (first < cls->instanceSize)
+            o.c.mem.copyIn(guestCopy + first, o.c.mem.ptr<uint8_t>(o.guestReceiver + first), cls->instanceSize - first);
+    }
+    o.c.ret(guestCopy);
+}
+
 // -[NSView lockFocus] outside drawing: on Mac OS X before 10.14 a program could draw into a view whenever it liked,
 // between -lockFocus and -unlockFocus, and the drawing stayed in the window's backing store. Today's views have no
 // such store, and that drawing never reaches the screen (Chess 1.1 puts each piece on its board so, after the
@@ -1894,6 +1917,11 @@ B32_THUNK(_NSRectFillUsingOperation) {
     NSRectFillUsingOperation(r, NSCompositingOperation(c.args.u32()));
 }
 B32_THUNK(_NSFrameRect) { NSFrameRect(rectArg(c)); }
+// void NSDrawLightBezel(NSRect, NSRect clipRect): two rects of four floats (Ballerburg's castle pictures).
+B32_THUNK(_NSDrawLightBezel) {
+    NSRect r = rectArg(c);
+    NSDrawLightBezel(r, rectArg(c));
+}
 // void NSRectFillList(const NSRect *, NSInteger count): the guest's rects are four floats each.
 B32_THUNK(_NSRectFillList) {
     GuestAddr rects = c.args.ptr();
@@ -2099,7 +2127,11 @@ B32_THUNK(_NSHFSTypeCodeFromFileType) {
     c.ret(uint32_t(s ? NSHFSTypeCodeFromFileType(s) : 0));
 }
 
-B32_THUNK(_NSBeginAlertSheet) {
+// NSBeginAlertSheet and its critical and informational forms (Ballerburg's) take the same arguments.
+namespace {
+using AlertSheetFunction = void (*)(NSString *, NSString *, NSString *, NSString *, NSWindow *, id, SEL, SEL, void *,
+                                    NSString *, ...);
+void beginAlertSheet(Call &c, AlertSheetFunction begin) {
     Bridge &b = bridge(c);
     NSString *title = b.toHost(c.args.ptr());
     NSString *defaultButton = b.toHost(c.args.ptr());
@@ -2109,10 +2141,13 @@ B32_THUNK(_NSBeginAlertSheet) {
     id delegate = b.toHost(c.args.ptr());
     GuestAddr didEnd = c.args.ptr(), didDismiss = c.args.ptr(), context = c.args.ptr();
     NSString *message = formatted(c, c.args.ptr());
-    NSBeginAlertSheet(title, defaultButton, alternate, other, window, delegate, didEnd ? b.hostSel(didEnd) : nullptr,
-                      didDismiss ? b.hostSel(didDismiss) : nullptr, context ? c.mem.ptr<void>(context) : nullptr,
-                      @"%@", message);
+    begin(title, defaultButton, alternate, other, window, delegate, didEnd ? b.hostSel(didEnd) : nullptr,
+          didDismiss ? b.hostSel(didDismiss) : nullptr, context ? c.mem.ptr<void>(context) : nullptr, @"%@", message);
 }
+}  // namespace
+B32_THUNK(_NSBeginAlertSheet) { beginAlertSheet(c, NSBeginAlertSheet); }
+B32_THUNK(_NSBeginCriticalAlertSheet) { beginAlertSheet(c, NSBeginCriticalAlertSheet); }
+B32_THUNK(_NSBeginInformationalAlertSheet) { beginAlertSheet(c, NSBeginInformationalAlertSheet); }
 #pragma clang diagnostic pop
 
 // WebKit's local storage is set up as soon as WebKit is loaded, from the main run loop. A guest's page that reads

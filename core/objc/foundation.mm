@@ -361,6 +361,14 @@ B32_THUNK(_NSStringFromRange) {
     NSUInteger location = c.args.u32();
     c.ret(bridge(c).toGuest(NSStringFromRange(NSMakeRange(location, c.args.u32()))));
 }
+// NSRange NSRangeFromString(NSString *): the 8-byte range as NSIntersectionRange's (Ballerburg's Start reads its
+// castles' parts with it).
+B32_THUNK(_NSRangeFromString) {
+    StructResult out(c, 8);
+    NSRange r = NSRangeFromString(bridge(c).toHost(c.args.ptr()));
+    c.mem.write<uint32_t>(out, uint32_t(r.location));
+    c.mem.write<uint32_t>(out + 4, uint32_t(r.length));
+}
 
 // --- CMTime: { int64 value; int32 timescale; uint32 flags; int64 epoch }, 24 bytes, same
 // layout in both ABIs; passed in six words and returned through r0 ---------------------------------
