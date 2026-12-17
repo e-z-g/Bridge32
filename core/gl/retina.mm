@@ -114,6 +114,7 @@ int readScale() {
 struct Boxes {
     GLint viewport[4] = {0, 0, 0, 0}, scissor[4] = {0, 0, 0, 0};
     bool viewportSet = false, scissorSet = false;
+    bool popped = false;  // glPopAttrib put back boxes this file did not see set, at the scale of their time
     int appliedScale = 1;  // the scale the boxes were last put to the host at, while drawing on the screen
 };
 std::mutex boxesLock;
@@ -296,13 +297,18 @@ bool retinaBox(GLenum name, GLint out[4]) {
     CGLContextObj cgl = CGLGetCurrentContext();
     std::lock_guard<std::mutex> guard(boxesLock);
     auto it = boxesByContext.find(cgl);
+    bool popped = false;
     if (it != boxesByContext.end()) {
         const Boxes &boxes = it->second;
         if (name == GL_VIEWPORT && boxes.viewportSet) return std::memcpy(out, boxes.viewport, sizeof boxes.viewport), true;
         if (name == GL_SCISSOR_BOX && boxes.scissorSet) return std::memcpy(out, boxes.scissor, sizeof boxes.scissor), true;
+        popped = boxes.popped;
     }
-    // Never set: the host's box, which covers the surface, in points.
-    int scale = drawScale();
+    // Never set: the host's box, the surface's whole size at the context's scale, in points, with a framebuffer of
+    // the program's bound too (The Invasion of the Blobs reads it with its framebuffer bound and sets it again after,
+    // and the screen's box was doubled twice). A box glPopAttrib put back may be from either scale: the scale of what
+    // is drawn on now is the guess.
+    int scale = popped ? drawScale() : contextScale();
     if (scale == 1) return false;
     glGetIntegerv(name, out);
     for (int i = 0; i < 4; i++) out[i] /= scale;
@@ -389,12 +395,15 @@ RETINA_THUNK(_glScissor) {
 }
 RETINA_THUNK(_glLineWidth) { glLineWidth(c.args.f32() * float(drawScale())); }
 RETINA_THUNK(_glPointSize) { glPointSize(c.args.f32() * float(drawScale())); }
-// glPopAttrib may put back a viewport or scissor box set at another scale: the host's own answer is taken again.
+// glPopAttrib may put back a viewport or scissor box set at another scale: the host's box answers again, measured
+// at the scale of what is drawn on (retinaBox).
 RETINA_THUNK(_glPopAttrib) {
     glPopAttrib();
     if (CGLContextObj cgl = CGLGetCurrentContext()) {
         std::lock_guard<std::mutex> guard(boxesLock);
-        boxesByContext.erase(cgl);
+        Boxes &boxes = boxesByContext[cgl];
+        boxes = Boxes();
+        boxes.popped = true;
     }
 }
 RETINA_THUNK(_glBindFramebuffer) { bindFramebuffer(c, glBindFramebuffer); }
