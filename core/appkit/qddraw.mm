@@ -2181,10 +2181,12 @@ B32_THUNK(_CopyBits) {
                 if (y == std::max(sr.top, src.top) && x == std::max(sr.left, src.left)) first = v;
                 else if (v != first) { flat = false; break; }
             }
-        log("CopyBits from 0x%08x: src 0x%08x (%d,%d,%d,%d) %d-bit [%d,%d,%d,%d] -> dst 0x%08x (%d,%d,%d,%d) %d-bit [%d,%d,%d,%d] mode %d%s%s",
+        log("CopyBits from 0x%08x: src 0x%08x (%d,%d,%d,%d) %d-bit [%d,%d,%d,%d] -> dst 0x%08x (%d,%d,%d,%d) %d-bit [%d,%d,%d,%d] mode %d%s%s; "
+            "clipped to [%d,%d,%d,%d], %zu rects covered by windows in front",
             c.cpu.returnAddress(), src.base, src.top, src.left, src.bottom, src.right, src.depth, sr.top, sr.left, sr.bottom, sr.right,
             dst.base, dst.top, dst.left, dst.bottom, dst.right, dst.depth, dr.top, dr.left, dr.bottom, dr.right, mode,
-            maskHandle ? " masked" : "", flat ? " (source all one colour)" : "");
+            maskHandle ? " masked" : "", flat ? " (source all one colour)" : "", dst.clipTop, dst.clipLeft, dst.clipBottom,
+            dst.clipRight, dst.covered.size());
     }
     copyBits(c, src, dst, readRect(c.mem, srcRect), readRect(c.mem, dstRect), mode, maskHandle ? &mask : nullptr, nullptr, {});
     b32::appkit::showAfterCopyInto(c.rt, dst.base);

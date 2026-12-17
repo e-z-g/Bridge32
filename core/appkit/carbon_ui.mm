@@ -133,6 +133,43 @@ struct CEvent {
 
 std::unordered_map<GuestAddr, Target *> targets;
 std::unordered_map<GuestAddr, CWindow *> windows;
+// The Window Manager's order of the program's windows, front first, hidden ones keeping their place: AppKit forgets
+// a hidden window's place, and ShowWindow and ShowHide put a window back where it was ("ShowWindow does not change
+// the front-to-back ordering of windows", Window Manager Reference). Street Cred's Director projector shows its
+// screen-sized backdrop after making its stage in front of it, and the backdrop covered the stage.
+std::vector<CWindow *> windowOrder;
+std::recursive_mutex windowOrderLock;
+// Puts a window in the order: in front of all (behind == nullptr, front true), at the back (front false), or just
+// behind another.
+void placeInOrder(CWindow *w, bool front, CWindow *behind = nullptr) {
+    std::lock_guard guard(windowOrderLock);
+    std::erase(windowOrder, w);
+    if (behind) {
+        auto it = std::find(windowOrder.begin(), windowOrder.end(), behind);
+        windowOrder.insert(it == windowOrder.end() ? it : it + 1, w);
+    } else if (front) {
+        windowOrder.insert(windowOrder.begin(), w);
+    } else {
+        windowOrder.push_back(w);
+    }
+}
+// The nearest window in front of this one in the order that is on the screen, or nullptr: a window shown again goes
+// just behind it.
+CWindow *visibleInFrontOf(CWindow *w) {
+    std::lock_guard guard(windowOrderLock);
+    auto it = std::find(windowOrder.begin(), windowOrder.end(), w);
+    while (it != windowOrder.begin()) {
+        --it;
+        if ((*it)->window.visible) return *it;
+    }
+    return nullptr;
+}
+// AppKit's part of showing a hidden window at its place: behind the visible window in front of it, or at the front
+// and key when none is.
+void orderShownWindow(CWindow *w) {
+    if (CWindow *above = visibleInFrontOf(w)) [w->window orderWindow:NSWindowBelow relativeTo:above->window.windowNumber];
+    else [w->window makeKeyAndOrderFront:nil];
+}
 std::unordered_map<GuestAddr, CControl *> controls;
 std::unordered_map<GuestAddr, CMenu *> menus;
 std::map<int16_t, GuestAddr> menusById;  // GetMenu's, GetNewMBar's, InsertMenu's and a nib's menus by MenuID
@@ -770,6 +807,7 @@ CWindow *registerWindow(Call &c, NSWindow *ns) {
         ns.releasedWhenClosed = NO;
     });
     windows[window->handle] = window;
+    placeInOrder(window, true);
     b32::appkit::syncWindowPort(c.rt, window->handle);
     return window;
 }
@@ -1891,7 +1929,7 @@ void classicInvalidate(Call &c, GuestAddr window, int top, int left, int bottom,
 // A window from NewWindow, NewCWindow or 'WIND': a document window's frame for the standard document definitions
 // (procID 0-15: documentProc, noGrowDocProc, zoomDocProc and their variants), none for the rest (dBoxProc, plainDBox,
 // altDBoxProc), whose frames the program drew.
-GuestAddr newClassicWindow(Call &c, NSRect rect, NSString *title, bool visible, int procID, uint32_t refcon) {
+GuestAddr newClassicWindow(Call &c, NSRect rect, NSString *title, bool visible, int procID, uint32_t refcon, GuestAddr behind) {
     ensureCarbonApplication();
     bool document = (procID >= 0 && procID < 16 && procID != 1 && procID != 2 && procID != 3) || procID == 16;
     NSWindowStyleMask style = document ? NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
@@ -1904,8 +1942,14 @@ GuestAddr newClassicWindow(Call &c, NSRect rect, NSString *title, bool visible, 
         window->refcon = refcon;
         c.mem.write<uint32_t>(window->handle + kWindowRefCon, refcon);
     });
+    // behind: (WindowRef)-1 in front of all, 0 at the back, else just behind that window (Window Manager Reference).
+    if (behind != 0xFFFFFFFFu) {
+        CWindow *other = behind ? windowOf(behind) : nullptr;
+        if (!behind || other) placeInOrder(window, false, other);
+    }
     if (visible) {
-        runOnMainThread(^{ [ns makeKeyAndOrderFront:nil]; });
+        CWindow *w = window;
+        runOnMainThread(^{ orderShownWindow(w); });
     }
     return window->handle;
 }
@@ -1913,6 +1957,8 @@ GuestAddr newClassicWindow(Call &c, NSRect rect, NSString *title, bool visible, 
 // bounds 0, procID 8, visible 10, goAway 12, refCon 14, title 18 (a Pascal string), read in the guest's order.
 B32_THUNK(_GetNewCWindow) {
     int16_t id = int16_t(c.args.u32());
+    c.args.ptr();  // storage
+    GuestAddr behind = c.args.ptr();
     GuestAddr handle = b32::appkit::guestResource(c, 'WIND', id);
     GuestAddr p = handle ? c.mem.read<uint32_t>(handle) : 0;
     if (!p) {
@@ -1921,7 +1967,7 @@ B32_THUNK(_GetNewCWindow) {
     }
     NSRect rect = readRect(c, p);
     NSString *title = [[NSString alloc] initWithBytes:c.mem.ptr<char>(p + 19) length:c.mem.read<uint8_t>(p + 18) encoding:NSMacOSRomanStringEncoding];
-    c.ret(newClassicWindow(c, rect, title, c.mem.read<uint16_t>(p + 10) != 0, c.mem.read<int16_t>(p + 8), c.mem.read<uint32_t>(p + 14)));
+    c.ret(newClassicWindow(c, rect, title, c.mem.read<uint16_t>(p + 10) != 0, c.mem.read<int16_t>(p + 8), c.mem.read<uint32_t>(p + 14), behind));
 }
 B32_THUNK(_GetNewWindow) { thunk__GetNewCWindow(c); }
 // WindowRef NewCWindow(storage, Rect *bounds, title, visible, procID, behind, goAway, refCon)
@@ -1931,7 +1977,7 @@ B32_THUNK(_NewCWindow) {
     GuestAddr titlePtr = c.args.ptr();
     bool visible = c.args.u32() & 0xff;
     int procID = int16_t(c.args.u32());
-    c.args.ptr();
+    GuestAddr behind = c.args.ptr();
     c.args.u32();
     GuestAddr refcon = c.args.u32();
     NSString *title = nil;
@@ -1944,7 +1990,7 @@ B32_THUNK(_NewCWindow) {
     if (traceWindows)
         log("NewCWindow %.0f,%.0f %.0f x %.0f procID %d%s", rect.origin.x, rect.origin.y, rect.size.width, rect.size.height,
             procID, visible ? " visible" : "");
-    c.ret(newClassicWindow(c, rect, title, visible, procID, refcon));
+    c.ret(newClassicWindow(c, rect, title, visible, procID, refcon, behind));
 }
 // OSStatus CreateNewWindow(class, attributes, const Rect *bounds, WindowRef *out)
 // The class and attributes (MacWindows.h) give the frame: a plain window (class 13) none; the others a title bar, with
@@ -2135,6 +2181,8 @@ void disposeWindow(Call &c, GuestAddr handle) {
             controls.erase(control->handle);
         }
         windows.erase(handle);
+        std::lock_guard guard(windowOrderLock);
+        std::erase(windowOrder, w);
     }
     linkWindows(c);
 }
@@ -2213,10 +2261,11 @@ void showWindowNow(Call &c, CWindow *w) {
     if (w) runOnMainThread(^{
             wasVisible = w->window.visible;
             clearIfUnderFullScreen(w);
-            [w->window makeKeyAndOrderFront:nil];
+            if (wasVisible) return;
+            orderShownWindow(w);
             // In a test run's background application the window never becomes key: say it did (B32_ASSUME_ACTIVE).
             static const bool assume = getenv("B32_ASSUME_ACTIVE") != nullptr;
-            if (assume && !wasVisible && !w->window.keyWindow)
+            if (assume && !wasVisible && !w->window.keyWindow && !visibleInFrontOf(w))
                 [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:w->window];
         });
     linkWindows(c);
@@ -2247,8 +2296,8 @@ B32_THUNK(_ShowHide) {
     if (w) {
         runOnMainThread(^{
             wasVisible = w->window.visible;
-            if (show) [w->window orderFront:nil];
-            else [w->window orderOut:nil];
+            if (show && !wasVisible) orderShownWindow(w);
+            else if (!show) [w->window orderOut:nil];
         });
     }
     linkWindows(c);
@@ -2260,11 +2309,13 @@ B32_THUNK(_ShowHide) {
 }
 B32_THUNK(_SelectWindow) {
     CWindow *w = windowOf(c.args.ptr());
+    if (w) placeInOrder(w, true);
     if (w) runOnMainThread(^{ [w->window makeKeyAndOrderFront:nil]; });
 }
 // void BringToFront(WindowRef): front of the others; a hidden window stays hidden (AppKit's ordering would show it).
 B32_THUNK(_BringToFront) {
     CWindow *w = windowOf(c.args.ptr());
+    if (w) placeInOrder(w, true);
     if (w) runOnMainThread(^{
         if (w->window.visible) [w->window orderFront:nil];
     });
@@ -2949,6 +3000,7 @@ B32_THUNK(_SendBehind) {
     CWindow *w = windowOf(c.args.ptr());
     CWindow *other = windowOf(c.args.ptr());
     if (!w) return;
+    placeInOrder(w, false, other);
     runOnMainThread(^{
         if (!w->window.visible) return;  // a hidden window stays hidden (AppKit's ordering would show it)
         if (other) [w->window orderWindow:NSWindowBelow relativeTo:other->window.windowNumber];
@@ -8046,6 +8098,10 @@ void disposeDialog(Call &c, CDialog *d) {
     std::erase(dialogOrder, d);
     dialogs.erase(w->handle);
     windows.erase(w->handle);
+    {
+        std::lock_guard guard(windowOrderLock);
+        std::erase(windowOrder, w);
+    }
     delete d;
 }
 
@@ -8055,7 +8111,8 @@ void disposeDialog(Call &c, CDialog *d) {
 // behind had drawn there (CrossCards' About box showed its title picture through it).
 void eraseWindowPixels(CWindow *w);
 void eraseDialogPixels(CDialog *d) { eraseWindowPixels(d->window); }
-// A window's place in the screen's pixels erased to white.
+// A window's place in the screen's pixels erased to white, but for the parts of it the windows in front cover: a
+// window shown behind another (Street Cred's backdrop, behind its stage) leaves the other's picture alone.
 void eraseWindowPixels(CWindow *window) {
     Runtime &rt = runtime();
     GuestMemory &mem = rt.mem();
@@ -8068,8 +8125,24 @@ void eraseWindowPixels(CWindow *window) {
     NSRect g = globalBounds(window);
     int t = std::max(int(g.origin.y), top), l = std::max(int(g.origin.x), left);
     int b = std::min(int(NSMaxY(g)), bottom), r = std::min(int(NSMaxX(g)), right);
-    for (int y = t; y < b; y++)
-        std::memset(mem.ptr<uint8_t>(base + uint32_t(y - top) * rowBytes + uint32_t(l - left) * 4), 0xFF, size_t(std::max(r - l, 0)) * 4);
+    if (r <= l) return;
+    std::vector<std::array<int, 4>> above;
+    b32::appkit::windowsAbove(window->handle, above);
+    std::vector<bool> keep(size_t(r - l));
+    for (int y = t; y < b; y++) {
+        std::fill(keep.begin(), keep.end(), false);
+        for (const auto &a : above)
+            if (y >= a[0] && y < a[2])
+                for (int x = std::max(a[1], l); x < std::min(a[3], r); x++) keep[size_t(x - l)] = true;
+        uint8_t *row = mem.ptr<uint8_t>(base + uint32_t(y - top) * rowBytes + uint32_t(l - left) * 4);
+        for (int x = l; x < r;) {
+            if (keep[size_t(x - l)]) { x++; continue; }
+            int end = x;
+            while (end < r && !keep[size_t(end - l)]) end++;
+            std::memset(row + size_t(x - l) * 4, 0xFF, size_t(end - x) * 4);
+            x = end;
+        }
+    }
 }
 int16_t runDialog(CDialog *d) {
     d->hit = 0;
