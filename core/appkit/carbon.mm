@@ -2582,8 +2582,9 @@ B32_THUNK(_CPSEnableForegroundOperation) { c.ret(0); }
 B32_THUNK(_TransformProcessType) { c.ret(0); }
 // SInt32 CFUserNotificationDisplayAlert(CFTimeInterval timeout, CFOptionFlags, CFURLRef icon, CFURLRef sound,
 //     CFURLRef localization, CFStringRef header, CFStringRef message, CFStringRef defaultButton,
-//     CFStringRef alternateButton, CFStringRef otherButton, CFOptionFlags *response): shown as an alert,
-//     and logged; the default button is the answer.
+//     CFStringRef alternateButton, CFStringRef otherButton, CFOptionFlags *response): shown as an alert with
+//     its buttons, and logged; the button pressed is the answer (Warlock's Gauntlet's first-run question, whose
+//     Cancel starts it in a window, had only OK).
 B32_THUNK(_CFUserNotificationDisplayAlert) {
     c.args.f64();
     c.args.u32();
@@ -2591,20 +2592,30 @@ B32_THUNK(_CFUserNotificationDisplayAlert) {
     NSString *header = bridge(c).toHost(c.args.ptr());
     NSString *message = bridge(c).toHost(c.args.ptr());
     NSString *defaultButton = bridge(c).toHost(c.args.ptr());
-    c.args.ptr(), c.args.ptr();
+    NSString *alternateButton = bridge(c).toHost(c.args.ptr());
+    NSString *otherButton = bridge(c).toHost(c.args.ptr());
     GuestAddr response = c.args.ptr();
-    log("alert: %s: %s", header.UTF8String ?: "", message.UTF8String ?: "");
+    log("alert: %s: %s [%s] [%s] [%s]", header.UTF8String ?: "", message.UTF8String ?: "", defaultButton.UTF8String ?: "",
+        alternateButton.UTF8String ?: "", otherButton.UTF8String ?: "");
     // On the main thread, which AppKit insists on for the alert's window (StepMania shows its errors so from its game
-    // thread).
+    // thread). AppKit gives a button titled Cancel the Escape key.
+    __block NSModalResponse pressed = NSAlertFirstButtonReturn;
     b32::appkit::onMainThread(^{
         NSAlert *alert = [[NSAlert alloc] init];
         alert.messageText = header ?: @"";
         alert.informativeText = message ?: @"";
         [alert addButtonWithTitle:defaultButton ?: @"OK"];
-        [alert runModal];
+        if (alternateButton) [alert addButtonWithTitle:alternateButton];
+        if (otherButton) [alert addButtonWithTitle:otherButton];
+        pressed = [alert runModal];
         [alert release];
     });
-    if (response) c.mem.write<uint32_t>(response, 0);  // kCFUserNotificationDefaultResponse
+    // kCFUserNotificationDefaultResponse, AlternateResponse and OtherResponse are 0, 1 and 2; the buttons were added
+    // in that order, so with no alternate button the other one is the second.
+    uint32_t answer = 0;
+    if (pressed == NSAlertSecondButtonReturn) answer = alternateButton ? 1 : 2;
+    if (pressed == NSAlertThirdButtonReturn) answer = 2;
+    if (response) c.mem.write<uint32_t>(response, answer);
     c.ret(0);
 }
 B32_THUNK(_CPSSetFrontProcess) { c.ret(0); }
