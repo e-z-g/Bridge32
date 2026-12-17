@@ -598,6 +598,67 @@ B32_THUNK(_SndPlay) {
         }
     c.ret(uint32_t(int32_t(error)));
 }
+// OSErr SetupSndHeader(SndListHandle, short numChannels, UnsignedFixed sampleRate, short sampleSize,
+// OSType compressionType, short baseNote, unsigned long numBytes, short *headerLen) (Inside Macintosh: Sound, "Sound
+// Input Manager Reference"; Sound.h): a format 1 'snd ' resource written into the handle, which is not resized. It has
+// one modifier (sampledSynth, its init 0, which no page gives), one bufferCmd with dataOffsetFlag pointing at the
+// header at 20, and the header: a SoundHeader for 'NONE' mono 8-bit, an ExtSoundHeader for other 'NONE' sound, and a
+// CmpSoundHeader for any other compression type. headerLen is where the samples go. Laser Dolphin builds its sounds
+// so, and with 0 for an answer played nothing and later read unmapped memory.
+B32_THUNK(_SetupSndHeader) {
+    GuestAddr handle = c.args.ptr();
+    int16_t channels = int16_t(c.args.u32());
+    uint32_t rate = c.args.u32();
+    int16_t sampleSize = int16_t(c.args.u32());
+    uint32_t compression = c.args.u32();
+    int16_t baseNote = int16_t(c.args.u32());
+    uint32_t bytes = c.args.u32();
+    GuestAddr lengthOut = c.args.ptr();
+    GuestAddr data = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (!data) return c.ret(uint32_t(int32_t(-50)));
+    uint8_t encode = compression != 'NONE' ? kCmpSH : (channels == 1 && sampleSize == 8) ? kStdSH : kExtSH;
+    uint32_t length = 20 + (encode == kStdSH ? 22 : 64);
+    std::memset(c.mem.ptr<uint8_t>(data), 0, length);
+    c.mem.write<uint16_t>(data, 1);                   // format
+    c.mem.write<uint16_t>(data + 2, 1);               // numModifiers
+    c.mem.write<uint16_t>(data + 4, 5);               // modNumber: sampledSynth
+    c.mem.write<uint16_t>(data + 10, 1);              // numCommands
+    c.mem.write<uint16_t>(data + 12, kBufferCmd | 0x8000);  // bufferCmd, dataOffsetFlag
+    c.mem.write<uint32_t>(data + 16, 20);             // param2: the header's offset
+    GuestAddr header = data + 20;
+    c.mem.write<uint32_t>(header + 8, rate);
+    c.mem.write<uint8_t>(header + 20, encode);
+    c.mem.write<uint8_t>(header + 21, uint8_t(baseNote));
+    if (encode == kStdSH) {
+        c.mem.write<uint32_t>(header + 4, bytes);  // length
+    } else {
+        c.mem.write<uint32_t>(header + 4, uint32_t(std::max<int16_t>(channels, 1)));
+        // numFrames, for samples of the size given; left 0 for MAC3, MAC6 and other packed formats, whose frames
+        // per byte no page here gives.
+        uint32_t frameBytes = uint32_t(std::max<int16_t>(channels, 1)) * uint32_t(std::max<int16_t>(sampleSize, 8) / 8);
+        bool packed = compression == 'MAC3' || compression == 'MAC6' || compression == 'ima4';
+        c.mem.write<uint32_t>(header + 22, packed ? 0 : bytes / frameBytes);
+        // AIFFSampleRate, an 80-bit extended: the sign and exponent (bias 16383), then the mantissa with its integer bit.
+        double hz = rate / 65536.0;
+        if (hz > 0) {
+            int exponent = 0;
+            double fraction = std::frexp(hz, &exponent);  // hz = fraction * 2^exponent, fraction in [0.5, 1)
+            c.mem.write<uint16_t>(header + 26, uint16_t(exponent - 1 + 16383));
+            c.mem.write<uint32_t>(header + 28, uint32_t(uint64_t(std::ldexp(fraction, 64)) >> 32));
+            c.mem.write<uint32_t>(header + 32, uint32_t(uint64_t(std::ldexp(fraction, 64))));
+        }
+        if (encode == kExtSH) {
+            c.mem.write<uint16_t>(header + 48, uint16_t(sampleSize));
+        } else {
+            c.mem.write<uint32_t>(header + 40, compression);  // format
+            int16_t id = compression == 'MAC3' ? 3 : compression == 'MAC6' ? 4 : -1;  // threeToOne, sixToOne, fixedCompression
+            c.mem.write<int16_t>(header + 56, id);
+            c.mem.write<uint16_t>(header + 62, uint16_t(sampleSize));
+        }
+    }
+    if (lengthOut) c.mem.write<int16_t>(lengthOut, int16_t(length));
+    c.ret(0);
+}
 // OSErr SndPlayDoubleBuffer(SndChannelPtr, SndDoubleBufferHeaderPtr): see queueDouble.
 B32_THUNK(_SndPlayDoubleBuffer) {
     Channel *ch = channelAt(c.args.ptr());
