@@ -198,6 +198,12 @@ B32_THUNK(_CGGetLastMouseDelta) {
             lastY = y;
         }
     }
+    static const bool traceDeltas = getenv("B32_TRACE_EVENTS") != nullptr;
+    if (traceDeltas) {
+        double sx = 0, sy = 0;
+        bool have = appkit::scriptedContentPoint(sx, sy);
+        log("CGGetLastMouseDelta -> %d,%d (scripted point %s %.0f,%.0f)", dx, dy, have ? "at" : "none", sx, sy);
+    }
     if (dxOut) c.mem.write<int32_t>(dxOut, dx);
     if (dyOut) c.mem.write<int32_t>(dyOut, dy);
 }
