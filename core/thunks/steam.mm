@@ -11,7 +11,7 @@
 // The interfaces are C++ objects. A guest gets a stand-in for each host interface: a guest object whose
 // vtable holds a stub per method ("__b32steam$<version>$<index>"), and each stub converts the call through
 // the table of that version's methods generated from the Steamworks SDK's headers (steam_vtables_*.inc,
-// by e-z-g-disassembly's tools/steam/gen_steam_vtables.py), and makes it on the host object with libffi.
+// by umo-workbench's tools/steam/gen_steam_vtables.py), and makes it on the host object with libffi.
 // Both sides use the Itanium C++ ABI, so a method's vtable index is the same, and Steamworks' callback
 // structs are packed to 4 on Mac i386 and arm64 alike, so their bytes copy across unchanged.
 #include "Thunks.h"
