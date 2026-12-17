@@ -7742,10 +7742,20 @@ B32_THUNK(_LMGetDoubleTime) { c.ret(30); }  // half a second, in ticks
 // void LocalToGlobal(Point *): by where the current port sits on screen.
 B32_THUNK(_LocalToGlobal) {
     GuestAddr point = c.args.ptr();
-    if (CWindow *w = windowOf(currentPort)) {
+    int16_t v = c.mem.read<int16_t>(point), h = c.mem.read<int16_t>(point + 2);
+    CWindow *w = windowOf(currentPort);
+    if (w) {
         NSRect bounds = globalBounds(w);
-        c.mem.write<int16_t>(point, int16_t(c.mem.read<int16_t>(point) + bounds.origin.y));
-        c.mem.write<int16_t>(point + 2, int16_t(c.mem.read<int16_t>(point + 2) + bounds.origin.x));
+        c.mem.write<int16_t>(point, int16_t(v + bounds.origin.y));
+        c.mem.write<int16_t>(point + 2, int16_t(h + bounds.origin.x));
+    }
+    if (getenv("B32_TRACE_EVENT_PARAMS")) {
+        GuestAddr handle = currentPort ? c.mem.read<uint32_t>(currentPort + b32::appkit::kPortPixMap) : 0;
+        GuestAddr map = handle ? c.mem.read<uint32_t>(handle) : 0;
+        log("LocalToGlobal: port 0x%08x (%s, PixMap bounds {%d,%d,%d,%d}) v %d h %d -> v %d h %d", currentPort,
+            w ? "a window's" : "no window", map ? c.mem.read<int16_t>(map + 6) : 0, map ? c.mem.read<int16_t>(map + 8) : 0,
+            map ? c.mem.read<int16_t>(map + 10) : 0, map ? c.mem.read<int16_t>(map + 12) : 0, v, h,
+            c.mem.read<int16_t>(point), c.mem.read<int16_t>(point + 2));
     }
 }
 // void GlobalToLocal(Point *): from the screen's coordinates to the current window's, LocalToGlobal undone.

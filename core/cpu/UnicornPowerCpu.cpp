@@ -8,10 +8,14 @@
 
 #include <signal.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <set>
+#include <vector>
 
 namespace b32 {
 
@@ -76,6 +80,97 @@ UnicornPowerCpu::UnicornPowerCpu(GuestMemory &mem, SvcHandler handler)
     check(uc_hook_add(uc_, &hook, UC_HOOK_MEM_UNMAPPED, reinterpret_cast<void *>(onUnmapped), this, 1, 0),
           "unmapped hook");
     check(uc_hook_add(uc_, &hook, UC_HOOK_INTR, reinterpret_cast<void *>(onInterrupt), this, 1, 0), "interrupt hook");
+    // B32_WATCH=start-end: each guest write that touches these bytes is logged with its pc, lr, address, size and
+    // value, as on i386 (to find what overwrites an object). Writes from host code, a thunk's, are not seen.
+    // B32_WATCH_VALUE=hex keeps only writes of that value, B32_WATCH_FROM=lo-hi (hex) those from code there, and
+    // B32_WATCH_MAX=n the first n.
+    if (const char *watch = getenv("B32_WATCH")) {
+        char *end = nullptr;
+        uint64_t start = std::strtoull(watch, &end, 0), last = start;
+        if (end && *end == '-') last = std::strtoull(end + 1, nullptr, 0);
+        check(uc_hook_add(uc_, &hook, UC_HOOK_MEM_WRITE, reinterpret_cast<void *>(+[](uc_engine *uc, uc_mem_type, uint64_t address, int size, int64_t value, void *) {
+                  static const char *only = getenv("B32_WATCH_VALUE");
+                  static const uint64_t wanted = only ? std::strtoull(only, nullptr, 16) : 0;
+                  if (only && uint64_t(value) != wanted && (size != 8 || uint64_t(value) >> 32 != wanted)) return;
+                  uint32_t pc = 0, lr = 0;
+                  uc_reg_read(uc, UC_PPC_REG_PC, &pc);
+                  uc_reg_read(uc, UC_PPC_REG_LR, &lr);
+                  static const char *from = getenv("B32_WATCH_FROM");
+                  static uint32_t fromLo = 0, fromHi = ~0u;
+                  if (from && fromLo == 0) {
+                      char *dash = nullptr;
+                      fromLo = uint32_t(std::strtoul(from, &dash, 16));
+                      if (dash && *dash == '-') fromHi = uint32_t(std::strtoul(dash + 1, nullptr, 16));
+                  }
+                  if (pc < fromLo || pc > fromHi) return;
+                  static std::atomic<int> left{getenv("B32_WATCH_MAX") ? std::atoi(getenv("B32_WATCH_MAX")) : 1 << 30};
+                  if (--left < 0) return;
+                  log("watch: write of %d bytes at %08llx = 0x%llx from pc %08x (lr %08x)", size,
+                      (unsigned long long)address, (unsigned long long)value, pc, lr);
+              }),
+              this, start, last),
+              "watch hook");
+    }
+    // B32_TRACE_PCS=addr,addr,...: each time execution reaches one of these addresses, r0, r3 to r9, r31 and lr are
+    // logged (a function's arguments at its first instruction). B32_TRACE_PCS_WORDS=n adds the n words around r31, or
+    // around the pc or another register with B32_TRACE_PCS_AROUND=pc or rN.
+    if (const char *pcs = getenv("B32_TRACE_PCS")) {
+        for (const char *p = pcs; *p;) {
+            char *end = nullptr;
+            uint64_t at = std::strtoull(p, &end, 16);
+            if (end == p) break;
+            check(uc_hook_add(uc_, &hook, UC_HOOK_CODE, reinterpret_cast<void *>(+[](uc_engine *uc, uint64_t address, uint32_t, void *) {
+                      uint32_t r[4] = {}, r31 = 0, lr = 0, r0 = 0, r7 = 0, r8 = 0, r9 = 0;
+                      for (int i = 0; i < 4; i++) uc_reg_read(uc, UC_PPC_REG_3 + i, &r[i]);
+                      uc_reg_read(uc, UC_PPC_REG_0, &r0);
+                      uc_reg_read(uc, UC_PPC_REG_7, &r7);
+                      uc_reg_read(uc, UC_PPC_REG_8, &r8);
+                      uc_reg_read(uc, UC_PPC_REG_9, &r9);
+                      uc_reg_read(uc, UC_PPC_REG_31, &r31);
+                      uc_reg_read(uc, UC_PPC_REG_LR, &lr);
+                      log("pc %08llx: r3=%08x r4=%08x r5=%08x r6=%08x r0=%08x r7=%08x r8=%08x r9=%08x r31=%08x lr=%08x",
+                          (unsigned long long)address, r[0], r[1], r[2], r[3], r0, r7, r8, r9, r31, lr);
+                      // B32_TRACE_DUMP=lo-hi:file: that memory written to the file at the first hit (dumpdis.py, faultdis.py).
+                      static std::atomic<bool> dumped{false};
+                      if (const char *spec = getenv("B32_TRACE_DUMP"); spec && !dumped.exchange(true)) {
+                          char *rest = nullptr;
+                          uint32_t lo = uint32_t(std::strtoul(spec, &rest, 0)), hi = 0;
+                          if (rest && *rest == '-') hi = uint32_t(std::strtoul(rest + 1, &rest, 0));
+                          if (rest && *rest == ':' && hi > lo) {
+                              if (FILE *out = std::fopen(rest + 1, "wb")) {
+                                  std::vector<uint8_t> page(0x1000);
+                                  for (uint32_t at = lo; at < hi; at += 0x1000) {
+                                      if (uc_mem_read(uc, at, page.data(), page.size()) != UC_ERR_OK)
+                                          std::fill(page.begin(), page.end(), 0);
+                                      std::fwrite(page.data(), 1, page.size(), out);
+                                  }
+                                  std::fclose(out);
+                                  log("B32_TRACE_DUMP: 0x%08x-0x%08x written to %s", lo, hi, rest + 1);
+                              }
+                          }
+                      }
+                      static const int words = getenv("B32_TRACE_PCS_WORDS") ? std::atoi(getenv("B32_TRACE_PCS_WORDS")) : 0;
+                      static const char *aroundName = getenv("B32_TRACE_PCS_AROUND");  // "pc" or "rN"; r31 if unset
+                      uint32_t around = r31;
+                      if (aroundName && std::strcmp(aroundName, "pc") == 0) around = uint32_t(address);
+                      else if (aroundName && aroundName[0] == 'r') uc_reg_read(uc, UC_PPC_REG_0 + std::atoi(aroundName + 1), &around);
+                      for (int row = -words / 2; row < words / 2; row += 8) {
+                          uint32_t from = around + uint32_t(row) * 4;
+                          uint8_t bytes[32];
+                          if (uc_mem_read(uc, from, bytes, sizeof bytes) != UC_ERR_OK) continue;
+                          char text[128];
+                          int n = std::snprintf(text, sizeof text, "%08x:", from);
+                          for (int k = 0; k < 8; k++)
+                              n += std::snprintf(text + n, sizeof text - n, " %02x%02x%02x%02x", bytes[k * 4], bytes[k * 4 + 1],
+                                                 bytes[k * 4 + 2], bytes[k * 4 + 3]);
+                          log("pc %08llx: words %s", (unsigned long long)address, text);
+                      }
+                  }),
+                  this, at, at),
+                  "pc trace hook");
+            p = *end == ',' ? end + 1 : end;
+        }
+    }
     if (getenv("B32_DUMP_ON_SIGUSR1")) {
         static std::once_flag installed;
         std::call_once(installed, [] { signal(SIGUSR1, onDumpSignal); });

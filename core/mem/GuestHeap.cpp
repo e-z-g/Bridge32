@@ -16,6 +16,14 @@ constexpr uint32_t kGrain = 16;
 constexpr uint32_t kRedzone = 16;
 const bool redzones = std::getenv("B32_HEAP_REDZONE") != nullptr;
 constexpr uint32_t kCommitChunk = 1 << 22;
+// B32_TRACE_ALLOCS=n: each block of n bytes or more is logged as it is handed out and freed, with the guest return
+// address of the call (to find which block a stray write belongs to).
+const uint32_t traceAllocs = std::getenv("B32_TRACE_ALLOCS") ? uint32_t(std::strtoul(std::getenv("B32_TRACE_ALLOCS"), nullptr, 0)) : 0;
+void traceBlock(const char *what, GuestAddr addr, uint32_t size) {
+    if (!traceAllocs || size < traceAllocs) return;
+    Cpu *cpu = Runtime::currentCpu();
+    log("heap: %s %08x-%08x (%u bytes) from %08x", what, addr, addr + size, size, cpu ? cpu->returnAddress() : 0);
+}
 
 uint32_t roundUp(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
 }  // namespace
@@ -93,6 +101,7 @@ GuestAddr GuestHeap::allocLocked(uint32_t size, uint32_t align, uint32_t keep) {
         keep = std::min(keep, size);
         std::memset(mem_.ptr<uint8_t>(aligned + keep), 0, size - keep);
         live_[aligned] = size;
+        traceBlock("block", aligned, size);
         return aligned;
     }
 
@@ -116,6 +125,7 @@ GuestAddr GuestHeap::allocLocked(uint32_t size, uint32_t align, uint32_t keep) {
         committed_ = newCommitted;
     }
     live_[aligned] = size;
+    traceBlock("block", aligned, size);
     return aligned;
 }
 
@@ -208,6 +218,7 @@ void GuestHeap::freeLocked(GuestAddr addr) {
     }
     uint32_t size = it->second;
     live_.erase(it);
+    traceBlock("freed", addr, size);
     freedZone_[addr] = zoneOf(size);
     // A block comes back zeroed past what was asked for, padding to the grain included, as fresh heap memory is:
     // games read past what they asked for, counting on that (cocos2d-x's base64Decode leaves its result
