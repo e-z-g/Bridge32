@@ -249,6 +249,9 @@ if(B32_MAC)
     # functions, built by SwiftPM into a static library. B32_GRAPHITE_PATH builds
     # against a local Graphite checkout instead of the revision it pins.
     set(B32_GRAPHITE_PATH "" CACHE PATH "A local Graphite checkout to build against instead of the pinned revision")
+    # More arguments for swift build, a list: "--build-system;native" where SwiftPM's default build system fails
+    # (on one Mac it stopped with "Unknown error parsing property list" for every package).
+    set(B32_SWIFTPM_FLAGS "" CACHE STRING "More arguments for swift build, as a list")
     execute_process(COMMAND xcrun --find swift OUTPUT_VARIABLE B32_SWIFT OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
     execute_process(COMMAND xcrun --show-sdk-path OUTPUT_VARIABLE B32_SDK OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
     get_filename_component(B32_SWIFT_TOOLCHAIN "${B32_SWIFT}/../.." ABSOLUTE)
@@ -259,6 +262,7 @@ if(B32_MAC)
         COMMAND ${CMAKE_COMMAND} -E env "B32_GRAPHITE_PATH=${B32_GRAPHITE_PATH}"
                 "${B32_SWIFT}" build -c release --product B32Graphite
                 --package-path "${CMAKE_SOURCE_DIR}/core/graphite-bridge" --scratch-path "${B32_GRAPHITE_BUILD}"
+                ${B32_SWIFTPM_FLAGS}
         BYPRODUCTS "${B32_GRAPHITE_LIB}"
         COMMENT "Building Graphite's Carbon with SwiftPM"
         USES_TERMINAL)
