@@ -1094,6 +1094,21 @@ B32_THUNK(_FSpOpenDF) {
     c.mem.write<int16_t>(out, int16_t(fd));
     c.ret(0);
 }
+namespace {
+// Opens a file's resource fork as a file of bytes (the reference number is the host descriptor); a negative OSErr
+// on failure. A file with no resource fork has an empty one, which writing makes (O_CREAT on the named fork).
+int openResourceFork(const char *call, const std::string &path, int permission) {
+    std::string fork = forkPath(path);
+    if (fork.empty()) fork = path + "/..namedfork/rsrc";
+    int flags = permission == 1 ? O_RDONLY : permission == 2 ? O_WRONLY : O_RDWR;
+    int fd = exists(path) ? ::open(fork.c_str(), flags | (flags == O_RDONLY ? 0 : O_CREAT), 0644) : -1;
+    if (fd < 0 && (flags & O_RDWR) && exists(path)) fd = ::open(fork.c_str(), O_RDONLY);
+    int status = fd < 0 ? (exists(path) ? errnoStatus() : int(kFnfErr)) : fd;
+    static const bool trace = getenv("B32_TRACE_FILES") != nullptr;
+    if (trace) log("%s(%s): %s = %d", call, path.c_str(), fork.c_str(), status);
+    return status;
+}
+}  // namespace
 // OSErr FSpOpenRF(spec, permission, short *ref): the resource fork as a file of bytes, the plain-file copy
 // make-app.sh kept in B32Guest/Forks for a wrapped program's own files (Director's projector reads its Xtras'
 // forks so).
@@ -1101,16 +1116,23 @@ B32_THUNK(_FSpOpenRF) {
     std::string path = specPath(c, c.args.ptr());
     int permission = c.args.u32() & 0xff;
     GuestAddr out = c.args.ptr();
-    std::string fork = forkPath(path);
-    if (fork.empty()) fork = path + "/..namedfork/rsrc";
-    // A file with no resource fork has an empty one, which writing makes (O_CREAT on the named fork).
-    int flags = permission == 1 ? O_RDONLY : permission == 2 ? O_WRONLY : O_RDWR;
-    int fd = exists(path) ? ::open(fork.c_str(), flags | (flags == O_RDONLY ? 0 : O_CREAT), 0644) : -1;
-    if (fd < 0 && (flags & O_RDWR) && exists(path)) fd = ::open(fork.c_str(), O_RDONLY);
-    static const bool trace = getenv("B32_TRACE_FILES") != nullptr;
-    if (trace) log("FSpOpenRF(%s): %s = %d", path.c_str(), fork.c_str(), fd);
-    if (fd < 0) return c.ret(uint32_t(errnoStatus()));
+    int fd = openResourceFork("FSpOpenRF", path, permission);
+    if (fd < 0) return c.ret(uint32_t(fd));
     c.mem.write<int16_t>(out, int16_t(fd));
+    c.ret(0);
+}
+// OSErr HOpenRF(short vRefNum, long dirID, ConstStr255Param name, SInt8 permission, short *ref): FSpOpenRF's fork
+// by HOpenDF's arguments. Director's projectors (Super Sleuth, Street Cred) open their own resource fork so, and
+// without it stopped at once with "could not write to a temporary file".
+B32_THUNK(_HOpenRF) {
+    int16_t volume = int16_t(c.args.u32());
+    int32_t dir = directoryOn(volume, c.args.i32());
+    std::string path = resolve(dir, pascalString(c, c.args.ptr()));
+    int permission = c.args.u32() & 0xff;
+    GuestAddr out = c.args.ptr();
+    int fd = openResourceFork("HOpenRF", path, permission);
+    if (fd < 0) return c.ret(uint32_t(fd));
+    if (out) c.mem.write<int16_t>(out, int16_t(fd));
     c.ret(0);
 }
 namespace {

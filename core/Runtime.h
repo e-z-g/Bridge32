@@ -224,6 +224,10 @@ private:
     // Names no file in those folders provides (CarbonLib and the other system libraries), so the folders are searched
     // once a name, not once an imported symbol: 535 searches for IMLLib alone, each opening every file of its folder.
     std::set<std::string> pefNotFound_;
+    // The folders of fragments loaded by GetDiskFragment from outside the program's folder, searched after it for
+    // their libraries: Director's projectors unpack MacromediaRuntimeLib, IMLLib, DPLib and ProjLib into the
+    // temporary folder, and ProjLib imports the other three from there (Super Sleuth, Street Cred).
+    std::vector<std::string> pefFolders_;
     std::vector<std::pair<GuestAddr, std::string>> pefInits_;  // the fragments' init routines and files, dependencies first
     size_t pefInitsRun_ = 0;  // how many of them have run
     std::unordered_map<std::string, GuestAddr> thunkVectors_;  // a thunk's transition vector, by symbol

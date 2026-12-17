@@ -2029,10 +2029,17 @@ B32_THUNK(_Enqueue) {
     else c.mem.write<uint32_t>(header + 2, element);
     c.mem.write<uint32_t>(header + 6, element);
 }
-// OSErr NMInstall(NMRecPtr): a request for the user's attention, logged and not shown.
+// OSErr NMInstall(NMRecPtr): a request for the user's attention, logged and not shown. The log has the record's
+// nmStr (offset 24 of the mac68k-aligned NMRec, Notification.h) and nmResp (28).
 B32_THUNK(_NMInstall) {
-    c.args.ptr();
-    log("NMInstall: a notification, not shown");
+    GuestAddr record = c.args.ptr();
+    std::string text;
+    GuestAddr response = 0;
+    if (record) {
+        if (GuestAddr str = c.mem.read<uint32_t>(record + 24)) text.assign(c.mem.ptr<char>(str + 1), c.mem.read<uint8_t>(str));
+        response = c.mem.read<uint32_t>(record + 28);
+    }
+    log("NMInstall: a notification, not shown (text \"%s\", response routine 0x%08x)", text.c_str(), response);
     c.ret(0);
 }
 // void SleepQInstall(SleepQRecPtr): there are no sleep requests to pass on.

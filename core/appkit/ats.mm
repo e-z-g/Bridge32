@@ -396,6 +396,67 @@ B32_THUNK(_FMDisposeFontIterator) {
     c.args.ptr();
     c.ret(0);
 }
+// OSStatus FMCreateFontFamilyInstanceIterator(FMFontFamily, FMFontFamilyInstanceIterator *),
+// FMResetFontFamilyInstanceIterator (the same arguments), FMGetNextFontFamilyInstance(FMFontFamilyInstanceIterator *,
+// FMFont *, FMFontStyle *, FMFontSize *) and FMDisposeFontFamilyInstanceIterator(FMFontFamilyInstanceIterator *)
+// (10.5 SDK, Fonts.h): a family's faces, each with its style bits (bold 1, italic 2) and size 0, as outline faces
+// are. The iterator is 16 words the caller owns (ATSTypes.h): the family in the first, the position in the second.
+// A QuickDraw family number is the family of its name. Director's font Xtra walks a family so (Super Sleuth).
+namespace {
+void startFamilyInstances(Call &c) {
+    int16_t family = int16_t(c.args.u32());
+    GuestAddr iterator = c.args.ptr();
+    if (!iterator) return c.ret(uint32_t(kParamErr));
+    std::lock_guard guard(fontsLock);
+    uint32_t id = isFamily(uint32_t(family)) ? uint32_t(family) : 0;
+    if (!id) {
+        std::string name = b32::appkit::quickDrawFamilyName(family);
+        if (!name.empty()) id = findFamily(@(name.c_str()));
+    }
+    if (!id) return c.ret(uint32_t(kInvalidFamilyStatus));
+    std::memset(c.mem.ptr<uint8_t>(iterator), 0, 64);
+    c.mem.write<uint32_t>(iterator, id);
+    c.ret(0);
+}
+}  // namespace
+B32_THUNK(_FMCreateFontFamilyInstanceIterator) { startFamilyInstances(c); }
+B32_THUNK(_FMResetFontFamilyInstanceIterator) { startFamilyInstances(c); }
+B32_THUNK(_FMGetNextFontFamilyInstance) {
+    GuestAddr iterator = c.args.ptr(), fontOut = c.args.ptr(), styleOut = c.args.ptr(), sizeOut = c.args.ptr();
+    if (!iterator) return c.ret(uint32_t(kParamErr));
+    std::lock_guard guard(fontsLock);
+    uint32_t family = c.mem.read<uint32_t>(iterator), position = c.mem.read<uint32_t>(iterator + 4);
+    const std::vector<uint32_t> &faces = familyFonts[family];
+    if (position >= faces.size()) return c.ret(uint32_t(kATSIterationCompleted));  // kFMIterationCompleted, also -980
+    const Font *f = fontOf(faces[position]);
+    if (fontOut) c.mem.write<uint32_t>(fontOut, faces[position]);
+    if (styleOut) c.mem.write<int16_t>(styleOut, int16_t((f->bold ? 1 : 0) | (f->italic ? 2 : 0)));
+    if (sizeOut) c.mem.write<int16_t>(sizeOut, 0);
+    c.mem.write<uint32_t>(iterator + 4, position + 1);
+    c.ret(0);
+}
+B32_THUNK(_FMDisposeFontFamilyInstanceIterator) {
+    c.args.ptr();
+    c.ret(0);
+}
+// OSStatus FMGetFontFormat(FMFont, FourCharCode *format) (10.5 SDK, Fonts.h): the face's outline format from
+// CoreText's kCTFontFormatAttribute, 'typ1' (kFMPostScriptFontTechnology) for a Type 1 face, 'OTTO' for OpenType
+// with PostScript outlines and 'true' (kFMTrueTypeFontTechnology) for the rest. Director's font Xtra asks it of each
+// face of a family; answered with 0 by B32_STUB_MISSING, Super Sleuth then read unmapped memory.
+B32_THUNK(_FMGetFontFormat) {
+    uint32_t font = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    std::lock_guard guard(fontsLock);
+    const Font *f = fontOf(font);
+    if (!f) return c.ret(uint32_t(kInvalidFontStatus));
+    uint32_t format = 'true';
+    if (NSNumber *kind = [(NSNumber *)CTFontDescriptorCopyAttribute(f->descriptor, kCTFontFormatAttribute) autorelease]) {
+        if (kind.intValue == kCTFontFormatPostScript) format = 'typ1';
+        else if (kind.intValue == kCTFontFormatOpenTypePostScript) format = 'OTTO';
+    }
+    if (out) c.mem.write<uint32_t>(out, format);
+    c.ret(kNoErr);
+}
 // OSStatus ATSFontFamilyApplyFunction(ATSFontFamilyApplierFunction, void *refCon) and
 // ATSFontApplyFunction(ATSFontApplierFunction, void *refCon) (10.4u ATSFont.h): the guest's function for each family or
 // face, with the lock let go while it runs; a function that answers other than noErr ends the walk, its answer

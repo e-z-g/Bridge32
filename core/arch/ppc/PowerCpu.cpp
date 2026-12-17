@@ -188,6 +188,41 @@ void PowerCpu::deliverFault(uint32_t addr, bool write) {
         }
         return frames;
     };
+    // B32_FAULT_CODE=1: before stopping, the general registers, LR and CTR, and the code from 64 words before the
+    // faulting instruction to 16 after it, for a disassembler (no PowerPC guest can be dumped otherwise).
+    if (action.handler <= 1 && getenv("B32_FAULT_CODE")) {
+        std::string line;
+        for (int i = 0; i < 32; i++) {
+            char text[24];
+            std::snprintf(text, sizeof text, " r%d=%08x", i, reg(R0 + i));
+            line += text;
+            if (i % 8 == 7) log("fault registers:%s", line.c_str()), line.clear();
+        }
+        log("fault registers: lr=%08x ctr=%08x cr=%08x", reg(LR), reg(CTR), reg(CR));
+        GuestAddr from = reg(PC) - 64 * 4;
+        for (GuestAddr a = from; a < reg(PC) + 16 * 4; a += 32) {
+            std::string words;
+            for (GuestAddr w = a; w < a + 32; w += 4) {
+                char text[12];
+                std::snprintf(text, sizeof text, " %08x", mem().isMapped(w) ? mem().read<uint32_t>(w) : 0u);
+                words += text;
+            }
+            log("fault code %08x:%s", a, words.c_str());
+        }
+        // And the 48 words before each of the first six return addresses (with LR's, the leaf's caller).
+        std::vector<uint32_t> returns = frameChain(6);
+        returns.insert(returns.begin(), reg(LR));
+        for (uint32_t ret : returns)
+            for (GuestAddr a = ret - 48 * 4; a < ret + 8 * 4; a += 32) {
+                std::string words;
+                for (GuestAddr w = a; w < a + 32; w += 4) {
+                    char text[12];
+                    std::snprintf(text, sizeof text, " %08x", mem().isMapped(w) ? mem().read<uint32_t>(w) : 0u);
+                    words += text;
+                }
+                log("fault code %08x:%s", a, words.c_str());
+            }
+    }
     if (action.handler <= 1)
         fatal("guest %s of unmapped 0x%08x (pc=0x%08x r1=0x%08x; frames%s)", write ? "write" : "read", addr,
               reg(PC), reg(SP), framesText(16).c_str());

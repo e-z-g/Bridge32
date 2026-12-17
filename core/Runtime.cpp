@@ -1069,12 +1069,13 @@ PefLoader Runtime::makePefLoader() {
     });
 }
 
-// A fragment the program imports by name: a PEF file of that name in the program's folder or a guest library
-// folder, loaded (its own imports first) the first time; null for a system library.
+// A fragment the program imports by name: a PEF file of that name in the program's folder, a GetDiskFragment
+// fragment's folder or a guest library folder, loaded (its own imports first) the first time; null for a system library.
 const PefFragment *Runtime::pefLibrary(const std::string &name) {
     if (auto it = pefLibraries_.find(name); it != pefLibraries_.end()) return &it->second;
     if (pefNotFound_.count(name)) return nullptr;
     std::vector<std::string> dirs = {mainDir_};
+    dirs.insert(dirs.end(), pefFolders_.begin(), pefFolders_.end());
     dirs.insert(dirs.end(), guestLibraryDirs_.begin(), guestLibraryDirs_.end());
     // A fragment already on its way in (its own imports name it) is left alone here.
     static thread_local std::vector<std::string> loading;
@@ -1181,6 +1182,12 @@ uint32_t Runtime::cfmLoadFile(Cpu &cpu, const std::string &path, uint32_t offset
             fragment = &it->second;
         } else {
             if (access(path.c_str(), R_OK) != 0 || !PefLoader::isPef(path)) return 0;
+            // Its folder is searched for its libraries from now on; names not found before are looked for again.
+            std::string folder = path.substr(0, path.rfind('/'));
+            if (folder != mainDir_ && std::find(pefFolders_.begin(), pefFolders_.end(), folder) == pefFolders_.end()) {
+                pefFolders_.push_back(folder);
+                pefNotFound_.clear();
+            }
             PefFragment loaded = makePefLoader().load(path, offset, length);
             for (const auto &range : loaded.code) PowerCpu::addCfmCode(range.addr, range.size);
             init = loaded.init;
