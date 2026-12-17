@@ -939,7 +939,9 @@ B32_OVERRIDE_WHEN(isWindow, "graphicsContext") {
 }
 // +[NSEvent mouseLocation] and -[NSWindow mouseLocationOutsideOfEventStream] follow the scripted pointer during a
 // B32_CLICKS run (SDL 1.2 places a click where these say, not where its event does). An NSPoint of two floats
-// comes back in eax and edx.
+// comes back in eax and edx on i386. On PowerPC it goes where GPR3 points (the OS X ABI Function Call Guide,
+// "Returning Results": composite values at the location GPR3 gives), the message having been sent with
+// objc_msgSend_stret. Jammin Racer (SDL 1.2) took no click, its pointer always outside its window.
 namespace {
 bool isEventClass(id receiver) { return receiver == [NSEvent class]; }
 bool scriptedOn(id) {
@@ -948,6 +950,11 @@ bool scriptedOn(id) {
     return b32::appkit::scriptedPointer(x, y, down);
 }
 void retPoint(OverrideCall &o, NSPoint p) {
+    if (o.retPtr) {
+        o.c.mem.write<float>(o.retPtr, float(p.x));
+        o.c.mem.write<float>(o.retPtr + 4, float(p.y));
+        return;
+    }
     float x = float(p.x), y = float(p.y);
     uint32_t xb, yb;
     std::memcpy(&xb, &x, 4);
