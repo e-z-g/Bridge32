@@ -576,6 +576,14 @@ B32_THUNK(_NewGWorld) {
     // rowBytes and takes each row as 16 bytes past its pixels (4 more pixels at 32 bits, 8 at 16).
     if (depth >= 16) bytes = (bytes + 15) / 16 * 16 + 16;
     GuestAddr buffer = c.heap.calloc(std::max<uint32_t>(height, 1), std::max<uint32_t>(bytes, 4));
+    // The port, its PixMap and its device are given boundsRect's size with the top-left at (0,0) (QuickDraw's
+    // GWorld.a, NewGWorld: "The port's portRect is set to the same size as boundsRect with the topLeft coordinates
+    // set to (0,0)"). The Flash Asset Xtra of Director 8.5 makes its sprite's GWorld at the sprite's place on the
+    // stage, clips its drawing to 0 through the width and indexes pixels from -bounds.left: with Super Sleuth's
+    // sprite at {68,30} it filled each row from 30 pixels before the buffer, over its own heap.
+    GuestAddr rooted = c.heap.alloc(8);
+    writeRect(c.rt, rooted, 0, 0, int16_t(height), int16_t(width));
+    bounds = rooted;
     GuestAddr pixmap = newPixMapHandle(c.rt, buffer, bytes, bounds, depth, ctab);
     // kNativeEndianPixMap (1 << 8): pixels in the CPU's byte order, 'BGRA' at 32 bits and 'L555' at 16 on Intel
     // (Universal Binary Programming Guidelines, "GWorlds"). Avernum 5 sets it and masks its pixels with 0x00FFFFFF
@@ -589,12 +597,18 @@ B32_THUNK(_NewGWorld) {
     (void)flags;
 #endif
     GuestAddr port = newWorldPort(c.rt, pixmap, bounds);
+    c.heap.free(rooted);
     c.mem.write<uint32_t>(out, port);
+    if (getenv("B32_TRACE_BITMAPS"))
+        log("NewGWorld depth %d bounds {%d,%d,%d,%d} flags 0x%x: port 0x%08x, rowBytes %u, pixels 0x%08x-0x%08x (from 0x%08x)",
+            depth, rect[0], rect[1], rect[2], rect[3], flags, port, bytes, buffer,
+            buffer + std::max<uint32_t>(height, 1) * std::max<uint32_t>(bytes, 4), c.cpu.returnAddress());
     c.ret(0);
 }
-// GWorldFlags UpdateGWorld(GWorldPtr *, short depth, const Rect *bounds, CTabHandle, GDHandle, GWorldFlags): new
-// pixels when the size or depth changed (depth 0: as it was), the given colour table copied in; the flags given back
-// with reallocPix (1 << 20) when the pixels were made anew. The old pixels aren't copied over.
+// GWorldFlags UpdateGWorld(GWorldPtr *, short depth, const Rect *bounds, CTabHandle, GDHandle, GWorldFlags): the
+// port and PixMap given the bounds' size at (0,0), new pixels when the size or depth changed (depth 0: as it was),
+// the given colour table copied in; the flags given back with reallocPix (1 << 20) when the pixels were made anew.
+// The old pixels aren't copied over.
 B32_THUNK(_UpdateGWorld) {
     GuestAddr inout = c.args.ptr();
     int16_t depth = int16_t(c.args.i32());
@@ -610,6 +624,10 @@ B32_THUNK(_UpdateGWorld) {
     if (depth == 0) depth = oldDepth;
     int16_t r[4], o[4];
     for (int i = 0; i < 4; i++) r[i] = c.mem.read<int16_t>(bounds + uint32_t(i) * 2), o[i] = c.mem.read<int16_t>(map + 6 + uint32_t(i) * 2);
+    // Rooted at (0,0), as NewGWorld's are.
+    GuestAddr rooted = c.heap.alloc(8);
+    writeRect(c.rt, rooted, 0, 0, int16_t(r[2] - r[0]), int16_t(r[3] - r[1]));
+    bounds = rooted;
     uint32_t result = flags & 0xF0000000u;
     if (depth != oldDepth || r[2] - r[0] != o[2] - o[0] || r[3] - r[1] != o[3] - o[1]) {
         uint32_t width = uint32_t(r[3] - r[1]), height = uint32_t(r[2] - r[0]);
@@ -633,6 +651,7 @@ B32_THUNK(_UpdateGWorld) {
         auto it = worldDevices.find(port);
         if (it != worldDevices.end()) copyRect(c.rt, c.mem.read<uint32_t>(it->second) + 34, bounds);
     }
+    c.heap.free(rooted);
     c.ret(result);
 }
 // GWorldFlags GetPixelsState(PixMapHandle), void SetPixelsState(PixMapHandle, GWorldFlags): never purged or moved.
