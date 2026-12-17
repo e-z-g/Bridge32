@@ -738,13 +738,18 @@ B32_OVERRIDE_WHEN(isPixelFormat, "initWithAttributes:") {
 namespace {
 bool isNewOpenGLContext(id receiver) { return [receiver isKindOfClass:[NSOpenGLContext class]]; }
 }  // namespace
-B32_OVERRIDE_WHEN(isNewOpenGLContext, "initWithFormat:shareContext:") {
+// A guest subclass's [super initWithFormat:shareContext:] comes here too (Warlock's Gauntlet), and goes on to the
+// host method found from its host superclass, not through the receiver, whose class sends it back to the guest.
+B32_OVERRIDE_WHEN_SUPER(isNewOpenGLContext, "initWithFormat:shareContext:") {
     NSOpenGLPixelFormat *format = o.bridge.toHost(o.args.ptr());
     NSOpenGLContext *share = o.bridge.toHost(o.args.ptr());
     Class cls = object_getClass(o.receiver);
-    NSOpenGLContext *context = [(NSOpenGLContext *)o.receiver initWithFormat:format shareContext:share];
+    using Init = id (*)(id, SEL, NSOpenGLPixelFormat *, NSOpenGLContext *);
+    Init init = (Init)class_getMethodImplementation(o.superClass ? o.superClass : cls, o.sel);
+    NSOpenGLContext *context = init(o.receiver, o.sel, format, share);
     if (!context && share && share.pixelFormat && share.pixelFormat != format) {
-        context = [[cls alloc] initWithFormat:share.pixelFormat shareContext:share];
+        // The receiver is gone once init refused: a new one of its class, made through the same method.
+        context = init([cls alloc], o.sel, share.pixelFormat, share);
         log("NSOpenGLContext: refused with its format and a share context; %s with the share context's format",
             context ? "made" : "refused too");
     }
