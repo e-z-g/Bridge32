@@ -3253,6 +3253,16 @@ B32_THUNK(_CreateCustomControl) {
     if (out) c.mem.write<uint32_t>(out, control);
     c.ret(0);
 }
+bool b32::appkit::carbonControlReference(GuestAddr handle, uint32_t &refcon) {
+    CControl *control = controlOf(handle);
+    if (control) refcon = control->refcon;
+    return control != nullptr;
+}
+bool b32::appkit::setCarbonControlReference(GuestAddr handle, uint32_t refcon) {
+    CControl *control = controlOf(handle);
+    if (control) control->refcon = refcon;
+    return control != nullptr;
+}
 void b32::appkit::classicControlHit(Call &c, GuestAddr control, int part) {
     auto it = definedControlTargets.find(control);
     GuestAddr target = it == definedControlTargets.end() ? 0 : it->second;

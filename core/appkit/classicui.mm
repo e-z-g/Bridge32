@@ -1126,14 +1126,20 @@ B32_THUNK(_SetControlTitle) {
     drawControl(c, ctl);
 }
 // SInt32 GetControlReference(ControlRef), void SetControlReference(ControlRef, SInt32), ControlActionUPP
-// GetControlAction(ControlRef)
+// GetControlAction(ControlRef). A Carbon control (Create...Control) keeps its reference beside its view, having no
+// record: the reference was lost, and Super Nisqually's mouse handler called through the 0 it got back.
 B32_THUNK(_GetControlReference) {
-    GuestAddr p = ctlRec(c, c.args.ptr());
+    GuestAddr ctl = c.args.ptr();
+    uint32_t refcon = 0;
+    if (b32::appkit::carbonControlReference(ctl, refcon)) return c.ret(refcon);
+    GuestAddr p = ctlRec(c, ctl);
     c.ret(p ? c.mem.read<uint32_t>(p + kRefCon) : 0);
 }
 B32_THUNK(_SetControlReference) {
-    GuestAddr p = ctlRec(c, c.args.ptr());
+    GuestAddr ctl = c.args.ptr();
     uint32_t v = c.args.u32();
+    if (b32::appkit::setCarbonControlReference(ctl, v)) return;
+    GuestAddr p = ctlRec(c, ctl);
     if (p) c.mem.write<uint32_t>(p + kRefCon, v);
 }
 B32_THUNK(_GetControlAction) {

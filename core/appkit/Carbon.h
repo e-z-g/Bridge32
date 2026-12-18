@@ -164,6 +164,10 @@ bool resourceFlipper(uint32_t type, uint32_t &proc, uint32_t &refcon);
 // After TrackControl's click in a classic control ends on a part: kEventControlHit to the control's event target, and
 // when nothing handles it and the control has a command ID, kEventCommandProcess (carbon_ui.mm).
 void classicControlHit(Call &c, GuestAddr control, int part);
+// A Carbon control's reference (GetControlReference, SetControlReference): false when the handle is not one, which
+// leaves a classic control's record to classicui.mm. A Carbon control has no record behind its handle (carbon_ui.mm).
+bool carbonControlReference(GuestAddr control, uint32_t &refcon);
+bool setCarbonControlReference(GuestAddr control, uint32_t refcon);
 
 }  // namespace b32::appkit
 
