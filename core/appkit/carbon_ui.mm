@@ -1841,6 +1841,7 @@ bool regionEmpty(GuestMemory &mem, GuestAddr handle) {
 }
 
 
+void queueApplicationUpdates();
 // The update region grows by the rect, as a region (not its bounds): an update drawn by the standard window handler
 // keeps inside it (drawUpdate), and MrBriscola's table, redrawn where its New Game buttons were hidden, covered its
 // cards when the region was their bounds.
@@ -1850,6 +1851,7 @@ void invalidate(Call &c, CWindow *w, int top, int left, int bottom, int right) {
     std::vector<uint8_t> rect = b32::appkit::rectRegionRecord(top, left, bottom, right);
     if (regionEmpty(c.mem, handle)) b32::appkit::setRegionRecord(c, handle, rect);
     else b32::appkit::setRegionRecord(c, handle, b32::appkit::combineRegionRecords(0 /* union */, b32::appkit::regionRecordOf(c, handle), rect));
+    queueApplicationUpdates();
 }
 // A window going away (disposed or hidden): its place added to the update region of each shown window it covered, as
 // the Window Manager did, so that the program redraws what was under it. Blades of Avernum's dialogs are drawn into the
@@ -3262,6 +3264,16 @@ bool b32::appkit::setCarbonControlReference(GuestAddr handle, uint32_t refcon) {
     CControl *control = controlOf(handle);
     if (control) control->refcon = refcon;
     return control != nullptr;
+}
+void b32::appkit::drawCarbonControls(Call &c, GuestAddr window) {
+    CWindow *w = windowOf(window);
+    if (!w || w->controls.empty() || !w->content) return;
+    drawUserPanes(w);
+    __block NSRect all;
+    NSView *content = w->content;
+    runOnMainThread(^{ all = content.bounds; });
+    drawWindowRect(c, w, all);
+    showWindowPixels(c.rt, w);
 }
 void b32::appkit::classicControlHit(Call &c, GuestAddr control, int part) {
     auto it = definedControlTargets.find(control);
@@ -7020,10 +7032,46 @@ void autoPressOK(CWindow *only) {
     }
 }
 }  // namespace
+// While RunApplicationEventLoop runs, a window's update region is answered from the main run loop, as Carbon's
+// event loop sent kEventWindowUpdate (the standard window handler drawing the update and sending
+// kEventWindowDrawContent when the program leaves it). Otherwise updates go out only when the program asks for an
+// event (ReceiveNextEvent, WaitNextEvent). Super Nisqually polls ReceiveNextEvent while it loads and enters
+// RunApplicationEventLoop after. Its window was never drawn again, so its game's handler never ran and never made the
+// picture each frame is drawn into, and the window kept the loading screen.
+namespace {
+bool inApplicationEventLoop = false;
+std::atomic<bool> applicationUpdatesQueued{false};
+void deliverApplicationUpdates() {
+    applicationUpdatesQueued = false;
+    if (!inApplicationEventLoop) return;
+    Runtime &rt = b32::objc::Bridge::shared()->runtime();
+    Cpu &cpu = Runtime::threadCpu();
+    Call c{rt, cpu, rt.mem(), rt.heap(), Args(cpu), "kEventWindowUpdate"};
+    uint32_t message;
+    for (int n = 0; n < 64 && takeUpdateEvent(c, message); n++) {
+        CWindow *w = windowOf(message);
+        if (!w) break;
+        GuestAddr update = makeEvent(c.rt, kClassWindow, kWindowUpdate);
+        setParam<uint32_t>(update, kDirectObject, message);
+        int32_t result = dispatchTo(update, w->target);
+        releaseEvent(c.rt, update);
+        if (result == kEventNotHandled && w->standardHandler) drawUpdate(c, w, message);
+        writeRectRegion(c.mem, c.mem.read<uint32_t>(w->handle + kUpdateRgn), 0, 0, 0, 0);
+    }
+}
+void queueApplicationUpdates() {
+    if (!inApplicationEventLoop || applicationUpdatesQueued.exchange(true)) return;
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopDefaultMode, ^{ deliverApplicationUpdates(); });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+}  // namespace
 B32_THUNK(_RunApplicationEventLoop) {
     ensureCarbonApplication();
     autoPressOK(nullptr);
+    inApplicationEventLoop = true;
+    queueApplicationUpdates();  // what was made invalid before the loop began
     [NSApp run];
+    inApplicationEventLoop = false;
 }
 B32_THUNK(_QuitApplicationEventLoop) {
     [NSApp stop:nil];

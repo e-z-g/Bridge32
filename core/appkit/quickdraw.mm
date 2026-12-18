@@ -562,6 +562,9 @@ B32_THUNK(_GetPen) {
         c.mem.write<int16_t>(out + 2, st.penH);
     }
 }
+// OSErr QDError(void): the result of the last QuickDraw call, noErr here, where a failing call reports its own result.
+// Super Nisqually checks it after each drawing call of each frame.
+B32_THUNK(_QDError) { c.ret(0); }
 // QDErr NewGWorld(GWorldPtr *out, short depth, Rect *bounds, CTabHandle, GDHandle, GWorldFlags)
 B32_THUNK(_NewGWorld) {
     GuestAddr out = c.args.ptr();

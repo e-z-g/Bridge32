@@ -947,13 +947,14 @@ B32_THUNK(_GetNewControl) {
     c.ret(newControl(c, window, readR(c.mem, q), pstring(c.mem, q + 22), c.mem.read<int16_t>(q + 10) != 0, c.mem.read<int16_t>(q + 8),
                      c.mem.read<int16_t>(q + 14), c.mem.read<int16_t>(q + 12), c.mem.read<int16_t>(q + 16), c.mem.read<uint32_t>(q + 18)));
 }
-// void DrawControls(WindowRef): every visible control of the window, last made first.
+// void DrawControls(WindowRef): every visible control of the window, last made first, and its Carbon controls.
 B32_THUNK(_DrawControls) {
     GuestAddr window = c.args.ptr();
     std::vector<GuestAddr> list;
     for (GuestAddr h = window ? c.mem.read<uint32_t>(window + kControlList) : 0; h && list.size() < 10000; h = c.mem.read<uint32_t>(ctlRec(c, h) + kNextControl))
         list.push_back(h);
     for (auto it = list.rbegin(); it != list.rend(); ++it) drawControl(c, *it);
+    if (window) b32::appkit::drawCarbonControls(c, window);
 }
 // ControlPartCode FindControl(Point, WindowRef, ControlRef *): the visible, active control under the point (local).
 B32_THUNK(_FindControl) {
