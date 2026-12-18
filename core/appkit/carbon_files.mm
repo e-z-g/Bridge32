@@ -1707,10 +1707,10 @@ B32_THUNK(_GetProcessInformation) {
     c.args.ptr();
     GuestAddr info = c.args.ptr();
     std::string program = c.rt.imageAt(0).path;
-    if (GuestAddr name = c.mem.read<uint32_t>(info + 4)) {
-        NSString *display = NSBundle.mainBundle.infoDictionary[@"CFBundleName"] ?: @(leafOf(program).c_str());
-        writePascal(c, name, display.UTF8String ?: "", 31);
-    }
+    // processName is the program's file name, not the bundle's CFBundleName, which CopyProcessName gives: macOS 27
+    // names Steam's process steam_osx here and Steam there. MacGameStore's DRM wrapper (Dominic Crane's Dreamscape
+    // Mystery) reads Contents/MacOS/<processName> to check itself.
+    if (GuestAddr name = c.mem.read<uint32_t>(info + 4)) writePascal(c, name, leafOf(program).c_str(), 31);
     c.mem.write<uint32_t>(info + 8, 0);
     c.mem.write<uint32_t>(info + 12, 2);
     c.mem.write<uint32_t>(info + 16, 'APPL');
@@ -1725,8 +1725,8 @@ B32_THUNK(_GetProcessInformation) {
     if (GuestAddr spec = c.mem.read<uint32_t>(info + 56)) writeSpec(c, spec, program);
     c.ret(0);
 }
-// OSStatus CopyProcessName(const ProcessSerialNumber *, CFStringRef *): the program's name as GetProcessInformation
-// gives it (the bundle's CFBundleName, else the program's file name), for any process asked about: only this one is
+// OSStatus CopyProcessName(const ProcessSerialNumber *, CFStringRef *): the program's name as the Dock shows it
+// (the bundle's CFBundleName, else the program's file name), for any process asked about: only this one is
 // known here.
 B32_THUNK(_CopyProcessName) {
     c.args.ptr();

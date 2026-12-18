@@ -53,7 +53,7 @@ constexpr CFunction kCoreFoundation[] = {
     {"CFArrayGetTypeID", "z:"}, {"CFDictionaryGetTypeID", "z:"}, {"CFDataGetTypeID", "z:"}, {"CFBooleanGetTypeID", "z:"}, {"CFErrorGetTypeID", "z:"},
     {"CFSetGetTypeID", "z:"}, {"CFDateGetTypeID", "z:"}, {"CFNullGetTypeID", "z:"}, {"CFURLGetTypeID", "z:"},
     {"CFBooleanGetValue", "B:o"}, {"CFNumberIsFloatType", "B:o"}, {"CFEqual", "B:oo"}, {"CFHash", "z:o"},
-    {"CFBundleGetMainBundle", "o:"},  // CFURLCreateWithFileSystemPath: by hand below (HFS paths)
+    // CFBundleGetMainBundle and CFURLCreateWithFileSystemPath: by hand below (a started app's bundle, HFS paths)
     // CFURLRef CFURLCreateAbsoluteURLWithBytes(CFAllocatorRef, const UInt8 *, CFIndex, CFStringEncoding, CFURLRef base,
     // Boolean useCompatibilityMode): Adobe AIR makes its content's URL with it.
     {"CFURLCreateAbsoluteURLWithBytes", "o:opzuou"},
@@ -1247,6 +1247,25 @@ B32_THUNK(_CFBundleCopyAuxiliaryExecutableURL) {
         if ([NSFileManager.defaultManager isExecutableFileAtPath:path]) url = (CFURLRef)CFBridgingRetain([NSURL fileURLWithPath:path]);
     }
     c.ret(url ? bridge(c).toGuest((id)url) : 0);
+}
+// CFBundleRef CFBundleGetMainBundle(void): the host's, unless the program is in another application's
+// Contents/MacOS, as when a guest opened that application and it runs in a copy of Bridge32 (spawn.cpp). Its own
+// bundle then, as macOS gave it: SDL 1.2's SDLMain works from the folder that holds it (Dominic Crane's Dreamscape
+// Mystery, which MacGameStore's DRM wrapper opens from its Resources/.Game).
+B32_THUNK(_CFBundleGetMainBundle) {
+    static CFBundleRef bundle = [&]() -> CFBundleRef {
+        const std::string &program = c.rt.image().path;
+        static const std::string marker = ".app/Contents/MacOS/";
+        size_t at = program.rfind(marker);
+        if (at == std::string::npos || program.find('/', at + marker.size()) != std::string::npos)
+            return CFBundleGetMainBundle();
+        NSString *own = @(program.substr(0, at + 4).c_str());
+        if ([own.stringByResolvingSymlinksInPath isEqualToString:NSBundle.mainBundle.bundlePath.stringByResolvingSymlinksInPath])
+            return CFBundleGetMainBundle();
+        CFBundleRef other = CFBundleCreate(nullptr, (__bridge CFURLRef)[NSURL fileURLWithPath:own]);
+        return other ? other : CFBundleGetMainBundle();
+    }();
+    c.ret(bridge(c).toGuest((__bridge id)bundle));
 }
 // CFURLRef CFBundleCopyExecutableURL(CFBundleRef): for a wrapped app's main bundle, the guest's own program
 // (Contents/B32Guest/MacOS/<name>), not the wrapper's Bridge32. Game Maker 7's runner takes its working_directory

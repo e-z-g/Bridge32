@@ -242,6 +242,7 @@ B32_THUNK(_mkdir) {
     std::string hostName = hfsName(c.mem.cstr(c.args.ptr()));
     const char *path = hostName.c_str();
     int rc = ::mkdir(path, mode_t(c.args.u32())), error = errno;
+    B32_FILE_LOG("mkdir(%s) = %d", path, rc);
     if (rc == 0) noteXdgFolder(path);
     errno = error;
     retErrno(c, rc);
@@ -1412,7 +1413,9 @@ B32_THUNK(_getcwd) {
         c.ret(copy);
         return;
     }
-    c.ret(::getcwd(c.mem.ptr<char>(buf), size) ? buf : 0);
+    char *got = ::getcwd(c.mem.ptr<char>(buf), size);
+    B32_FILE_LOG("getcwd() = %s", got ? got : "(failed)");
+    c.ret(got ? buf : 0);
 }
 
 // size_t mbsrtowcs(wchar_t *dst, const char **src, size_t len, mbstate_t *): wchar_t is four bytes on both sides;

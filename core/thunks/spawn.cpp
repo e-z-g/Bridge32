@@ -180,6 +180,22 @@ std::string wrappedAppProgram(const std::string &bundle) {
     return program;
 }
 
+// A TransGaming Cider app with no CiderGameOptions in its Info.plist, which copies that key's string on a Finder start
+// (app/mac/main.mm: GTA Vice City's Steam copy).
+bool ciderWithoutOptions(const std::string &bundle) {
+    bool without = false;
+    if (CFURLRef url = CFURLCreateFromFileSystemRepresentation(nullptr, reinterpret_cast<const UInt8 *>(bundle.c_str()),
+                                                               CFIndex(bundle.size()), true)) {
+        if (CFBundleRef b = CFBundleCreate(nullptr, url)) {
+            without = CFBundleGetValueForInfoDictionaryKey(b, CFSTR("CiderBuild")) &&
+                      !CFBundleGetValueForInfoDictionaryKey(b, CFSTR("CiderGameOptions"));
+            CFRelease(b);
+        }
+        CFRelease(url);
+    }
+    return without;
+}
+
 // `open X.app [--args ...]`, as a guest runs it to start another application (Mono's Process.Start with
 // UseShellExecute: Anna's launcher and its two editions): when X.app is one this guest's CPU runs, macOS can't
 // open it, so it runs in a new copy of this launcher instead, given the arguments after --args. False if
@@ -196,11 +212,18 @@ bool openedGuestApp(const std::string &path, const std::vector<std::string> &arg
         if (exe.empty()) continue;
         program = exe;
         args = {exe};
+        bool given = false;
         for (size_t j = i + 1; j < argv.size(); j++)
             if (argv[j] == "--args") {
                 args.insert(args.end(), argv.begin() + long(j) + 1, argv.end());
+                given = true;
                 break;
             }
+        // Opened with no arguments, as from the Finder: the process serial number argument older macOS passed then,
+        // as the shell gives a program it starts that way (app/mac/main.mm, with the same exception for Cider).
+        // SDL 1.2's SDLMain then works from the folder the app is in: Dominic Crane's Dreamscape Mystery, which
+        // MacGameStore's DRM wrapper opens, finds its pictures and its save folder there.
+        if (!given && !ciderWithoutOptions(argv[i])) args.push_back("-psn_0_0");
         return true;
     }
     return false;
