@@ -653,6 +653,13 @@ void UnicornCpu::setReg(int n, uint32_t value) {
     check(uc_reg_write(uc_, kRegIds[n], &value), "reg write");
 }
 
+// In place, as the other registers: runUntilSvc starts the engine at reg(EIP), and uc_emu_start sets the PC from
+// it. Only between runs: from a hook the engine would go on from the PC it had.
+void UnicornCpu::setStoppedEip(uint32_t value) {
+    if (regs_) regs_[16] = value;
+    else setReg(EIP, value);
+}
+
 uint16_t UnicornCpu::fpsw() const {
     uint16_t sw = 0;
     check(uc_reg_read(uc_, UC_X86_REG_FPSW, &sw), "fpsw");

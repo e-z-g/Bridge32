@@ -16,6 +16,12 @@ static int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 
 static volatile int sink;
 
+static long comparisons;
+static int compareInts(const void *a, const void *b) {
+    comparisons++;
+    return *(const int *)a - *(const int *)b;
+}
+
 // Inputs come from argv so the native build can't fold the work away.
 int main(int argc, char **argv) {
     enum { kCalls = 2000000, kSieve = 20000000, kMandel = 400 };
@@ -73,5 +79,18 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 10000000; i++) __sync_fetch_and_add(&counter, 1);
     t = now() - t;
     printf("lock xadd x10M=%d: %.3f s\n", counter, t);
+
+    // Callbacks: qsort of 37 numbers, as Torque's radius search sorts (NERO's battle), each comparison a call
+    // from the host back into guest code.
+    enum { kSorts = 20000, kItems = 37 };
+    int items[kItems];
+    t = now();
+    for (int s = 0; s < kSorts; s++) {
+        for (int i = 0; i < kItems; i++) items[i] = (i * 7919 + s + argc) % 101;
+        qsort(items, kItems, sizeof items[0], compareInts);
+    }
+    t = now() - t;
+    printf("qsort %d x %d: %.3f us per comparison (%ld comparisons)\n", kSorts, kItems, t / comparisons * 1e6,
+           comparisons);
     return 0;
 }

@@ -55,6 +55,35 @@ bool X86Cpu::threadState(int flavor, GuestAddr state, GuestAddr countOut) {
 // Arguments are pushed right to left; the stack is 16-byte aligned at the
 // call, so the callee sees esp = 12 mod 16 after the return address.
 uint64_t X86Cpu::call(GuestAddr fn, const std::vector<uint32_t> &args) {
+    // From a library call (qsort's comparator, a Carbon event handler, a timer): the guest called a function, so
+    // it expects only what a cdecl callee preserves, which the guest function called here preserves too. The
+    // general registers and EIP are enough (the flags aren't kept across a call), where the whole engine state
+    // took a copy of several kilobytes and two allocations each time (NERO's battle spent a fifth of its time so,
+    // in 3,000 sorts of 37 a second).
+    if (inLibraryCall_) {
+        uint32_t regs[EIP + 1];
+        for (int r = EAX; r <= EIP; r++) regs[r] = reg(r);
+        auto restore = [&] {
+            for (int r = EAX; r < EIP; r++) setReg(r, regs[r]);
+            setStoppedEip(regs[EIP]);
+        };
+        uint32_t sp = (regs[ESP] - uint32_t(args.size()) * 4) & ~15u;
+        for (size_t i = 0; i < args.size(); i++) mem().write<uint32_t>(sp + uint32_t(i) * 4, args[i]);
+        sp -= 4;
+        mem().write<uint32_t>(sp, layout::kSentinel);
+        setReg(ESP, sp);
+        setStoppedEip(fn);
+        try {
+            run();
+        } catch (...) {
+            restore();
+            throw;
+        }
+        uint64_t result = this->result();
+        lastX87Result_ = x87HasResult() ? popX87() : 0;
+        restore();
+        return result;
+    }
     std::vector<uint8_t> saved = saveState();
     uint32_t sp = (reg(ESP) - uint32_t(args.size()) * 4) & ~15u;
     for (size_t i = 0; i < args.size(); i++) mem().write<uint32_t>(sp + uint32_t(i) * 4, args[i]);

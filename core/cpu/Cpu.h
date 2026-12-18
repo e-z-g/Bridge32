@@ -183,6 +183,9 @@ protected:
     virtual void requestHalt() = 0;
 
     uint32_t tsd_ = 0;  // the JIT may read it in place
+    // True while run() serves a library call the guest made, false while guest code runs: a call() from there
+    // starts at a call boundary, where the guest relies only on what the ABI has a callee preserve.
+    bool inLibraryCall_ = false;
 
 private:
     GuestMemory &mem_;

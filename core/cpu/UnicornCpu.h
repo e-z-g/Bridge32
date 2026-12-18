@@ -22,6 +22,7 @@ public:
     double popX87() override;
     std::vector<uint8_t> saveState() override;
     void restoreState(const std::vector<uint8_t> &state) override;
+    void setStoppedEip(uint32_t value) override;
 
     // For the engine's unmapped-memory hook.
     bool mapAroundForHook(uint64_t address);

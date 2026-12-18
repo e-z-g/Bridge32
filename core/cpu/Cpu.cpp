@@ -123,10 +123,19 @@ void Cpu::run() {
         explicit Depth(int &v) : value(v) { value++; }
         ~Depth() { value--; }
     } depth(runDepth_);
+    // Guest code runs below; the caller's value comes back however this returns.
+    struct InLibraryCall {
+        bool &value;
+        bool outer;
+        explicit InLibraryCall(bool &v) : value(v), outer(v) { value = false; }
+        ~InLibraryCall() { value = outer; }
+    } inCall(inLibraryCall_);
     while (!stopRequested_) {
         uint32_t index = runUntilSvc();
         if (index == kSentinelSvc) return;
+        inLibraryCall_ = true;
         handler_(*this, index);
+        inLibraryCall_ = false;
     }
 }
 

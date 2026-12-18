@@ -24,6 +24,8 @@ public:
     // Everything a call() must put back afterwards.
     virtual std::vector<uint8_t> saveState() = 0;
     virtual void restoreState(const std::vector<uint8_t> &state) = 0;
+    // EIP set while the engine is stopped, between runs (call() from a library call): setReg's way by default.
+    virtual void setStoppedEip(uint32_t value) { setReg(EIP, value); }
 
     uint32_t arg(int i) const override { return mem().read<uint32_t>(reg(ESP) + 4 + i * 4); }
     void setArg(int i, uint32_t value) override { mem().write<uint32_t>(reg(ESP) + 4 + i * 4, value); }
