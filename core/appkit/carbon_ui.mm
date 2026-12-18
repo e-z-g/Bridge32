@@ -242,9 +242,17 @@ void releaseEvent(Runtime &rt, GuestAddr handle) {
 }
 
 // Runs the guest's handlers for an event at `target`, then up its chain (or only `target`'s, with `chain` false).
+// B32_TRACE_DISPATCH=1: each event sent, by class and kind, the target it went to and the result.
 int32_t dispatchTo(GuestAddr handle, GuestAddr target, bool chain = true) {
     CEvent *event = events[handle];
     Cpu &cpu = Runtime::threadCpu();
+    static const bool trace = getenv("B32_TRACE_DISPATCH") != nullptr;
+    auto note = [&](GuestAddr at, int32_t result) {
+        if (trace)
+            log("event '%c%c%c%c' %u to 0x%08x (sent to 0x%08x): %d", char(event->cls >> 24), char(event->cls >> 16),
+                char(event->cls >> 8), char(event->cls), event->kind, at, target, result);
+        return result;
+    };
     for (GuestAddr t = target; t;) {
         auto found = targets.find(t);
         if (found == targets.end()) break;
@@ -253,13 +261,13 @@ int32_t dispatchTo(GuestAddr handle, GuestAddr target, bool chain = true) {
             for (auto [cls, kind] : h->types)
                 if (cls == event->cls && kind == event->kind) {
                     int32_t result = int32_t(cpu.call(h->function, {0, handle, h->user}));
-                    if (result != kEventNotHandled) return result;
+                    if (result != kEventNotHandled) return note(t, result);
                     break;
                 }
         if (!chain) break;
         t = found->second->parent;
     }
-    return kEventNotHandled;
+    return note(0, kEventNotHandled);
 }
 
 void standardQuit(Runtime &rt);
@@ -7340,7 +7348,17 @@ B32_THUNK(_PostEventToQueue) {
         return;
     }
     it->second->references++;
+    // kEventParamPostTarget ('ptrg', typeEventTargetRef): the target the event is sent to from the queue, else the
+    // application (CarbonEvents.h). Super Nisqually's loading task posts its drawing to its game window so, and waited
+    // for each while it went to the application, which has no handler for it.
     GuestAddr target = appTarget(c);
+    auto post = it->second->params.find(fourCC("ptrg"));
+    if (post != it->second->params.end() && post->second.size() == 4) {
+        uint32_t named;
+        std::memcpy(&named, post->second.data(), 4);
+        named = GuestMemory::inGuestOrder(named);
+        if (targets.count(named)) target = named;
+    }
     Runtime *rt = &c.rt;
     CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
         if (!events.count(event)) return;

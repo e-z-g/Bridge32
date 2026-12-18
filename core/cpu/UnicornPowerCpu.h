@@ -56,6 +56,10 @@ private:
     mutable uint32_t cache_[kCached] = {};
     mutable uint64_t valid_ = 0, dirty_ = 0;
     bool running_ = false;
+    // The last of the code changes every engine shares (codeChanged) that this engine has dropped from its
+    // translations; catchUpCode drops the newer ones before the guest runs.
+    uint64_t codeSeen_ = 0;
+    void catchUpCode();
     void fillCache() const;
     void flushCache();
 

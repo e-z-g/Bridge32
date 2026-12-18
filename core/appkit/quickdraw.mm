@@ -515,6 +515,11 @@ B32_THUNK(_GetPortPixMap) {
     c.ret(c.mem.read<uint32_t>(port + b32::appkit::kPortPixMap));
 }
 
+// Boolean IsPortColor(CGrafPtr): every port here is a colour port (a CGrafPort, its portVersion's top bits set).
+B32_THUNK(_IsPortColor) {
+    c.args.ptr();
+    c.ret(1);
+}
 // PixMapHandle NewPixMap(void): a PixMap with no pixels and empty bounds at the screen's depth, as NewGWorld makes
 // them (Director's Font Xtra keeps one in its text records).
 B32_THUNK(_NewPixMap) {

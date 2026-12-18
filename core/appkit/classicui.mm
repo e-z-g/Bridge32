@@ -27,6 +27,7 @@
 
 #include "core/Log.h"
 #include "core/Runtime.h"
+#include "core/objc/Bridge.h"
 #include "core/appkit/Carbon.h"
 #include "core/appkit/ClassicUI.h"
 #include "core/appkit/Fonts.h"
@@ -58,7 +59,8 @@ void qdPaintOval(Call &c, int top, int left, int bottom, int right);
 void qdLine(Call &c, int h0, int v0, int h1, int v1);
 int qdTextWidth(Call &c, const std::string &text);
 void qdFontMetrics(Call &c, int &ascent, int &descent, int &leading);
-void qdTextBox(Call &c, const std::string &text, int top, int left, int bottom, int right, int just);
+void qdTextBox(Call &c, const std::string &text, int top, int left, int bottom, int right, int just, bool draw = true,
+               int *bounds = nullptr);
 }  // namespace b32::appkit
 
 // Bridges into the other files' work, by plain functions (it lives in anonymous namespaces there): the pointer in
@@ -1706,19 +1708,12 @@ B32_THUNK(_TXNDisposeFontMenuObject) {
 // the text in the box with the style's font, size and colour (the port's with no style), its glyphs alone as ATSUI
 // drew them (whatever the port's text mode), flush left, or as the options' flushness says (kTXNSetFlushnessMask, a
 // Fract: 0 left, 0.5 centred, 1 right).
-B32_THUNK(_TXNDrawUnicodeTextBox) {
-    GuestAddr text = c.args.ptr();
-    uint32_t length = c.args.u32();
-    GuestAddr box = c.args.ptr();
-    uint32_t style = c.args.u32();
-    GuestAddr options = c.args.ptr();
-    if (!box) return c.ret(uint32_t(int32_t(-50)));
-    std::vector<uint16_t> units(length);
-    for (uint32_t i = 0; i < length; i++) units[i] = c.mem.read<uint16_t>(text + i * 2);
-    NSString *string = [NSString stringWithCharacters:units.data() length:length];
+namespace {
+void drawTextBox(Call &c, NSString *string, GuestAddr box, uint32_t style, GuestAddr options) {
     NSData *bytes = [string dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
     int just = 0;
-    if (options && (c.mem.read<uint32_t>(options) & 1)) {
+    uint32_t tags = options ? c.mem.read<uint32_t>(options) : 0;
+    if (tags & 1) {  // kTXNSetFlushnessMask
         int32_t flush = int32_t(c.mem.read<uint32_t>(options + 4));
         just = flush >= 0x30000000 ? -1 : flush >= 0x10000000 ? 1 : 0;
     }
@@ -1735,12 +1730,47 @@ B32_THUNK(_TXNDrawUnicodeTextBox) {
             if (look.colored) s.fore = {look.red, look.green, look.blue};
         }
     });
-    b32::appkit::qdTextBox(c, std::string((const char *)bytes.bytes, bytes.length), r.top, r.left, r.bottom, r.right, just);
+    // kTXNDontDrawTextMask (1 << 6) only measures; the box becomes the text's bounds unless kTXNDontUpdateBoxRectMask
+    // (1 << 5) is set (MacTextEditor.h). Super Nisqually measured its trial line so, and it was drawn at the top left.
+    int bounds[4];
+    b32::appkit::qdTextBox(c, std::string((const char *)bytes.bytes, bytes.length), r.top, r.left, r.bottom, r.right, just,
+                           !(tags & (1u << 6)), bounds);
+    if (!(tags & (1u << 5)))
+        for (int i = 0; i < 4; i++) c.mem.write<int16_t>(box + GuestAddr(i) * 2, int16_t(bounds[i]));
     b32::appkit::editPortState(port, [&](PortState &s) {
         s.textMode = saved.textMode, s.textFont = saved.textFont, s.textSize = saved.textSize, s.textFace = saved.textFace;
         s.fore = saved.fore;
     });
+}
+}  // namespace
+B32_THUNK(_TXNDrawUnicodeTextBox) {
+    GuestAddr text = c.args.ptr();
+    uint32_t length = c.args.u32();
+    GuestAddr box = c.args.ptr();
+    uint32_t style = c.args.u32();
+    GuestAddr options = c.args.ptr();
+    if (!box) return c.ret(uint32_t(int32_t(-50)));
+    std::vector<uint16_t> units(length);
+    for (uint32_t i = 0; i < length; i++) units[i] = c.mem.read<uint16_t>(text + i * 2);
+    drawTextBox(c, [NSString stringWithCharacters:units.data() length:length], box, style, options);
     c.ret(0);
+}
+// OSStatus TXNDrawCFStringTextBox(CFStringRef, Rect *box, ATSUStyle, const TXNTextBoxOptionsData *): as
+// TXNDrawUnicodeTextBox, the text a CFString (MacTextEditor.h). Super Nisqually draws its loading screen's text so.
+B32_THUNK(_TXNDrawCFStringTextBox) {
+    NSString *string = (NSString *)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr box = c.args.ptr();
+    uint32_t style = c.args.u32();
+    GuestAddr options = c.args.ptr();
+    if (!box) return c.ret(uint32_t(int32_t(-50)));
+    if ([string isKindOfClass:[NSString class]]) drawTextBox(c, string, box, style, options);
+    c.ret(0);
+}
+// Boolean IsAntiAliasedTextEnabled(SInt16 *minFontSize): QuickDraw's text is smoothed from the size given (Quickdraw.h);
+// Bridge32 draws it with Core Text, smoothed at every size.
+B32_THUNK(_IsAntiAliasedTextEnabled) {
+    if (GuestAddr size = c.args.ptr()) c.mem.write<int16_t>(size, 0);
+    c.ret(1);
 }
 // TEClickLoopUPP NewTEClickLoopUPP(TEClickLoopProcPtr): the routine itself.
 B32_THUNK(_NewTEClickLoopUPP) { c.ret(c.args.ptr()); }

@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <set>
 #include <vector>
@@ -307,8 +308,37 @@ void UnicornPowerCpu::restoreState(const std::vector<uint8_t> &state) {
     valid_ = 0;
 }
 
+// Code a thread writes and makes executable (MakeDataExecutable) is dropped from this engine's translations at once
+// and from every other engine's before it next runs guest code: each guest thread has an engine, and an engine sees
+// no store made through another. Super Nisqually's loading task writes a 24-byte glue to a CFM routine into a block it
+// frees and allocates again for each MPRemoteCall, which the main thread runs: its engine kept running the first glue
+// written there, so the first routine every time, and the loading screen never ended.
+namespace {
+std::mutex codeChangesLock;
+std::deque<std::pair<uint32_t, uint32_t>> codeChanges;  // address and size, the newest last
+uint64_t codeChangesMade = 0;                           // how many there have been in all
+std::atomic<uint64_t> codeChangesCount{0};              // the same, read without the lock
+constexpr size_t kCodeChangesKept = 512;
+}  // namespace
+
 void UnicornPowerCpu::codeChanged(uint32_t addr, uint32_t size) {
-    if (size) uc_ctl_remove_cache(uc_, addr, uint64_t(addr) + size);
+    if (!size) return;
+    uc_ctl_remove_cache(uc_, addr, uint64_t(addr) + size);
+    std::lock_guard guard(codeChangesLock);
+    codeChanges.emplace_back(addr, size);
+    if (codeChanges.size() > kCodeChangesKept) codeChanges.pop_front();
+    codeChangesCount.store(++codeChangesMade, std::memory_order_release);
+}
+
+void UnicornPowerCpu::catchUpCode() {
+    if (codeChangesCount.load(std::memory_order_acquire) == codeSeen_) return;
+    std::lock_guard guard(codeChangesLock);
+    uint64_t behind = codeChangesMade - codeSeen_;
+    if (behind > codeChanges.size()) uc_ctl_flush_tb(uc_);  // more than are kept: every translation dropped
+    else
+        for (size_t n = codeChanges.size() - behind; n < codeChanges.size(); n++)
+            uc_ctl_remove_cache(uc_, codeChanges[n].first, uint64_t(codeChanges[n].first) + codeChanges[n].second);
+    codeSeen_ = codeChangesMade;
 }
 
 uint32_t UnicornPowerCpu::runUntilSvc() {
@@ -316,6 +346,7 @@ uint32_t UnicornPowerCpu::runUntilSvc() {
         fault_.reset();
         interrupt_ = -1;
         enterGuest();
+        catchUpCode();
         uint32_t start = reg(PC);
         flushCache();
         running_ = true;

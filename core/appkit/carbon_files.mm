@@ -2697,7 +2697,11 @@ B32_THUNK(_GetNamedResource) {
     uint32_t type = c.args.u32();
     Str255 name;
     rawPascal(c, c.args.ptr(), name);
-    c.ret(toGuestHandle(c, GetNamedResource(type, name)));
+    Handle found = GetNamedResource(type, name);
+    if (getenv("B32_TRACE_RESFILES"))
+        log("GetNamedResource('%c%c%c%c', \"%.*s\"): %s (ResError %d, current file %d)", char(type >> 24), char(type >> 16),
+            char(type >> 8), char(type), int(name[0]), name + 1, found ? "found" : "none", ResError(), CurResFile());
+    c.ret(toGuestHandle(c, found));
 }
 B32_THUNK(_Get1NamedResource) {
     uint32_t type = c.args.u32();

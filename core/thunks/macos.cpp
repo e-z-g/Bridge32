@@ -15,6 +15,7 @@
 
 #include <libproc.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #include <pthread.h>
 #include <mach/mach_time.h>
 #include <sys/time.h>
@@ -1588,6 +1589,50 @@ B32_THUNK(_MPCurrentTaskID) {
         currentTask = it != taskOfThread().end() ? it->second : nextMpId++;
     }
     c.ret(currentTask);
+}
+// Boolean MPTaskIsPreemptive(MPTaskID; kMPNoID the current task): a task MPCreateTask made is preemptive, the
+// program's main thread is not (the cooperative task, which a preemptive one reaches through MPRemoteCall). Answered
+// true on the main thread, Super Nisqually went to MPRemoteCall for its loading and never opened its window.
+B32_THUNK(_MPTaskIsPreemptive) {
+    uint32_t task = c.args.u32();
+    if (!task) return c.ret(pthread_main_np() ? 0 : 1);
+    std::lock_guard guard(mpLock);
+    for (auto &[thread, id] : taskOfThread())
+        if (id == task) return c.ret(1);
+    c.ret(0);
+}
+// void *MPRemoteCall(MPRemoteProcedure, void *parameter, MPRemoteContext): the routine run on the main task, which
+// the calling task waits for, and its result returned. Mac OS X runs it from the main run loop in the default mode,
+// and at once when the main task itself calls (Multiprocessing.h reference). Here it is the main queue, which the main
+// run loop drains, or postMainThreadWork when the main thread is in a guest wait itself, whichever comes first. Super
+// Nisqually's loading task draws its progress and makes its game window so; it looks the call up by name and
+// loaded nothing while there was none.
+B32_THUNK(_MPRemoteCall) {
+    GuestAddr routine = c.args.ptr();
+    uint32_t parameter = c.args.u32();
+    c.args.u32();
+    if (pthread_main_np()) return c.ret(uint32_t(c.cpu.call(routine, {parameter})));
+    struct Remote {
+        GuestAddr routine;
+        uint32_t parameter, result = 0;
+        std::atomic<bool> taken{false};
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    };
+    auto remote = std::make_shared<Remote>();
+    remote->routine = routine, remote->parameter = parameter;
+    auto run = [remote] {
+        if (remote->taken.exchange(true)) return;
+        remote->result = uint32_t(Runtime::threadCpu().call(remote->routine, {remote->parameter}));
+        dispatch_semaphore_signal(remote->done);
+    };
+    postMainThreadWork(run);
+    dispatch_async_f(dispatch_get_main_queue(), new std::function<void()>(run), [](void *work) {
+        auto *f = static_cast<std::function<void()> *>(work);
+        (*f)();
+        delete f;
+    });
+    dispatch_semaphore_wait(remote->done, DISPATCH_TIME_FOREVER);
+    c.ret(remote->result);
 }
 // void MPExit(OSStatus status): the task ends here, with that status for its notify queue.
 B32_THUNK(_MPExit) { throw Runtime::ThreadExit{c.args.u32()}; }

@@ -1794,7 +1794,7 @@ B32_THUNK(_TruncString) {
 // void TETextBox(const void *text, long length, const Rect *box, short just): the text wrapped at words into the
 // box, left (0), centred (1) or right (-1), each line's baseline one line height down, clipped to the box.
 namespace {
-void textBox(Call &c, const std::string &all, Rect16 box, int just);
+void textBox(Call &c, const std::string &all, Rect16 box, int just, bool draw = true, int *bounds = nullptr);
 }
 B32_THUNK(_TETextBox) {
     GuestAddr text = c.args.ptr();
@@ -1805,12 +1805,13 @@ B32_THUNK(_TETextBox) {
     textBox(c, std::string(c.mem.ptr<char>(text), size_t(length)), box, just);
 }
 namespace b32::appkit {
-void qdTextBox(Call &c, const std::string &text, int top, int left, int bottom, int right, int just) {
-    textBox(c, text, {top, left, bottom, right}, just);
+void qdTextBox(Call &c, const std::string &text, int top, int left, int bottom, int right, int just, bool draw, int *bounds) {
+    textBox(c, text, {top, left, bottom, right}, just, draw, bounds);
 }
 }  // namespace b32::appkit
 namespace {
-void textBox(Call &c, const std::string &all, Rect16 box, int just) {
+// With draw false only measured; bounds, if given, gets the lines' bounding box (top, left, bottom, right).
+void textBox(Call &c, const std::string &all, Rect16 box, int just, bool draw, int *bounds) {
     GuestAddr port = b32::appkit::currentQuickDrawPort();
     PortState saved = b32::appkit::portState(port);
     CTFontRef font = fontOf(saved);
@@ -1837,6 +1838,20 @@ void textBox(Call &c, const std::string &all, Rect16 box, int just) {
             p = space + 1;
         }
         lines.push_back(line);
+    }
+    if (bounds) {
+        double left = box.right, right = box.left;
+        for (const std::string &line : lines) {
+            double w = textWidth(macRoman(line.data(), line.size()), font);
+            double x = just == 1 ? box.left + (box.right - box.left - w) / 2 : just == -1 ? box.right - w : box.left;
+            left = std::min(left, x), right = std::max(right, x + w);
+        }
+        bounds[0] = box.top, bounds[1] = int(std::floor(left)), bounds[2] = box.top + int(lines.size() * lineHeight);
+        bounds[3] = int(std::ceil(right));
+    }
+    if (!draw) {
+        CFRelease(font);
+        return;
     }
     std::vector<uint8_t> oldClip = saved.clip;
     {  // the box clips, inside any clip the port has (its rect is used: the region's bounds)
