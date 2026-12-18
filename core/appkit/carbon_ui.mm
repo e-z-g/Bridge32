@@ -1732,24 +1732,34 @@ using b32::appkit::ensureCarbonApplication;
 // --- nib references ------------------------------------------------------------------------
 
 namespace {
-void createNibReference(b32::Call &c, NSString *name, GuestAddr out);
+void createNibReference(b32::Call &c, NSString *name, GuestAddr out, NSBundle *bundle = NSBundle.mainBundle);
 }
 // OSStatus CreateNibReference(CFStringRef name, IBNibRef *out)
 B32_THUNK(_CreateNibReference) {
     NSString *name = object(c);
     createNibReference(c, name, c.args.ptr());
 }
-// OSStatus CreateNibReferenceWithCFBundle(CFBundleRef bundle, CFStringRef name, IBNibRef *out): the guest's
-// bundle is the main bundle (Nanosaur 2 passes CFBundleGetMainBundle()).
+// OSStatus CreateNibReferenceWithCFBundle(CFBundleRef bundle, CFStringRef name, IBNibRef *out): the nib in that
+// bundle (Nanosaur 2 passes CFBundleGetMainBundle(); Freeverse's Locksmith.framework, in Sim Stapler Arena, passes
+// its own, from CFBundleGetBundleWithIdentifier, for its registration window). The main bundle when it is NULL.
 B32_THUNK(_CreateNibReferenceWithCFBundle) {
-    c.args.ptr();
+    id given = object(c);
+    NSBundle *bundle = NSBundle.mainBundle;
+    if (given && CFGetTypeID((__bridge CFTypeRef)given) == CFBundleGetTypeID() &&
+        (__bridge CFBundleRef)given != CFBundleGetMainBundle()) {
+        CFURLRef url = CFBundleCopyBundleURL((__bridge CFBundleRef)given);
+        if (url) {
+            if (NSBundle *found = [NSBundle bundleWithURL:(__bridge NSURL *)url]) bundle = found;
+            CFRelease(url);
+        }
+    }
     NSString *name = object(c);
-    createNibReference(c, name, c.args.ptr());
+    createNibReference(c, name, c.args.ptr(), bundle);
 }
 namespace {
-void createNibReference(b32::Call &c, NSString *name, GuestAddr out) {
+void createNibReference(b32::Call &c, NSString *name, GuestAddr out, NSBundle *bundle) {
     // Localized, so it's found under English.lproj; the nib is a folder.
-    NSString *nib = [NSBundle.mainBundle pathForResource:name ofType:@"nib"];
+    NSString *nib = [bundle pathForResource:name ofType:@"nib"];
     NSString *path = [nib stringByAppendingPathComponent:@"objects.xib"];
     NSData *data = path ? [NSData dataWithContentsOfFile:path] : nil;
     // These files are Mac Roman, without saying so.

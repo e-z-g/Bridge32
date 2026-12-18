@@ -656,6 +656,12 @@ B32_OVERRIDE_WHEN(isWrappedMainBundle, "executableURL") {
 // (B32_GUEST_LIBS, B32_WINDOWED, the log), which LaunchServices wouldn't pass on. Anything else is the host's.
 namespace {
 bool isWorkspace(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSWorkspace class]]; }
+// The wrapped apps started here, by pid: -launchedApplications lists each under its own name (below).
+std::mutex startedAppsLock;
+std::unordered_map<pid_t, NSString *> &startedApps() {
+    static auto *apps = new std::unordered_map<pid_t, NSString *>;
+    return *apps;
+}
 bool launchWrapped(NSString *path) {
     // The program inside a bundle (Foo.app/Contents/MacOS/Foo, Trine's launcher's way) stands for the bundle.
     NSRange contents = [path rangeOfString:@".app/Contents/MacOS/" options:NSBackwardsSearch];
@@ -679,9 +685,50 @@ bool launchWrapped(NSString *path) {
     pid_t pid = 0;
     int rc = posix_spawn(&pid, program, nullptr, nullptr, argv, envp.data());
     b32::log("started the wrapped app %s (pid %d, %s)", path.UTF8String, pid, rc ? strerror(rc) : "ok");
+    if (rc == 0) {
+        std::lock_guard guard(startedAppsLock);
+        startedApps()[pid] = [path copy];
+    }
     return rc == 0;
 }
 }  // namespace
+// -[NSWorkspace launchedApplications]: a wrapped app started here runs as a Bridge32 process, which the host lists
+// under Bridge32's name and path. The list gives it the guest app's name, path and identifier, as Mac OS X gave the
+// app itself: Freeverse's Locksmith launcher (Sim Stapler Arena) starts the game inside its Resources, then looks
+// for it here by name and pid each second, and gave up with "An error occurred while launching the program".
+B32_OVERRIDE_WHEN(isWorkspace, "launchedApplications") {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    NSMutableArray *list = [[(NSWorkspace *)o.receiver launchedApplications] mutableCopy] ?: [NSMutableArray array];
+#pragma clang diagnostic pop
+    std::lock_guard guard(startedAppsLock);
+    for (auto it = startedApps().begin(); it != startedApps().end();) {
+        pid_t pid = it->first;
+        if (kill(pid, 0) != 0 && errno == ESRCH) {
+            it = startedApps().erase(it);
+            continue;
+        }
+        NSString *path = it->second;
+        NSBundle *bundle = [NSBundle bundleWithPath:path];
+        NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+        entry[@"NSApplicationName"] = path.lastPathComponent.stringByDeletingPathExtension;
+        entry[@"NSApplicationPath"] = path;
+        entry[@"NSApplicationProcessIdentifier"] = @(pid);
+        if (bundle.bundleIdentifier) entry[@"NSApplicationBundleIdentifier"] = bundle.bundleIdentifier;
+        NSUInteger at = [list indexOfObjectPassingTest:^BOOL(NSDictionary *app, NSUInteger, BOOL *) {
+            return [app[@"NSApplicationProcessIdentifier"] intValue] == pid;
+        }];
+        if (at != NSNotFound) {
+            for (NSString *key in @[ @"NSApplicationProcessSerialNumberHigh", @"NSApplicationProcessSerialNumberLow" ])
+                if (id value = list[at][key]) entry[key] = value;
+            list[at] = entry;
+        } else {
+            [list addObject:entry];
+        }
+        ++it;
+    }
+    o.c.ret(o.bridge.toGuest(list));
+}
 // +[NSBundle loadNibNamed:owner:] with the name's ".nib" given (OmniDiskSweeper's "FileTreeDisplay.nib"), which Mac OS
 // X 10.1 found and today's AppKit refuses (it answers NO): the name without it.
 namespace {
