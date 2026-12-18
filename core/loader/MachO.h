@@ -42,7 +42,8 @@ struct Image {
     bool hasMain = false;
     GuestAddr entry = 0;
     GuestAddr dyldSection = 0;  // __DATA,__dyld if present
-    // __LINKEDIT mapped executable: Steam's executable protection (CEG) keeps its stub there (Runtime::load).
+    // __LINKEDIT mapped executable, or a __STEAM segment: Steam's executable protection (CEG) keeps its stub there
+    // (Runtime::load).
     bool executableLinkedit = false;
     std::vector<GuestAddr> initializers;  // __mod_init_func contents
     uint32_t bindCount = 0;
@@ -84,6 +85,8 @@ public:
     // The libraries an image links and cannot run without (LC_LOAD_DYLIB, LC_REEXPORT_DYLIB; not the weak ones), as
     // their install names give them.
     static std::vector<std::string> requiredDylibs(const std::string &path);
+    // Whether the file has code for the guest's architecture: a thin file, or a fat one with its slice.
+    static bool hasGuestSlice(const std::string &path);
     // Whether the file's slice for the guest (or the file, if thin) is a stub library (MH_DYLIB_STUB: an SDK's
     // link-time copy, with no code), which dyld does not load. Reads only the headers.
     static bool isStub(const std::string &path);

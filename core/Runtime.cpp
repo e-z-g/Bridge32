@@ -867,6 +867,12 @@ uint32_t Runtime::openLibrary(const std::string &requested, Cpu &cpu) {
             return 0;
         }
     }
+    // A fat library with no slice for the guest is not opened, and dlopen fails, as with dyld: World of Goo's 2019
+    // Steam build opens Steam's libraries, which today are 64-bit only.
+    if (!MachOLoader::hasGuestSlice(path)) {
+        log("openLibrary(%s): %s has no code for this guest; not opened, as with dyld", requested.c_str(), path.c_str());
+        return 0;
+    }
     char resolved[PATH_MAX];
     if (realpath(path.c_str(), resolved)) path = resolved;
     if (auto it = librariesByPath_.find(path); it != librariesByPath_.end()) return uint32_t(it->second + 1);

@@ -261,6 +261,23 @@ bool MachOLoader::isStub(const std::string &path) {
     return false;
 }
 
+bool MachOLoader::hasGuestSlice(const std::string &path) {
+    std::vector<uint8_t> file = readFile(path);
+    if (file.size() < sizeof(fat_header)) return false;
+    uint32_t magic;
+    std::memcpy(&magic, file.data(), 4);
+    if (magic != OSSwapHostToBigInt32(FAT_MAGIC)) return true;
+    fat_header header;
+    std::memcpy(&header, file.data(), sizeof header);
+    uint32_t count = OSSwapBigToHostInt32(header.nfat_arch);
+    for (uint32_t i = 0; i < count && sizeof header + (i + 1) * sizeof(fat_arch) <= file.size(); i++) {
+        fat_arch arch;
+        std::memcpy(&arch, file.data() + sizeof header + i * sizeof arch, sizeof arch);
+        if (cpu_type_t(OSSwapBigToHostInt32(arch.cputype)) == kGuestCpuType) return true;
+    }
+    return false;
+}
+
 std::vector<std::string> MachOLoader::requiredDylibs(const std::string &path) {
     std::vector<uint8_t> file = readFile(path);
     auto [sliceOffset, sliceSize] = pickSlice(file);
@@ -337,7 +354,9 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
             segments.push_back(seg);
             image.end = std::max(image.end, seg.vmaddr + seg.vmsize);
             if (fixedName(seg.segname, 16) == "__TEXT") image.base = seg.vmaddr;
-            if (fixedName(seg.segname, 16) == "__LINKEDIT" && (seg.initprot & VM_PROT_EXECUTE)) image.executableLinkedit = true;
+            // The 2019 Steam build of World of Goo keeps the stub in a segment of its own, __STEAM.
+            if ((fixedName(seg.segname, 16) == "__LINKEDIT" && (seg.initprot & VM_PROT_EXECUTE)) || fixedName(seg.segname, 16) == "__STEAM")
+                image.executableLinkedit = true;
             // A zero-filled segment from address 0 other than __PAGEZERO is a reservation: Cider's WINE (0 to
             // 0x70000000), which Wine maps into later with fixed mmaps. It is left unmapped for those to take.
             bool reservation = seg.vmaddr == 0 && seg.filesize == 0 && fixedName(seg.segname, 16) != "__PAGEZERO";

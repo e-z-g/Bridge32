@@ -71,6 +71,9 @@ namespace sdk112 {
 namespace sdk111 {
 #include "steam_vtables_111.inc"
 }
+namespace sdk109 {
+#include "steam_vtables_109.inc"
+}
 
 const SteamInterface *findInterface(const std::string &version) {
     // SDK 1.35 (2015) first: where an interface version is in an older SDK too, its table there is the same or a
@@ -97,6 +100,10 @@ const SteamInterface *findInterface(const std::string &version) {
     // SDK 1.11 (2010) last: its interfaces in later SDKs are the same or longer there. SteamClient009 and
     // SteamUser014, which the DRM bundle of Steam's CEG asks for (Telltale's Steam episodes).
     for (const auto &i : sdk111::k_steamInterfaces_111)
+        if (version == i.version) return &i;
+    // SDK 1.09 (2010): SteamUser013, SteamFriends005, SteamNetworking003 and SteamContentServer002, which World of
+    // Goo's 2019 Steam build asks for.
+    for (const auto &i : sdk109::k_steamInterfaces_109)
         if (version == i.version) return &i;
     return nullptr;
 }
