@@ -406,6 +406,7 @@ B32_THUNK(_getnameinfo) {
 // in it with no descriptors (Pyjamarama). fd_set is an array of 32-bit words, bit fd % 32 of word fd / 32, the
 // same on both sides, so each word is only put in the other byte order.
 #include "Thunks.h"
+#include "core/Log.h"
 #include "core/Runtime.h"
 
 #include <arpa/inet.h>
@@ -413,6 +414,7 @@ B32_THUNK(_getnameinfo) {
 #include <sys/select.h>
 #include <sys/time.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 
@@ -423,7 +425,10 @@ using namespace b32;
 // find nothing. inet_addr and inet_ntoa convert as the host's do, network order being the guest's own. Super
 // Sleuth's Director network Xtra looks all of these up by name in System.framework once its game starts, and called
 // the first null it got.
+// The first socket call is logged, so a program's missing network shows in its log.
 B32_THUNK(_socket) {
+    static std::atomic<bool> told{false};
+    if (!told.exchange(true)) log("socket: no network for a big-endian guest, so socket fails with ENETDOWN");
     setGuestErrno(c, ENETDOWN);
     c.ret(uint32_t(-1));
 }

@@ -333,6 +333,9 @@ if(B32_HAVE_ENGINE AND B32_GUEST_ARCH STREQUAL "i386")
         # QuickDraw's regions, which the Mac shell's Carbon has from Graphite.
         add_test(NAME run-quickdraw COMMAND b32-run "${B32_GUEST_DIR}/quickdraw")
         set_tests_properties(run-quickdraw PROPERTIES PASS_REGULAR_EXPRESSION "quickdraw passed")
+        # A Carbon control's reference, TimeString and the local clock (a window made, never shown).
+        add_test(NAME run-carbon COMMAND b32-run "${B32_GUEST_DIR}/carbon")
+        set_tests_properties(run-carbon PROPERTIES PASS_REGULAR_EXPRESSION "carbon passed")
         # A sample of the calls generated from the SDK headers (core/thunks/forwarded_calls.mm).
         add_test(NAME run-forwarded COMMAND b32-run "${B32_GUEST_DIR}/forwarded")
         set_tests_properties(run-forwarded PROPERTIES PASS_REGULAR_EXPRESSION "forwarded passed")
@@ -351,6 +354,10 @@ if(B32_HAVE_ENGINE AND B32_GUEST_ARCH STREQUAL "ppc")
     add_test(NAME run-hello COMMAND b32-run "${B32_GUEST_DIR}/hello")
     set_tests_properties(run-hello PROPERTIES PASS_REGULAR_EXPRESSION
         "hello from ppc, argc=1.*long long=81985529216486895 hex=cafef00d.*double=3\\.142.*pow=1024\\.0.*strlen=5.*ppc hello passed")
+    # Sockets as on a Mac with no network (ENETDOWN 50, ENOTSOCK 38), and inet_addr in network order.
+    add_test(NAME run-network COMMAND b32-run "${B32_GUEST_DIR}/network")
+    set_tests_properties(run-network PROPERTIES PASS_REGULAR_EXPRESSION
+        "socket=-1 errno=50.*connect=-1 errno=38.*gethostbyname=0\n.*inet_addr=01020304.*ppc network done")
 endif()
 if(B32_HAVE_ENGINE AND B32_GUEST_ARCH STREQUAL "arm")
     add_test(NAME run-hello COMMAND b32-run "${B32_GUEST_DIR}/hello")
