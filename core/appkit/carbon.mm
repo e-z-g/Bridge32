@@ -1911,6 +1911,26 @@ B32_THUNK(_DateString) {
     c.args.ptr();
     writeDateString(c, seconds, form, out);
 }
+// void TimeString(long seconds, Boolean wantSeconds, Str255, Handle intl): the time of day in the Mac's own short
+// format, with the seconds when asked (DateTimeUtils.h), Mac Roman. Super Sleuth's date line showed garbage without it.
+B32_THUNK(_TimeString) {
+    uint32_t seconds = c.args.u32();
+    bool wantSeconds = c.args.u32() & 0xff;
+    GuestAddr out = c.args.ptr();
+    c.args.ptr();
+    if (!out) return;
+    NSDateFormatter *f = [[[NSDateFormatter alloc] init] autorelease];
+    f.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];  // the count is local already
+    f.dateStyle = NSDateFormatterNoStyle;
+    f.timeStyle = wantSeconds ? NSDateFormatterMediumStyle : NSDateFormatterShortStyle;
+    NSString *text = [f stringFromDate:[NSDate dateWithTimeIntervalSince1970:double(int64_t(seconds) - kSecondsFrom1904To1970)]];
+    // Today's formats put a narrow no-break space before AM and PM, which Mac Roman has no character for.
+    text = [text stringByReplacingOccurrencesOfString:@"\u202F" withString:@" "];
+    NSData *bytes = [text dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
+    uint8_t length = uint8_t(std::min<NSUInteger>(bytes.length, 255));
+    c.mem.write<uint8_t>(out, length);
+    c.mem.copyIn(out + 1, bytes.bytes, length);
+}
 B32_THUNK(_LongDateString) {
     GuestAddr in = c.args.ptr();
     uint32_t form = c.args.u32() & 0xff;
@@ -2630,15 +2650,24 @@ B32_DATA(__cthread_init_routine, 4) { rt.mem().write<uint32_t>(addr, rt.thunks()
 B32_DATA(_bootstrap_port, 4) {}
 B32_THUNK(___keymgr_dwarf2_register_sections) {}
 
-// Seconds since 1904.
+// Seconds since 1904 by the local clock, as the Mac's clock counts (DateString, SecondsToDate and the rest here
+// read the count as local). It was UTC, and Super Sleuth's date line read the next day in the evening.
+namespace {
+uint32_t localClock() {
+    time_t now = time(nullptr);
+    struct tm t;
+    localtime_r(&now, &t);
+    return uint32_t(int64_t(now) + t.tm_gmtoff + 2082844800);
+}
+}  // namespace
 B32_THUNK(_GetDateTime) {
     GuestAddr out = c.args.ptr();
-    if (out) c.mem.write<uint32_t>(out, uint32_t(int64_t(time(nullptr)) + 2082844800));
+    if (out) c.mem.write<uint32_t>(out, localClock());
 }
 // OSErr ReadDateTime(unsigned long *): the clock as GetDateTime gives it (Bubble Trouble times its loading with it).
 B32_THUNK(_ReadDateTime) {
     GuestAddr out = c.args.ptr();
-    if (out) c.mem.write<uint32_t>(out, uint32_t(int64_t(time(nullptr)) + 2082844800));
+    if (out) c.mem.write<uint32_t>(out, localClock());
     c.ret(0);
 }
 

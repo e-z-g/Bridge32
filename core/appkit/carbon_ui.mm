@@ -115,6 +115,8 @@ struct CWindow {
     bool userMoved = false;         // dragged by its title bar since the picture was last shown
     // In full screen (B32_WINDOWED's title bar's button): the frame it had before, where the program still sees it.
     NSRect fullScreenFrom = NSZeroRect;
+    // The content's colour (SetWindowContentColor), 0x00RRGGBB, which the window's place is erased to as it shows.
+    uint32_t contentColor = 0xFFFFFF;
 };
 // The program's desk in a window (B32_WINDOWED): below, before makeNSWindow.
 NSPoint guestToCocoa(double h, double v);
@@ -1940,6 +1942,10 @@ void classicInvalidate(Call &c, GuestAddr window, int top, int left, int bottom,
 GuestAddr newClassicWindow(Call &c, NSRect rect, NSString *title, bool visible, int procID, uint32_t refcon, GuestAddr behind) {
     ensureCarbonApplication();
     bool document = (procID >= 0 && procID < 16 && procID != 1 && procID != 2 && procID != 3) || procID == 16;
+    // A document window whose content starts at the screen's top has its title bar above the screen, out of sight:
+    // it is a backdrop, made borderless, since AppKit keeps a title bar on the screen and pushed the content down
+    // (Super Sleuth's and Street Cred's Director projectors cover the screen with a noGrowDocProc window at 0,0).
+    if (document && rect.origin.y <= 0) document = false;
     NSWindowStyleMask style = document ? NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
                                                 : NSWindowStyleMaskBorderless;
     NSWindow *ns = makeNSWindow(rect, style);
@@ -2504,9 +2510,14 @@ B32_THUNK(_SetWindowModified) {
     c.args.u32();
     c.ret(0);
 }
+// OSStatus SetWindowContentColor(WindowRef, const RGBColor *): the colour the window's content is erased to as it is
+// shown. Director projectors make their screen-sized backdrop black so; it was white around Super Sleuth's stage.
 B32_THUNK(_SetWindowContentColor) {
-    c.args.ptr();
-    c.args.ptr();
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr color = c.args.ptr();
+    if (w && color)
+        w->contentColor = uint32_t(c.mem.read<uint16_t>(color) >> 8) << 16 | uint32_t(c.mem.read<uint16_t>(color + 2) >> 8) << 8 |
+                          uint32_t(c.mem.read<uint16_t>(color + 4) >> 8);
     c.ret(0);
 }
 // OSStatus GetWindowBounds(window, region, Rect *out)
@@ -8139,7 +8150,8 @@ void disposeDialog(Call &c, CDialog *d) {
 // behind had drawn there (CrossCards' About box showed its title picture through it).
 void eraseWindowPixels(CWindow *w);
 void eraseDialogPixels(CDialog *d) { eraseWindowPixels(d->window); }
-// A window's place in the screen's pixels erased to white, but for the parts of it the windows in front cover: a
+// A window's place in the screen's pixels erased to its content colour (white unless SetWindowContentColor named
+// another), but for the parts of it the windows in front cover: a
 // window shown behind another (Street Cred's backdrop, behind its stage) leaves the other's picture alone.
 void eraseWindowPixels(CWindow *window) {
     Runtime &rt = runtime();
@@ -8157,6 +8169,7 @@ void eraseWindowPixels(CWindow *window) {
     std::vector<std::array<int, 4>> above;
     b32::appkit::windowsAbove(window->handle, above);
     std::vector<bool> keep(size_t(r - l));
+    const uint32_t pixel = GuestMemory::inGuestOrder(0xFF000000u | window->contentColor);  // xRGB, in the guest's order
     for (int y = t; y < b; y++) {
         std::fill(keep.begin(), keep.end(), false);
         for (const auto &a : above)
@@ -8167,7 +8180,7 @@ void eraseWindowPixels(CWindow *window) {
             if (keep[size_t(x - l)]) { x++; continue; }
             int end = x;
             while (end < r && !keep[size_t(end - l)]) end++;
-            std::memset(row + size_t(x - l) * 4, 0xFF, size_t(end - x) * 4);
+            for (int i = x; i < end; i++) std::memcpy(row + size_t(i - l) * 4, &pixel, 4);
             x = end;
         }
     }

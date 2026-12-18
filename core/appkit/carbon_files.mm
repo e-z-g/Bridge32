@@ -3177,6 +3177,12 @@ B32_THUNK(_TempHUnlock) {
     c.args.ptr();
     if (GuestAddr error = c.args.ptr()) c.mem.write<int16_t>(error, 0);
 }
+// void TempDisposeHandle(Handle, OSErr *): as DisposeHandle, which keeps the block; the error noErr. Missing, Super
+// Sleuth's Director Xtra read its result code unwritten after Approve and stopped.
+B32_THUNK(_TempDisposeHandle) {
+    c.args.ptr();
+    if (GuestAddr error = c.args.ptr()) c.mem.write<int16_t>(error, 0);
+}
 B32_THUNK(_GetHandleSize) {
     GuestAddr master = c.args.ptr();
     c.ret(master ? blockSize(c, c.mem.read<uint32_t>(master)) : 0);

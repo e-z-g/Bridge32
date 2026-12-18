@@ -408,12 +408,62 @@ B32_THUNK(_getnameinfo) {
 #include "Thunks.h"
 #include "core/Runtime.h"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/time.h>
 
 #include <cerrno>
+#include <cstring>
 
 using namespace b32;
+
+// Sockets for a big-endian guest: none, as for a Mac with no network, since their calls aren't converted (above).
+// socket fails with ENETDOWN, so no descriptor is ever a socket and the calls on one fail with ENOTSOCK; host lookups
+// find nothing. inet_addr and inet_ntoa convert as the host's do, network order being the guest's own. Super
+// Sleuth's Director network Xtra looks all of these up by name in System.framework once its game starts, and called
+// the first null it got.
+B32_THUNK(_socket) {
+    setGuestErrno(c, ENETDOWN);
+    c.ret(uint32_t(-1));
+}
+#define B32_NOT_A_SOCKET(name)          \
+    B32_THUNK(name) {                   \
+        setGuestErrno(c, ENOTSOCK);     \
+        c.ret(uint32_t(-1));            \
+    }
+B32_NOT_A_SOCKET(_accept)
+B32_NOT_A_SOCKET(_bind)
+B32_NOT_A_SOCKET(_connect)
+B32_NOT_A_SOCKET(_getpeername)
+B32_NOT_A_SOCKET(_getsockname)
+B32_NOT_A_SOCKET(_getsockopt)
+B32_NOT_A_SOCKET(_listen)
+B32_NOT_A_SOCKET(_recv)
+B32_NOT_A_SOCKET(_recvfrom)
+B32_NOT_A_SOCKET(_send)
+B32_NOT_A_SOCKET(_sendto)
+B32_NOT_A_SOCKET(_setsockopt)
+B32_NOT_A_SOCKET(_shutdown)
+#undef B32_NOT_A_SOCKET
+// struct hostent *gethostbyname(const char *), gethostbyaddr(const void *, socklen_t, int): none found.
+B32_THUNK(_gethostbyname) { c.ret(0); }
+B32_THUNK(_gethostbyaddr) { c.ret(0); }
+// in_addr_t inet_addr(const char *): the address in network order, which is the guest's.
+B32_THUNK(_inet_addr) {
+    GuestAddr text = c.args.ptr();
+    c.ret(text ? ntohl(::inet_addr(c.mem.cstr(text))) : uint32_t(INADDR_NONE));
+}
+// char *inet_ntoa(struct in_addr): the dotted text in one buffer, used again by the next call as the host's is.
+B32_THUNK(_inet_ntoa) {
+    struct in_addr address;
+    address.s_addr = htonl(c.args.u32());
+    static GuestAddr buffer = 0;
+    if (!buffer) buffer = c.heap.alloc(16);
+    const char *text = ::inet_ntoa(address);
+    c.mem.copyIn(buffer, text, std::strlen(text) + 1);
+    c.ret(buffer);
+}
 
 // int select(int, fd_set *, fd_set *, fd_set *, struct timeval *)
 B32_THUNK(_select) {

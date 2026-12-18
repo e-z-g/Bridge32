@@ -1015,6 +1015,19 @@ B32_THUNK(_LSFindApplicationForInfo) {
     if (url) c.mem.write<uint32_t>(url, 0);
     c.ret(uint32_t(-10814));  // kLSApplicationNotFoundErr
 }
+// OSStatus LSGetApplicationForInfo(OSType type, OSType creator, CFStringRef extension, LSRolesMask, FSRef *outAppRef,
+//     CFURLRef *outAppURL): as LSFindApplicationForInfo, none found. Answered 0 as a missing call, Super Sleuth's
+// Director Xtra went on to use the URL never written and stopped ("not a live object").
+B32_THUNK(_LSGetApplicationForInfo) {
+    c.args.u32();
+    c.args.u32();
+    c.args.ptr();
+    c.args.u32();
+    GuestAddr ref = c.args.ptr(), url = c.args.ptr();
+    if (ref) std::memset(c.mem.ptr<uint8_t>(ref), 0, 80);  // FSRef
+    if (url) c.mem.write<uint32_t>(url, 0);
+    c.ret(uint32_t(-10814));  // kLSApplicationNotFoundErr
+}
 
 // --- keyboard layout ------------------------------------------------------------------------
 
