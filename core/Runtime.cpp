@@ -39,6 +39,10 @@ extern "C" void objc_autoreleasePoolPop(void *);
 
 namespace b32 {
 
+#if defined(B32_GUEST_I386)
+void setEonSetFence(GuestAddr function);  // core/thunks/eon.cpp
+#endif
+
 namespace {
 std::mutex mainWorkLock;
 std::vector<std::function<void()>> mainWork;
@@ -1362,6 +1366,29 @@ int Runtime::run(const std::vector<std::string> &argv, const std::vector<std::st
         if (marking != image_.locals.end()) mem_->write<uint8_t>(marking->second, 0xC3);  // ret
         log("SBCL runtime: page protection off (enable_page_protection at 0x%08x, write_protect_generation_pages %s)",
             flag->second, marking != image_.locals.end() ? "returns at once" : "not found");
+    }
+    // eON's fence walk: Virtual Programming's eON_BufferWithFences::SetFence walks a list that grows without end in
+    // Spec Ops: The Line, on every draw (core/thunks/eon.cpp). Where the function's bytes from + 0x12 to + 0x4b are
+    // those of Spec Ops' build (the head from 0x20(%edi), eax cleared, the padding and the loop with its two exits),
+    // a call in the padding before the loop runs the walk natively. Any other build is left as it is.
+    if (auto fn = image_.exports.find("__ZN20eON_BufferWithFences8SetFenceEmmm"); fn != image_.exports.end()) {
+        static const uint8_t expected[] = {
+            0x8b, 0x4f, 0x20, 0x31, 0xc0, 0x85, 0xc9, 0x74, 0x30, 0x8d, 0x14, 0x32, 0x89, 0x55, 0xf0,  // + 0x12
+            0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,  // + 0x21
+            0x89, 0xcb, 0x8b, 0x0b, 0x8b, 0x53, 0x04, 0x01, 0xca, 0x39, 0xf2, 0x77, 0x15, 0x8b, 0x4b,  // + 0x30
+            0x0c, 0x85, 0xc9, 0x89, 0xd8, 0x75, 0xea, 0xe9, 0x79, 0x01, 0x00, 0x00};
+        GuestAddr at = fn->second;
+        bool same = mem_->isMapped(at) && mem_->isMapped(at + 0x12 + sizeof expected - 1) &&
+                    !std::memcmp(mem_->ptr<uint8_t>(at + 0x12), expected, sizeof expected);
+        if (same) {
+            setEonSetFence(at);
+            GuestAddr call = at + 0x21, stub = thunks_->stubFor("___b32_eon_SetFence_walk");
+            uint8_t code[5] = {0xE8};
+            int32_t rel = int32_t(stub - (call + 5));
+            std::memcpy(code + 1, &rel, 4);
+            mem_->copyIn(call, code, sizeof code);
+        }
+        log("eON: SetFence at 0x%08x %s", at, same ? "walks its fence list natively" : "is another build, left as it is");
     }
 #endif
 #if !defined(B32_GUEST_PPC)
