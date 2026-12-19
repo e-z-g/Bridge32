@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <unistd.h>
 #include <cstring>
 #include <mutex>
@@ -36,6 +37,83 @@
 #include <vector>
 
 using namespace b32;
+
+// A Standard MIDI File opened as a movie (JetDucks' music, NewMovieFromFile on Resources/midi/*.mid): QuickTime
+// played one through its General MIDI synthesizer. AVAudioPlayer reads no MIDI, so an AVMIDIPlayer on macOS's
+// default sound bank plays it, behind the AVAudioPlayer calls the movie thunks make (play, pause, stop, the
+// position, duration, loops, playing and volume). AVMIDIPlayer has no volume of its own, so the volume is kept and
+// read back only.
+@interface B32MIDIMoviePlayer : NSObject {
+    AVMIDIPlayer *midi_;
+    float volume_;
+    NSInteger loops_;
+    NSUInteger generation_;  // counted on each stop and pause, so a finished play's loop does not start again
+}
+- (instancetype)initWithURL:(NSURL *)url;
+@property(nonatomic) NSTimeInterval currentTime;
+@property(nonatomic, readonly) NSTimeInterval duration;
+@property(nonatomic) NSInteger numberOfLoops;
+@property(nonatomic, readonly, getter=isPlaying) BOOL playing;
+@property(nonatomic) float volume;
+- (BOOL)prepareToPlay;
+- (BOOL)play;
+- (void)pause;
+- (void)stop;
+@end
+
+@implementation B32MIDIMoviePlayer
+- (instancetype)initWithURL:(NSURL *)url {
+    if (!(self = [super init])) return nil;
+    NSError *error = nil;
+    midi_ = [[AVMIDIPlayer alloc] initWithContentsOfURL:url soundBankURL:nil error:&error];
+    if (!midi_) {
+        [self release];
+        return nil;
+    }
+    volume_ = 1;
+    return self;
+}
+- (void)dealloc {
+    [midi_ stop];
+    [midi_ release];
+    [super dealloc];
+}
+- (NSTimeInterval)currentTime { return midi_.currentPosition; }
+- (void)setCurrentTime:(NSTimeInterval)time { midi_.currentPosition = time; }
+- (NSTimeInterval)duration { return midi_.duration; }
+- (NSInteger)numberOfLoops { return loops_; }
+- (void)setNumberOfLoops:(NSInteger)loops { loops_ = loops; }
+- (BOOL)isPlaying { return midi_.playing; }
+- (float)volume { return volume_; }
+- (void)setVolume:(float)volume { volume_ = volume; }
+- (BOOL)prepareToPlay {
+    [midi_ prepareToPlay];
+    return YES;
+}
+- (BOOL)play {
+    NSUInteger generation = generation_;
+    B32MIDIMoviePlayer *player = [self retain];
+    [midi_ play:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (player->generation_ == generation && player->loops_ != 0 && !player->midi_.playing) {
+                if (player->loops_ > 0) player->loops_--;
+                player->midi_.currentPosition = 0;
+                [player play];
+            }
+            [player release];
+        });
+    }];
+    return YES;
+}
+- (void)pause {
+    generation_++;
+    [midi_ stop];
+}
+- (void)stop {
+    generation_++;
+    [midi_ stop];
+}
+@end
 
 namespace {
 constexpr int32_t kFnfErr = -43, kInvalidMovie = -2010;
@@ -198,6 +276,15 @@ int32_t openMovie(GuestHeap &heap, const std::string &path, bool allowPicture, G
     }
     NSError *error = nil;
     AVAudioPlayer *player = url && (hasSound || !video) ? [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&error] : nil;
+    // A Standard MIDI File (its first four bytes MThd) plays on a B32MIDIMoviePlayer, which answers the same calls.
+    if (!player && !video && url) {
+        char head[4] = {};
+        if (FILE *file = std::fopen(path.c_str(), "rb")) {
+            if (std::fread(head, 1, 4, file) == 4 && !std::memcmp(head, "MThd", 4))
+                player = (AVAudioPlayer *)[[B32MIDIMoviePlayer alloc] initWithURL:url];
+            std::fclose(file);
+        }
+    }
     MoviePicture *picture = nullptr;
     if (video) {
         picture = new MoviePicture;
