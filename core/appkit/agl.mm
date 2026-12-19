@@ -396,7 +396,20 @@ B32_THUNK(_aglSetFullScreen) {
     NSOpenGLContext *context = contextOf(c.args.u32());
     GLint size[2] = {c.args.i32(), c.args.i32()};
     log("aglSetFullScreen %d x %d", size[0], size[1]);
-    context.view = b32::appkit::carbonFullScreenView(size[0], size[1]);
+    // A later context on the full-screen view, after the one before was taken off it and destroyed (Pangea Arcade
+    // makes a new context for each screen): the view took it without showing its frames, and the window kept the
+    // last screen's picture while the game went on. Taken off and set again, it shows them. (The game's handle for
+    // the new context can be the old one's, so whether this context drew there already is asked of the context.)
+    static NSView *fullScreenView = nil;
+    NSView *before = context.view;
+    NSView *view = b32::appkit::carbonFullScreenView(size[0], size[1]);
+    context.view = view;
+    if (view && view == fullScreenView && before != view)
+        b32::appkit::onMainThread(^{
+            context.view = nil;
+            context.view = view;
+        });
+    fullScreenView = view;
     if (size[0] > 0 && size[1] > 0) b32::gl::retinaSetBackingSize(context.CGLContextObj, size);
     if (size[0] > 0 && size[1] > 0) CGLSetParameter(context.CGLContextObj, kCGLCPSurfaceBackingSize, size);
     if (size[0] > 0 && size[1] > 0) CGLEnable(context.CGLContextObj, kCGLCESurfaceBackingSize);

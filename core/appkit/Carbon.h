@@ -73,6 +73,9 @@ void announceKeyWindowsOnce();
 GuestAddr windowRefForCocoaWindow(Runtime &rt, NSWindow *window);
 // A new Memory Manager handle of `size` zeroed bytes (carbon_files.mm).
 GuestAddr newHandleOfSize(Call &c, uint32_t size);
+// The file of a data reference of type 'alis' that QTNewDataReferenceFromFSRef or
+// QTNewDataReferenceFromFullPathCFString made, or "" for any other handle (movies.mm).
+std::string movieDataRefPath(GuestAddr dataRef);
 // A Memory Manager handle resized to `size` bytes, its contents kept and any new bytes zeroed (carbon_files.mm).
 void setHandleSize(Call &c, GuestAddr master, uint32_t size);
 // A window filling the main display, for aglSetFullScreen.

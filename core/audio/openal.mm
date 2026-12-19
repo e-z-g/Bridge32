@@ -112,6 +112,25 @@ B32_THUNK(_alBufferDataStatic) {
 B32_THUNK(_alcMacOSXMixerOutputRate) {}
 B32_THUNK(_alcMacOSXGetMixerOutputRate) { c.retF64(44100.0); }
 
+// void alcMacOSXRenderingQuality(ALint value) and ALint alcMacOSXGetRenderingQuality(void), MacOSX_OALExtensions.h
+// (ALC_MAC_OSX_SPATIAL_RENDERING_QUALITY_HIGH 'rqhi' or _LOW 'rdlo'). The 10.4 to 10.6 framework exported them by
+// name, and today's gives them only through alcGetProcAddress, as here (Pangea Arcade sets the quality as it starts).
+namespace {
+void *macOSXExtension(const char *name) {
+    auto getProcAddress = reinterpret_cast<void *(*)(void *, const char *)>(dlsym(openAL(), "alcGetProcAddress"));
+    return getProcAddress ? getProcAddress(nullptr, name) : nullptr;
+}
+}  // namespace
+B32_THUNK(_alcMacOSXRenderingQuality) {
+    static auto set = reinterpret_cast<void (*)(int32_t)>(macOSXExtension("alcMacOSXRenderingQuality"));
+    int32_t value = c.args.i32();
+    if (set) set(value);
+}
+B32_THUNK(_alcMacOSXGetRenderingQuality) {
+    static auto get = reinterpret_cast<int32_t (*)()>(macOSXExtension("alcMacOSXGetRenderingQuality"));
+    c.ret(uint32_t(get ? get() : int32_t('rdlo')));
+}
+
 // --- ALUT -----------------------------------------------------------------------------------
 // The utility calls Apple's OpenAL.framework carried until 10.4 (from OpenAL 1.0's ALUT), which today's leaves out:
 // alutInit and alutExit open and close the default device with one current context, and alutLoadWAVFile and

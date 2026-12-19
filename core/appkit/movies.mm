@@ -46,7 +46,7 @@ std::unordered_map<int16_t, std::string> movieFiles;  // OpenMovieFile's referen
 int16_t nextMovieFile = 1;
 std::unordered_map<GuestAddr, AVAudioPlayer *> movies;
 std::unordered_map<GuestAddr, bool> started;  // StartMovie called since the last StopMovie
-std::unordered_map<GuestAddr, std::string> dataRefs;  // QTNewDataReferenceFromFullPathCFString's handles -> path
+std::unordered_map<GuestAddr, std::string> dataRefs;  // the QTNewDataReference... calls' handles -> path
 
 // A movie with a picture: its frames, its clock and where it draws.
 struct MoviePicture {
@@ -284,12 +284,30 @@ B32_THUNK(_NewMovieFromFile) {
 }
 // OSErr QTNewDataReferenceFromFullPathCFString(CFStringRef path, QTPathStyle, UInt32 flags, Handle *dataRef,
 // OSType *dataRefType): a handle holding the path, of type 'alis', which NewMovieFromDataRef takes.
+namespace {
+void newPathDataRef(Call &c, const char *utf8, GuestAddr out, GuestAddr type);
+}
 B32_THUNK(_QTNewDataReferenceFromFullPathCFString) {
     NSString *path = (NSString *)c.rt.bridge().toHost(c.args.ptr());
     c.args.u32(), c.args.u32();
     GuestAddr out = c.args.ptr(), type = c.args.ptr();
     const char *utf8 = [path isKindOfClass:[NSString class]] ? path.fileSystemRepresentation : nullptr;
     if (!utf8) return c.ret(uint32_t(int32_t(-50)));  // paramErr
+    newPathDataRef(c, utf8, out, type);
+}
+// OSErr QTNewDataReferenceFromFSRef(const FSRef *, UInt32 flags, Handle *dataRef, OSType *dataRefType): the same
+// handle, from the FSRef's path (Pangea Arcade opens its movies so). A guest FSRef holds the host's FSRef bytes.
+B32_THUNK(_QTNewDataReferenceFromFSRef) {
+    GuestAddr ref = c.args.ptr();
+    c.args.u32();
+    GuestAddr out = c.args.ptr(), type = c.args.ptr();
+    char path[PATH_MAX];
+    if (!ref || FSRefMakePath(reinterpret_cast<const FSRef *>(c.mem.ptr<uint8_t>(ref)), reinterpret_cast<uint8_t *>(path), sizeof path) != noErr)
+        return c.ret(uint32_t(int32_t(kFnfErr)));
+    newPathDataRef(c, path, out, type);
+}
+namespace {
+void newPathDataRef(Call &c, const char *utf8, GuestAddr out, GuestAddr type) {
     uint32_t length = uint32_t(strlen(utf8));
     GuestAddr handle = b32::appkit::newHandleOfSize(c, length + 1);
     std::memcpy(c.mem.ptr<char>(c.mem.read<uint32_t>(handle)), utf8, length + 1);
@@ -300,6 +318,12 @@ B32_THUNK(_QTNewDataReferenceFromFullPathCFString) {
     if (out) c.mem.write<uint32_t>(out, handle);
     if (type) c.mem.write<uint32_t>(type, 'alis');
     c.ret(0);
+}
+}  // namespace
+std::string b32::appkit::movieDataRefPath(GuestAddr dataRef) {
+    std::lock_guard guard(moviesLock);
+    auto it = dataRefs.find(dataRef);
+    return it != dataRefs.end() ? it->second : std::string();
 }
 // OSErr NewMovieFromDataRef(Movie *, short flags, short *id, Handle dataRef, OSType dataRefType): a path's
 // data reference from the call above, picture and all.
@@ -411,17 +435,97 @@ B32_THUNK(_GoToBeginningOfMovie) {
     }
 }
 // Boolean IsMovieDone(Movie): started, and played to its end since (AVAudioPlayer stops by itself there).
-B32_THUNK(_IsMovieDone) {
-    GuestAddr movie = c.args.ptr();
-    if (MoviePicture *p = pictureOf(movie)) return c.ret(p->now() >= p->duration ? 1 : 0);
+namespace {
+bool movieDone(GuestAddr movie) {
+    if (MoviePicture *p = pictureOf(movie)) return p->now() >= p->duration;
     AVAudioPlayer *player = playerOf(movie);
     bool wasStarted;
     {
         std::lock_guard guard(moviesLock);
         wasStarted = started[movie];
     }
-    c.ret(!player || (wasStarted && !player.playing) ? 1 : 0);
+    return !player || (wasStarted && !player.playing);
 }
+}  // namespace
+B32_THUNK(_IsMovieDone) { c.ret(movieDone(c.args.ptr()) ? 1 : 0); }
+
+// Time base callbacks. TimeBase GetMovieTimeBase(Movie): the movie stands for its own time base. QTCallBack
+// NewCallBack(TimeBase, short callBackType), OSErr CallMeWhen(QTCallBack, QTCallBackUPP, long refCon, long param1,
+// long param2, long param3), OSErr CancelCallBack(QTCallBack), void DisposeCallBack(QTCallBack). A callback of type
+// callBackAtExtremes (4) armed with triggerAtStop (2) in param1 is called as QuickTime calls it, once, as
+// proc(callBack, refCon), from MoviesTask after its movie has played to its end, and is armed again only by another
+// CallMeWhen (Pangea Arcade starts its next song so). Other kinds are kept and never called.
+namespace {
+struct MovieCallBack {
+    GuestAddr timeBase = 0, proc = 0;
+    uint32_t refCon = 0;
+    int16_t type = 0;
+    int32_t when = 0;
+    bool armed = false;
+};
+std::unordered_map<GuestAddr, MovieCallBack> callBacks;  // guarded by moviesLock
+constexpr int16_t kCallBackAtExtremes = 4;
+constexpr int32_t kTriggerAtStop = 2;
+}  // namespace
+B32_THUNK(_GetMovieTimeBase) { c.ret(c.args.ptr()); }
+B32_THUNK(_NewCallBack) {
+    GuestAddr timeBase = c.args.ptr();
+    int16_t type = int16_t(c.args.u32());
+    GuestAddr callBack = c.heap.calloc(1, 16);
+    std::lock_guard guard(moviesLock);
+    callBacks[callBack] = MovieCallBack{timeBase, 0, 0, type, 0, false};
+    c.ret(callBack);
+}
+B32_THUNK(_CallMeWhen) {
+    GuestAddr callBack = c.args.ptr();
+    GuestAddr proc = c.args.ptr();
+    uint32_t refCon = c.args.u32();
+    int32_t when = c.args.i32();
+    std::lock_guard guard(moviesLock);
+    auto it = callBacks.find(callBack);
+    if (it == callBacks.end()) return c.ret(uint32_t(int32_t(-50)));  // paramErr
+    it->second.proc = proc;
+    it->second.refCon = refCon;
+    it->second.when = when;
+    it->second.armed = true;
+    c.ret(0);
+}
+B32_THUNK(_CancelCallBack) {
+    GuestAddr callBack = c.args.ptr();
+    std::lock_guard guard(moviesLock);
+    if (auto it = callBacks.find(callBack); it != callBacks.end()) it->second.armed = false;
+    c.ret(0);
+}
+B32_THUNK(_DisposeCallBack) {
+    GuestAddr callBack = c.args.ptr();
+    {
+        std::lock_guard guard(moviesLock);
+        callBacks.erase(callBack);
+    }
+    if (callBack) c.heap.free(callBack);
+}
+namespace {
+// The armed stop callbacks of movies that have played to their end, disarmed and called.
+void fireStopCallBacks(Call &c) {
+    std::vector<std::pair<GuestAddr, MovieCallBack>> armed;
+    {
+        std::lock_guard guard(moviesLock);
+        for (auto &[callBack, cb] : callBacks)
+            if (cb.armed && cb.proc && cb.type == kCallBackAtExtremes && (cb.when & kTriggerAtStop) && started[cb.timeBase])
+                armed.push_back({callBack, cb});
+    }
+    for (auto &[callBack, cb] : armed) {
+        if (!movieDone(cb.timeBase)) continue;
+        {
+            std::lock_guard guard(moviesLock);
+            auto it = callBacks.find(callBack);
+            if (it == callBacks.end() || !it->second.armed) continue;
+            it->second.armed = false;
+        }
+        c.cpu.call(cb.proc, {callBack, cb.refCon});
+    }
+}
+}  // namespace
 // OSErr LoadMovieIntoRam(Movie, TimeValue, TimeValue, long flags); OSErr PrerollMovie(Movie, TimeValue, Fixed);
 // OSErr PrePrerollMovie(Movie, TimeValue, Fixed, MoviePrePrerollCompleteUPP, void *): the player is ready.
 B32_THUNK(_LoadMovieIntoRam) { c.ret(0); }
@@ -430,7 +534,8 @@ B32_THUNK(_PrePrerollMovie) { c.ret(0); }
 B32_THUNK(_SetMoviePlayHints) {}
 // void SetMovieActive(Movie, Boolean): a movie plays when started whether or not it is active (Phoenix Ball sets it).
 B32_THUNK(_SetMovieActive) {}
-// void MoviesTask(Movie, long maxMilliSecs): a movie's picture drawn as its clock stands; 0 for every movie.
+// void MoviesTask(Movie, long maxMilliSecs): a movie's picture drawn as its clock stands; 0 for every movie. The stop
+// callbacks of movies that have ended are called here too.
 B32_THUNK(_MoviesTask) {
     GuestAddr movie = c.args.ptr();
     std::vector<MoviePicture *> due;
@@ -440,6 +545,7 @@ B32_THUNK(_MoviesTask) {
             if (!movie || m == movie) due.push_back(p);
     }
     for (MoviePicture *p : due) task(c, p);
+    fireStopCallBacks(c);
 }
 // void SetMovieVolume(Movie, short volume): 0x100 is full.
 B32_THUNK(_SetMovieVolume) {

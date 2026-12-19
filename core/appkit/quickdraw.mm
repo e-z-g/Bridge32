@@ -2063,7 +2063,8 @@ B32_THUNK(_OSAExecute) {
     c.ret(uint32_t(isScriptingComponent(instance) ? kEventNotHandled : kNoComponentErr));
 }
 // OSErr GetGraphicsImporterForDataRef(Handle dataRef, OSType dataRefType, ComponentInstance *): a handle data
-// reference ('hndl', a handle that holds the handle of the bytes) or a URL one ('url ', a C string).
+// reference ('hndl', a handle that holds the handle of the bytes), a URL one ('url ', a C string) or a file's that
+// QTNewDataReferenceFromFSRef made ('alis', Pangea Arcade's pictures).
 B32_THUNK(_GetGraphicsImporterForDataRef) {
     GuestAddr ref = c.args.ptr();
     uint32_t refType = c.args.u32();
@@ -2082,6 +2083,9 @@ B32_THUNK(_GetGraphicsImporterForDataRef) {
         NSString *text = [NSString stringWithUTF8String:c.mem.ptr<char>(block)];
         NSURL *url = text ? [NSURL URLWithString:text] : nil;
         if (url) data = [NSData dataWithContentsOfURL:url];
+    } else if (refType == 'alis') {
+        std::string path = b32::appkit::movieDataRefPath(ref);
+        if (!path.empty()) data = [NSData dataWithContentsOfFile:@(path.c_str())];
     }
     if (!data) {
         log("GetGraphicsImporterForDataRef: nothing read from a '%.4s' reference", (char *)&refType);
