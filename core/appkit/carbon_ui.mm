@@ -2959,6 +2959,10 @@ B32_THUNK(_MoveWindow) {
     bool front = c.args.u32() & 0xFF;
     CWindow *w = windowOf(handle);
     if (!w) return;
+    // front brings the window forward as SelectWindow does, but a hidden window stays hidden, with no activate event
+    // until ShowWindow: Real Ball moves its window, front, between InstallEventHandler and ShowWindow, and its
+    // kEventWindowActivated handler reached objects it had not made yet.
+    if (front) placeInOrder(w, true);
     runOnMainThread(^{
         NSRect content = [w->window contentRectForFrameRect:w->window.frame];
         NSPoint corner = guestToCocoa(h, v + content.size.height);
@@ -2966,7 +2970,7 @@ B32_THUNK(_MoveWindow) {
         programMoving = true;
         [w->window setFrame:[w->window frameRectForContentRect:content] display:YES];
         programMoving = false;
-        if (front) [w->window makeKeyAndOrderFront:nil];
+        if (front && w->window.visible) [w->window makeKeyAndOrderFront:nil];
     });
     b32::appkit::syncWindowPort(c.rt, handle);
 }
@@ -7805,6 +7809,12 @@ B32_THUNK(_HideCursor) {
 B32_THUNK(_ShowCursor) {
     if (cursorHides > 0) cursorHides--;
     [NSCursor unhide];
+}
+// void ShieldCursor(const Rect *shieldRect, Point offsetPt): a hide that a ShowCursor undoes, as HideCursor's, here
+// whether or not the pointer is in the rectangle (Real Ball shields its window's content as it starts a game).
+B32_THUNK(_ShieldCursor) {
+    cursorHides++;
+    [NSCursor hide];
 }
 B32_THUNK(_SetSystemUIMode) { c.ret(0); }
 // OSStatus BeginAppModalStateForWindow / EndAppModalStateForWindow(window): the alert's own run loop
