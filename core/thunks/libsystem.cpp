@@ -161,6 +161,14 @@ bool sysctlAnswer(Call &c, const std::string &name, GuestAddr out, GuestAddr len
 #else
         replyInt(0);
 #endif
+    } else if (name == "hw.cpu64bit_capable") {
+        // Whether the CPU can run 64-bit code: a Core 2 can, a G4 cannot. Tiny & Big's demo stopped with an alert
+        // when this went unanswered.
+#if defined(B32_GUEST_PPC)
+        replyInt(0);
+#else
+        replyInt(1);
+#endif
 #if defined(B32_GUEST_I386)
     } else if (name.rfind("hw.optional.", 0) == 0) {
         // The vector extensions the emulated CPU has, as a 2006-era Core 2 would answer (StarCraft 1.18 asks).
