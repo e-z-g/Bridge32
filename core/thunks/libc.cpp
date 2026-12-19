@@ -276,6 +276,12 @@ B32_THUNK(_strrchr) {
     const char *host = c.mem.cstr(s);
     c.ret(guestPtr(c, s, host, std::strrchr(host, c.args.i32())));
 }
+// char *index(const char *, int): BSD's strchr (Globulation 2's map loading).
+B32_THUNK(_index) {
+    GuestAddr s = c.args.ptr();
+    const char *host = c.mem.cstr(s);
+    c.ret(guestPtr(c, s, host, std::strchr(host, c.args.i32())));
+}
 B32_THUNK(_rindex) {
     GuestAddr s = c.args.ptr();
     const char *host = c.mem.cstr(s);
