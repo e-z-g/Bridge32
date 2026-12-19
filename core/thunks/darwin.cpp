@@ -1527,6 +1527,71 @@ B32_THUNK(_powl) {
     double x = c.args.longDouble();
     c.retF64(std::pow(x, c.args.longDouble()));
 }
+// The rest of math.h's long double functions, in double precision as above. Torus Trooper (D, Phobos's std.math)
+// imports them all and calls atan2l as its first level starts.
+namespace {
+// A long double stored for the guest: the x87's 80 bits (i386), a pair of doubles (PowerPC), or a double.
+void storeLongDouble(Call &c, GuestAddr at, double value) {
+#if defined(B32_GUEST_MAC) && !defined(B32_GUEST_PPC)
+    uint8_t bytes[10];
+    toFloat80(value, bytes);
+    c.mem.copyIn(at, bytes, sizeof bytes);
+#else
+    c.mem.write<double>(at, value);
+    if (arch::kLongDoubleWords == 4) c.mem.write<double>(at + 8, 0.0);
+#endif
+}
+}  // namespace
+B32_THUNK(_acosl) { c.retF64(std::acos(c.args.longDouble())); }
+B32_THUNK(_asinl) { c.retF64(std::asin(c.args.longDouble())); }
+B32_THUNK(_atanl) { c.retF64(std::atan(c.args.longDouble())); }
+B32_THUNK(_cbrtl) { c.retF64(std::cbrt(c.args.longDouble())); }
+B32_THUNK(_erfl) { c.retF64(std::erf(c.args.longDouble())); }
+B32_THUNK(_erfcl) { c.retF64(std::erfc(c.args.longDouble())); }
+B32_THUNK(_lgammal) { c.retF64(std::lgamma(c.args.longDouble())); }
+B32_THUNK(_tgammal) { c.retF64(std::tgamma(c.args.longDouble())); }
+B32_THUNK(_log1pl) { c.retF64(std::log1p(c.args.longDouble())); }
+B32_THUNK(_logbl) { c.retF64(std::logb(c.args.longDouble())); }
+B32_THUNK(_nearbyintl) { c.retF64(std::nearbyint(c.args.longDouble())); }
+B32_THUNK(_roundl) { c.retF64(std::round(c.args.longDouble())); }
+B32_THUNK(_truncl) { c.retF64(std::trunc(c.args.longDouble())); }
+B32_THUNK(_ilogbl) { c.ret(uint32_t(std::ilogb(c.args.longDouble()))); }
+B32_THUNK(_llrintl) { c.ret64(uint64_t(std::llrint(c.args.longDouble()))); }
+B32_THUNK(_atan2l) {
+    double y = c.args.longDouble();
+    c.retF64(std::atan2(y, c.args.longDouble()));
+}
+B32_THUNK(_nextafterl) {
+    double x = c.args.longDouble();
+    c.retF64(std::nextafter(x, c.args.longDouble()));
+}
+B32_THUNK(_remainderl) {
+    double x = c.args.longDouble();
+    c.retF64(std::remainder(x, c.args.longDouble()));
+}
+// long double remquol(long double x, long double y, int *quo)
+B32_THUNK(_remquol) {
+    double x = c.args.longDouble(), y = c.args.longDouble();
+    GuestAddr quo = c.args.ptr();
+    int q = 0;
+    double r = std::remquo(x, y, &q);
+    if (quo) c.mem.write<int32_t>(quo, q);
+    c.retF64(r);
+}
+// long double modfl(long double x, long double *whole)
+B32_THUNK(_modfl) {
+    double x = c.args.longDouble();
+    GuestAddr whole = c.args.ptr();
+    double w;
+    double fraction = std::modf(x, &w);
+    if (whole) storeLongDouble(c, whole, w);
+    c.retF64(fraction);
+}
+// long double nanl(const char *tag)
+B32_THUNK(_nanl) {
+    c.args.ptr();
+    c.retF64(std::nan(""));
+}
 
 // --- compiler helpers ----------------------------------------------------------------------------
 
