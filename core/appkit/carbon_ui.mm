@@ -262,7 +262,11 @@ int32_t dispatchTo(GuestAddr handle, GuestAddr target, bool chain = true) {
         for (Handler *h : handlers)
             for (auto [cls, kind] : h->types)
                 if (cls == event->cls && kind == event->kind) {
-                    int32_t result = int32_t(cpu.call(h->function, {0, handle, h->user}));
+                    // The EventHandlerCallRef: CallNextEventHandler reads nothing from it, but Carbon never passed a
+                    // null one, and Torque Game Builder's mouse handler (Go Beryllium!) returns at once on one, so
+                    // that no click reached its GUI. A 16-byte guest block stands for it.
+                    static const GuestAddr callRef = Bridge::shared()->runtime().heap().calloc(1, 16);
+                    int32_t result = int32_t(cpu.call(h->function, {callRef, handle, h->user}));
                     if (result != kEventNotHandled) return note(t, result);
                     break;
                 }
