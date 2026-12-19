@@ -122,6 +122,24 @@ NSPoint scriptedContent;  // in the window's content, from its top left
 // the still movement such a program throws away after its warp (as the warp's own jump), then a long one up and left
 // that its pointer stops at the corner, and goes on from the corner: its pointer and the scripted one then agree.
 bool warpPending = false;
+// The mouse buttons' state as a system-defined event of subtype 7 (NX_SUBTYPE_AUX_MOUSE_BUTTONS), data1 the buttons
+// that changed and data2 the buttons down, which the window server sent with each press and release. Quake 3's Mac
+// input reads the buttons from these alone and drops the mouse-down and mouse-up events (Ants, at 0x182c80). One is
+// posted after each scripted press and release, and after each real one until the host is seen sending its own.
+NSInteger buttonsPosted = 0;  // the buttons down in the last one posted here
+int ownButtonEvents = 0;      // posted here and not yet taken from the queue
+bool hostSendsButtons = false;
+void postButtons(NSInteger windowNumber, NSPoint at, NSInteger buttons) {
+    NSInteger changed = buttons ^ buttonsPosted;
+    if (!changed) return;
+    buttonsPosted = buttons;
+    NSEvent *e = [NSEvent otherEventWithType:NSEventTypeSystemDefined location:at modifierFlags:0
+                                   timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:windowNumber context:nil
+                                     subtype:7 data1:changed data2:buttons];
+    if (!e) return;
+    ownButtonEvents++;
+    [NSApp postEvent:e atStart:NO];
+}
 void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta = nullptr);
 void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta) {
     NSWindow *w = mouseInputWindow();
@@ -197,6 +215,8 @@ void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta) {
         }
     }
     [NSApp postEvent:e atStart:NO];
+    if (type == NSEventTypeLeftMouseDown || type == NSEventTypeLeftMouseUp)
+        postButtons(w.windowNumber, at, type == NSEventTypeLeftMouseDown ? (buttonsPosted | 1) : (buttonsPosted & ~NSInteger(1)));
 }
 void postKey(NSEventType type, uint16_t code) {
     NSWindow *w = inputWindow();
@@ -403,6 +423,19 @@ void latchPresses() {
     dispatch_once(&once, ^{
         [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *event) {
             pressLatched = true;
+            return event;
+        }];
+        NSEventMask presses = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown |
+                              NSEventMaskRightMouseUp | NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp;
+        [NSEvent addLocalMonitorForEventsMatchingMask:presses | NSEventMaskSystemDefined handler:^NSEvent *(NSEvent *event) {
+            if (event.type == NSEventTypeSystemDefined) {
+                if (event.subtype == 7) {
+                    if (ownButtonEvents > 0) ownButtonEvents--;
+                    else hostSendsButtons = true;
+                }
+            } else if (!scripted && !hostSendsButtons) {
+                postButtons(event.windowNumber, event.locationInWindow, NSInteger(NSEvent.pressedMouseButtons));
+            }
             return event;
         }];
     });
