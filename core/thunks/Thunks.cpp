@@ -99,6 +99,9 @@ static bool servedInHook(const std::string &symbol) {
         "_strcmp", "_strncmp", "_memcmp", "_memmove", "_memcpy", "_memset", "_bzero", "_strlen", "_strchr",
         "_memchr", "_strcpy", "_strncpy", "_malloc", "_free", "_calloc", "_realloc", "_gettimeofday",
         "_mach_absolute_time", "_pthread_getspecific", "_pthread_self",
+        // Torque's string table hashes each name through __tolower, a character at a time, and its mutexes ask
+        // pthread_self and pthread_equal on each lock: two million calls a second in The Cat and the Coup.
+        "___tolower", "___toupper", "_tolower", "_toupper", "_pthread_equal", "_atoi", "_strcat",
     };
     return on && names.count(symbol);
 }
