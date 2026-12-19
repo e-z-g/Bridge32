@@ -1281,6 +1281,15 @@ namespace {
 bool isScreen(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSScreen class]]; }
 }  // namespace
 B32_OVERRIDE_OVER_GUEST(isScreen, "setFrame:", "setOutdatedFrame:") {}
+// +[NSScreen mainScreen] for the guest: the primary display (the menu bar's, the origin of the global coordinates),
+// not the screen of the key window. Unity 4's player turns CGEventGetLocation's point, measured from the primary
+// display's top left, into window coordinates with the height of +mainScreen (Sokoban for Beginners, 4.1.3f3, at
+// 0x9df060): with its window on a second display of another height, every click landed 180 points off the pointer.
+// Programs of that time took the two for the same screen.
+namespace {
+bool isScreenClass(id receiver) { return object_isClass(receiver) && [(Class)receiver isSubclassOfClass:[NSScreen class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isScreenClass, "mainScreen") { o.c.ret(o.bridge.toGuest(NSScreen.screens.firstObject)); }
 // -[NSScreen frame] and -visibleFrame of the main screen while a game has a full-screen picture: the display it
 // believes it has, as a real display switched to the mode would report. Irrlicht's Mac device in full screen (Puzzle
 // Moppet, CGLSetFullScreen at 1024 x 768) turns +[NSEvent mouseLocation] into its own coordinates against the screen's
