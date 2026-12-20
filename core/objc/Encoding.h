@@ -27,6 +27,7 @@ struct Type {
     // Overrides for ambiguous host codes (set by the parser or callers).
     bool wide = false;       // 'q'/'Q' really is 64-bit in the guest
     bool cgfloat = false;    // 'd' is CGFloat, so a float in the guest
+    bool inout = false;      // qualified 'N' (inout): a pointer whose pointee is read as well as written
 
     uint32_t guestSize() const;
     uint32_t guestAlign() const;

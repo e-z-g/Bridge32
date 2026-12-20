@@ -706,8 +706,10 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
             if (p) {
                 outStorage.emplace_back(std::max<size_t>(t.pointee->hostSize(), 8));
                 temp = outStorage.back().data();
-                // Object out-params (NSError **) are outputs only.
-                if (!t.pointee->isObject()) toHostValue(*t.pointee, mem.ptr<uint8_t>(p), temp);
+                // Object out-params (NSError **) are outputs only, their slots often left unset, unless the
+                // method's types mark them inout: -validateValue:forKey:error:'s value, which Boxer passes set and
+                // then stores (as nil, Nam's frameskip, and the exception for it ended its DOS session).
+                if (!t.pointee->isObject() || t.inout) toHostValue(*t.pointee, mem.ptr<uint8_t>(p), temp);
                 outParams.push_back({t.pointee.get(), p, temp});
             }
             std::memcpy(storage[i].data(), &temp, sizeof temp);
@@ -973,8 +975,15 @@ GuestAddr bounceIn(Bridge &bridge, GuestAddr sel, const Signature &sig, void **a
     const Type *pointee = type.pointee.get();
     if (!pointee || pointee->code == 'v' || pointee->code == '?' || !pointee->guestSize()) return 0;
     GuestAddr buffer = heap.calloc(1, pointee->guestSize());
-    // Objects are out-parameters (NSError **): their incoming value may be garbage.
-    if (!pointee->isObject())
+    // Objects are out-parameters (NSError **): their incoming value may be garbage. The value a key-value validator
+    // (-validate<Key>:error:) is handed is the exception, in and out: Key-Value Coding passes it set, and the validator
+    // reads it and may replace it (Boxer's -validateFrameskip:error:, which read nil and handed nil back).
+    static const auto isValidator = [](const char *name) {
+        size_t n = std::strlen(name);
+        return n > 14 && std::strncmp(name, "validate", 8) == 0 && std::strcmp(name + n - 7, ":error:") == 0 &&
+               std::strchr(name, ':') == name + n - 7;
+    };
+    if (!pointee->isObject() || type.inout || (i == 2 && isValidator(bridge.selName(sel))))
         bridge.toGuestValue(*pointee, bytes, mem.ptr<uint8_t>(buffer));
     bounces.push_back({p, buffer, pointee->guestSize(), pointee});
     return buffer;

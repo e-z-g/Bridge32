@@ -68,8 +68,11 @@ std::string layoutKey(const Type &t) {
 
 Type parseType(const char *&p) {
     // Method type qualifiers (const, in, out, inout, bycopy, byref, oneway).
-    while (*p && std::strchr("rnNoORV", *p)) p++;
+    bool inout = false;
+    for (; *p && std::strchr("rnNoORV", *p); p++)
+        if (*p == 'N') inout = true;
     Type t;
+    t.inout = inout;
     t.code = *p ? *p++ : 'v';
     switch (t.code) {
     case '{': {

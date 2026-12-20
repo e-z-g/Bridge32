@@ -203,8 +203,12 @@ B32_OVERRIDE("dictionaryWithObjects:forKeys:count:", "initWithObjects:forKeys:co
 // call and handed out in chunks of guest pointers.
 
 namespace {
+// The host's items are kept for the guest until the enumeration ends, and then autoreleased: an enumerator makes
+// each as it goes (NSFileManager's enumeratorAtURL:, whose NSURLs were freed by the time Boxer's loop in Nam read
+// the first).
 struct Snapshot {
     std::vector<GuestAddr> items;
+    NSMutableArray *held = nil;
     size_t next = 0;
 };
 std::unordered_map<GuestAddr, Snapshot> snapshots;
@@ -220,7 +224,12 @@ B32_OVERRIDE("countByEnumeratingWithState:objects:count:") {
 
     if (mem.read<uint32_t>(state) == 0) {
         Snapshot s;
-        for (id item in (id<NSFastEnumeration>)o.receiver) s.items.push_back(o.bridge.toGuest(item));
+        s.held = [[NSMutableArray alloc] init];
+        for (id item in (id<NSFastEnumeration>)o.receiver) {
+            if (item) [s.held addObject:item];
+            s.items.push_back(o.bridge.toGuest(item));
+        }
+        if (auto old = snapshots.find(state); old != snapshots.end()) [old->second.held autorelease];
         snapshots[state] = std::move(s);
         mem.write<uint32_t>(state, 1);
         mem.write<uint32_t>(state + 8, mutationsWord);
@@ -230,7 +239,10 @@ B32_OVERRIDE("countByEnumeratingWithState:objects:count:") {
     for (uint32_t i = 0; i < n; i++) mem.write<uint32_t>(buffer + i * 4, s.items[s.next + i]);
     s.next += n;
     mem.write<uint32_t>(state + 4, buffer);
-    if (n == 0) snapshots.erase(state);
+    if (n == 0) {
+        [s.held autorelease];
+        snapshots.erase(state);
+    }
     o.c.ret(n);
 }
 

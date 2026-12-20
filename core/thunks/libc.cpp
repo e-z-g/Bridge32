@@ -481,6 +481,12 @@ B32_THUNK(_memcmp) {
     GuestAddr b = c.args.ptr();
     c.ret(uint32_t(std::memcmp(hostPtr(c, a), hostPtr(c, b), c.args.u32())));
 }
+// int bcmp(const void *, const void *, size_t): zero when the bytes match (Boxer's DOSBox, at a launch).
+B32_THUNK(_bcmp) {
+    GuestAddr a = c.args.ptr();
+    GuestAddr b = c.args.ptr();
+    c.ret(std::memcmp(hostPtr(c, a), hostPtr(c, b), c.args.u32()) ? 1 : 0);
+}
 
 // --- math.h (doubles travel in core register pairs on iOS armv7) -----------
 

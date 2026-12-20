@@ -1197,6 +1197,14 @@ B32_THUNK(_CGEventTapCreate) {
     c.ret(tap->port);
 }
 B32_THUNK(_CGEventTapCreateForPSN) { c.ret(0); }
+// CGError CGGetEventTapList(uint32_t max, CGEventTapInformation *list, uint32_t *count): no taps, the guest's own
+// being Bridge32's and not the system's (Boxer's standalone game bundles ask at start-up: Nam).
+B32_THUNK(_CGGetEventTapList) {
+    c.args.u32();
+    c.args.ptr();
+    if (GuestAddr count = c.args.ptr()) c.mem.write<uint32_t>(count, 0);
+    c.ret(0);  // kCGErrorSuccess
+}
 // void CGEventTapEnable(CFMachPortRef, bool)
 B32_THUNK(_CGEventTapEnable) {
     GuestAddr port = c.args.ptr();
