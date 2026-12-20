@@ -504,6 +504,38 @@ B32_THUNK(_glGetDoublev) { getValues<GLdouble>(c, [](GLenum name, GLdouble *out)
 B32_THUNK(_glGetIntegerv) { getValues<GLint>(c, [](GLenum name, GLint *out) { glGetIntegerv(name, out); }); }
 
 namespace {
+// glRenderbufferStorageMultisample[EXT](target, samples, internalformat, width, height). A game's quality settings
+// can ask for more samples than the host's GL gives (Headlong asks for 8 for GL_RGBA8 and GL_DEPTH_COMPONENT24, which
+// Apple silicon's GL refuses with GL_INVALID_OPERATION): the renderbuffer is then left without storage, its
+// framebuffer incomplete, and every draw after fails, so the window stays black. A refused count is halved until the
+// host takes it, and the count taken caps later calls, so a framebuffer's color and depth agree.
+std::atomic<GLsizei> sampleCap{0};  // 0 until a count was refused
+
+void renderbufferStorageMultisample(Call &c, void (*storage)(GLenum, GLsizei, GLenum, GLsizei, GLsizei)) {
+    GLenum target = c.args.u32();
+    GLsizei samples = c.args.i32();
+    GLenum format = c.args.u32();
+    GLsizei width = c.args.i32(), height = c.args.i32();
+    GLsizei cap = sampleCap.load();
+    if (cap && samples > cap) samples = cap;
+    // Reading this call's error clears one the guest left pending, which GL can't raise again: logged instead.
+    if (GLenum pending = glGetError()) log("GL error 0x%04x pending before glRenderbufferStorageMultisample", pending);
+    for (;;) {
+        storage(target, samples, format, width, height);
+        GLenum error = glGetError();
+        if ((error != GL_INVALID_OPERATION && error != GL_INVALID_VALUE) || samples <= 1) break;
+        GLsizei fewer = samples / 2;
+        if (sampleCap.exchange(fewer) != fewer)
+            log("glRenderbufferStorageMultisample: %d samples refused for format 0x%04x, %dx%d; asking for %d", samples, format,
+                width, height, fewer);
+        samples = fewer;
+    }
+}
+}  // namespace
+B32_THUNK(_glRenderbufferStorageMultisampleEXT) { renderbufferStorageMultisample(c, glRenderbufferStorageMultisampleEXT); }
+B32_THUNK(_glRenderbufferStorageMultisample) { renderbufferStorageMultisample(c, glRenderbufferStorageMultisampleEXT); }
+
+namespace {
 // A query made before any context is current (cocos2d for Mac reads the GL's strings and limits as its director
 // starts, before its view first draws) is answered by the context of the application's OpenGL view, made current
 // as the AppKit of 10.6 would have had it by then.
