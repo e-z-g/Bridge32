@@ -329,6 +329,7 @@ void setCoveringWindow(NSWindow *w) {
 bool handingEventToGuest = false;
 void deliverMouse(NSView *view, NSEvent *event, uint32_t kind);
 GuestAddr mouseEvent(NSView *view, NSEvent *event, uint32_t kind);
+void clickContent(NSView *view, NSEvent *event, GuestAddr target);
 void deliverKey(NSView *view, NSEvent *event, uint32_t kind);
 }  // namespace
 
@@ -1159,7 +1160,11 @@ void noteWindowMoved(NSWindow *ns) {
         NSRect was = w->hostFrame;
         w->hostFrame = ns.frame;
         if (movingDesk || guestDragging || programMoving || NSIsEmptyRect(was)) return;
-        CGFloat dx = ns.frame.origin.x - was.origin.x, dy = ns.frame.origin.y - was.origin.y;
+        // Measured at the top left: a program's SizeWindow keeps that corner and moves the frame's origin with no move
+        // notification, and measured at the origin, the next small move counted the resize too. Don't Look Back's
+        // Flash projector grows its window from 87 x 115 to 655 x 619 and then is nudged 15 points, and its desk
+        // jumped 489 points, its clicks then above the screen where Flash ignored them.
+        CGFloat dx = ns.frame.origin.x - was.origin.x, dy = NSMaxY(ns.frame) - NSMaxY(was);
         // Every move the program didn't make takes the desk along, the button held or not: the last move of a drag
         // can come after the button is up, and left out, the desk and the window disagreed by its distance. The
         // program then saw its window move and drew its picture again over the old one, a little lower or to the
@@ -1333,8 +1338,37 @@ void deliverMouse(NSView *view, NSEvent *event, uint32_t kind) {
             handingEventToGuest ? " (handed to the guest's own loop)" : "", view.window.isKeyWindow, NSApp.isActive);
     if (handingEventToGuest || !target) return;
     GuestAddr carbon = mouseEvent(view, event, kind);
-    dispatchTo(carbon, target);
+    int32_t result = dispatchTo(carbon, target);
     releaseEvent(runtime(), carbon);
+    if (kind == kMouseDown && result == kEventNotHandled) clickContent(view, event, target);
+}
+// A press in a window's content that the program's mouse handlers leave: Carbon's standard window handler sends the
+// window kEventWindowClickContentRgn (37), unless the window is compositing (CarbonEvents.h), with the parameters the
+// header lists. Flash Player 10's projector (Don't Look Back, Windosill) answers a click there and nowhere else: its
+// kEventMouseDown handler reads the place and returns eventNotHandledErr, and before this no click reached the film.
+void clickContent(NSView *view, NSEvent *event, GuestAddr target) {
+    if (view != view.window.contentView) return;
+    for (auto &[handle, w] : windows) {
+        if (w->window != view.window || w->target != target) continue;
+        if (w->compositing) return;
+        Runtime &rt = runtime();
+        GuestAddr click = makeEvent(rt, kClassWindow, 37);
+        NSPoint local = [view convertPoint:event.locationInWindow fromView:nil], where = globalMouse();
+        NSRect frame = view.window.frame, content = [view.window contentRectForFrameRect:frame];
+        setParam<uint32_t>(click, kDirectObject, handle);
+        setParam<uint32_t>(click, kWindowRefParam, handle);
+        setPoint(click, kMouseLocationParam, where.x, where.y);
+        // kEventParamWindowMouseLocation: from the top left of the window's structure, its title bar included.
+        setPoint(click, kWindowMouseLocationParam, local.x, local.y + NSMaxY(frame) - NSMaxY(content));
+        setParam<uint16_t>(click, fourCC("wpar"), 3);  // kEventParamWindowPartCode: inContent
+        setParam<uint32_t>(click, kModifiersParam, carbonModifiers(event.modifierFlags));
+        setParam<uint16_t>(click, kMouseButtonParam, uint16_t(event.buttonNumber + 1));
+        setParam<uint32_t>(click, kClickCountParam, uint32_t(event.clickCount));
+        setParam<uint32_t>(click, kMouseChordParam, uint32_t(NSEvent.pressedMouseButtons));
+        dispatchTo(click, target);
+        releaseEvent(rt, click);
+        return;
+    }
 }
 // The Carbon mouse event for an AppKit one in `view`.
 GuestAddr mouseEvent(NSView *view, NSEvent *event, uint32_t kind) {
