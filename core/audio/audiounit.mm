@@ -822,6 +822,22 @@ B32_THUNK(_MusicSequenceLoadSMF) {
     NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
     c.ret(uint32_t(MusicSequenceFileLoad(sequence, (__bridge CFURLRef)url, kMusicSequenceFile_MIDIType, 0)));
 }
+// OSStatus MusicSequenceLoadSMFData(MusicSequence, CFDataRef): gone from the host; the data through
+// MusicSequenceFileLoadData as a MIDI file (Race Into Space's music).
+B32_THUNK(_MusicSequenceLoadSMFData) {
+    auto sequence = static_cast<MusicSequence>(hostPointer(c.args.u32()));
+    id data = c.rt.bridge().toHost(c.args.ptr());
+    c.ret(uint32_t(MusicSequenceFileLoadData(sequence, (__bridge CFDataRef)data, kMusicSequenceFile_MIDIType, 0)));
+}
+// OSStatus MusicPlayerGetTime(MusicPlayer, MusicTimeStamp *): a double, laid out alike on i386 and the host.
+B32_THUNK(_MusicPlayerGetTime) {
+    auto player = static_cast<MusicPlayer>(hostPointer(c.args.u32()));
+    GuestAddr out = c.args.ptr();
+    MusicTimeStamp time = 0;
+    OSStatus err = MusicPlayerGetTime(player, &time);
+    if (out) c.mem.write<double>(out, time);
+    c.ret(uint32_t(err));
+}
 // OSStatus MusicSequenceSetUserCallback(MusicSequence, MusicSequenceUserCallback, void *clientData): the guest's
 // routine called on the player's thread with the event's data copied in (MusicEventUserData: length, then bytes).
 B32_THUNK(_MusicSequenceSetUserCallback) {
