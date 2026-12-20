@@ -42,6 +42,10 @@ def main():
         shell = plistlib.load(f)
     merged = {k: v for k, v in guest.items() if k not in DROP}
     merged["B32GuestExecutable"] = sys.argv[4] if len(sys.argv) > 4 else guest["CFBundleExecutable"]
+    # A bundle with no CFBundleName has its executable's name as the application's name on a Mac, so the wrapper's
+    # CFBundleName is set to it, in place of the shell's Bridge32 (Kiss Me's application menu, "Mirror Stage").
+    if "CFBundleName" not in guest and guest.get("CFBundleExecutable"):
+        merged["CFBundleName"] = guest["CFBundleExecutable"]
     if "LSMinimumSystemVersion" in guest:
         merged["B32GuestSDKVersion"] = guest["LSMinimumSystemVersion"]
     # An old Apple application keeps its com.apple. identifier, which today's Launch Services knows and refuses to
