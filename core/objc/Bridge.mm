@@ -698,7 +698,20 @@ bool Bridge::hostClassChanged(GuestAddr object, ClassInfo *cls) {
     auto it = handleByGuest_.find(object);
     if (it == handleByGuest_.end()) return false;
     id host = handleObjects_[it->second];
-    return host && object_getClass(host) != cls->host;
+    if (!host) return false;
+    Class now = object_getClass(host);
+    if (now == cls->host) return false;
+    // The guest wrote a subclass into the isa itself, and the host object is still of an ancestor class: Adobe AIR
+    // 3.6's -[NSMenuItem swizzleIsa] stores AIR_PlayerContentMenuItem in an AppKit menu item's isa with no call to
+    // object_setClass, and Fatty Maze's next arrow key sent -platformMenuItem to the host NSMenuItem. The host object
+    // moves to the subclass's host class, as object_setClass moves it, when that is no larger.
+    for (Class k = class_getSuperclass(cls->host); k; k = class_getSuperclass(k))
+        if (k == now) {
+            if (class_getInstanceSize(cls->host) > class_getInstanceSize(now)) break;
+            object_setClass(host, cls->host);
+            return false;
+        }
+    return true;
 }
 
 void Bridge::setupImage(const Image &image) {
