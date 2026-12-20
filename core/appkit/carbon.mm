@@ -185,10 +185,19 @@ B32_THUNK(_CFURLGetFSRef) {
     if (!ok || getenv("B32_TRACE_FSREF")) log("CFURLGetFSRef(%s) %s", [url description].UTF8String, ok ? "found" : "failed");
     c.ret(ok);
 }
-// The allocator argument is a guest value the host can't use; the default is fine.
+// The allocator argument is a guest value the host can't use; the default is fine. JavaApplicationLauncher.framework,
+// absent from macOS 26, is answered with JavaVM.framework, which macOS 26 still has: the JavaApplicationStub of Mac
+// OS X 10.2 and 10.3 reads the launcher's version, and when it finds no bundle compares the Info.plist's JVMVersion
+// with Java 1.3 and shows its "It requires a newer java" alert (TheGame's JVMVersion is 1.4*). With a version above
+// 1.0.255 it calls launchJavaApplication, as on 10.4 and later.
 B32_THUNK(_CFBundleCreate) {
     c.args.ptr();
-    c.ret(bridge(c).toGuest((__bridge id)CFBundleCreate(nullptr, (CFURLRef)object(c))));
+    NSURL *url = object(c);
+    if ([url isKindOfClass:[NSURL class]] &&
+        [url.path.stringByStandardizingPath isEqualToString:@"/System/Library/PrivateFrameworks/JavaApplicationLauncher.framework"] &&
+        ![[NSFileManager defaultManager] fileExistsAtPath:url.path])
+        url = [NSURL fileURLWithPath:@"/System/Library/Frameworks/JavaVM.framework" isDirectory:YES];
+    c.ret(bridge(c).toGuest((__bridge id)CFBundleCreate(nullptr, (__bridge CFURLRef)url)));
 }
 B32_THUNK(_CFURLCreateCopyAppendingPathComponent) {
     c.args.ptr();
