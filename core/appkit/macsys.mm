@@ -3,7 +3,7 @@
 //
 // Guest code never captures the display or changes its mode; those calls
 // succeed and do nothing, so a misbehaving guest can't take over the screen.
-// HID presents an empty device list: no game controllers yet.
+// HID presents a keyboard and a mouse of Bridge32's own and no game controllers.
 
 #include "core/Log.h"
 #include "core/Runtime.h"
@@ -2087,15 +2087,29 @@ B32_THUNK(_IONotificationPortDestroy) {
 }
 // kern_return_t IOServiceAddMatchingNotification(IONotificationPortRef, const io_name_t type,
 //     CFDictionaryRef matching, IOServiceMatchingCallback, void *refCon, io_iterator_t *notification):
-// consumes the dictionary, as IOServiceGetMatchingServices does.
+// consumes the dictionary, as IOServiceGetMatchingServices does. A program drains the iterator on the spot to
+// arm the notification, and a first-match or publish notification gives it the services present then: here
+// Bridge32's own (its HID keyboard and mouse, the discs), never the host's, which a guest could not open. Table
+// Tennis Pro Lite finds its keyboard and mouse this way and stopped with "No device list" on an empty iterator.
+// The callback is never called, since nothing is added or removed later.
 B32_THUNK(_IOServiceAddMatchingNotification) {
     c.args.u32();
-    c.args.ptr();
-    c.args.ptr();
+    GuestAddr type = c.args.ptr(), matching = c.args.ptr();
     c.args.ptr();
     c.args.ptr();
     GuestAddr out = c.args.ptr();
-    if (out) c.mem.write<uint32_t>(out, mintFakeIterator({}));
+    std::vector<uint32_t> entries;
+    std::string kind = type ? c.mem.cstr(type) : "";
+    if (matching && kind != kIOTerminatedNotification) {
+        CFDictionaryRef dictionary = (CFDictionaryRef)bridge(c).toHost(matching);
+        CFRetain(dictionary);
+        kern_return_t status;
+        for (uint32_t entry : matchingEntries(dictionary, status)) {
+            if (isFakeHandle(entry)) entries.push_back(entry);
+            else IOObjectRelease(entry);
+        }
+    }
+    if (out) c.mem.write<uint32_t>(out, mintFakeIterator(std::move(entries)));
     c.ret(kIOReturnSuccess);
 }
 // kern_return_t IOServiceAddInterestNotification(IONotificationPortRef, io_service_t, const io_name_t,
