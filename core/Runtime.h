@@ -213,6 +213,7 @@ private:
     };
     std::unordered_map<std::string, std::vector<PendingImport>> pendingImports_;
     void bindPendingImports(const std::unordered_map<std::string, GuestAddr> &exports);
+    void writeDyldSection(const Image &image);
     std::unordered_map<GuestAddr, GuestAddr> thisShims_;  // library constructor -> shim returning this
     GuestAddr nextLibraryBase_;
     bool sharedRegionReserved_ = false;  // split-segment libraries' addresses, taken from the heap

@@ -774,7 +774,7 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
     for (const auto &s : image.sections) {
         if (s.name == "__mod_init_func")
             for (uint32_t k = 0; k < s.size / 4; k++) image.initializers.push_back(mem_.read<uint32_t>(s.addr + k * 4));
-        if (s.segment == "__DATA" && s.name == "__dyld") image.dyldSection = s.addr;
+        if (s.segment == "__DATA" && s.name == "__dyld") image.dyldSection = s.addr, image.dyldSectionSize = s.size;
     }
     return image;
 }

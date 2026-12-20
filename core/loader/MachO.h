@@ -42,6 +42,7 @@ struct Image {
     bool hasMain = false;
     GuestAddr entry = 0;
     GuestAddr dyldSection = 0;  // __DATA,__dyld if present
+    uint32_t dyldSectionSize = 0;
     // __LINKEDIT mapped executable, or a __STEAM segment: Steam's executable protection (CEG) keeps its stub there
     // (Runtime::load).
     bool executableLinkedit = false;

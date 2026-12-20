@@ -2349,6 +2349,44 @@ void hideWindowNow(Call &c, CWindow *w) {
 }  // namespace
 B32_THUNK(_ShowWindow) { showWindowNow(c, windowOf(c.args.ptr())); }
 B32_THUNK(_HideWindow) { hideWindowNow(c, windowOf(c.args.ptr())); }
+// OSStatus ShowSheetWindow(WindowRef sheet, WindowRef parent), HideSheetWindow(WindowRef sheet),
+// GetSheetWindowParent(WindowRef sheet, WindowRef *parent): a sheet is shown here as a child window of its parent,
+// where the program placed it, so that it stays in front of the parent, and hidden as HideWindow hides one. REALbasic shows its
+// sheets so (Atomic Combat 2.0), and the missing call ended the run.
+namespace {
+std::map<GuestAddr, GuestAddr> sheetParents;
+}  // namespace
+B32_THUNK(_ShowSheetWindow) {
+    GuestAddr sheet = c.args.ptr(), parent = c.args.ptr();
+    CWindow *w = windowOf(sheet), *p = windowOf(parent);
+    if (!w) return c.ret(uint32_t(-5600));  // errInvalidWindowRef
+    sheetParents[sheet] = parent;
+    if (getenv("B32_TRACE_WINDOWS") && p)
+        log("ShowSheetWindow: sheet %s, parent %s", NSStringFromRect(w->window.frame).UTF8String, NSStringFromRect(p->window.frame).UTF8String);
+    showWindowNow(c, w);
+    placeInOrder(w, true);
+    // A child of its parent's window, so that it stays in front of it as a sheet does.
+    runOnMainThread(^{
+        if (p && p->window != w->window) [p->window addChildWindow:w->window ordered:NSWindowAbove];
+        [w->window makeKeyAndOrderFront:nil];
+    });
+    c.ret(0);
+}
+B32_THUNK(_HideSheetWindow) {
+    GuestAddr sheet = c.args.ptr();
+    CWindow *w = windowOf(sheet);
+    if (!w) return c.ret(uint32_t(-5600));
+    runOnMainThread(^{ [w->window.parentWindow removeChildWindow:w->window]; });
+    hideWindowNow(c, w);
+    sheetParents.erase(sheet);
+    c.ret(0);
+}
+B32_THUNK(_GetSheetWindowParent) {
+    GuestAddr sheet = c.args.ptr(), out = c.args.ptr();
+    auto it = sheetParents.find(sheet);
+    if (out) c.mem.write<uint32_t>(out, it == sheetParents.end() ? 0 : it->second);
+    c.ret(it == sheetParents.end() ? uint32_t(-5600) : 0);
+}
 // void ShowHide(WindowRef, Boolean show): shown or hidden, its place in the order kept. Hidden, the windows it covered
 // get its place in their update regions, as with HideWindow; shown, it is erased and updated whole, as with
 // ShowWindow. SquareBid hides its About window this way, and its game window under it went without its board.

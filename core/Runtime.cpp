@@ -263,6 +263,15 @@ Runtime::~Runtime() {
     if (commClock_.joinable()) commClock_.join();
 }
 
+// Old binaries reach dyld through two pointers at the start of __dyld: the lazy binding entry point and
+// _dyld_func_lookup, each written only where the section has room for it. An empty __dyld shares its address with
+// what follows: REALbasic's AlphaPicturePlugin keeps its cached PluginRegisterMethod there, and with
+// _dyld_func_lookup's stub in its place the plugin registered nothing (Atomic Combat 2.0).
+void Runtime::writeDyldSection(const Image &image) {
+    if (!image.dyldSection) return;
+    if (image.dyldSectionSize >= 4) mem_->write<uint32_t>(image.dyldSection, thunks_->stubFor("__dyld_lazy_symbol_binding_entry_point"));
+    if (image.dyldSectionSize >= 8) mem_->write<uint32_t>(image.dyldSection + 4, thunks_->stubFor("__dyld_func_lookup"));
+}
 GuestAddr Runtime::dataSymbol(const std::string &symbol) {
     if (auto it = data_.find(symbol); it != data_.end()) return it->second;
     auto &registry = DataSymbolRegistry::all();
@@ -753,10 +762,7 @@ size_t Runtime::loadGuestLibrary(const std::string &path) {
     // is found at its first call (lateExport), but a pointer to data is bound only here. GameMaker's runner opens
     // libYoYoGamepad.dylib, which reads GMGamePad::ms_ppGamePads, a common symbol of the runner (WizardWizard).
     if (!image_.exports.empty()) bindPendingImports(image_.exports);
-    if (lib.dyldSection) {
-        mem_->write<uint32_t>(lib.dyldSection, thunks_->stubFor("__dyld_lazy_symbol_binding_entry_point"));
-        mem_->write<uint32_t>(lib.dyldSection + 4, thunks_->stubFor("__dyld_func_lookup"));
-    }
+    writeDyldSection(lib);
     // Its ObjC classes, categories and selectors (SDL2's app delegate...).
     bridge_->setupImage(lib);
     log("loaded guest library %s at 0x%08x", path.c_str(), lib.slide);
@@ -962,12 +968,7 @@ void Runtime::load(const std::string &path) {
 #endif
     image_ = makeLoader().load(path);
     bindPendingImports(image_.exports);  // a library may call back into the program that loaded it
-    // Old binaries reach dyld through two pointers at the start of __dyld:
-    // the lazy binding entry point and _dyld_func_lookup.
-    if (image_.dyldSection) {
-        mem_->write<uint32_t>(image_.dyldSection, thunks_->stubFor("__dyld_lazy_symbol_binding_entry_point"));
-        mem_->write<uint32_t>(image_.dyldSection + 4, thunks_->stubFor("__dyld_func_lookup"));
-    }
+    writeDyldSection(image_);
     bridge_->setupImage(image_);
 #if defined(B32_GUEST_I386)
     // Steam's executable protection (CEG): a stub in the program's own __LINKEDIT, mapped executable there (an
