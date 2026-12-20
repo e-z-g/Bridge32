@@ -7,6 +7,7 @@
 
 #include "core/Log.h"
 #include "core/Runtime.h"
+#include "core/appkit/Carbon.h"
 #include "core/appkit/Fonts.h"
 #include "core/appkit/QuickDraw.h"
 #include "core/objc/Bridge.h"
@@ -1802,8 +1803,37 @@ B32_THUNK(_ATSUDrawText) {
             bool flipped = ctm.a * ctm.d - ctm.b * ctm.c < 0;
             CGContextSetTextMatrix(context, flipped ? CGAffineTransformMakeScale(1, -1) : CGAffineTransformIdentity);
             CGContextSetTextPosition(context, xArg == kUsePenLocation ? 0 : fixed(xArg), yArg == kUsePenLocation ? 0 : fixed(yArg));
+            // In a window's context while another port is current, the pixels around the text are kept before and
+            // after, so that the text is drawn again over what QuickDraw puts there until the next flush
+            // (b32::appkit::deferWindowText, qddraw.mm).
+            int bx = 0, by = 0, bw = 0, bh = 0;
+            std::vector<uint32_t> before;
+            if (b32::appkit::deferWindowText(context) && CGBitmapContextGetData(context)) {
+                CGFloat ascent = 0, descent = 0;
+                double width = CTLineGetTypographicBounds(line, &ascent, &descent, nullptr);
+                CGPoint at = CGContextGetTextPosition(context);
+                CGAffineTransform glyphs = CGContextGetTextMatrix(context);
+                glyphs.tx = glyphs.ty = 0;
+                CGRect around = CGRectApplyAffineTransform(CGRectMake(-2, -descent - 2, width + 4, ascent + descent + 4), glyphs);
+                // The CTM's space: the bitmap's pixels from its bottom left.
+                CGRect device = CGRectApplyAffineTransform(CGRectOffset(around, at.x, at.y), CGContextGetCTM(context));
+                int W = int(CGBitmapContextGetWidth(context)), H = int(CGBitmapContextGetHeight(context));
+                bx = std::max(0, int(std::floor(CGRectGetMinX(device))));
+                int right = std::min(W, int(std::ceil(CGRectGetMaxX(device))));
+                by = std::max(0, H - int(std::ceil(CGRectGetMaxY(device))));
+                int bottom = std::min(H, H - int(std::floor(CGRectGetMinY(device))));
+                bw = right - bx, bh = bottom - by;
+                if (bw > 0 && bh > 0) {
+                    auto *base = static_cast<const uint8_t *>(CGBitmapContextGetData(context));
+                    size_t rowBytes = CGBitmapContextGetBytesPerRow(context);
+                    before.resize(size_t(bw) * size_t(bh));
+                    for (int r = 0; r < bh; r++)
+                        std::memcpy(&before[size_t(r) * size_t(bw)], base + size_t(by + r) * rowBytes + size_t(bx) * 4, size_t(bw) * 4);
+                }
+            }
             CTLineDraw(line, context);
             CGContextRestoreGState(context);
+            if (!before.empty()) b32::appkit::textDrawn(context, bx, by, bw, bh, before);
             // B32_DUMP_GLYPHS=folder: each bitmap context drawn into this way saved as <n>_<x>_<y>.png afterwards.
             static const char *dumpFolder = getenv("B32_DUMP_GLYPHS");
             static int dumped = 0;

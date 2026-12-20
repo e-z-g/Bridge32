@@ -142,6 +142,12 @@ void releaseCarbonObject(Call &c, uint32_t handle);
 // A Quartz context CreateCGContextForPort made over a port's pixels: the port shown again (false for any other
 // context); `last` for a release, which forgets it once its last reference goes.
 bool showPortContext(Runtime &rt, CGContextRef ctx, bool last);
+// Text ATSU draws into a window's context while another port is current, drawn again over QuickDraw's drawing at the
+// next flush (qddraw.mm): whether to keep it, the pixels it changed (its rectangle in the bitmap's rows from the top,
+// with the pixels there before it was drawn), and the drawing again, for one port or (0) every one.
+bool deferWindowText(CGContextRef ctx);
+void textDrawn(CGContextRef ctx, int x, int y, int width, int height, const std::vector<uint32_t> &before);
+void drawWindowText(Runtime &rt, GuestAddr port);
 uint32_t guestCGLHandle(CGLContextObj context);
 // The guest's CGLContextObj for an NSOpenGLContext: a record with CGLMacro.h's rend and dispatch table, made the first
 // time it is asked for (agl.mm).

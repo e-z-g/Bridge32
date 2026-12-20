@@ -6810,6 +6810,7 @@ B32_THUNK(_RunCurrentEventLoop) {
 
 // OSStatus ReceiveNextEvent(count, list, timeout (double), pull, EventRef *out)
 B32_THUNK(_ReceiveNextEvent) {
+    b32::appkit::drawWindowText(c.rt, 0);
     uint32_t typeCount = c.args.u32();
     GuestAddr typeList = c.args.ptr();
     double timeout = c.args.f64();
@@ -7042,6 +7043,7 @@ B32_THUNK(_PostEvent) {
     c.ret(0);
 }
 B32_THUNK(_WaitNextEvent) {
+    b32::appkit::drawWindowText(c.rt, 0);
     c.args.u32();
     GuestAddr record = c.args.ptr();
     uint32_t ticks = c.args.u32();
@@ -7102,6 +7104,7 @@ bool updateEventFor(Call &c, uint16_t mask, GuestAddr record) {
 // CrossCards' update handler asks, until EventAvail says none is left) takes only an update event, leaving what the
 // user did for the main loop.
 B32_THUNK(_GetNextEvent) {
+    b32::appkit::drawWindowText(c.rt, 0);
     uint16_t mask = uint16_t(c.args.u32());
     GuestAddr record = c.args.ptr();
     if (!(mask & ~(kUpdateMask | kActivMask))) {

@@ -542,6 +542,19 @@ void drawShape(Call &c, Verb verb, Shape shape, Rect16 r, int ow = 0, int oh = 0
     GuestAddr port = b32::appkit::currentQuickDrawPort();
     if (!surfaceForPort(c.rt, port, s) || r.bottom <= r.top || r.right <= r.left) return;
     PortState st = b32::appkit::portState(port);
+    // B32_TRACE_SHAPES=1: each rectangle, oval or rounded rectangle drawn, with the port, its offset and clip box.
+    static const bool traceShapes = getenv("B32_TRACE_SHAPES") != nullptr;
+    if (traceShapes) {
+        Rect16 pr = readRect(c.mem, port + b32::appkit::kPortRect);
+        GuestAddr handle = c.mem.read<uint32_t>(port + b32::appkit::kPortPixMap);
+        GuestAddr map = handle ? c.mem.read<uint32_t>(handle) : 0;
+        Rect16 bounds = map ? readRect(c.mem, map + 6) : Rect16{};
+        log("shape verb %d shape %d (%d,%d)-(%d,%d) port 0x%08x portRect (%d,%d)-(%d,%d) bounds (%d,%d)-(%d,%d) offset %d,%d "
+            "clip (%d,%d)-(%d,%d) pen hidden %d fore %04x%04x%04x",
+            int(verb), int(shape), r.left, r.top, r.right, r.bottom, port, pr.left, pr.top, pr.right, pr.bottom, bounds.left,
+            bounds.top, bounds.right, bounds.bottom, s.dx, s.dy, s.clipLeft, s.clipTop, s.clipRight, s.clipBottom,
+            st.penHidden, st.fore.red, st.fore.green, st.fore.blue);
+    }
     if ((verb == Verb::Paint || verb == Verb::Frame) && st.penHidden > 0) return;
     PatternInk ink;
     static const uint8_t black[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
@@ -2441,6 +2454,34 @@ B32_THUNK(_GetPixDepth) {
 namespace {
 std::mutex portContextsLock;
 std::map<CGContextRef, GuestAddr> portContexts;
+// Text drawn into a window's context while another port was current, to be drawn again over what QuickDraw put
+// there before the context's next flush: the pixels the text changed in a rectangle of the context's bitmap.
+struct PendingText {
+    CGContextRef context;
+    GuestAddr port;
+    int x, y, width, height;  // in the bitmap's rows, from the top
+    std::vector<uint32_t> pixels;
+    std::vector<uint8_t> changed;
+};
+std::vector<PendingText> pendingText;
+void drawPendingText(GuestAddr port, CGContextRef only) {
+    std::lock_guard guard(portContextsLock);
+    for (auto it = pendingText.begin(); it != pendingText.end();) {
+        if ((port && it->port != port) || (only && it->context != only)) {
+            ++it;
+            continue;
+        }
+        auto *base = static_cast<uint8_t *>(CGBitmapContextGetData(it->context));
+        size_t rowBytes = CGBitmapContextGetBytesPerRow(it->context);
+        for (int r = 0; base && r < it->height; r++) {
+            auto *row = reinterpret_cast<uint32_t *>(base + size_t(it->y + r) * rowBytes) + it->x;
+            for (int i = 0; i < it->width; i++)
+                if (it->changed[size_t(r * it->width + i)]) row[i] = it->pixels[size_t(r * it->width + i)];
+        }
+        CGContextRelease(it->context);
+        it = pendingText.erase(it);
+    }
+}
 }  // namespace
 namespace b32::appkit {
 // A context CreateCGContextForPort made: the port shown again, and forgotten when `last` (its release).
@@ -2451,11 +2492,70 @@ bool showPortContext(Runtime &rt, CGContextRef ctx, bool last) {
         auto it = portContexts.find(ctx);
         if (it == portContexts.end()) return false;
         port = it->second;
-        if (last && CFGetRetainCount(ctx) <= 1) portContexts.erase(it);
+    }
+    drawPendingText(0, ctx);
+    {
+        std::lock_guard guard(portContextsLock);
+        auto it = portContexts.find(ctx);
+        if (last && it != portContexts.end() && CFGetRetainCount(ctx) <= 1) portContexts.erase(it);
     }
     CGContextSynchronize(ctx);
     showCarbonWindowPort(rt, port);
     return true;
+}
+// A window's context holds its drawing until it is flushed ("Forces all pending drawing operations in a window
+// context to be rendered", CGContextFlush), so QuickDraw's drawing into the window lands under it. REALbasic draws a
+// control's background into a GWorld, its text with ATSU into the window's context (at the window's height less y),
+// and then copies the GWorld onto the window and calls QDFlushPortBuffer: the copy covered Find a Word's letters. Text
+// ATSU draws into a window's context while another port is current is drawn at once and kept (`textDrawn`, with the
+// bitmap's rectangle around it before and after), and drawn again at QDFlushPortBuffer, the context's flush,
+// synchronize or release, and the next event the program asks for (`drawWindowText`).
+bool deferWindowText(CGContextRef ctx) {
+    std::lock_guard guard(portContextsLock);
+    auto it = portContexts.find(ctx);
+    return it != portContexts.end() && !isWorldPort(it->second) && currentQuickDrawPort() != it->second;
+}
+void textDrawn(CGContextRef ctx, int x, int y, int width, int height, const std::vector<uint32_t> &before) {
+    auto *base = static_cast<uint8_t *>(CGBitmapContextGetData(ctx));
+    size_t rowBytes = CGBitmapContextGetBytesPerRow(ctx);
+    if (!base) return;
+    PendingText pending{ctx, 0, x, y, width, height, std::vector<uint32_t>(before.size()), std::vector<uint8_t>(before.size())};
+    bool any = false;
+    for (int r = 0; r < height; r++) {
+        auto *row = reinterpret_cast<const uint32_t *>(base + size_t(y + r) * rowBytes) + x;
+        for (int i = 0; i < width; i++) {
+            size_t k = size_t(r * width + i);
+            pending.pixels[k] = row[i];
+            pending.changed[k] = row[i] != before[k];
+            any = any || pending.changed[k];
+        }
+    }
+    if (!any) return;
+    std::lock_guard guard(portContextsLock);
+    auto it = portContexts.find(ctx);
+    if (it == portContexts.end()) return;
+    pending.port = it->second;
+    // Text drawn again over the same place replaces what was there before it.
+    std::erase_if(pendingText, [&](const PendingText &p) {
+        bool same = p.context == ctx && p.x == x && p.y == y && p.width == width && p.height == height;
+        if (same) CGContextRelease(p.context);
+        return same;
+    });
+    CGContextRetain(ctx);
+    pendingText.push_back(std::move(pending));
+}
+void drawWindowText(Runtime &rt, GuestAddr port) {
+    std::vector<GuestAddr> ports;
+    {
+        std::lock_guard guard(portContextsLock);
+        if (pendingText.empty()) return;
+        for (const PendingText &p : pendingText)
+            if (!port || p.port == port) ports.push_back(p.port);
+    }
+    drawPendingText(port, nullptr);
+    std::sort(ports.begin(), ports.end());
+    ports.erase(std::unique(ports.begin(), ports.end()), ports.end());
+    for (GuestAddr p : ports) showCarbonWindowPort(rt, p);
 }
 }  // namespace b32::appkit
 namespace {
