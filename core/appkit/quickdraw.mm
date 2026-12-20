@@ -199,6 +199,10 @@ std::unordered_map<GuestAddr, b32::appkit::PortState> portStates;
 std::unordered_map<GuestAddr, GuestAddr> worldDevices;
 // The GWorlds made at depth 0, whose port and PixMap start at (0,0) (NewGWorld), for UpdateGWorld.
 std::unordered_set<GuestAddr> rootedWorlds;
+// The pixels NewGWorld and UpdateGWorld allocated for each GWorld, freed by DisposeGWorld and when UpdateGWorld makes
+// new ones (a GWorld from NewGWorldFromPtr draws into the caller's buffer, which stays the caller's). 2299, a REALbasic
+// game, makes and disposes a 610 x 336 GWorld for each window update, and ran out of guest heap in seconds.
+std::unordered_map<GuestAddr, GuestAddr> worldPixels;
 
 // A rect region's handle (rgnSize 10, rgnBBox).
 GuestAddr newRectRegion(Runtime &rt, int16_t top, int16_t left, int16_t bottom, int16_t right) {
@@ -616,11 +620,12 @@ B32_THUNK(_NewGWorld) {
     (void)flags;
 #endif
     GuestAddr port = newWorldPort(c.rt, pixmap, bounds);
-    if (rooted) {
-        c.heap.free(rooted);
+    {
         std::lock_guard guard(portsLock);
-        rootedWorlds.insert(port);
+        worldPixels[port] = buffer;
+        if (rooted) rootedWorlds.insert(port);
     }
+    if (rooted) c.heap.free(rooted);
     c.mem.write<uint32_t>(out, port);
     if (getenv("B32_TRACE_BITMAPS"))
         log("NewGWorld depth %d (asked %d) bounds {%d,%d,%d,%d} flags 0x%x: port 0x%08x, rowBytes %u, pixels 0x%08x-0x%08x (from 0x%08x)",
@@ -670,6 +675,9 @@ B32_THUNK(_UpdateGWorld) {
         std::lock_guard guard(portsLock);
         auto it = worldDevices.find(port);
         if (it != worldDevices.end()) c.mem.write<uint32_t>(c.mem.read<uint32_t>(it->second) + 22, fresh);
+        GuestAddr &pixels = worldPixels[port];
+        if (pixels) c.heap.free(pixels);
+        pixels = buffer;
         result |= 1u << 20;  // reallocPix
     } else {
         copyRect(c.rt, map + 6, bounds);
@@ -732,8 +740,21 @@ B32_THUNK(_QTNewGWorldFromPtr) {
     c.mem.write<uint32_t>(out, port);
     c.ret(0);
 }
-// void DisposeGWorld(GWorldPtr): the heap holds what it allocated until the guest ends
-B32_THUNK(_DisposeGWorld) { c.args.ptr(); }
+// void DisposeGWorld(GWorldPtr): the pixels NewGWorld or UpdateGWorld allocated are freed (worldPixels). The port, its
+// PixMap and its device stay allocated, so no later GWorld has the same port address while a cache still names it.
+B32_THUNK(_DisposeGWorld) {
+    GuestAddr port = c.args.ptr();
+    GuestAddr pixels = 0;
+    {
+        std::lock_guard guard(portsLock);
+        if (auto it = worldPixels.find(port); it != worldPixels.end()) {
+            pixels = it->second;
+            worldPixels.erase(it);
+        }
+        rootedWorlds.erase(port);
+    }
+    if (pixels) c.heap.free(pixels);
+}
 // PixMapHandle GetGWorldPixMap(GWorldPtr)
 B32_THUNK(_GetGWorldPixMap) {
     GuestAddr port = c.args.ptr();

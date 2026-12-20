@@ -886,13 +886,44 @@ B32_THUNK(_CGAffineTransformEqualToTransform) {
 // --- fonts and data providers -----------------------------------------------------------------
 
 // CGDataProviderRef CGDataProviderCreateWithData(void *info, const void *data, size_t size,
-//     CGDataProviderReleaseDataCallback): the bytes stay in guest memory, which
-// never moves; the guest's release callback isn't called (the data leaks).
+//     CGDataProviderReleaseDataCallback): the bytes stay in guest memory, which never moves. The host provider's
+// release, on whatever thread frees it, queues the guest's callback, which releaseProviderData calls on a guest
+// thread. 2299 (REALbasic) copies a window's pixels into a buffer of its own for each update and deletes it in its
+// callback, and without the callback ran out of guest heap in seconds.
+namespace {
+struct ProviderRelease {
+    GuestAddr callback, info, data;
+    uint32_t size;
+};
+std::mutex providerReleasesLock;
+std::vector<ProviderRelease> providerReleases;
+void queueProviderRelease(void *record, const void *, size_t) {
+    auto *r = static_cast<ProviderRelease *>(record);
+    {
+        std::lock_guard guard(providerReleasesLock);
+        providerReleases.push_back(*r);
+    }
+    delete r;
+}
+}  // namespace
+void b32::appkit::releaseProviderData(Call &c) {
+    std::vector<ProviderRelease> due;
+    {
+        std::lock_guard guard(providerReleasesLock);
+        if (providerReleases.empty()) return;
+        due.swap(providerReleases);
+    }
+    for (const ProviderRelease &r : due) c.cpu.call(r.callback, {r.info, r.data, r.size});
+}
 B32_THUNK(_CGDataProviderCreateWithData) {
-    c.args.ptr();
+    GuestAddr info = c.args.ptr();
     GuestAddr data = c.args.ptr();
     size_t size = c.args.u32();
-    c.ret(c.rt.bridge().toGuest((id)CGDataProviderCreateWithData(nullptr, c.mem.ptr<void>(data), size, nullptr)));
+    GuestAddr release = c.args.ptr();
+    b32::appkit::releaseProviderData(c);
+    if (!release) return c.ret(c.rt.bridge().toGuest((id)CGDataProviderCreateWithData(nullptr, c.mem.ptr<void>(data), size, nullptr)));
+    auto *record = new ProviderRelease{release, info, data, uint32_t(size)};
+    c.ret(c.rt.bridge().toGuest((id)CGDataProviderCreateWithData(record, c.mem.ptr<void>(data), size, queueProviderRelease)));
 }
 
 // CGDataProviderRef CGDataProviderCreate(void *info, const CGDataProviderCallbacks *) (10.4: getBytes, skipBytes,

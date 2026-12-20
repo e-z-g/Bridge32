@@ -148,6 +148,9 @@ bool showPortContext(Runtime &rt, CGContextRef ctx, bool last);
 bool deferWindowText(CGContextRef ctx);
 void textDrawn(CGContextRef ctx, int x, int y, int width, int height, const std::vector<uint32_t> &before);
 void drawWindowText(Runtime &rt, GuestAddr port);
+// The release callbacks of data providers the guest made over its own bytes (CGDataProviderCreateWithData) whose host
+// providers have gone, called on this guest thread (coregraphics.mm): at the next such provider and at each event.
+void releaseProviderData(Call &c);
 uint32_t guestCGLHandle(CGLContextObj context);
 // The guest's CGLContextObj for an NSOpenGLContext: a record with CGLMacro.h's rend and dispatch table, made the first
 // time it is asked for (agl.mm).
