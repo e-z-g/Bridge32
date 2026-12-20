@@ -1012,6 +1012,13 @@ B32_THUNK(_SetThemeBackground) {
     b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [](b32::appkit::PortState &s) { s.back = {0xffff, 0xffff, 0xffff}; });
     c.ret(0);
 }
+// OSStatus ApplyThemeBackground(ThemeBackgroundKind, const Rect *bounds, ThemeDrawState, SInt16 depth, Boolean
+// isColorDev): SetThemeBackground's background, the bounds only placing its pattern (Appearance.h), so the same white.
+// REALbasic calls it as it draws a window after a click (Motor Pants!'s OK), and its absence ended the run.
+B32_THUNK(_ApplyThemeBackground) {
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [](b32::appkit::PortState &s) { s.back = {0xffff, 0xffff, 0xffff}; });
+    c.ret(0);
+}
 // bar's width from it; with nothing written its window's rectangles were the stack's leftovers, and it drew nothing.
 B32_THUNK(_GetThemeMetric) {
     uint32_t metric = c.args.u32();

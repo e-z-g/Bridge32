@@ -171,6 +171,10 @@ void classicControlHit(Call &c, GuestAddr control, int part);
 // leaves a classic control's record to classicui.mm. A Carbon control has no record behind its handle (carbon_ui.mm).
 bool carbonControlReference(GuestAddr control, uint32_t &refcon);
 bool setCarbonControlReference(GuestAddr control, uint32_t refcon);
+// MoveControl and SizeControl for a Carbon control (an AppKit view): its frame's top left put at the point, or its size
+// made the one given; false when the handle is not one (carbon_ui.mm).
+bool moveCarbonControl(GuestAddr control, int h, int v);
+bool sizeCarbonControl(GuestAddr control, int width, int height);
 // DrawControls for a window's Carbon controls, which have no classic control list: each shown user pane through its
 // drawing procedure, and each view that draws with a kEventControlDraw handler of the program's own (carbon_ui.mm).
 // Super Nisqually's window, on the update that follows its loading, draws its game's user pane so, and that pane's

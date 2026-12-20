@@ -2541,6 +2541,37 @@ B32_THUNK(_CopyDeepMask) {
              maskMap ? &mask : nullptr, maskRect ? readRect(c.mem, maskRect) : readRect(c.mem, srcRect));
     b32::appkit::showAfterCopyInto(c.rt, dst.base);
 }
+// void StdPix(PixMapPtr src, const Rect *srcRect, MatrixRecordPtr, short mode, RgnHandle mask, PixMapPtr matte,
+// const Rect *matteRect, short flags) (ImageCompression.h): the source rect drawn into the current port where the
+// matrix's scale and offset put it (no matrix is the identity), through the mask region and the matte, as
+// CopyDeepMask draws. A rotating or skewing matrix is not drawn. REALbasic's Appearance Pak draws its buttons with
+// it (Motor Pants!), and its absence ended the run.
+B32_THUNK(_StdPix) {
+    GuestAddr srcMap = c.args.ptr(), srcRect = c.args.ptr(), matrix = c.args.ptr();
+    int mode = int16_t(c.args.u32());
+    GuestAddr maskHandle = c.args.ptr(), matteMap = c.args.ptr(), matteRect = c.args.ptr();
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    if (!srcMap || !srcRect || !port) return;
+    if (matrix && (c.mem.read<int32_t>(matrix + 4) || c.mem.read<int32_t>(matrix + 12))) {
+        log("StdPix: a rotating or skewing matrix isn't drawn here");
+        return;
+    }
+    Surface dst;
+    if (!surfaceForPort(c.rt, port, dst)) return;
+    Surface src = surfaceForBits(c.mem, srcMap), matte;
+    if (matteMap) matte = surfaceForBits(c.mem, matteMap);
+    Rect16 s = readRect(c.mem, srcRect), d = s;
+    if (matrix) {
+        double scaleX = fixedValue(c.mem, matrix), scaleY = fixedValue(c.mem, matrix + 16);
+        double offsetX = fixedValue(c.mem, matrix + 24), offsetY = fixedValue(c.mem, matrix + 28);
+        d = Rect16{int16_t(std::lround(s.top * scaleY + offsetY)), int16_t(std::lround(s.left * scaleX + offsetX)),
+                   int16_t(std::lround(s.bottom * scaleY + offsetY)), int16_t(std::lround(s.right * scaleX + offsetX))};
+    }
+    Region rgn;
+    if (maskHandle) rgn = readRegion(c.mem, maskHandle);
+    copyBits(c, src, dst, s, d, mode, maskHandle ? &rgn : nullptr, matteMap ? &matte : nullptr, matteRect ? readRect(c.mem, matteRect) : s);
+    b32::appkit::showAfterCopyInto(c.rt, dst.base);
+}
 
 // void PlotCIcon(const Rect *, CIconHandle): the icon's pixels (iconPMap, its baseAddr the image GetCIcon gave it)
 // through its mask (iconMask) into the current port, scaled to the rect.

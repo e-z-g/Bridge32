@@ -61,6 +61,7 @@ constexpr uint32_t kTextInputTextParam = fourCC("tstx"), kTextInputKeyEventParam
 constexpr uint32_t kMouseDeltaParam = fourCC("mdta"), kWindowRefParam = fourCC("wind"), kWindowMouseLocationParam = fourCC("wmou"), kClickCountParam = fourCC("ccnt"),
                    kMouseChordParam = fourCC("chor"), kWheelAxisParam = fourCC("mwax"), kWheelDeltaParam = fourCC("mwdl");
 constexpr uint32_t kTypeHIPoint = fourCC("hipt"), kTypeQDPoint = fourCC("QDpt");
+constexpr uint32_t kClassAppleEvent = fourCC("eppc");  // kEventClassAppleEvent (CarbonEvents.h)
 // HIObject.h: the class of an object's own events, its construct and initialize, and the instance parameter.
 constexpr uint32_t kClassHIObject = fourCC("hiob"), kHIObjectConstruct = 1, kHIObjectInitialize = 2,
                    kHIObjectInstanceParam = fourCC("hioi");
@@ -3312,6 +3313,28 @@ bool b32::appkit::carbonControlReference(GuestAddr handle, uint32_t &refcon) {
     if (control) refcon = control->refcon;
     return control != nullptr;
 }
+bool b32::appkit::moveCarbonControl(GuestAddr handle, int h, int v) {
+    CControl *control = controlOf(handle);
+    if (!control) return false;
+    NSView *view = control->view, *label = control->label;
+    bool tabs = control->kind == Kind::Tabs;
+    runOnMainThread(^{
+        // The control's rectangle's top left: a tabs control's box is 11 points under it, and its tabs are centred
+        // across it. The view and its label or box go the same distance.
+        NSPoint was = tabs && label ? NSMakePoint(label.frame.origin.x, label.frame.origin.y - 11) : view.frame.origin;
+        CGFloat dx = h - was.x, dy = v - was.y;
+        [view setFrameOrigin:NSMakePoint(view.frame.origin.x + dx, view.frame.origin.y + dy)];
+        if (label) [label setFrameOrigin:NSMakePoint(label.frame.origin.x + dx, label.frame.origin.y + dy)];
+    });
+    return true;
+}
+bool b32::appkit::sizeCarbonControl(GuestAddr handle, int width, int height) {
+    CControl *control = controlOf(handle);
+    if (!control) return false;
+    NSView *view = control->view;
+    runOnMainThread(^{ [view setFrameSize:NSMakeSize(width, height)]; });
+    return true;
+}
 bool b32::appkit::setCarbonControlReference(GuestAddr handle, uint32_t refcon) {
     CControl *control = controlOf(handle);
     if (control) control->refcon = refcon;
@@ -3581,6 +3604,20 @@ B32_THUNK(_SetEventMask) {}  // which classic events are posted: all are
 // systemless notes, upstream-report-oapp-handler.md). Removing one forgets it.
 std::map<std::pair<uint32_t, uint32_t>, std::pair<GuestAddr, uint32_t>> appleEventHandlers;  // (class, id): handler, refcon
 bool launchEventDelivered = false;
+// An Apple event's handler called, as handler(const AppleEvent *, AppleEvent *reply, refcon). The AppleEvent is an
+// AEDesc { descriptorType 'aevt', dataHandle } whose handle holds the class and ID, which AEGetAttributePtr reads back.
+uint32_t callAppleEventHandler(Call &c, uint32_t cls, uint32_t id, GuestAddr handler, uint32_t refcon) {
+    GuestAddr data = c.heap.calloc(1, 8), dataHandle = c.heap.calloc(1, 4), event = c.heap.calloc(1, 8), reply = c.heap.calloc(1, 8);
+    c.mem.write<uint32_t>(data, cls);
+    c.mem.write<uint32_t>(data + 4, id);
+    c.mem.write<uint32_t>(dataHandle, data);
+    c.mem.write<uint32_t>(event, 'aevt');
+    c.mem.write<uint32_t>(event + 4, dataHandle);
+    c.mem.write<uint32_t>(reply, 'null');
+    log("Apple event '%c%c%c%c' '%c%c%c%c' to its handler", char(cls >> 24), char(cls >> 16), char(cls >> 8), char(cls),
+        char(id >> 24), char(id >> 16), char(id >> 8), char(id));
+    return uint32_t(c.cpu.call(handler, {event, reply, refcon}));
+}
 // What the standard application handler does with a Quit command no handler took: it sends the program a Quit
 // Application Apple event, whose handler is the program's when it installed one, else the default, which ends
 // RunApplicationEventLoop.
@@ -3651,12 +3688,14 @@ B32_THUNK(_AEGetEventHandler) {
 }
 // The launch's high-level event, once, for WaitNextEvent and GetNextEvent to hand out before anything else when the
 // program has a handler for it: what 23 (kHighLevelEvent), message the class 'aevt', where the ID 'oapp'.
-bool takeLaunchEvent(Call &c, GuestAddr record) {
-    if (launchEventDelivered || !record) return false;
-    bool handled = false;
+bool launchEventDue() {
+    if (launchEventDelivered) return false;
     for (auto &[key, value] : appleEventHandlers)
-        if ((key.first == 'aevt' || key.first == '****') && (key.second == 'oapp' || key.second == '****')) handled = true;
-    if (!handled) return false;
+        if ((key.first == 'aevt' || key.first == '****') && (key.second == 'oapp' || key.second == '****')) return true;
+    return false;
+}
+bool takeLaunchEvent(Call &c, GuestAddr record) {
+    if (!record || !launchEventDue()) return false;
     launchEventDelivered = true;
     c.mem.write<int16_t>(record, 23);
     c.mem.write<uint32_t>(record + 2, 'aevt');
@@ -4028,11 +4067,34 @@ void setMinimum(Call &c) {
         if (control->kind == Kind::Bar) ((NSProgressIndicator *)control->view).minValue = value;
     }
 }
+// A tabs control's tabs centred across its box's width, just above it (CreateTabsControl's layout).
+void layoutTabs(CControl *control) {
+    NSSegmentedControl *tabs = (NSSegmentedControl *)control->view;
+    NSView *box = control->label;
+    runOnMainThread(^{
+        [tabs sizeToFit];
+        NSRect under = box ? box.frame : tabs.frame;
+        NSSize size = tabs.frame.size;
+        tabs.frame = NSMakeRect(NSMidX(under) - size.width / 2, box ? under.origin.y - 11 : under.origin.y, size.width, size.height);
+    });
+}
 void setMaximum(Call &c) {
     GuestAddr handle = c.args.ptr();
     CControl *control = controlOf(handle);
     int32_t value = c.args.i32();
     if (!control) b32::appkit::classicSetControlValue(c, handle, 2, value);
+    // A tabs control's maximum is its number of tabs, the new ones named by SetControlData's kControlTabInfoTag
+    // (HITabbedView.h); the first is chosen when there was none. REALbasic makes its tab panels' tabs so, and with none
+    // the value was 0 and no page of Motor Pants!'s manager window was drawn.
+    if (control && control->kind == Kind::Tabs) {
+        NSSegmentedControl *tabs = (NSSegmentedControl *)control->view;
+        NSInteger count = std::max(value, 0);
+        runOnMainThread(^{
+            tabs.segmentCount = count;
+            if (count && tabs.selectedSegment < 0) tabs.selectedSegment = 0;
+        });
+        layoutTabs(control);
+    }
     if (control) {
         control->maximum = value;
         if (control->kind == Kind::Arrows) ((NSStepper *)control->view).maxValue = value;
@@ -4795,10 +4857,25 @@ B32_THUNK(_DisposeNavEventUPP) {}
 // OSErr SetControlData(control, part, tag, size, const void *data)
 B32_THUNK(_SetControlData) {
     CControl *control = controlOf(c.args.ptr());
-    c.args.u32();
+    int part = int16_t(c.args.u32());
     uint32_t tag = c.args.u32();
     uint32_t size = c.args.u32();
     GuestAddr data = c.args.ptr();
+    // A tab's name (kControlTabInfoTag, 'tabi'), the tab the part code: a ControlTabInfoRec (version 0, a Str255 at
+    // 4) or ControlTabInfoRecV1 (version 1, a CFStringRef at 4).
+    if (control && control->kind == Kind::Tabs && tag == fourCC("tabi") && data && size >= 8) {
+        NSSegmentedControl *tabs = (NSSegmentedControl *)control->view;
+        NSString *name = nil;
+        if (c.mem.read<int16_t>(data) == 1) name = (NSString *)bridge(c).toHost(c.mem.read<uint32_t>(data + 4));
+        else name = [[[NSString alloc] initWithBytes:c.mem.ptr<char>(data + 5) length:c.mem.read<uint8_t>(data + 4)
+                                            encoding:NSMacOSRomanStringEncoding] autorelease];
+        if ([name isKindOfClass:[NSString class]] && part >= 1) {
+            runOnMainThread(^{
+                if (part <= tabs.segmentCount) [tabs setLabel:name forSegment:part - 1];
+            });
+            layoutTabs(control);
+        }
+    }
     constexpr uint32_t kCFStringTag = fourCC("cfst"), kTextTag = fourCC("text"), kUserPaneDraw = fourCC("draw");
     if (control && [control->view isKindOfClass:[NSTextField class]]) {
         NSString *text = nil;
@@ -6554,6 +6631,19 @@ B32_THUNK(_SendEventToEventTarget) {
             if (CWindow *window = windowOf(GuestMemory::inGuestOrder(*reinterpret_cast<const uint32_t *>(w->second.data()))))
                 if (window->target) target = window->target;
     int32_t result = dispatchTo(event, target);
+    // An Apple event no handler took: the standard application handler gives it to the Apple Event Manager, which
+    // calls the program's handler for its class and ID.
+    if (result == kEventNotHandled && it->second->cls == kClassAppleEvent && it->second->kind == 1) {
+        uint32_t cls = 0, id = 0;
+        if (auto p = it->second->params.find(fourCC("evcl")); p != it->second->params.end() && p->second.size() == 4)
+            cls = GuestMemory::inGuestOrder(*reinterpret_cast<const uint32_t *>(p->second.data()));
+        if (auto p = it->second->params.find(fourCC("evid")); p != it->second->params.end() && p->second.size() == 4)
+            id = GuestMemory::inGuestOrder(*reinterpret_cast<const uint32_t *>(p->second.data()));
+        auto h = appleEventHandlers.find({cls, id});
+        if (h == appleEventHandlers.end()) h = appleEventHandlers.find({cls, '****'});
+        if (h == appleEventHandlers.end()) h = appleEventHandlers.find({'****', '****'});
+        if (h != appleEventHandlers.end()) result = int32_t(callAppleEventHandler(c, cls, id, h->second.first, h->second.second));
+    }
     if (toFocus && it->second->cls == kClassKeyboard && getenv("B32_TRACE_EVENTS"))
         log("dispatched key event %u to target 0x%08x: %d", it->second->kind, target, result);
     // Then the Text Services Manager's turn: raw key handlers get a press "before the Text Services Manager processes
@@ -6682,11 +6772,28 @@ B32_THUNK(_RunCurrentEventLoop) {
 
 // OSStatus ReceiveNextEvent(count, list, timeout (double), pull, EventRef *out)
 B32_THUNK(_ReceiveNextEvent) {
-    c.args.u32();
-    c.args.ptr();
+    uint32_t typeCount = c.args.u32();
+    GuestAddr typeList = c.args.ptr();
     double timeout = c.args.f64();
     c.args.u32();
     GuestAddr out = c.args.ptr();
+    // The launch's Open Application Apple event first, as kEventClassAppleEvent ('eppc') kEventAppleEvent (1) with its
+    // class and ID ('evcl', 'evid'), when the program has a handler for it and takes that type. REALbasic converts it
+    // with ConvertEventRefToEventRecord and hands it to AEProcessAppleEvent, and shows its first window from the
+    // handler: Motor Pants!'s window was made and never shown, its title bar grey over a black content.
+    bool takesAppleEvents = typeCount == 0 || !typeList;
+    for (uint32_t i = 0; i < typeCount && typeList; i++)
+        if (c.mem.read<uint32_t>(typeList + i * 8) == kClassAppleEvent && c.mem.read<uint32_t>(typeList + i * 8 + 4) == 1)
+            takesAppleEvents = true;
+    if (takesAppleEvents && launchEventDue()) {
+        launchEventDelivered = true;
+        GuestAddr handle = makeEvent(c.rt, kClassAppleEvent, 1);
+        setParam<uint32_t>(handle, fourCC("evcl"), 'aevt');
+        setParam<uint32_t>(handle, fourCC("evid"), 'oapp');
+        if (out) c.mem.write<uint32_t>(out, handle);
+        else releaseEvent(c.rt, handle);
+        return c.ret(0);
+    }
     // What the user did, else a window to be updated (kEventWindowUpdate, its window the direct object: REALbasic
     // draws its windows on it), else wait.
     PumpedEvent event = pumpOne(0);
@@ -7029,6 +7136,19 @@ B32_THUNK(_ConvertEventRefToEventRecord) {
     } else if (event->cls == kClassMouse && (event->kind == kMouseMoved || event->kind == kMouseDragged)) {
         what = 15;  // osEvt
         message = 0xFA000000u;  // mouseMovedMessage
+    } else if (event->cls == kClassAppleEvent && event->kind == 1) {
+        // kHighLevelEvent: the event's class in the message and its ID in `where` (AEProcessAppleEvent reads both).
+        uint32_t cls = 0, id = 0;
+        if (auto p = event->params.find(fourCC("evcl")); p != event->params.end() && p->second.size() == 4)
+            cls = GuestMemory::inGuestOrder(*reinterpret_cast<const uint32_t *>(p->second.data()));
+        if (auto p = event->params.find(fourCC("evid")); p != event->params.end() && p->second.size() == 4)
+            id = GuestMemory::inGuestOrder(*reinterpret_cast<const uint32_t *>(p->second.data()));
+        c.mem.write<int16_t>(record, 23);
+        c.mem.write<uint32_t>(record + 2, cls);
+        c.mem.write<uint32_t>(record + 6, uint32_t(NSProcessInfo.processInfo.systemUptime * 60));
+        c.mem.write<uint32_t>(record + 10, id);
+        c.mem.write<uint16_t>(record + 14, 0);
+        return c.ret(1);
     } else if (event->cls == kClassWindow && event->kind == kWindowUpdate) {
         // updateEvt, the window its message: REALbasic takes ReceiveNextEvent's update so and answers it between
         // BeginUpdate and EndUpdate (MrBriscola).
@@ -7217,9 +7337,7 @@ B32_THUNK(_SetEventLoopTimerNextFireTime) {
 B32_THUNK(_InstallStandardEventHandler) { c.ret(0); }
 B32_THUNK(_IsEventInQueue) { c.ret(0); }
 B32_THUNK(_RemoveEventFromQueue) { c.ret(0); }
-// OSErr AEProcessAppleEvent(const EventRecord *): a high-level event's handler called, as
-// handler(const AppleEvent *, AppleEvent *reply, refcon). The AppleEvent is an AEDesc { descriptorType 'aevt',
-// dataHandle } whose handle holds the class and ID, which AEGetAttributePtr reads back.
+// OSErr AEProcessAppleEvent(const EventRecord *): a high-level event's handler called (callAppleEventHandler).
 B32_THUNK(_AEProcessAppleEvent) {
     GuestAddr record = c.args.ptr();
     if (!record || c.mem.read<int16_t>(record) != 23) return c.ret(uint32_t(int32_t(-1708)));  // errAEEventNotHandled
@@ -7228,16 +7346,7 @@ B32_THUNK(_AEProcessAppleEvent) {
     if (it == appleEventHandlers.end()) it = appleEventHandlers.find({cls, '****'});
     if (it == appleEventHandlers.end()) it = appleEventHandlers.find({'****', '****'});
     if (it == appleEventHandlers.end()) return c.ret(uint32_t(int32_t(-1708)));
-    GuestAddr data = c.heap.calloc(1, 8), dataHandle = c.heap.calloc(1, 4), event = c.heap.calloc(1, 8), reply = c.heap.calloc(1, 8);
-    c.mem.write<uint32_t>(data, cls);
-    c.mem.write<uint32_t>(data + 4, id);
-    c.mem.write<uint32_t>(dataHandle, data);
-    c.mem.write<uint32_t>(event, 'aevt');
-    c.mem.write<uint32_t>(event + 4, dataHandle);
-    c.mem.write<uint32_t>(reply, 'null');
-    log("AEProcessAppleEvent: '%c%c%c%c' '%c%c%c%c' to its handler", char(cls >> 24), char(cls >> 16), char(cls >> 8), char(cls),
-        char(id >> 24), char(id >> 16), char(id >> 8), char(id));
-    c.ret(uint32_t(c.cpu.call(it->second.first, {event, reply, it->second.second})));
+    c.ret(callAppleEventHandler(c, cls, id, it->second.first, it->second.second));
 }
 // OSErr AEGetAttributePtr(const AppleEvent *, AEKeyword, DescType desired, DescType *typeCode, void *data, Size max,
 // Size *actual): the event's class ('evcl') and ID ('evid'); errAEDescNotFound for any other, which is what a handler
@@ -7875,6 +7984,21 @@ B32_THUNK(_StillDown) {
 B32_THUNK(_WaitMouseUp) {
     if (pthread_main_np()) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
     c.ret(pressedButtons() & 1);
+}
+// Boolean WaitMouseMoved(Point initialGlobalMouse), a Drag Manager utility (TP40001375): whether a press becomes a
+// drag. Bridge32 waits while the button is held, and answers true once the mouse is more than 3 points from the
+// point given, false when the button comes up first. REALbasic asks it on a click in a text field (Motor Pants!'s
+// name field), and its absence ended the run.
+B32_THUNK(_WaitMouseMoved) {
+    int16_t v, h;
+    b32::appkit::splitPoint(c.args.u32(), v, h);
+    while (pressedButtons() & 1) {
+        NSPoint p = guestGlobalMouse();
+        if (std::abs(p.x - h) > 3 || std::abs(p.y - v) > 3) return c.ret(1);
+        if (pthread_main_np()) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+        else std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    c.ret(0);
 }
 // void CalcMenuSize(MenuRef): AppKit sizes its menus.
 B32_THUNK(_CalcMenuSize) { c.args.ptr(); }

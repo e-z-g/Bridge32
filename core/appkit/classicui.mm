@@ -1095,9 +1095,13 @@ B32_THUNK(_SetControlVisibility) {
 }
 B32_THUNK(_IdleControls) { c.args.ptr(); }
 // void MoveControl(ControlRef, short h, short v), SizeControl(ControlRef, short w, short h): redrawn where it is.
+// void MoveControl(ControlRef, SInt16 h, SInt16 v), SizeControl(ControlRef, SInt16 w, SInt16 h): a classic control's
+// rectangle, or a Carbon control's frame. REALbasic makes a tab panel's tabs control at 10000,10000 and moves it into
+// its window (Motor Pants!'s manager window), and left there, nothing on its page was drawn.
 B32_THUNK(_MoveControl) {
     GuestAddr ctl = c.args.ptr(), p = ctlRec(c, ctl);
     int h = int16_t(c.args.u32()), v = int16_t(c.args.u32());
+    if (b32::appkit::moveCarbonControl(ctl, h, v)) return;
     if (!p) return;
     bool visible = c.mem.read<uint8_t>(p + kVis);
     if (visible) eraseControl(c, ctl);
@@ -1108,6 +1112,7 @@ B32_THUNK(_MoveControl) {
 B32_THUNK(_SizeControl) {
     GuestAddr ctl = c.args.ptr(), p = ctlRec(c, ctl);
     int w = int16_t(c.args.u32()), h = int16_t(c.args.u32());
+    if (b32::appkit::sizeCarbonControl(ctl, w, h)) return;
     if (!p) return;
     bool visible = c.mem.read<uint8_t>(p + kVis);
     if (visible) eraseControl(c, ctl);
