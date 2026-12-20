@@ -1795,7 +1795,12 @@ B32_THUNK(_ATSUDrawText) {
         }
         if (context && line) {
             CGContextSaveGState(context);
-            CGContextSetTextMatrix(context, CGAffineTransformIdentity);
+            // Glyphs stand upright in a flipped context too, with (x, y) the baseline in its coordinates: FLTK
+            // 1.1 draws its labels with ATSU in its window's context flipped to run down from the top, and the
+            // Toy Cars vehicle editor's menus and labels were drawn upside down with an identity text matrix.
+            CGAffineTransform ctm = CGContextGetCTM(context);
+            bool flipped = ctm.a * ctm.d - ctm.b * ctm.c < 0;
+            CGContextSetTextMatrix(context, flipped ? CGAffineTransformMakeScale(1, -1) : CGAffineTransformIdentity);
             CGContextSetTextPosition(context, xArg == kUsePenLocation ? 0 : fixed(xArg), yArg == kUsePenLocation ? 0 : fixed(yArg));
             CTLineDraw(line, context);
             CGContextRestoreGState(context);
