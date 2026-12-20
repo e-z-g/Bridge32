@@ -226,6 +226,7 @@ const b32::CFunction kGzip[] = {
     {"gzclose", "i:h"},
     {"gzeof", "i:h"},
     {"gzrewind", "i:h"},
+    {"gzdirect", "i:h"},  // int gzdirect(gzFile): 1 when the file is read as it is, not gzip (libxml2: Bass Cat)
 };
 }  // namespace
 B32_C_FUNCTIONS(kGzip, zlibLibrary);

@@ -1049,6 +1049,27 @@ B32_OVERRIDE_WHEN(tracingFileManager, "fileExistsAtPath:") {
     o.c.ret(exists ? 1u : 0u);
 }
 
+// A wrapped bundle's Contents/Info.plist, read as a file through a stream or as data, is the one the program came
+// with, which tools/make-app.sh keeps as Contents/B32Guest/Info.plist, not the wrapper's (its executable Bridge32, the
+// B32Guest keys added). A GameSalad game checks its publishing_license, a signature over those bytes read with an
+// NSInputStream, and stopped at "Validation Failed" with the wrapper's (Bass Cat, 20 December 2026).
+namespace {
+bool readsWholeFiles(id receiver) {
+    for (Class c : {[NSInputStream class], [NSData class]})
+        if (object_isClass(receiver) ? [receiver isSubclassOfClass:c] : [receiver isKindOfClass:c]) return true;
+    return false;
+}
+NSString *programInfoPlist(NSString *path) {
+    if (![path isKindOfClass:[NSString class]] || ![path hasSuffix:@".app/Contents/Info.plist"]) return path;
+    NSString *kept = [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"B32Guest/Info.plist"];
+    return [NSFileManager.defaultManager fileExistsAtPath:kept] ? kept : path;
+}
+}  // namespace
+B32_OVERRIDE_WHEN(readsWholeFiles, "inputStreamWithFileAtPath:", "initWithFileAtPath:", "dataWithContentsOfFile:",
+                  "initWithContentsOfFile:") {
+    returnObject(o, sendSel(o, o.sel, programInfoPlist(o.bridge.toHost(o.args.ptr()))));
+}
+
 // --- NSTask -----------------------------------------------------------------------------------------------------
 // A task whose launch path is a program for the guest's CPU runs it in a copy of the launcher, as posix_spawn does
 // (core/thunks/spawn.cpp): macOS can't start an i386 or PowerPC program. Goban talks to GNU Go, the gnugo beside it in

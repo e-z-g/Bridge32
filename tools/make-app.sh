@@ -129,6 +129,10 @@ if [ -d "$input/Contents" ]; then
            [ -e "$out/Contents/$name" ] || ln -s "B32Guest/$name" "$out/Contents/$name" ;;
         esac
     done
+    # The program's Info.plist goes there unchanged as well. Bridge32 gives it to the program when it reads its
+    # bundle's Contents/Info.plist as a file (core/objc/overrides.mm), since the wrapper's is a merged one: a GameSalad
+    # game's publishing license is a signature over the bytes of its Info.plist (Bass Cat).
+    [ -f "$guest/Contents/Info.plist" ] && cp "$guest/Contents/Info.plist" "$out/Contents/B32Guest/Info.plist"
     # A program in the copy that lost its execute bit gets it back: a Steam download made with DepotDownloader
     # leaves them off, and Wine (TransGaming's Cider: GTA Vice City) checks Frameworks/wineserver with access(X_OK)
     # before starting it.
@@ -220,6 +224,7 @@ if [ -d "$input/Contents" ]; then
                [ -e "$out/Contents/$name" ] || ln -s "B32Guest/$name" "$out/Contents/$name" ;;
             esac
         done
+        [ -f "$g/Contents/Info.plist" ] && ln -s "$g/Contents/Info.plist" "$out/Contents/B32Guest/Info.plist"
         for item in "$g"/*; do
             [ "$(basename "$item")" = Contents ] || ln -s "$item" "$out/$(basename "$item")"
         done

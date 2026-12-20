@@ -11,6 +11,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -281,6 +282,93 @@ B32_THUNK(_sqlite3_exec) {
 }
 
 B32_THUNK(_sqlite3_free) { c.heap.free(c.args.ptr()); }
+
+// char *sqlite3_mprintf(const char *format, ...): printf with SQLite's conversions too, %q (a string with each '
+// doubled), %Q (the same in quotes) and %w (each " doubled), (NULL) for a null %q or %w and NULL for %Q as the host's
+// gives, and %z (a string, then freed). The result is on the guest heap, freed by the guest with sqlite3_free
+// (Treble Cat's scores). Width and precision apply to the plain conversions only.
+B32_THUNK(_sqlite3_mprintf) {
+    const char *format = c.mem.cstr(c.args.ptr());
+    c.args.beginVarArgs();
+    std::string out;
+    auto append = [&](const std::string &spec, auto value) {
+        int n = std::snprintf(nullptr, 0, spec.c_str(), value);
+        if (n <= 0) return;
+        std::string piece(size_t(n) + 1, '\0');
+        std::snprintf(piece.data(), piece.size(), spec.c_str(), value);
+        out.append(piece.c_str(), size_t(n));
+    };
+    for (const char *p = format; *p;) {
+        if (*p != '%') {
+            out += *p++;
+            continue;
+        }
+        p++;
+        std::string spec = "%";
+        while (*p && std::strchr("-+ #0!,", *p)) {
+            if (*p != '!' && *p != ',') spec += *p;  // SQLite's own flags: alternate float form, thousands
+            p++;
+        }
+        auto number = [&] {
+            if (*p == '*') {
+                p++;
+                spec += std::to_string(c.args.i32());
+                return;
+            }
+            while (*p >= '0' && *p <= '9') spec += *p++;
+        };
+        number();
+        if (*p == '.') {
+            spec += *p++;
+            number();
+        }
+        bool wide = false;
+        while (*p && std::strchr("hlqjztL", *p)) {
+            if (*p == 'q' || *p == 'j' || (*p == 'l' && p[1] == 'l')) {
+                wide = true;
+                if (*p == 'l') p++;
+            }
+            p++;
+        }
+        char conv = *p ? *p++ : '\0';
+        switch (conv) {
+        case '%': out += '%'; break;
+        case 'd': case 'i': case 'u': case 'x': case 'X': case 'o':
+            if (wide) append(spec + "ll" + conv, (long long)c.args.u64());
+            else append(spec + conv, c.args.i32());
+            break;
+        case 'c': append(spec + 'c', c.args.i32()); break;
+        case 'f': case 'e': case 'E': case 'g': case 'G': append(spec + conv, c.args.f64()); break;
+        case 'p': append("%#x", c.args.u32()); break;
+        case 's': case 'z': {
+            GuestAddr s = c.args.ptr();
+            append(spec + 's', s ? c.mem.cstr(s) : "");
+            if (conv == 'z' && s) c.heap.free(s);
+            break;
+        }
+        case 'q': case 'Q': case 'w': {
+            GuestAddr s = c.args.ptr();
+            if (!s) {
+                out += conv == 'Q' ? "NULL" : "(NULL)";
+                break;
+            }
+            char quote = conv == 'w' ? '"' : '\'';
+            if (conv == 'Q') out += '\'';
+            for (const char *t = c.mem.cstr(s); *t; t++) {
+                out += *t;
+                if (*t == quote) out += quote;
+            }
+            if (conv == 'Q') out += '\'';
+            break;
+        }
+        case 'n': c.args.ptr(); break;
+        default: break;
+        }
+    }
+    GuestAddr result = c.heap.alloc(uint32_t(out.size() + 1));
+    c.mem.copyIn(result, out.c_str(), out.size() + 1);
+    c.ret(result);
+}
 
 // const char *sqlite3_column_name(sqlite3_stmt *, int): copied like text.
 B32_THUNK(_sqlite3_column_name) {
