@@ -927,6 +927,11 @@ B32_THUNK(_DeleteTSMDocument) {
 }
 B32_THUNK(_TSMGetActiveDocument) { c.ret(activeTSMDocument); }
 B32_THUNK(_FixTSMDocument) { c.ret(0); }
+// OSStatus TSMProcessRawKeyEvent(EventRef): HIToolbox exports it, and no public header of the 10.4u to 10.6 SDKs
+// declares it. MDM Zinc's ZincEngine passes each key event's EventRef after handling the key itself, and ignores the
+// result (Factory Parking stopped at its first key). With no input method, nothing takes the key, so the call answers
+// eventNotHandledErr.
+B32_THUNK(_TSMProcessRawKeyEvent) { c.ret(uint32_t(-9874)); }
 B32_THUNK(_UseInputWindow) { c.ret(0); }
 // UInt32 GetCaretTime(void): the insertion point's blink, in ticks (half a second).
 B32_THUNK(_GetCaretTime) { c.ret(30); }
