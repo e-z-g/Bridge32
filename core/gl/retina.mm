@@ -120,6 +120,28 @@ struct Boxes {
 std::mutex boxesLock;
 std::unordered_map<CGLContextObj, Boxes> boxesByContext;
 
+// Display lists compiled with a viewport or scissor box in them, and the scale it went in at. A list compiled at scale
+// 2 and called after the drop to scale 1 puts the doubled box to the host; the box goes again in points after the
+// call. Annex (MegaGlest) compiles its viewport into the lists that set up each frame's 3D and 2D drawing.
+struct ListBoxes {
+    GLint viewport[4] = {0, 0, 0, 0}, scissor[4] = {0, 0, 0, 0};
+    bool viewportSet = false, scissorSet = false;
+    int scale = 1;
+};
+std::mutex listsLock;
+std::unordered_map<GLuint, ListBoxes> boxesByList;
+// The list being compiled, if any, with a box the program gives now: recorded with the scale it goes in at.
+void recordListBox(GLenum which, const GLint box[4]) {
+    GLint list = 0;
+    glGetIntegerv(GL_LIST_INDEX, &list);
+    if (!list) return;
+    std::lock_guard<std::mutex> guard(listsLock);
+    ListBoxes &boxes = boxesByList[GLuint(list)];
+    boxes.scale = drawScale();
+    if (which == GL_VIEWPORT) std::memcpy(boxes.viewport, box, sizeof boxes.viewport), boxes.viewportSet = true;
+    else std::memcpy(boxes.scissor, box, sizeof boxes.scissor), boxes.scissorSet = true;
+}
+
 void applyViewport(const GLint box[4], int scale) { glViewport(box[0] * scale, box[1] * scale, box[2] * scale, box[3] * scale); }
 void applyScissor(const GLint box[4], int scale) { glScissor(box[0] * scale, box[1] * scale, box[2] * scale, box[3] * scale); }
 
@@ -377,6 +399,7 @@ RETINA_THUNK(_glViewport) {
         boxes.viewportSet = true;
         if (drawingOnScreen()) boxes.appliedScale = contextScale();
     }
+    recordListBox(GL_VIEWPORT, box);
     if (tracing())
         log("Retina: glViewport %d %d %d %d on framebuffer %d at scale %d (context %d)", box[0], box[1], box[2], box[3],
             binding(kDrawFramebufferBinding), drawScale(), contextScale());
@@ -391,6 +414,7 @@ RETINA_THUNK(_glScissor) {
         boxes.scissorSet = true;
         if (drawingOnScreen()) boxes.appliedScale = contextScale();
     }
+    recordListBox(GL_SCISSOR_BOX, box);
     applyScissor(box, drawScale());
 }
 RETINA_THUNK(_glLineWidth) { glLineWidth(c.args.f32() * float(drawScale())); }
@@ -405,6 +429,30 @@ RETINA_THUNK(_glPopAttrib) {
         boxes = Boxes();
         boxes.popped = true;
     }
+}
+RETINA_THUNK(_glNewList) {
+    GLuint list = c.args.u32();
+    GLenum mode = c.args.u32();
+    {
+        std::lock_guard<std::mutex> guard(listsLock);
+        boxesByList.erase(list);
+    }
+    glNewList(list, mode);
+}
+RETINA_THUNK(_glCallList) {
+    GLuint list = c.args.u32();
+    glCallList(list);
+    ListBoxes boxes;
+    {
+        std::lock_guard<std::mutex> guard(listsLock);
+        auto it = boxesByList.find(list);
+        if (it == boxesByList.end()) return;
+        boxes = it->second;
+    }
+    int scale = drawScale();
+    if (boxes.scale == scale) return;
+    if (boxes.viewportSet) applyViewport(boxes.viewport, scale);
+    if (boxes.scissorSet) applyScissor(boxes.scissor, scale);
 }
 RETINA_THUNK(_glBindFramebuffer) { bindFramebuffer(c, glBindFramebuffer); }
 RETINA_THUNK(_glBindFramebufferEXT) { bindFramebuffer(c, glBindFramebufferEXT); }
