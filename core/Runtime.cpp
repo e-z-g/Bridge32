@@ -766,6 +766,21 @@ size_t Runtime::loadGuestLibrary(const std::string &path) {
     // Its ObjC classes, categories and selectors (SDL2's app delegate...).
     bridge_->setupImage(lib);
     log("loaded guest library %s at 0x%08x", path.c_str(), lib.slide);
+#if !defined(B32_GUEST_PPC)
+    // OpenSSL 0.9.7 and 0.9.8: CRYPTO_lock and CRYPTO_thread_id jump to Bridge32's (core/thunks/libcrypto.cpp), so the
+    // library's locks are real ones even where the program sets no callbacks (Final Fury).
+    if (std::string_view(path).substr(path.rfind('/') + 1).rfind("libcrypto.0.9.", 0) == 0) {
+        for (const char *name : {"_CRYPTO_lock", "_CRYPTO_thread_id"}) {
+            auto fn = lib.exports.find(name);
+            if (fn == lib.exports.end() || !mem_->isMapped(fn->second + 6)) continue;
+            GuestAddr stub = thunks_->stubFor(std::string("___b32") + name);
+            uint8_t code[7] = {0xB8, 0, 0, 0, 0, 0xFF, 0xE0};  // mov eax, stub; jmp eax
+            std::memcpy(code + 1, &stub, 4);
+            mem_->copyIn(fn->second, code, sizeof code);
+        }
+        log("OpenSSL: %s locks through Bridge32's mutexes", path.c_str());
+    }
+#endif
     libraries_.push_back(std::move(lib));
     librariesByPath_[path] = libraries_.size() - 1;
     return libraries_.size() - 1;
