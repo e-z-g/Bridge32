@@ -337,9 +337,22 @@ static CFURLRef originalForWrapper(CFURLRef url) {
     if (!url || !original) return nullptr;
     if (!original.absolutePath) original = [main.bundlePath stringByAppendingPathComponent:original];
     NSString *path = [((__bridge NSURL *)url).path stringByStandardizingPath];
-    if (![path isEqualToString:[main.bundlePath stringByStandardizingPath]]) return nullptr;
+    NSString *bundle = [main.bundlePath stringByStandardizingPath];
+    // A file inside the wrapper is answered with the same file in the original, where it is there: make-app.sh takes
+    // the guest's signatures off the copy, and StarCraft 1.18 checks its libClientSdk.dylib's signature at start.
+    NSString *inside = nil;
+    if ([path hasPrefix:[bundle stringByAppendingString:@"/"]]) inside = [path substringFromIndex:bundle.length + 1];
+    else if (![path isEqualToString:bundle]) return nullptr;
     NSBundle *source = [NSBundle bundleWithPath:original];
     if (!source || ![source.bundleIdentifier isEqualToString:main.bundleIdentifier]) return nullptr;
+    if (inside) {
+        // Standardizing resolves "MacOS/.." through the wrapper's links, into B32Guest, the guest's Contents.
+        if ([inside hasPrefix:@"Contents/B32Guest/"])
+            inside = [@"Contents/" stringByAppendingString:[inside substringFromIndex:@"Contents/B32Guest/".length]];
+        NSString *file = [original stringByAppendingPathComponent:inside];
+        if (![NSFileManager.defaultManager fileExistsAtPath:file]) return nullptr;
+        return (__bridge CFURLRef)[NSURL fileURLWithPath:file];
+    }
     return (__bridge CFURLRef)[NSURL fileURLWithPath:original];
 }
 // OSStatus SecStaticCodeCreateWithPath(CFURLRef path, SecCSFlags flags, SecStaticCodeRef *staticCode)
@@ -356,6 +369,7 @@ B32_THUNK(_SecStaticCodeCreateWithPath) {
     }
     SecStaticCodeRef code = nullptr;
     OSStatus status = url ? SecStaticCodeCreateWithPath(url, flags, &code) : errSecCSInvalidObjectRef;
+    b32::log("SecStaticCodeCreateWithPath(%s) = %d", url ? [((__bridge NSURL *)url).path UTF8String] : "null", int(status));
     if (out) c.mem.write<uint32_t>(out, code ? c.rt.bridge().toGuest((id)code) : 0);
     c.ret(uint32_t(status));
 }
