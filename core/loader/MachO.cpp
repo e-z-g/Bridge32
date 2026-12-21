@@ -454,8 +454,6 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
         cmd += lc.cmdsize;
     }
 
-    if (onDylibs) onDylibs(image.dylibs, image.rpaths, path);
-
     if (image.hasMain) {
         // entryoff is a file offset; turn it into the address in __TEXT.
         for (const auto &seg : segments)
@@ -471,7 +469,7 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
     // template instantiations, inline functions) are bound like imports but
     // resolve to the image itself.
     std::unordered_map<std::string, GuestAddr> &defined = image.exports;
-    std::unordered_set<std::string> weak;  // the definitions marked N_WEAK_DEF
+    std::unordered_set<std::string> &weak = image.weakExports;
     for (uint32_t i = 0; i < symtab.nsyms; i++) {
         struct nlist sym;
         sym = fetch<decltype(sym)>(slice + symtab.symoff + i * sizeof sym);
@@ -493,6 +491,11 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
         defined.emplace(name, addr);
         if (sym.n_desc & N_WEAK_DEF) weak.insert(name);
     }
+    // dyld coalesces weak definitions in load order, the main program first, so its copies are registered before its
+    // libraries load and bind. A library's strong definition still wins (Runtime::makeLoader).
+    if (header.filetype == MH_EXECUTE && onWeakDefinition)
+        for (const std::string &name : weak) onWeakDefinition(name, defined.at(name));
+    if (onDylibs) onDylibs(image.dylibs, image.rpaths, path);
 
     // A slid image's own pointers move with it: rebase opcodes (iOS 4+) or
     // local relocations (older images).

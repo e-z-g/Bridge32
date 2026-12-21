@@ -543,7 +543,15 @@ std::string Runtime::findGuestLibrary(const std::string &installName, const std:
 
 MachOLoader Runtime::makeLoader() {
     MachOLoader loader(*mem_, [this](const std::string &s) { return resolve(s); });
+    // dyld binds every weak copy of a name to a loaded library's strong definition of it, where one exists, and
+    // otherwise to the first weak copy in load order, the main program's (MachOLoader::load registers its copies
+    // first). A program built with GCC's headers defines std::out_of_range's type_info weakly, libc++abi defines it
+    // too (weakly in Apple's build, strongly in LLVM's) and throws with the copy it is bound to, and a catch matches
+    // by address.
     loader.onWeakDefinition = [this](const std::string &symbol, GuestAddr definition) {
+        for (const Image &lib : libraries_)
+            if (auto it = lib.exports.find(symbol); it != lib.exports.end() && !lib.weakExports.count(symbol))
+                return it->second;
         return weakDefinitions_.emplace(symbol, definition).first->second;
     };
     loader.onDylibs = [this](const std::vector<std::string> &dylibs, const std::vector<std::string> &rpaths, const std::string &path) {
@@ -557,6 +565,10 @@ MachOLoader Runtime::makeLoader() {
         const auto &exports = libraries_[lib->second].exports;
         auto it = exports.find(symbol);
         if (it == exports.end()) return 0;
+        // A weak definition is bound where every copy of it is (onWeakDefinition): libstdc++ throws std::out_of_range
+        // with the type_info it imports from Apple's libc++abi, which defines it weakly, as the program does.
+        if (libraries_[lib->second].weakExports.count(symbol))
+            if (auto shared = weakDefinitions_.find(symbol); shared != weakDefinitions_.end()) return shared->second;
         return isConstructorOrDestructor(symbol) ? thisReturning(it->second) : it->second;
     };
     // An import that got a stub nothing stands behind is remembered, for the image that defines it.

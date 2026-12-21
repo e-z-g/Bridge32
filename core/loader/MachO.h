@@ -13,6 +13,7 @@
 
 #include <functional>
 #include <unordered_map>
+#include <unordered_set>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,8 @@ struct Image {
     uint32_t bindCount = 0;
     // External definitions (slid), which other images bind to.
     std::unordered_map<std::string, GuestAddr> exports;
+    // The external definitions marked N_WEAK_DEF, which a strong definition of the same name in another image wins over.
+    std::unordered_set<std::string> weakExports;
     // The few local (non-external) functions Bridge32 changes in a program, by name (kWantedLocals in MachO.cpp).
     std::unordered_map<std::string, GuestAddr> locals;
 
