@@ -20,6 +20,7 @@
 #include <cstring>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 #include <ffi/ffi.h>
 
@@ -873,7 +874,11 @@ struct GuestTimer {
     GuestAddr callout;
     GuestAddr info;
     GuestAddr timer;  // the guest's reference to the timer
+    uint32_t context[5];  // the guest's context as it gave it, for CFRunLoopTimerGetContext
 };
+
+std::mutex guestTimersLock;
+std::unordered_set<GuestTimer *> guestTimers;
 
 void timerFired(CFRunLoopTimerRef, void *data) {
     auto *t = static_cast<GuestTimer *>(data);
@@ -884,20 +889,45 @@ void timerFired(CFRunLoopTimerRef, void *data) {
 // CFRunLoopTimerRef CFRunLoopTimerCreate(CFAllocatorRef, CFAbsoluteTime fireDate,
 //     CFTimeInterval interval, CFOptionFlags, CFIndex order, CFRunLoopTimerCallBack,
 //     CFRunLoopTimerContext *)
-// The guest context is { version, info, retain, release, copyDescription }; only
-// info is kept (games pass plain pointers).
+// The guest context is { version, info, retain, release, copyDescription }. The timer calls back with info alone
+// (games pass plain pointers), and the five words are kept for CFRunLoopTimerGetContext.
 B32_THUNK(_CFRunLoopTimerCreate) {
     c.args.ptr();
     CFAbsoluteTime fireDate = c.args.f64();
     CFTimeInterval interval = c.args.f64();
     CFOptionFlags flags = c.args.u32();
     CFIndex order = c.args.i32();
-    auto *t = new GuestTimer{c.args.ptr(), 0, 0};
-    if (GuestAddr context = c.args.ptr()) t->info = c.mem.read<uint32_t>(context + 4);
+    auto *t = new GuestTimer{c.args.ptr(), 0, 0, {}};
+    if (GuestAddr context = c.args.ptr()) {
+        for (int i = 0; i < 5; i++) t->context[i] = c.mem.read<uint32_t>(context + 4 * i);
+        t->info = t->context[1];
+    }
+    {
+        std::lock_guard<std::mutex> lock(guestTimersLock);
+        guestTimers.insert(t);
+    }
     CFRunLoopTimerContext context = {0, t, nullptr, nullptr, nullptr};
     CFRunLoopTimerRef timer = CFRunLoopTimerCreate(nullptr, fireDate, interval, flags, order, timerFired, &context);
     t->timer = bridge(c).toGuest((id)timer);
     c.ret(t->timer);
+}
+
+// void CFRunLoopTimerGetContext(CFRunLoopTimerRef, CFRunLoopTimerContext *): the guest's context as
+// CFRunLoopTimerCreate had it (Velvet Assassin's eON timers). A timer made some other way, by NSTimer and the
+// like, gives a context of zeros.
+B32_THUNK(_CFRunLoopTimerGetContext) {
+    auto timer = (__bridge CFRunLoopTimerRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!out) return;
+    uint32_t words[5] = {};
+    if (timer) {
+        CFRunLoopTimerContext host = {};
+        CFRunLoopTimerGetContext(timer, &host);
+        auto *t = static_cast<GuestTimer *>(host.info);
+        std::lock_guard<std::mutex> lock(guestTimersLock);
+        if (guestTimers.count(t)) std::copy(t->context, t->context + 5, words);
+    }
+    for (int i = 0; i < 5; i++) c.mem.write<uint32_t>(out + 4 * i, words[i]);
 }
 
 // --- sockets ----------------------------------------------------------------------------------------

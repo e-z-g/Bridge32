@@ -245,6 +245,34 @@ B32_THUNK(_freeifaddrs) {
     }
 }
 
+// struct if_nameindex *if_nameindex(void): an array of guest { if_index, if_name } pairs, 8 bytes
+// each, ending in a zero pair, with each name in its own allocation.
+B32_THUNK(_if_nameindex) {
+    struct if_nameindex *list = ::if_nameindex();
+    if (!list) {
+        setGuestErrno(c, errno);
+        c.ret(0);
+        return;
+    }
+    size_t count = 0;
+    while (list[count].if_index) count++;
+    GuestAddr array = c.heap.calloc(count + 1, 8);
+    for (size_t i = 0; i < count; i++) {
+        c.mem.write<uint32_t>(array + 8 * i, list[i].if_index);
+        c.mem.write<uint32_t>(array + 8 * i + 4, guestString(c, list[i].if_name));
+    }
+    ::if_freenameindex(list);
+    c.ret(array);
+}
+
+B32_THUNK(_if_freenameindex) {
+    GuestAddr array = c.args.ptr();
+    if (!array) return;
+    for (GuestAddr entry = array; c.mem.read<uint32_t>(entry); entry += 8)
+        if (GuestAddr name = c.mem.read<uint32_t>(entry + 4)) c.heap.free(name);
+    c.heap.free(array);
+}
+
 // --- addresses --------------------------------------------------------------------------------
 
 B32_THUNK(_inet_addr) { c.ret(::inet_addr(c.mem.cstr(c.args.ptr()))); }

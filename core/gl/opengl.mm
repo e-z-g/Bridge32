@@ -11,6 +11,7 @@
 #include "core/thunks/CTable.h"
 
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl.h>
 #include <map>
@@ -759,7 +760,11 @@ B32_OVERRIDE_WHEN(isPixelFormat, "initWithAttributes:") {
     }
     out.push_back(0);
     NSOpenGLPixelFormat *format = [(NSOpenGLPixelFormat *)o.receiver initWithAttributes:out.data()];
-    if (!format) log("NSOpenGLPixelFormat refused the guest's attributes");
+    if (!format) {
+        std::string text;
+        for (size_t i = 0; i + 1 < out.size(); i++) text += (i ? " " : "") + std::to_string(out[i]);
+        log("NSOpenGLPixelFormat refused the guest's attributes (as sent: %s)", text.c_str());
+    }
     o.c.ret(o.bridge.toGuest(format));
 }
 
@@ -960,6 +965,14 @@ void snapshotIfAsked() {
         glCheckFramebufferStatus(GL_FRAMEBUFFER), current, object_getClassName(current.view), current.view.window,
         current.view.window.isVisible, current.view.window.isOnActiveSpace, NSStringFromRect(current.view.window.frame).UTF8String,
         NSApp.isHidden, current.view.layer, glGetString(GL_RENDERER));
+    // Where the context's view sits, for a picture drawn and flushed that never shows: whether the view is hidden,
+    // empty or out of its window's content.
+    if (NSView *view = current.view; view && frames <= every)
+        log("frame %d: view frame %s, in its window %s, hidden %d, superview %s, the window's content view %s, %lu subviews "
+            "there", frames, NSStringFromRect(view.frame).UTF8String,
+            NSStringFromRect([view convertRect:view.bounds toView:nil]).UTF8String, view.isHiddenOrHasHiddenAncestor,
+            object_getClassName(view.superview), object_getClassName(view.window.contentView),
+            (unsigned long)view.window.contentView.subviews.count);
     if (w <= 0 || h <= 0) return;
     // Opaque, as the screen shows it: what a game leaves in alpha (a glow's strength, nothing at all) isn't
     // part of the picture.
@@ -1086,6 +1099,10 @@ B32_OVERRIDE_WHEN(isOpenGLContext, "flushBuffer") {
     countPresent();
     snapshotIfAsked();
     [(NSOpenGLContext *)o.receiver flushBuffer];
+    // A view is layer-backed, and its context's picture reaches the screen through the layer, in a Core Animation
+    // transaction. On a thread with no run loop nothing commits that transaction: eON's games draw and flush on the
+    // thread of the Windows program, and the window stayed black (Velvet Assassin).
+    if (!NSThread.isMainThread) [CATransaction flush];
     b32::gl::retinaAfterPresent();
 }
 B32_THUNK(_CGLFlushDrawable) {
