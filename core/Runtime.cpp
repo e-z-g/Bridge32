@@ -614,8 +614,9 @@ void Runtime::loadLinkedLibraries(const std::vector<std::string> &dylibs, const 
     for (const auto &d : dylibs) {
         if (d.rfind("/System/Library/Frameworks/", 0) == 0) {
             // A system framework whose i386 build is in a guest library folder (Name.framework/... there) runs as
-            // guest code instead: High Sierra's GLUT, which has the whole API (fonts, shapes, menus, game mode) where
-            // core/appkit/glut.mm has the 21 calls one game made. Its exports come before the thunks (resolve).
+            // guest code instead: High Sierra's GLUT, which also has GLE's tubes and the sphere-map calls that
+            // core/appkit/glut.mm leaves out (it has the rest of the API, with freeglut's shapes and fonts). Its exports
+            // come before the thunks (resolve).
             std::string base = d.substr(d.rfind('/') + 1), copy;
             if (size_t framework = d.rfind("/" + base + ".framework/"); framework != std::string::npos)
                 for (const auto &dir : guestLibraryDirs_)
@@ -624,9 +625,9 @@ void Runtime::loadLinkedLibraries(const std::vector<std::string> &dylibs, const 
                         break;
                     }
             // Only for a program that names one of the framework's calls Bridge32 has no thunk for (its symbols begin
-            // with the framework's name in small letters: _glut...): International Snooker 2012, which glut.mm was
-            // written for, stops under High Sierra's GLUT ("redisplay needed for window 1, but no display callback":
-            // the window is drawn before glutMainLoop here), while kiki, which calls glutSolidCube, runs on it.
+            // with the framework's name in small letters: _glut...), so no program met so far uses it. International
+            // Snooker 2012, which glut.mm was written for, stopped under High Sierra's GLUT ("redisplay needed for
+            // window 1, but no display callback": the window is drawn before glutMainLoop here).
             // A framework macOS no longer has at all, Python 2.5 (Blender 2.49's player, Dead Cyborg), runs from its
             // guest copy whatever the program calls.
             if (!copy.empty() && !dlopen(d.c_str(), RTLD_LAZY | RTLD_GLOBAL)) {

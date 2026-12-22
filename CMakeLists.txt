@@ -240,6 +240,14 @@ if(B32_MAC)
     # The PowerPC guest's values are converted to and from big-endian field by field; its sample data passes as
     # it is, in the byte order its stream format names.
     target_sources(b32core PRIVATE core/audio/audiounit.mm core/audio/audioqueue.mm core/audio/openal.mm core/audio/soundmanager.mm)
+    # GLUT's shapes, teapot and fonts (core/appkit/glut.mm), freeglut 2.8.0's files as they are, against the stand-in
+    # headers in external/freeglut/b32.
+    set(B32_FREEGLUT external/freeglut/freeglut_geometry.c external/freeglut/freeglut_teapot.c
+        external/freeglut/freeglut_font.c external/freeglut/freeglut_font_data.c external/freeglut/freeglut_stroke_roman.c
+        external/freeglut/freeglut_stroke_mono_roman.c)
+    target_sources(b32core PRIVATE ${B32_FREEGLUT})
+    set_source_files_properties(${B32_FREEGLUT} PROPERTIES
+        INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/external/freeglut/b32" COMPILE_OPTIONS "-w")
     target_link_libraries(b32core PUBLIC "-framework AppKit" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreLocation"
         "-framework QuartzCore" "-framework CoreData" "-framework OpenGL" "-framework ImageIO"
         "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreAudio" "-framework ApplicationServices" "-framework CoreVideo" "-framework GameController" "-framework Carbon" "-framework CoreServices" "-framework IOKit")

@@ -179,14 +179,25 @@ void dropToOne(const char *why) {
     }
     NSOpenGLContext *context = [NSOpenGLContext currentContext];
     NSView *view = context.view;
-    if (view) {
-        // The view's getter answers NO from now on (below); its setter has AppKit make the surface again.
-        if (NSThread.isMainThread)
-            view.wantsBestResolutionOpenGLSurface = NO;
-        else
-            dispatch_async(dispatch_get_main_queue(), ^{ view.wantsBestResolutionOpenGLSurface = NO; });
-        [context update];
-    }
+    // Every view's getter answers NO from now on (below); its setter has AppKit make the surface again. The current
+    // context's view first, then every view of the program's windows: a program with several OpenGL windows draws
+    // in the others too (Plasma Pong's first text went to its first window, and it plays in its game mode window).
+    void (^remake)() = ^{
+        if (view) view.wantsBestResolutionOpenGLSurface = NO;
+        for (NSWindow *window in NSApp.windows) {
+            NSMutableArray<NSView *> *views = [NSMutableArray array];
+            if (window.contentView) [views addObject:window.contentView];
+            while (views.count) {
+                NSView *v = views.lastObject;
+                [views removeLastObject];
+                [views addObjectsFromArray:v.subviews];
+                if (v != view) v.wantsBestResolutionOpenGLSurface = NO;
+            }
+        }
+    };
+    if (NSThread.isMainThread) remake();
+    else dispatch_async(dispatch_get_main_queue(), remake);
+    if (view) [context update];
     reapplyBoxes();
 }
 
@@ -313,6 +324,11 @@ struct Replacing {
 }  // namespace
 
 namespace b32::gl {
+// Pixels drawn on the screen by Bridge32 for the program, as glBitmap draws them (GLUT's bitmap fonts,
+// core/appkit/glut.mm): the program drops to scale 1 first.
+void screenPixelsDrawn(const char *why) {
+    if (drawScale() > 1) dropToOne(why);
+}
 // The viewport or scissor box the program set, for glGet: false when it set none (the host's answer stands).
 bool retinaBox(GLenum name, GLint out[4]) {
     if (name != GL_VIEWPORT && name != GL_SCISSOR_BOX) return false;
