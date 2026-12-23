@@ -322,8 +322,59 @@ void blit(Call &c, void (*blitFn)(GLint, GLint, GLint, GLint, GLint, GLint, GLin
     GLbitfield mask = c.args.u32();
     GLenum filter = c.args.u32();
     int from = readScale(), to = drawScale();
+    // A multisampled framebuffer can be copied only at the same size (GL_INVALID_OPERATION otherwise), so the screen's
+    // pixels, read at its scale for a framebuffer in points, are resolved at their size first. Velvet Assassin (eON)
+    // copies its antialiased screen into a texture to light each scene, and its world was black.
+    if (from > 1 && to == 1) {
+        GLint drawing = binding(kDrawFramebufferBinding);
+        glBindFramebuffer(kDrawFramebuffer, 0);
+        bool multisampled = binding(GL_SAMPLE_BUFFERS) > 0;
+        glBindFramebuffer(kDrawFramebuffer, GLuint(drawing));
+        if (multisampled && (mask & ~GLbitfield(GL_COLOR_BUFFER_BIT))) {  // no depth in the resolved copy
+            dropToOne("the depth of a multisampled screen is copied");
+            from = 1;
+        } else if (multisampled) {
+            GLint left = std::max(0, std::min(box[0], box[2])) * from, bottom = std::max(0, std::min(box[1], box[3])) * from;
+            GLint right = std::max(box[0], box[2]) * from, top = std::max(box[1], box[3]) * from;
+            GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+            if (scissor) glDisable(GL_SCISSOR_TEST);
+            ReadTargets *targets;
+            {
+                std::lock_guard<std::mutex> guard(targetsLock);
+                targets = &targetsByContext[CGLGetCurrentContext()];
+            }
+            sizeTarget(targets->resolved, std::max(right, targets->resolved.width), std::max(top, targets->resolved.height));
+            glBindFramebuffer(kDrawFramebuffer, targets->resolved.framebuffer);
+            glBlitFramebuffer(left, bottom, right, top, left, bottom, right, top, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            glBindFramebuffer(kReadFramebuffer, targets->resolved.framebuffer);
+            glBindFramebuffer(kDrawFramebuffer, GLuint(drawing));
+            if (scissor) glEnable(GL_SCISSOR_TEST);
+            glBlitFramebuffer(box[0] * from, box[1] * from, box[2] * from, box[3] * from, box[4], box[5], box[6], box[7], mask, GL_LINEAR);
+            glBindFramebuffer(kReadFramebuffer, 0);
+            return;
+        }
+    }
     for (int i = 0; i < 4; i++) box[i] *= from, box[4 + i] *= to;
     blitFn(box[0], box[1], box[2], box[3], box[4], box[5], box[6], box[7], mask, filter);
+    static const bool checkGL = getenv("B32_GL_ERRORS") != nullptr;
+    static int told = 0;
+    if (!checkGL || told >= 20) return;
+    if (GLenum error = glGetError()) {
+        told++;
+        auto attachment = [](GLenum target, GLenum point) {
+            GLint kind = 0, name = 0;
+            glGetFramebufferAttachmentParameteriv(target, point, 0x8CD0, &kind);
+            if (kind) glGetFramebufferAttachmentParameteriv(target, point, 0x8CD1, &name);
+            glGetError();
+            return std::to_string(name) + (kind == GL_TEXTURE ? " (texture)" : kind ? " (renderbuffer)" : " (none)");
+        };
+        GLint reading = binding(kReadFramebufferBinding), drawing = binding(kDrawFramebufferBinding), samples = binding(GL_SAMPLES);
+        log("GL error 0x%04x from a blit of mask 0x%x, filter 0x%x: framebuffer %d (status 0x%x, color %s, depth %s) %d,%d to %d,%d into "
+            "framebuffer %d (status 0x%x, color %s, depth %s, %d samples) %d,%d to %d,%d",
+            error, mask, filter, reading, glCheckFramebufferStatus(kReadFramebuffer), attachment(kReadFramebuffer, kColorAttachment0).c_str(),
+            attachment(kReadFramebuffer, 0x8D00).c_str(), box[0], box[1], box[2], box[3], drawing, glCheckFramebufferStatus(kDrawFramebuffer),
+            attachment(kDrawFramebuffer, kColorAttachment0).c_str(), attachment(kDrawFramebuffer, 0x8D00).c_str(), samples, box[4], box[5], box[6], box[7]);
+    }
 }
 
 // -[NSView wantsBestResolutionOpenGLSurface]: YES for a program told scale 1, until it drops to 1.

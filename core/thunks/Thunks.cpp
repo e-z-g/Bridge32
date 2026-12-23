@@ -1,5 +1,6 @@
 #include "Thunks.h"
 
+#include <dlfcn.h>
 #include <algorithm>
 #include <cstring>
 #include <set>
@@ -213,6 +214,12 @@ void ThunkTable::dispatch(Runtime &rt, Cpu &cpu, uint32_t index) {
         return;
     }
     fn(call);
+    // B32_GL_ERRORS=1: the error a GL call written by hand raises (the table's calls check theirs, CTable.mm).
+    static const bool checkGL = getenv("B32_GL_ERRORS") != nullptr;
+    if (checkGL && std::strncmp(name, "_gl", 3) == 0 && std::strcmp(name, "_glGetError") != 0) {
+        static auto getError = reinterpret_cast<uint32_t (*)()>(dlsym(RTLD_DEFAULT, "glGetError"));
+        if (uint32_t error = getError ? getError() : 0) log("GL error 0x%04x from %s (from 0x%08x)", error, name + 1, cpu.returnAddress());
+    }
 }
 
 std::string ThunkTable::nameOf(uint32_t index) const {
