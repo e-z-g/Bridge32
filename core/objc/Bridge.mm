@@ -478,6 +478,12 @@ const char *Bridge::selName(GuestAddr sel) {
     return nameBySel_.find(guestSel(rt_.mem().cstr(sel)))->second.c_str();
 }
 
+const char *Bridge::internedSelName(GuestAddr sel) {
+    std::lock_guard guard(lock_);
+    auto it = nameBySel_.find(sel);
+    return it == nameBySel_.end() ? nullptr : it->second.c_str();
+}
+
 SEL Bridge::hostSel(GuestAddr sel) { return sel_registerName(selName(sel)); }
 
 // --- classes ----------------------------------------------------------------

@@ -127,6 +127,7 @@ public:
     GuestAddr guestSel(SEL sel);
     SEL hostSel(GuestAddr sel);
     const char *selName(GuestAddr sel);
+    const char *internedSelName(GuestAddr sel);  // null for a selector string the guest built itself
 
     // Object conversion in both directions. Identity is preserved: the same
     // host object always maps to the same guest address and back.

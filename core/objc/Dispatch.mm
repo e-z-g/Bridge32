@@ -558,11 +558,43 @@ std::string floatText(uint32_t w) {
 }
 }  // namespace
 
+namespace {
+// What a send to a host class came to, for the next one of the same selector: its name, whether an override is
+// registered for it, the guest method behind the class's method when there is one, and the prepared call. Used only
+// while the runtime gives the same implementation, so a method added, exchanged or observed since is seen. A guest class
+// is made with one method list per method, and class_getInstanceMethod went through them all for every send to an
+// object the host observes: DOSBox's loop in Boxer (Nam) sends its observed emulator about 18 messages a turn, and the
+// search was a tenth of the program's time.
+struct SendPlan {
+    Class cls = nil;
+    GuestAddr sel = 0;
+    const char *name = nullptr;
+    SEL hsel = nullptr;
+    IMP imp = nullptr;
+    bool overridden = false;
+    GuestAddr guestImp = 0;
+    HostCall *call = nullptr;
+    std::string types;
+};
+SendPlan *sendPlan(Bridge &bridge, Class cls, GuestAddr sel) {
+    static thread_local std::vector<SendPlan> plans(1024);
+    SendPlan &plan = plans[((uintptr_t(cls) >> 4) ^ (sel >> 2) ^ (sel >> 12)) & 1023];
+    if (plan.cls == cls && plan.sel == sel && class_getMethodImplementation(cls, plan.hsel) == plan.imp) return &plan;
+    const char *name = bridge.internedSelName(sel);
+    if (!name || !cls) return nullptr;
+    SEL hsel = sel_registerName(name);
+    IMP imp = class_getMethodImplementation(cls, hsel);
+    plan = SendPlan{cls, sel, name, hsel, imp, overrides().count(name) != 0, trampolineGuestImp(imp), nullptr, {}};
+    return &plan;
+}
+}  // namespace
+
 void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo *superInfo, bool stret, IMP direct) {
     GuestMemory &mem = rt_.mem();
     id recv = toHost(receiver);
-    const char *name = selName(sel);
-    SEL hsel = sel_registerName(name);
+    SendPlan *plan = recv && !direct ? sendPlan(*this, superInfo ? superInfo->host : object_getClass(recv), sel) : nullptr;
+    const char *name = plan ? plan->name : selName(sel);
+    SEL hsel = plan ? plan->hsel : sel_registerName(name);
     blocks::HostSendScope sendScope(name);  // for a guest block argument with no signature (Blocks.mm)
     // B32_TRACE_SENDS=1 logs every guest-to-host message.
     static const bool trace = getenv("B32_TRACE_SENDS") != nullptr;
@@ -575,10 +607,10 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
     // runs here in the guest, as the guest's own runtime would run it, rather
     // than through the host and back: that would hand it host pointers for
     // its out-parameters (NSError **).
-    if (recv && (direct || !overridesGuestCategory(name, recv))) {
-        IMP target = direct ? direct
-                            : class_getMethodImplementation(superInfo ? superInfo->host : object_getClass(recv), hsel);
-        if (GuestAddr guestImp = trampolineGuestImp(target)) {
+    if (recv && (direct || (plan && !plan->overridden) || !overridesGuestCategory(name, recv))) {
+        GuestAddr guestImp = plan ? plan->guestImp
+                                  : trampolineGuestImp(direct ? direct : class_getMethodImplementation(superInfo ? superInfo->host : object_getClass(recv), hsel));
+        if (guestImp) {
             c.cpu.setArg(stret ? 1 : 0, receiver);
             c.cpu.jump(guestImp);
             return;
@@ -590,7 +622,8 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
     args.u32();  // self or objc_super
     args.u32();  // _cmd
 
-    for (auto [it, end] = overrides().equal_range(name); !direct && it != end; ++it) {
+    bool overridden = !direct && (!plan || plan->overridden);
+    for (auto [it, end] = overridden ? overrides().equal_range(name) : std::pair(overrides().end(), overrides().end()); it != end; ++it) {
         if (it->second.when && !it->second.when(recv)) continue;
         if (superInfo && !overrideAcceptsSuper(it->second.fn))
             fatal("super send of overridden selector %s is not supported yet", name);
@@ -630,23 +663,31 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
         return;
     }
 
+    // The class again, as an override that declined may have made the runtime's answer different: only an unchanged
+    // plan has its prepared call used, and a send inside this one can take the plan's place in the table.
     Class lookup = superInfo ? superInfo->host : object_getClass(recv);
-    std::string types;
+    if (plan && (plan->cls != lookup || plan->sel != sel)) plan = nullptr;
+    std::string found;
     const std::string *guestTypes = nullptr;  // when the method is a guest one behind a trampoline
-    if (Method m = class_getInstanceMethod(lookup, hsel)) {
-        types = method_getTypeEncoding(m);
+    if (plan && plan->call) {
+        found = plan->types;
+    } else if (Method m = class_getInstanceMethod(lookup, hsel)) {
+        found = method_getTypeEncoding(m);
         guestTypes = trampolineGuestTypes(direct ? direct : method_getImplementation(m));
     } else if (NSMethodSignature *ms = [recv methodSignatureForSelector:hsel]) {
-        types = ms.methodReturnType;
-        for (NSUInteger i = 0; i < ms.numberOfArguments; i++) types += [ms getArgumentTypeAtIndex:i];
+        found = ms.methodReturnType;
+        for (NSUInteger i = 0; i < ms.numberOfArguments; i++) found += [ms getArgumentTypeAtIndex:i];
+        plan = nullptr;  // answered by the object, not its class
     } else {
         std::string chain;
         for (ClassInfo *k = classOf(receiver); k; k = k->super) chain += " " + k->name + (k->isGuest ? "" : " (host)");
         fatal("unrecognized selector %c[%s %s] (from 0x%08x; classes:%s)", object_isClass(recv) ? '+' : '-',
               class_getName(object_getClass(recv)), name, c.cpu.returnAddress(), chain.c_str());
     }
-    if (trace) log("    types %s%s", types.c_str(), guestTypes ? " (a guest method)" : "");
-    HostCall &hc = hostCall(types, name, guestTypes);
+    if (trace) log("    types %s%s", found.c_str(), guestTypes ? " (a guest method)" : "");
+    const std::string &types = found;
+    HostCall &hc = plan && plan->call ? *plan->call : hostCall(types, name, guestTypes);
+    if (plan && !plan->call) plan->call = &hc, plan->types = types;
     const Signature &sig = hc.sig;
 
     struct objc_super superStruct{recv, superInfo ? superInfo->host : nil};
