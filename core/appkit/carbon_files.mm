@@ -3157,6 +3157,12 @@ B32_THUNK(_MaxMem) {
 // Size MaxBlock(void), FreeMem(void), TempMaxMem(Size *grow): the heap has room; 64 MB is said.
 B32_THUNK(_MaxBlock) { c.ret(64u << 20); }
 B32_THUNK(_FreeMem) { c.ret(64u << 20); }
+// Size CompactMem(Size needed): the largest free block. On Mac OS X compaction is "never necessary nor performed"
+// (MacMemory.h, 10.4u).
+B32_THUNK(_CompactMem) {
+    c.args.u32();
+    c.ret(64u << 20);
+}
 // void PurgeSpace(long *total, long *contig): on Mac OS X "always a large value for both" (MacMemory.h, 10.4u); the
 // 64 MB the calls above say.
 B32_THUNK(_PurgeSpace) {

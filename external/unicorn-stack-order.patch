@@ -1,0 +1,133 @@
+diff --git a/qemu/include/tcg/tcg.h b/qemu/include/tcg/tcg.h
+index 382cbbe..4645bc4 100644
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -616,6 +616,8 @@ struct tcg_region_state {
+ };
+ 
+ struct TCGContext {
++    /* B32_STACK_ORDER: the address of the access being translated is on the running thread's stack. */
++    bool b32_on_stack;
+     uint8_t *pool_cur, *pool_end;
+     TCGPool *pool_first, *pool_current, *pool_first_large;
+     int nb_labels;
+diff --git a/qemu/target/i386/translate.c b/qemu/target/i386/translate.c
+index 2f7a9ab..8456f92 100644
+--- a/qemu/target/i386/translate.c
++++ b/qemu/target/i386/translate.c
+@@ -122,6 +122,7 @@
+ 
+ typedef struct DisasContext {
+     DisasContextBase base;
++    bool b32_ebp_frame;     /* %ebp points into the stack here (B32_STACK_ORDER) */
+ 
+     /* current insn context */
+     int override; /* -1 if no override */
+@@ -462,6 +463,10 @@ static void gen_op_mov_reg_v(DisasContext *s, MemOp ot, int reg, TCGv t0)
+ {
+     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+ 
++    if (reg == R_EBP) {
++        s->b32_ebp_frame = false;  /* mov %esp, %ebp sets it again */
++    }
++
+     switch(ot) {
+     case MO_8:
+         if (!byte_reg_is_xH(s, reg)) {
+@@ -572,6 +577,17 @@ static inline void gen_jmp_im(DisasContext *s, target_ulong pc)
+     gen_op_jmp_v(tcg_ctx, s->tmp0);
+ }
+ 
++/* B32_KEEP_STACK_ORDER=1: barriers for stack accesses too, for comparisons. */
++static bool b32_stack_order_kept(void)
++{
++    static int kept = -1;
++    if (kept < 0) {
++        const char *set = getenv("B32_KEEP_STACK_ORDER");
++        kept = set && *set && *set != '0';
++    }
++    return kept;
++}
++
+ /* Compute SEG:REG into A0.  SEG is selected from the override segment
+    (OVR_SEG) and the default segment (DEF_SEG).  OVR_SEG may be -1 to
+    indicate no override.  */
+@@ -580,6 +596,9 @@ static void gen_lea_v_seg(DisasContext *s, MemOp aflag, TCGv a0,
+ {
+     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+ 
++    /* B32_STACK_ORDER: push, pop, call, ret, enter and leave. gen_lea_modrm sets it for the other addresses. */
++    tcg_ctx->b32_on_stack = def_seg == R_SS && ovr_seg < 0 && !b32_stack_order_kept();
++
+     switch (aflag) {
+ #ifdef TARGET_X86_64
+     case MO_64:
+@@ -2358,6 +2377,9 @@ static void gen_lea_modrm(CPUX86State *env, DisasContext *s, int modrm)
+     AddressParts a = gen_lea_modrm_0(env, s, modrm);
+     TCGv ea = gen_lea_modrm_1(s, a);
+     gen_lea_v_seg(s, s->aflag, ea, a.def_seg, s->override);
++    /* An index could take the address anywhere, and %ebp holds other things than the frame in some code. */
++    s->uc->tcg_ctx->b32_on_stack = !b32_stack_order_kept() && s->override < 0 && a.index < 0 &&
++        (a.base == R_ESP || (a.base == R_EBP && s->b32_ebp_frame));
+ }
+ 
+ static void gen_nop_modrm(CPUX86State *env, DisasContext *s, int modrm)
+@@ -5068,6 +5090,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+ 
+     s->pc_start = tcg_ctx->pc_start = s->pc = pc_start;
+     s->prefix = 0;
++    tcg_ctx->b32_on_stack = false;
+ 
+     s->uc = env->uc;
+ 
+@@ -6232,6 +6255,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+ 
+         /* generate a generic store */
+         gen_ldst_modrm(env, s, modrm, ot, reg, 1);
++        if (b == 0x89 && modrm == 0xe5 && ot == MO_32) {
++            s->b32_ebp_frame = true;  /* mov %esp, %ebp */
++        }
+         break;
+     case 0xc6:
+     case 0xc7: /* mov Ev, Iv */
+@@ -6264,6 +6290,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+ 
+         gen_ldst_modrm(env, s, modrm, ot, OR_TMP0, 0);
+         gen_op_mov_reg_v(s, ot, reg, s->T0);
++        if (b == 0x8b && modrm == 0xec && ot == MO_32) {
++            s->b32_ebp_frame = true;  /* mov %esp, %ebp */
++        }
+         break;
+     case 0x8e: /* mov seg, Gv */
+         modrm = x86_ldub_code(env, s);
+@@ -9561,6 +9590,11 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
+ 
+     // unicorn setup
+     dc->uc = cpu->uc;
++    /*
++     * B32_STACK_ORDER: %ebp is the frame pointer if it is just above %esp the first time the block runs, which is now.
++     * A compiler gives the register one role in a function, so that holds for later runs too.
++     */
++    dc->b32_ebp_frame = (uint32_t)env->regs[R_EBP] - (uint32_t)env->regs[R_ESP] < 0x10000;
+     dc->pe = (flags >> HF_PE_SHIFT) & 1;
+     dc->code32 = (flags >> HF_CS32_SHIFT) & 1;
+     dc->ss32 = (flags >> HF_SS32_SHIFT) & 1;
+diff --git a/qemu/tcg/tcg-op.c b/qemu/tcg/tcg-op.c
+index 2edbba3..96c858c 100644
+--- a/qemu/tcg/tcg-op.c
++++ b/qemu/tcg/tcg-op.c
+@@ -2898,6 +2898,14 @@ static void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type)
+     type &= TCG_GUEST_DEFAULT_MO;
+ #endif
+     type &= ~TCG_TARGET_DEFAULT_MO;
++    /*
++     * B32_STACK_ORDER: x86 keeps the order of a thread's loads and of its stores as other threads see them, and on an
++     * arm64 host that takes a barrier for each. A thread's own stack needs none: a stack slot's address reaches
++     * another thread only through an access that is not to the stack, or a host call, and those have their barriers.
++     */
++    if (tcg_ctx->b32_on_stack) {
++        return;
++    }
+     if (type) {
+         tcg_gen_mb(tcg_ctx, type | TCG_BAR_SC);
+     }

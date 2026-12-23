@@ -56,7 +56,9 @@ else()
         # unicorn-inline-fop2 adds SSE's scalar minimum, maximum, compare and conversion from an
         # integer to unicorn-inline-fop. unicorn-direct-memory reads and writes plain pages at
         # the guest's base plus the address, after a look at one byte for the page, where the TLB
-        # lookup took eleven instructions and four loads. The last
+        # lookup took eleven instructions and four loads. unicorn-stack-order leaves out the
+        # barrier that keeps x86's order between threads for i386 accesses to the thread's own
+        # stack. The last
         # is the PowerPC target's: a running time base, the AltiVec registers, XER's
         # carry, and a per-target helper name.
         set(B32_UNICORN_PATCHES unicorn-parallel:B32_CF_PARALLEL:qemu/include/exec/exec-all.h
@@ -71,7 +73,8 @@ else()
                                 unicorn-rotl-zero:B32_ROTL_ZERO:qemu/tcg/aarch64/tcg-target.inc.c
                                 unicorn-jr-cache:B32_JR_CACHE:qemu/include/hw/core/cpu.h
                                 unicorn-inline-fop2:B32_FOP2:qemu/target/i386/translate.c
-                                unicorn-direct-memory:B32_DIRECT_MEMORY:qemu/accel/tcg/cputlb.c)
+                                unicorn-direct-memory:B32_DIRECT_MEMORY:qemu/accel/tcg/cputlb.c
+                                unicorn-stack-order:B32_STACK_ORDER:qemu/tcg/tcg-op.c)
         if(B32_GUEST_ARCH STREQUAL "ppc")
             list(APPEND B32_UNICORN_PATCHES unicorn-ppc:B32_PPC:qemu/target/ppc/timebase_helper.c)
         endif()
@@ -325,6 +328,8 @@ if(B32_HAVE_ENGINE AND B32_GUEST_ARCH STREQUAL "i386")
     set_tests_properties(run-stdio PROPERTIES PASS_REGULAR_EXPRESSION "stdio passed")
     add_test(NAME run-smc COMMAND b32-run "${B32_GUEST_DIR}/smc")
     set_tests_properties(run-smc PROPERTIES PASS_REGULAR_EXPRESSION "smc passed")
+    add_test(NAME run-order COMMAND b32-run "${B32_GUEST_DIR}/order")
+    set_tests_properties(run-order PROPERTIES PASS_REGULAR_EXPRESSION "order passed" FAIL_REGULAR_EXPRESSION "stale")
     # The same hash with SSE arithmetic inline on the host FPU and all through softfloat.
     add_test(NAME run-sse COMMAND b32-run "${B32_GUEST_DIR}/sse")
     set_tests_properties(run-sse PROPERTIES PASS_REGULAR_EXPRESSION "sse hash D32BEC13DF8BA698\nsse passed")
