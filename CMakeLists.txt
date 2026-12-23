@@ -54,7 +54,9 @@ else()
         # an encoding the host refuses with SIGILL). unicorn-jr-cache lets translated i386 code
         # find where a return goes in a table of its CPU's, with no call to the helper.
         # unicorn-inline-fop2 adds SSE's scalar minimum, maximum, compare and conversion from an
-        # integer to unicorn-inline-fop. The last
+        # integer to unicorn-inline-fop. unicorn-direct-memory reads and writes plain pages at
+        # the guest's base plus the address, after a look at one byte for the page, where the TLB
+        # lookup took eleven instructions and four loads. The last
         # is the PowerPC target's: a running time base, the AltiVec registers, XER's
         # carry, and a per-target helper name.
         set(B32_UNICORN_PATCHES unicorn-parallel:B32_CF_PARALLEL:qemu/include/exec/exec-all.h
@@ -68,7 +70,8 @@ else()
                                 unicorn-temps-limit:B32_TEMPS_LIMIT:qemu/accel/tcg/translator.c
                                 unicorn-rotl-zero:B32_ROTL_ZERO:qemu/tcg/aarch64/tcg-target.inc.c
                                 unicorn-jr-cache:B32_JR_CACHE:qemu/include/hw/core/cpu.h
-                                unicorn-inline-fop2:B32_FOP2:qemu/target/i386/translate.c)
+                                unicorn-inline-fop2:B32_FOP2:qemu/target/i386/translate.c
+                                unicorn-direct-memory:B32_DIRECT_MEMORY:qemu/accel/tcg/cputlb.c)
         if(B32_GUEST_ARCH STREQUAL "ppc")
             list(APPEND B32_UNICORN_PATCHES unicorn-ppc:B32_PPC:qemu/target/ppc/timebase_helper.c)
         endif()

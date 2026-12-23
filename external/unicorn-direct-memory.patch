@@ -1,0 +1,427 @@
+diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
+index 552bfdb..e4e702c 100644
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -247,6 +247,120 @@ static inline void tlb_n_used_entries_dec(CPUArchState *env, uintptr_t mmu_idx)
+     env_tlb(env)->d[mmu_idx].n_used_entries--;
+ }
+ 
++/* B32_DIRECT_MEMORY (see CPUB32Pages). B32_NO_DIRECT_MEMORY=1 turns it off, for comparisons. */
++bool b32_direct_memory_off(void)
++{
++    static int off = -1;
++    if (off < 0) {
++        const char *set = getenv("B32_NO_DIRECT_MEMORY");
++        off = TARGET_PAGE_BITS != B32_PAGE_SHIFT || (set && *set && *set != '0');
++    }
++    return off;
++}
++
++#define B32_PAGES(env) (&env_archcpu(env)->neg.pages)
++
++static void b32_pages_init(CPUArchState *env)
++{
++    CPUB32Pages *p = B32_PAGES(env);
++    uint8_t *map = MAP_FAILED;
++
++    memset(p, 0, sizeof(*p));
++    if (!b32_direct_memory_off()) {
++        map = mmap(NULL, 3 * B32_PAGE_COUNT, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    }
++    if (map != MAP_FAILED) {
++        p->b32_write = map;
++        p->b32_read = map + B32_PAGE_COUNT;
++        p->b32_code = map + 2 * B32_PAGE_COUNT;
++    }
++}
++
++void b32_pages_free(CPUState *cpu)
++{
++    CPUB32Pages *p = B32_PAGES((CPUArchState *)cpu->env_ptr);
++
++    if (p->b32_write) {
++        munmap(p->b32_write, 3 * B32_PAGE_COUNT);
++        memset(p, 0, sizeof(*p));
++    }
++}
++
++/* No page is direct any more. The marks for translated code stay, as the code does. */
++static void b32_pages_forget(CPUArchState *env)
++{
++    CPUB32Pages *p = B32_PAGES(env);
++
++    if (p->b32_any) {
++        void *again = mmap(p->b32_write, 2 * B32_PAGE_COUNT, PROT_READ | PROT_WRITE,
++                           MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
++        if (again == MAP_FAILED) {
++            memset(p->b32_write, 0, 2 * B32_PAGE_COUNT);
++        }
++        p->b32_any = false;
++    }
++}
++
++static void b32_page_forget(CPUArchState *env, target_ulong addr)
++{
++    CPUB32Pages *p = B32_PAGES(env);
++
++    if (p->b32_write && addr <= UINT32_MAX) {
++        p->b32_write[(uint32_t)addr >> B32_PAGE_SHIFT] = 0;
++        p->b32_read[(uint32_t)addr >> B32_PAGE_SHIFT] = 0;
++    }
++}
++
++/* Code was translated from [start, start + length). */
++static void b32_pages_have_code(CPUArchState *env, target_ulong start, target_ulong length)
++{
++    CPUB32Pages *p = B32_PAGES(env);
++    uint32_t page, last;
++
++    if (!p->b32_write || start > UINT32_MAX) {
++        return;
++    }
++    last = (uint32_t)MIN((uint64_t)start + length - 1, UINT32_MAX) >> B32_PAGE_SHIFT;
++    for (page = (uint32_t)start >> B32_PAGE_SHIFT; page <= last; page++) {
++        p->b32_code[page] = 1;
++        p->b32_write[page] = 0;
++        if (page) {
++            p->b32_write[page - 1] = 0;
++        }
++    }
++}
++
++/* An access to addr found the TLB entry te: later ones may go straight there if the entry is a plain one. */
++static void b32_page_allow(CPUArchState *env, const CPUTLBEntry *te, target_ulong addr)
++{
++    CPUB32Pages *p = B32_PAGES(env);
++    target_ulong vaddr = addr & TARGET_PAGE_MASK;
++    uint32_t page = (uint32_t)addr >> B32_PAGE_SHIFT;
++    struct uc_struct *uc = env->uc;
++
++    if (!p->b32_write || addr > UINT32_MAX || uc->snapshot_level ||
++        HOOK_EXISTS(uc, UC_HOOK_MEM_READ) || HOOK_EXISTS(uc, UC_HOOK_MEM_READ_AFTER) ||
++        HOOK_EXISTS(uc, UC_HOOK_MEM_WRITE)) {
++        return;
++    }
++    if (te->addr_read != vaddr && te->addr_write != vaddr) {
++        return;
++    }
++    if (!p->b32_base) {
++        p->b32_base = te->addend;
++    } else if (p->b32_base != te->addend) {
++        return;
++    }
++    if (te->addr_read == vaddr) {
++        p->b32_read[page] = 1;
++        p->b32_any = true;
++    }
++    if (te->addr_write == vaddr && !p->b32_code[page] && page + 1 < B32_PAGE_COUNT && !p->b32_code[page + 1]) {
++        p->b32_write[page] = 1;
++        p->b32_any = true;
++    }
++}
++
+ void tlb_init(CPUState *cpu)
+ {
+     CPUArchState *env = cpu->env_ptr;
+@@ -255,6 +369,7 @@ void tlb_init(CPUState *cpu)
+ 
+     /* All tlbs are initialized flushed. */
+     env_tlb(env)->c.dirty = 0;
++    b32_pages_init(env);
+ 
+     for (i = 0; i < NB_MMU_MODES; i++) {
+         tlb_mmu_init(&env_tlb(env)->d[i], &env_tlb(env)->f[i], now);
+@@ -294,6 +409,7 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+     to_clean = asked & all_dirty;
+     all_dirty &= ~to_clean;
+     env_tlb(env)->c.dirty = all_dirty;
++    b32_pages_forget(env);
+ 
+     for (work = to_clean; work != 0; work &= work - 1) {
+         int mmu_idx = ctz32(work);
+@@ -402,7 +518,9 @@ static void tlb_flush_page_locked(CPUArchState *env, int midx,
+     target_ulong lp_mask = env_tlb(env)->d[midx].large_page_mask;
+ 
+     /* Check if we need to flush due to large pages.  */
++    b32_page_forget(env, page);
+     if ((page & lp_mask) == lp_addr) {
++        b32_pages_forget(env);
+         tlb_flush_one_mmuidx_locked(env, midx, get_clock_realtime());
+     } else {
+         if (tlb_flush_entry_locked(env->uc, tlb_entry(env, midx, page), page)) {
+@@ -702,6 +820,7 @@ void tlb_reset_dirty(CPUState *cpu, ram_addr_t start1, ram_addr_t length)
+     int mmu_idx;
+ 
+     env = cpu->env_ptr;
++    b32_pages_forget(env);
+     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+         unsigned int i;
+         unsigned int n = tlb_n_entries(&env_tlb(env)->f[mmu_idx]);
+@@ -721,20 +840,19 @@ void tlb_reset_dirty(CPUState *cpu, ram_addr_t start1, ram_addr_t length)
+ void tlb_reset_dirty_by_vaddr(CPUState *cpu, target_ulong start1, target_ulong length)
+ {
+     struct uc_struct *uc = cpu->uc;
+-    CPUArchState *env;
+-
+-    int mmu_idx;
++    CPUArchState *env = cpu->env_ptr;
++    target_ulong page, last = (start1 + length - 1) & TARGET_PAGE_MASK;
++    int mmu_idx, i;
+ 
+-    env = cpu->env_ptr;
++    b32_pages_have_code(env, start1, length);
+     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+-        unsigned int i;
+-        unsigned int n = tlb_n_entries(&env_tlb(env)->f[mmu_idx]);
+-
+-        for (i = 0; i < n; i++) {
+-            tlb_reset_dirty_range_by_vaddr_locked(uc, &env_tlb(env)->f[mmu_idx].table[i],
+-                                                  start1, length);
++        /* The table is indexed by the page: one entry a page to look at, not the whole table. */
++        for (page = start1 & TARGET_PAGE_MASK; ; page += TARGET_PAGE_SIZE) {
++            tlb_reset_dirty_range_by_vaddr_locked(uc, tlb_entry(env, mmu_idx, page), start1, length);
++            if (page == last) {
++                break;
++            }
+         }
+-
+         for (i = 0; i < CPU_VTLB_SIZE; i++) {
+             tlb_reset_dirty_range_by_vaddr_locked(uc, &env_tlb(env)->d[mmu_idx].vtable[i],
+                                                   start1, length);
+@@ -1216,6 +1334,10 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+     if (!(!mr || (tlbe->addr_write != -1 && mr->priority < cpu->uc->snapshot_level)) &&
+             !tb_page_has_code(cpu->uc, ram_addr) &&
+             !uc_mem_write_hook_installed(cpu->uc, tlbe->paddr | (mem_vaddr & ~TARGET_PAGE_MASK))) {
++        CPUB32Pages *p = B32_PAGES((CPUArchState *)cpu->env_ptr);
++        if (p->b32_write && mem_vaddr <= UINT32_MAX) {
++            p->b32_code[(uint32_t)mem_vaddr >> B32_PAGE_SHIFT] = 0;
++        }
+         tlb_set_dirty(cpu, mem_vaddr);
+     }
+ }
+@@ -1846,6 +1968,7 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+         goto _out;
+     }
+ 
++    b32_page_allow(env, entry, addr);
+     haddr = (void *)((uintptr_t)addr + entry->addend);
+     res = load_memop(haddr, op);
+ 
+@@ -2475,6 +2598,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+         return;
+     }
+ 
++    b32_page_allow(env, entry, addr);
+     haddr = (void *)((uintptr_t)addr + entry->addend);
+     store_memop(haddr, val, op);
+ }
+diff --git a/qemu/include/exec/cpu-defs.h b/qemu/include/exec/cpu-defs.h
+index 5c11015..c24d4f7 100644
+--- a/qemu/include/exec/cpu-defs.h
++++ b/qemu/include/exec/cpu-defs.h
+@@ -222,8 +222,29 @@ typedef struct CPUTLB {
+  * This structure must be placed in ArchCPU immediately
+  * before CPUArchState, as a field named "neg".
+  */
++/*
++ * B32_DIRECT_MEMORY: one byte for each page of a 32-bit guest, not 0 when translated code may read (b32_read) or
++ * write (b32_write) the page at b32_base + address, with no TLB lookup. That holds for RAM whose host address is the
++ * guest's plus the same constant everywhere, as Bridge32 maps it. cputlb.c sets a byte when an access has been through
++ * the TLB and found a plain page, and clears it wherever the TLB entry goes or changes. b32_code marks the pages that
++ * have had translated code since their last write: a page is not writable directly if it or the page after it is
++ * marked, as a write can run over the end of its page. The order of the first three lets one LDP load a pair.
++ */
++typedef struct CPUB32Pages {
++    uint8_t *b32_write;
++    uintptr_t b32_base;
++    uint8_t *b32_read;
++    uint8_t *b32_code;
++    bool b32_any;
++} CPUB32Pages;
++#define B32_PAGE_COUNT (1u << 20)
++#define B32_PAGE_SHIFT 12
++#define B32_PAGES_OFS(FIELD) \
++    ((int)offsetof(ArchCPU, neg.pages.FIELD) - (int)offsetof(ArchCPU, env))
++
+ typedef struct CPUNegativeOffsetState {
+     CPUTLB tlb;
++    CPUB32Pages pages;
+     IcountDecr icount_decr;
+ } CPUNegativeOffsetState;
+ 
+diff --git a/qemu/include/exec/exec-all.h b/qemu/include/exec/exec-all.h
+index 433f992..ae4cd62 100644
+--- a/qemu/include/exec/exec-all.h
++++ b/qemu/include/exec/exec-all.h
+@@ -467,6 +467,8 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
+ void tlb_reset_dirty(CPUState *cpu, ram_addr_t start1, ram_addr_t length);
+ void tlb_reset_dirty_by_vaddr(CPUState *cpu, target_ulong start1, target_ulong length);
+ void tlb_set_dirty(CPUState *cpu, target_ulong vaddr);
++bool b32_direct_memory_off(void);
++void b32_pages_free(CPUState *cpu);
+ 
+ /* exec.c */
+ void tb_flush_jmp_cache(CPUState *cpu, target_ulong addr);
+diff --git a/qemu/ppc.h b/qemu/ppc.h
+index a69e31f..40695c6 100644
+--- a/qemu/ppc.h
++++ b/qemu/ppc.h
+@@ -1292,6 +1292,8 @@
+ #define gen_helper_cpsr_read gen_helper_cpsr_read_ppc
+ #define gen_helper_cpsr_write gen_helper_cpsr_write_ppc
+ #define tlb_reset_dirty_by_vaddr tlb_reset_dirty_by_vaddr_ppc
++#define b32_direct_memory_off b32_direct_memory_off_ppc
++#define b32_pages_free b32_pages_free_ppc
+ #define helper_stqcx_le_parallel helper_stqcx_le_parallel_ppc
+ #define helper_stqcx_be_parallel helper_stqcx_be_parallel_ppc
+ #define ppc_cpu_unrealize ppc_cpu_unrealize_ppc
+diff --git a/qemu/ppc64.h b/qemu/ppc64.h
+index c13582d..b8ad072 100644
+--- a/qemu/ppc64.h
++++ b/qemu/ppc64.h
+@@ -1292,6 +1292,8 @@
+ #define gen_helper_cpsr_read gen_helper_cpsr_read_ppc64
+ #define gen_helper_cpsr_write gen_helper_cpsr_write_ppc64
+ #define tlb_reset_dirty_by_vaddr tlb_reset_dirty_by_vaddr_ppc64
++#define b32_direct_memory_off b32_direct_memory_off_ppc64
++#define b32_pages_free b32_pages_free_ppc64
+ #define helper_stqcx_le_parallel helper_stqcx_le_parallel_ppc64
+ #define helper_stqcx_be_parallel helper_stqcx_be_parallel_ppc64
+ #define ppc_cpu_unrealize ppc_cpu_unrealize_ppc64
+diff --git a/qemu/target/i386/unicorn.c b/qemu/target/i386/unicorn.c
+index 1e79b94..3540030 100644
+--- a/qemu/target/i386/unicorn.c
++++ b/qemu/target/i386/unicorn.c
+@@ -5,6 +5,7 @@
+ #include "uc_priv.h"
+ #include "sysemu/cpus.h"
+ #include "cpu.h"
++#include "exec/exec-all.h"
+ #include "unicorn_common.h"
+ #include <unicorn/x86.h> /* needed for uc_x86_mmr */
+ #include "unicorn.h"
+@@ -55,6 +56,7 @@ static void x86_release(void *ctx)
+     X86CPUClass *xcc = X86_CPU_GET_CLASS(cpu);
+ 
+     release_common(ctx);
++    b32_pages_free((CPUState *)cpu);
+     for (i = 0; i < NB_MMU_MODES; i++) {
+         desc = &(d[i]);
+         fast = &(f[i]);
+diff --git a/qemu/target/ppc/unicorn.c b/qemu/target/ppc/unicorn.c
+index db1bb1a..b2e5272 100644
+--- a/qemu/target/ppc/unicorn.c
++++ b/qemu/target/ppc/unicorn.c
+@@ -6,6 +6,7 @@
+ #include "hw/ppc/ppc.h"
+ #include "sysemu/cpus.h"
+ #include "cpu.h"
++#include "exec/exec-all.h"
+ #include "unicorn_common.h"
+ #include "uc_priv.h"
+ #include "unicorn.h"
+@@ -106,6 +107,7 @@ static void ppc_release(void *ctx)
+     CPUTLBDescFast *fast;
+ 
+     release_common(ctx);
++    b32_pages_free((CPUState *)cpu);
+     for (i = 0; i < NB_MMU_MODES; i++) {
+         desc = &(d[i]);
+         fast = &(f[i]);
+diff --git a/qemu/tcg/aarch64/tcg-target.inc.c b/qemu/tcg/aarch64/tcg-target.inc.c
+index 7033d55..333cb15 100644
+--- a/qemu/tcg/aarch64/tcg-target.inc.c
++++ b/qemu/tcg/aarch64/tcg-target.inc.c
+@@ -1725,6 +1725,32 @@ static void tcg_out_tlb_read(TCGContext *s, TCGReg addr_reg, MemOp opc,
+ 
+ #endif /* CONFIG_SOFTMMU */
+ 
++#ifdef CONFIG_SOFTMMU
++/*
++ * B32_DIRECT_MEMORY (CPUB32Pages in cpu-defs.h): go to the slow path unless the byte of the page is set, and leave the
++ * guest's base in X1. Five instructions with the access, where the TLB lookup has eleven and two more loads.
++ * Returns false when this access needs the lookup.
++ */
++static bool tcg_out_b32_direct(TCGContext *s, TCGReg addr_reg, MemOp opc, tcg_insn_unit **label_ptr, bool is_read)
++{
++    int ofs = is_read ? B32_PAGES_OFS(b32_base) : B32_PAGES_OFS(b32_write);
++
++    if (b32_direct_memory_off() || tcg_uc_has_hookmem(s) || get_alignment_bits(opc) || ofs < -512) {
++        return false;
++    }
++    if (is_read) {
++        tcg_out_insn(s, 3314, LDP, TCG_REG_X1, TCG_REG_X0, TCG_AREG0, ofs, 1, 0);
++    } else {
++        tcg_out_insn(s, 3314, LDP, TCG_REG_X0, TCG_REG_X1, TCG_AREG0, ofs, 1, 0);
++    }
++    tcg_out_shr(s, TCG_TYPE_I32, TCG_REG_X3, addr_reg, B32_PAGE_SHIFT);
++    tcg_out_ldst_r(s, I3312_LDRB, TCG_REG_X0, TCG_REG_X0, TCG_TYPE_I64, TCG_REG_X3);
++    *label_ptr = s->code_ptr;
++    tcg_out_insn(s, 3201, CBZ, 0, TCG_REG_X0, 0);
++    return true;
++}
++#endif
++
+ static void tcg_out_qemu_ld_direct(TCGContext *s, MemOp memop, TCGType ext,
+                                    TCGReg data_r, TCGReg addr_r,
+                                    TCGType otype, TCGReg off_r)
+@@ -1826,9 +1852,13 @@ static void tcg_out_qemu_ld(TCGContext *s, TCGReg data_reg, TCGReg addr_reg,
+     unsigned mem_index = get_mmuidx(oi);
+     tcg_insn_unit *label_ptr;
+ 
+-    tcg_out_tlb_read(s, addr_reg, memop, &label_ptr, mem_index, 1);
+-    tcg_out_qemu_ld_direct(s, memop, ext, data_reg,
+-                           TCG_REG_X1, otype, addr_reg);
++    if (tcg_out_b32_direct(s, addr_reg, memop, &label_ptr, true)) {
++        tcg_out_qemu_ld_direct(s, memop, ext, data_reg, TCG_REG_X1, TCG_TYPE_I32, addr_reg);
++    } else {
++        tcg_out_tlb_read(s, addr_reg, memop, &label_ptr, mem_index, 1);
++        tcg_out_qemu_ld_direct(s, memop, ext, data_reg,
++                               TCG_REG_X1, otype, addr_reg);
++    }
+     add_qemu_ldst_label(s, true, oi, ext, data_reg, addr_reg,
+                         s->code_ptr, label_ptr);
+ #else /* !CONFIG_SOFTMMU */
+@@ -1851,9 +1881,13 @@ static void tcg_out_qemu_st(TCGContext *s, TCGReg data_reg, TCGReg addr_reg,
+     unsigned mem_index = get_mmuidx(oi);
+     tcg_insn_unit *label_ptr;
+ 
+-    tcg_out_tlb_read(s, addr_reg, memop, &label_ptr, mem_index, 0);
+-    tcg_out_qemu_st_direct(s, memop, data_reg,
+-                           TCG_REG_X1, otype, addr_reg);
++    if (tcg_out_b32_direct(s, addr_reg, memop, &label_ptr, false)) {
++        tcg_out_qemu_st_direct(s, memop, data_reg, TCG_REG_X1, TCG_TYPE_I32, addr_reg);
++    } else {
++        tcg_out_tlb_read(s, addr_reg, memop, &label_ptr, mem_index, 0);
++        tcg_out_qemu_st_direct(s, memop, data_reg,
++                               TCG_REG_X1, otype, addr_reg);
++    }
+     add_qemu_ldst_label(s, false, oi, (memop & MO_SIZE)== MO_64,
+                         data_reg, addr_reg, s->code_ptr, label_ptr);
+ #else /* !CONFIG_SOFTMMU */
+diff --git a/qemu/x86_64.h b/qemu/x86_64.h
+index 637b885..3ae26cd 100644
+--- a/qemu/x86_64.h
++++ b/qemu/x86_64.h
+@@ -1292,6 +1292,8 @@
+ #define gen_helper_cpsr_read gen_helper_cpsr_read_x86_64
+ #define gen_helper_cpsr_write gen_helper_cpsr_write_x86_64
+ #define tlb_reset_dirty_by_vaddr tlb_reset_dirty_by_vaddr_x86_64
++#define b32_direct_memory_off b32_direct_memory_off_x86_64
++#define b32_pages_free b32_pages_free_x86_64
+ #define helper_stqcx_le_parallel helper_stqcx_le_parallel_x86_64
+ #define helper_stqcx_be_parallel helper_stqcx_be_parallel_x86_64
+ #define cpu_get_tsc cpu_get_tsc_x86_64
+diff --git a/symbols.sh b/symbols.sh
+index bcedaea..f6c2ba7 100755
+--- a/symbols.sh
++++ b/symbols.sh
+@@ -1292,6 +1292,8 @@ gen_helper_vfp_set_fpscr \
+ gen_helper_cpsr_read \
+ gen_helper_cpsr_write \
+ tlb_reset_dirty_by_vaddr \
++b32_direct_memory_off \
++b32_pages_free \
+ helper_stqcx_le_parallel \
+ helper_stqcx_be_parallel \
+ "

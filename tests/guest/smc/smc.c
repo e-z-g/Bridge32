@@ -6,7 +6,7 @@
 
 #define PAGE 4096
 
-static uint8_t storage[PAGE * 4];
+static uint8_t storage[PAGE * 8];
 
 // mov eax, imm32; ret
 #define FN_SIZE 6
@@ -67,6 +67,23 @@ int main(void) {
     expect("across pages", run(across), 0x11223344);
     across[3] = 0x77;
     expect("across pages, second page", run(across), 0x11773344);
+
+    // Code at the start of a page, changed by a write that begins in the page before it. That page is plain data,
+    // written before and after the code is translated, so its writes are the emulator's fastest.
+    volatile uint8_t *start = page + 5 * PAGE;
+    for (int i = 0; i < 64; i++) *(volatile uint32_t *)(start - 256 + i * 4 - 4) = (uint32_t)i;
+    for (uint32_t i = 1; i < 500; i++) {
+        emit(start, 0x01010100);
+        expect("code after a data page", run(start), 0x01010100);
+        *(volatile uint32_t *)(start - 64) = i;
+        // The last two bytes of the data page, the mov's opcode and the low byte of its value.
+        *(volatile uint32_t *)(start - 2) = 0x00B80000u | (i & 0xFF) << 24;
+        expect("4-byte write over the page's end", run(start), 0x01010100 | (i & 0xFF));
+        uint64_t eight = 0xB8ull << 24 | (uint64_t)(i * 7 & 0xFFFFFFFF) << 32;
+        __asm__ volatile("movq %1, %%xmm0\n\tmovq %%xmm0, %0" : "=m"(*(volatile uint64_t *)(start - 3)) : "m"(eight)
+                         : "xmm0");
+        expect("8-byte write over the page's end", run(start), i * 7);
+    }
 
     if (failures) {
         printf("smc failed: %d\n", failures);
