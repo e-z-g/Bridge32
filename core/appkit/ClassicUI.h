@@ -22,6 +22,9 @@ GuestAddr classicNewDefinedControl(Call &c, GuestAddr window, int top, int left,
 bool classicIsControl(GuestAddr control);
 void classicDrawControl(Call &c, GuestAddr control);
 bool classicControlRect(Call &c, GuestAddr control, int &top, int &left, int &bottom, int &right);
+// The window's visible classic controls that touch the rect (content coordinates) drawn, bottom to top: a
+// compositing window draws the controls NewControl made along with its views.
+void drawClassicControlsIn(Call &c, GuestAddr window, int top, int left, int bottom, int right);
 void classicSetControlRect(Call &c, GuestAddr control, int top, int left, int bottom, int right);
 bool classicControlVisible(Call &c, GuestAddr control);
 void classicSetControlVisible(Call &c, GuestAddr control, bool visible);

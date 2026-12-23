@@ -27,6 +27,7 @@
 #include <iterator>
 #include <mutex>
 #include <unordered_map>
+#include <set>
 #include <vector>
 
 using namespace b32;
@@ -2611,7 +2612,13 @@ B32_THUNK(_QDEndCGContext) {
 // OSStatus SyncCGContextOriginWithPort(CGContextRef, CGrafPtr): the context's origin moved for the port's SetOrigin
 // (QA1010: it moves the origin from the bottom left to account for SetOrigin, without flipping), so that x is the
 // port's local x and a flip by the port's height (QA1009's listing, which Zoltan! follows) gives its local y. A
-// context not made over a port is left alone, with an error.
+// context not made over a port is left alone, with an error. The origin is set, not moved again by each call:
+// REALbasic's text fields keep one context and call this before every draw, and the text went a little further
+// from its field each time (Atomic Combat's country name).
+namespace {
+std::set<CGContextRef> syncedContexts;  // under portContextsLock
+bool onlyMoved(const CGAffineTransform &m) { return m.a == 1 && m.b == 0 && m.c == 0 && m.d == 1; }
+}  // namespace
 B32_THUNK(_SyncCGContextOriginWithPort) {
     auto ctx = (CGContextRef)c.rt.bridge().toHost(c.args.ptr());
     GuestAddr port = c.args.ptr();
@@ -2620,10 +2627,13 @@ B32_THUNK(_SyncCGContextOriginWithPort) {
         std::lock_guard guard(portContextsLock);
         auto it = portContexts.find(ctx);
         ours = it != portContexts.end() && it->second == port;
+        if (ours) syncedContexts.insert(ctx);
     }
     if (!ours) return c.ret(uint32_t(kParamErr));
     GuestAddr rect = port + b32::appkit::kPortRect;
-    CGContextTranslateCTM(ctx, -c.mem.read<int16_t>(rect + 2), c.mem.read<int16_t>(rect));
+    CGAffineTransform now = CGContextGetCTM(ctx);
+    if (!onlyMoved(now)) now = CGAffineTransformIdentity;
+    CGContextTranslateCTM(ctx, -c.mem.read<int16_t>(rect + 2) - now.tx, c.mem.read<int16_t>(rect) - now.ty);
     c.ret(0);
 }
 B32_THUNK(_CopyDeepMask) {
@@ -2785,9 +2795,12 @@ B32_THUNK(_InsetRect) {
     c.mem.write<int16_t>(r + 4, int16_t(c.mem.read<int16_t>(r + 4) - dv));
     c.mem.write<int16_t>(r + 6, int16_t(c.mem.read<int16_t>(r + 6) - dh));
 }
-// OSStatus ClipCGContextToRegion(CGContextRef, const Rect *portRect, RgnHandle): the context's clip narrowed to the
-// region's rectangles, the context's origin at the bottom left of portRect with no flip (Quickdraw.h). Real Studio's
-// framework finds it with CFBundleGetFunctionPointerForName and calls it without checking (Picture Puzzle).
+// OSStatus ClipCGContextToRegion(CGContextRef, const Rect *portRect, RgnHandle): the context's clip set to the
+// region's rectangles, the context's origin at the bottom left of portRect with no flip. It "needs to reset any
+// CGContext clipPath before setting it" (Quickdraw.h), so CoreGraphics' CGContextResetClip comes first. Real Studio's
+// framework finds it with CFBundleGetFunctionPointerForName and calls it without checking (Picture Puzzle), and calls
+// it with the port's bounds after SyncCGContextOriginWithPort, whose move is left out of the clip.
+extern "C" void CGContextResetClip(CGContextRef);
 B32_THUNK(_ClipCGContextToRegion) {
     auto ctx = (CGContextRef)c.rt.bridge().toHost(c.args.ptr());
     GuestAddr portRect = c.args.ptr(), rgn = c.args.ptr();
@@ -2796,7 +2809,15 @@ B32_THUNK(_ClipCGContextToRegion) {
     std::vector<CGRect> rects;
     for (auto &q : b32::appkit::regionRects(c.mem, rgn))
         rects.push_back(CGRectMake(q[1] - left, bottom - q[2], q[3] - q[1], q[2] - q[0]));
+    CGAffineTransform moved = CGAffineTransformIdentity;
+    {
+        std::lock_guard guard(portContextsLock);
+        if (syncedContexts.count(ctx) && onlyMoved(CGContextGetCTM(ctx))) moved = CGContextGetCTM(ctx);
+    }
+    CGContextResetClip(ctx);
+    CGContextTranslateCTM(ctx, -moved.tx, -moved.ty);
     if (rects.empty()) CGContextClipToRect(ctx, CGRectZero);
     else CGContextClipToRects(ctx, rects.data(), rects.size());
+    CGContextTranslateCTM(ctx, moved.tx, moved.ty);
     c.ret(0);
 }

@@ -979,8 +979,15 @@ B32_THUNK(_PasteboardPutItemFlavor) { c.ret(uint32_t(-25130)); }
 // OSStatus GetThemeDrawingState(ThemeDrawingState *), SetThemeDrawingState(ThemeDrawingState, Boolean dispose): the
 // current port's pen, colours and text mode kept and put back. NormalizeThemeDrawingState(void): a black pen of one
 // pixel on white, patCopy. SetThemeBackground(ThemeBrush, SInt16 depth, Boolean color): windows here are white, so the
-// background is white for every brush.
+// background is white for every brush, plain: a pattern left by BackPat or BackPixPat goes (REALbasic's erase of a
+// window came out striped in Atomic Combat).
 namespace {
+void whiteBackground() {
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [](b32::appkit::PortState &s) {
+        s.back = {0xffff, 0xffff, 0xffff}, s.backPixPat = 0;
+        std::fill(s.backPattern, s.backPattern + 8, 0);
+    });
+}
 std::unordered_map<uint32_t, b32::appkit::PortState> themeStates;
 uint32_t nextThemeState = 0x74680001;
 }  // namespace
@@ -1018,14 +1025,14 @@ B32_THUNK(_SetThemeBackground) {
     c.args.u32();
     c.args.u32();
     c.args.u32();
-    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [](b32::appkit::PortState &s) { s.back = {0xffff, 0xffff, 0xffff}; });
+    whiteBackground();
     c.ret(0);
 }
 // OSStatus ApplyThemeBackground(ThemeBackgroundKind, const Rect *bounds, ThemeDrawState, SInt16 depth, Boolean
 // isColorDev): SetThemeBackground's background, the bounds only placing its pattern (Appearance.h), so the same white.
 // REALbasic calls it as it draws a window after a click (Motor Pants!'s OK), and its absence ended the run.
 B32_THUNK(_ApplyThemeBackground) {
-    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [](b32::appkit::PortState &s) { s.back = {0xffff, 0xffff, 0xffff}; });
+    whiteBackground();
     c.ret(0);
 }
 // bar's width from it; with nothing written its window's rectangles were the stack's leftovers, and it drew nothing.

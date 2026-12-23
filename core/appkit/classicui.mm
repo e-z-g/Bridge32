@@ -196,6 +196,8 @@ void classicKind(int procID, int &kind, int &variant) {
     case 370: case 372: kind = 0, variant = 2; break;
     }
 }
+constexpr int kProgressKind = 5, kLittleArrowsKind = 6;  // kControlProgressBarProc 80, kControlLittleArrowsProc 96
+constexpr int kUpPart = 20, kDownPart = 21;  // kControlUpButtonPart, kControlDownButtonPart
 constexpr int kSliderKind = 3, kSeparatorKind = 9, kGroupBoxKind = 10, kImageWellKind = 11;  // kControlImageWellProc 176  // kControlSliderProc 48, kControlSeparatorLineProc 144, kControlGroupBoxTextTitleProc 160
 
 // Draws with the port's foreground colour set to a grey, as the Appearance Manager's lines are.
@@ -220,8 +222,8 @@ int sliderValue(const R &r, int h, int min, int max) {
 
 // A standard control drawn: a push button's rounded frame and centred title, a check box's or radio button's box or
 // circle and title, a scroll bar's frame and thumb, a slider's track and thumb, a separator's line, a group box's
-// frame with its title in a gap at the top (neither erasing what lies inside), a pop-up's frame and title; dimmed
-// (hilite 255) in grey.
+// frame with its title in a gap at the top (neither erasing what lies inside), a progress bar filled up to its value,
+// the little arrows' two halves, a pop-up's frame and title; dimmed (hilite 255) in grey.
 void drawStandard(Call &c, GuestAddr ctl, const Control &info) {
     GuestAddr p = ctlRec(c, ctl);
     R r = readR(c.mem, p + kRect);
@@ -326,6 +328,23 @@ void drawStandard(Call &c, GuestAddr ctl, const Control &info) {
         }
         b32::appkit::qdFrameRect(c, r.top, r.left, r.bottom, r.right);
         if (hilite && hilite != 255) b32::appkit::qdInvertRect(c, r.top + 1, r.left + 1, r.bottom - 1, r.right - 1);
+    } else if (kind == kProgressKind) {
+        int min = c.mem.read<int16_t>(p + kMin), max = c.mem.read<int16_t>(p + kMax), span = r.right - r.left - 4;
+        b32::appkit::qdFrameRect(c, r.top, r.left, r.bottom, r.right);
+        if (max > min && span > 0)
+            if (int filled = (std::clamp(value, min, max) - min) * span / (max - min))
+                b32::appkit::qdPaintRect(c, r.top + 2, r.left + 2, r.bottom - 2, r.left + 2 + filled);
+    } else if (kind == kLittleArrowsKind) {  // an arrow in each half, the pressed half inverted
+        int mid = (r.top + r.bottom) / 2, centre = (r.left + r.right) / 2, half = std::max(1, std::min((r.right - r.left - 5) / 2, mid - r.top - 5));
+        b32::appkit::qdFrameRoundRect(c, r.top, r.left, r.bottom, r.right, 6, 6);
+        b32::appkit::qdLine(c, r.left, mid, r.right - 1, mid);
+        int up = (r.top + mid - half) / 2, down = (mid + r.bottom + half) / 2;
+        for (int i = 0; i <= half; i++) {
+            b32::appkit::qdLine(c, centre - i, up + i, centre + i, up + i);
+            b32::appkit::qdLine(c, centre - i, down - i, centre + i, down - i);
+        }
+        if (hilite == kUpPart) b32::appkit::qdInvertRect(c, r.top + 1, r.left + 1, mid, r.right - 1);
+        if (hilite == kDownPart) b32::appkit::qdInvertRect(c, mid + 1, r.left + 1, r.bottom - 1, r.right - 1);
     } else {  // a pop-up and anything else: a frame and the title
         b32::appkit::qdFrameRect(c, r.top, r.left, r.bottom, r.right);
         text(r.left + 6, baseline);
@@ -336,9 +355,23 @@ void drawControl(Call &c, GuestAddr ctl, int part = 0) {
     auto it = controls.find(ctl);
     GuestAddr p = ctlRec(c, ctl);
     if (it == controls.end() || !p || !c.mem.read<uint8_t>(p + kVis)) return;
-    InPort in(c, c.mem.read<uint32_t>(p + kOwner));
+    GuestAddr owner = c.mem.read<uint32_t>(p + kOwner);
+    InPort in(c, owner);
+    // In a compositing window a control is a view, drawn with none of the state the program left in the port: black on
+    // white, the origin at 0,0 and no clip (REALbasic leaves its last view's, Atomic Combat's black background).
+    bool view = b32::appkit::windowIsCompositing(owner);
+    b32::appkit::PortState before;
+    if (view) {
+        before = b32::appkit::portState(owner);
+        b32::appkit::editPortState(owner, [](b32::appkit::PortState &s) { s = b32::appkit::PortState{}; });
+        b32::appkit::syncWindowPort(c.rt, owner);
+    }
     if (it->second.own) callControlDef(c, ctl, kDrawCntl, uint32_t(part));
     else drawStandard(c, ctl, it->second);
+    if (view) {
+        b32::appkit::editPortState(owner, [&](b32::appkit::PortState &s) { s = before; });
+        b32::appkit::syncWindowPort(c.rt, owner);
+    }
 }
 
 // Which part of a control a point (its owner's local coordinates) is in: 0 for none, or a dimmed or hidden one.
@@ -351,7 +384,8 @@ int testControl(Call &c, GuestAddr ctl, int v, int h) {
     if (!r.contains(v, h)) return 0;
     int kind, variant;
     classicKind(it->second.procID, kind, variant);
-    if (kind == kSeparatorKind || kind == kGroupBoxKind) return 0;  // lines only: a click goes to what lies inside
+    if (kind == kSeparatorKind || kind == kGroupBoxKind || kind == kProgressKind) return 0;  // nothing to press: a click goes to what lies inside
+    if (kind == kLittleArrowsKind) return v < (r.top + r.bottom) / 2 ? kUpPart : kDownPart;
     if (kind == 0) return variant == 0 ? kInButton : kInCheckBox;
     if (kind == 1 || kind == kSliderKind) return 129;  // inThumb, kControlIndicatorPart
     return kInButton;
@@ -803,6 +837,14 @@ GuestAddr classicNewDefinedControl(Call &c, GuestAddr window, int top, int left,
 }
 bool classicIsControl(GuestAddr control) { return controls.count(control) != 0; }
 void classicDrawControl(Call &c, GuestAddr control) { drawControl(c, control); }
+void drawClassicControlsIn(Call &c, GuestAddr window, int top, int left, int bottom, int right) {
+    std::vector<GuestAddr> list;
+    for (GuestAddr h = window ? c.mem.read<uint32_t>(window + kControlList) : 0; h && list.size() < 10000; h = c.mem.read<uint32_t>(ctlRec(c, h) + kNextControl)) {
+        R r = readR(c.mem, ctlRec(c, h) + kRect);
+        if (r.left < right && r.right > left && r.top < bottom && r.bottom > top) list.push_back(h);
+    }
+    for (auto it = list.rbegin(); it != list.rend(); ++it) drawControl(c, *it);
+}
 bool classicControlRect(Call &c, GuestAddr control, int &top, int &left, int &bottom, int &right) {
     GuestAddr p = controls.count(control) ? ctlRec(c, control) : 0;
     if (!p) return false;
@@ -902,7 +944,11 @@ B32_THUNK(_NewControl) {
     bool visible = c.args.u32() & 0xFF;
     int value = int16_t(c.args.u32()), min = int16_t(c.args.u32()), max = int16_t(c.args.u32()), procID = int16_t(c.args.u32());
     uint32_t refCon = c.args.u32();
-    if (getenv("B32_TRACE_WINDOWS")) log("NewControl procID %d \"%s\" value %d (%d..%d)", procID, pstring(c.mem, title).c_str(), value, min, max);
+    if (getenv("B32_TRACE_WINDOWS")) {
+        R at = readR(c.mem, rect);
+        log("NewControl procID %d \"%s\" value %d (%d..%d) at %d,%d %dx%d of 0x%08x%s", procID, pstring(c.mem, title).c_str(), value, min, max,
+            at.left, at.top, at.right - at.left, at.bottom - at.top, window, visible ? "" : ", hidden");
+    }
     c.ret(newControl(c, window, readR(c.mem, rect), pstring(c.mem, title), visible, value, min, max, procID, refCon));
 }
 // OSStatus CreateScrollBarControl(WindowRef, const Rect *, SInt32 value, SInt32 min, SInt32 max, SInt32 viewSize,
@@ -971,17 +1017,28 @@ B32_THUNK(_FindControl) {
     }
     c.ret(0);
 }
-// ControlPartCode TestControl(ControlRef, Point), TrackControl(ControlRef, Point, ControlActionUPP)
+// ControlPartCode TestControl(ControlRef, Point), TrackControl(ControlRef, Point, ControlActionUPP). The point is in
+// the port's coordinates, but in a compositing window in the view's, from the control's top left (Controls.h,
+// TestControl), and REALbasic converts it so for both.
+namespace {
+void controlPoint(Call &c, GuestAddr ctl, uint32_t packed, int16_t &v, int16_t &h) {
+    b32::appkit::splitPoint(packed, v, h);
+    GuestAddr p = controls.count(ctl) ? ctlRec(c, ctl) : 0;
+    if (!p || !b32::appkit::windowIsCompositing(c.mem.read<uint32_t>(p + kOwner))) return;
+    R r = readR(c.mem, p + kRect);
+    v = int16_t(v + r.top), h = int16_t(h + r.left);
+}
+}  // namespace
 B32_THUNK(_TestControl) {
     GuestAddr ctl = c.args.ptr();
     int16_t v, h;
-    b32::appkit::splitPoint(c.args.u32(), v, h);
+    controlPoint(c, ctl, c.args.u32(), v, h);
     c.ret(uint32_t(testControl(c, ctl, v, h)));
 }
 B32_THUNK(_TrackControl) {
     GuestAddr ctl = c.args.ptr();
     int16_t v, h;
-    b32::appkit::splitPoint(c.args.u32(), v, h);
+    controlPoint(c, ctl, c.args.u32(), v, h);
     GuestAddr action = c.args.ptr();
     int part = trackControl(c, ctl, v, h, action);
     if (part) b32::appkit::classicControlHit(c, ctl, part);
@@ -997,7 +1054,7 @@ B32_THUNK(_TrackControl) {
 B32_THUNK(_HandleControlClick) {
     GuestAddr ctl = c.args.ptr();
     int16_t v, h;
-    b32::appkit::splitPoint(c.args.u32(), v, h);
+    controlPoint(c, ctl, c.args.u32(), v, h);
     c.args.u32();  // modifiers
     GuestAddr action = c.args.ptr();
     int part = controls.count(ctl) ? trackControl(c, ctl, v, h, action) : 0;
@@ -1101,6 +1158,7 @@ B32_THUNK(_IdleControls) { c.args.ptr(); }
 B32_THUNK(_MoveControl) {
     GuestAddr ctl = c.args.ptr(), p = ctlRec(c, ctl);
     int h = int16_t(c.args.u32()), v = int16_t(c.args.u32());
+    if (getenv("B32_TRACE_WINDOWS")) log("MoveControl 0x%08x to %d,%d", ctl, h, v);
     if (b32::appkit::moveCarbonControl(ctl, h, v)) return;
     if (!p) return;
     bool visible = c.mem.read<uint8_t>(p + kVis);

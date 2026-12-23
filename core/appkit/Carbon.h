@@ -189,6 +189,7 @@ bool sizeCarbonControl(GuestAddr control, int width, int height);
 // Super Nisqually's window, on the update that follows its loading, draws its game's user pane so, and that pane's
 // handler makes the picture the game draws each frame into.
 void drawCarbonControls(Call &c, GuestAddr window);
+bool windowIsCompositing(GuestAddr window);  // made with kWindowCompositingAttribute, or changed to it
 
 }  // namespace b32::appkit
 

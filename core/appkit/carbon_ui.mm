@@ -1088,8 +1088,9 @@ bool isPictureWindow(NSSize size) {
     return size.width >= 400 && size.height >= 300 && size.width <= visible.size.width && size.height + 28 <= visible.size.height;
 }
 void moveAllWindowsBy(CGFloat dx, CGFloat dy, NSWindow *except);
-NSWindow *makeNSWindow(NSRect contentRect, NSWindowStyleMask style) {
-    if (windowedMode() && !deskPlaced && isPictureWindow(contentRect.size)) {
+// A sheet is part of its parent's window: it neither places the desk nor gets a title bar.
+NSWindow *makeNSWindow(NSRect contentRect, NSWindowStyleMask style, bool sheet = false) {
+    if (windowedMode() && !deskPlaced && !sheet && isPictureWindow(contentRect.size)) {
         // The desk so that this window's content is in the middle of the screen's room for windows, its title bar
         // included.
         NSRect visible = NSScreen.mainScreen.visibleFrame;
@@ -1105,7 +1106,7 @@ NSWindow *makeNSWindow(NSRect contentRect, NSWindowStyleMask style) {
             deskOffset.y, contentRect.size.width, contentRect.size.height);
     }
     // A frameless picture gets a title bar to move it by, named for the application.
-    bool titled = windowedMode() && style == NSWindowStyleMaskBorderless && isPictureWindow(contentRect.size);
+    bool titled = windowedMode() && !sheet && style == NSWindowStyleMaskBorderless && isPictureWindow(contentRect.size);
     if (titled) style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
     // Carbon's rectangles are global with the origin at the top left of the main display.
     NSPoint corner = guestToCocoa(contentRect.origin.x, NSMaxY(contentRect));
@@ -2058,21 +2059,22 @@ B32_THUNK(_NewCWindow) {
     c.ret(newClassicWindow(c, rect, title, visible, procID, refcon, behind));
 }
 // OSStatus CreateNewWindow(class, attributes, const Rect *bounds, WindowRef *out)
-// The class and attributes (MacWindows.h) give the frame: a plain window (class 13) none; the others a title bar, with
-// the close box (attribute bit 0), collapse box (3) and resizing (4) the attributes ask for.
+// The class and attributes (MacWindows.h) give the frame: a plain window (class 13) and a sheet (11, and 15 for an
+// alert's) none; the others a title bar, with the close box (attribute bit 0), collapse box (3) and resizing (4) the attributes ask for.
 B32_THUNK(_CreateNewWindow) {
     ensureCarbonApplication();
     uint32_t windowClass = c.args.u32(), attributes = c.args.u32();
     NSRect rect = readRect(c, c.args.ptr());
     GuestAddr out = c.args.ptr();
     NSWindowStyleMask style = NSWindowStyleMaskBorderless;
-    if (windowClass != 13) {
+    bool sheet = windowClass == 11 || windowClass == 15;
+    if (windowClass != 13 && !sheet) {
         style = NSWindowStyleMaskTitled;
         if (attributes & (1 << 0)) style |= NSWindowStyleMaskClosable;
         if (attributes & (1 << 3)) style |= NSWindowStyleMaskMiniaturizable;
         if (attributes & (1 << 4)) style |= NSWindowStyleMaskResizable;
     }
-    CWindow *window = registerWindow(c, makeNSWindow(rect, style));
+    CWindow *window = registerWindow(c, makeNSWindow(rect, style, sheet));
     window->windowClass = windowClass;
     // A floating window (5) stays above the program's document windows, a utility window (8) above every program's
     // (MacWindows.h): both at AppKit's floating level (Zoltan!'s banner, "Temple of Zoltan", over its main window).
@@ -2350,9 +2352,9 @@ void hideWindowNow(Call &c, CWindow *w) {
 B32_THUNK(_ShowWindow) { showWindowNow(c, windowOf(c.args.ptr())); }
 B32_THUNK(_HideWindow) { hideWindowNow(c, windowOf(c.args.ptr())); }
 // OSStatus ShowSheetWindow(WindowRef sheet, WindowRef parent), HideSheetWindow(WindowRef sheet),
-// GetSheetWindowParent(WindowRef sheet, WindowRef *parent): a sheet is shown here as a child window of its parent,
-// where the program placed it, so that it stays in front of the parent, and hidden as HideWindow hides one. REALbasic shows its
-// sheets so (Atomic Combat 2.0), and the missing call ended the run.
+// GetSheetWindowParent(WindowRef sheet, WindowRef *parent): a sheet is shown here as a child window of its parent, in
+// the middle under the parent's title bar, so that it stays in front of the parent, and hidden as HideWindow hides
+// one. REALbasic shows its sheets so (Atomic Combat 2.0), and the missing call ended the run.
 namespace {
 std::map<GuestAddr, GuestAddr> sheetParents;
 }  // namespace
@@ -2363,12 +2365,24 @@ B32_THUNK(_ShowSheetWindow) {
     sheetParents[sheet] = parent;
     if (getenv("B32_TRACE_WINDOWS") && p)
         log("ShowSheetWindow: sheet %s, parent %s", NSStringFromRect(w->window.frame).UTF8String, NSStringFromRect(p->window.frame).UTF8String);
+    if (p && p != w)
+        runOnMainThread(^{
+            NSRect content = [p->window contentRectForFrameRect:p->window.frame], frame = w->window.frame;
+            programMoving = true;
+            [w->window setFrameTopLeftPoint:NSMakePoint(std::floor(NSMidX(content) - frame.size.width / 2), NSMaxY(content))];
+            programMoving = false;
+        });
     showWindowNow(c, w);
     placeInOrder(w, true);
     // A child of its parent's window, so that it stays in front of it as a sheet does.
     runOnMainThread(^{
         if (p && p->window != w->window) [p->window addChildWindow:w->window ordered:NSWindowAbove];
         [w->window makeKeyAndOrderFront:nil];
+        // As in showWindowNow, for a test run's background application: REALbasic gives a field the keyboard only in a
+        // window it was told is active (Atomic Combat's country name).
+        static const bool assume = getenv("B32_ASSUME_ACTIVE") != nullptr;
+        if (assume && !w->window.keyWindow)
+            [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:w->window];
     });
     c.ret(0);
 }
@@ -2842,6 +2856,11 @@ void drawWindowRect(Call &c, CWindow *w, NSRect r) {
         CControl *k = it->second;
         if (k->window == w && (k->ownClass || hasOwnDrawHandler(k))) drawViewWithContext(c, k, part);
     }
+    // The controls NewControl made are views of a compositing window too, over the ones added before them, and the
+    // program never draws them itself: REALbasic's push buttons (Atomic Combat's New Game and Quit).
+    if (w->compositing)
+        b32::appkit::drawClassicControlsIn(c, w->handle, int(std::floor(NSMinY(r))), int(std::floor(NSMinX(r))), int(std::ceil(NSMaxY(r))),
+                                           int(std::ceil(NSMaxX(r))));
 }
 NSRect contentRectOf(CControl *control) {
     __block NSRect r = NSZeroRect;
@@ -3377,6 +3396,10 @@ bool b32::appkit::setCarbonControlReference(GuestAddr handle, uint32_t refcon) {
     CControl *control = controlOf(handle);
     if (control) control->refcon = refcon;
     return control != nullptr;
+}
+bool b32::appkit::windowIsCompositing(GuestAddr window) {
+    CWindow *w = windowOf(window);
+    return w && w->compositing;
 }
 void b32::appkit::drawCarbonControls(Call &c, GuestAddr window) {
     CWindow *w = windowOf(window);
@@ -4561,7 +4584,34 @@ void drawViewWithContext(Call &c, CControl *control, NSRect clip) {
     setParam<uint32_t>(event, kDirectObject, control->handle);
     setParam<uint32_t>(event, kCGContextParam, guestContext);
     setParam<uint32_t>(event, kRgnHandleParam, rgn);
+    // With no kEventParamGrafPort the handler is to "draw into the current port" (CarbonEvents.h), so the view's
+    // window is made current while it draws. REALbasic's views draw so: Atomic Combat's sheet, shown while the main
+    // window's port was current, drew its title picture over the main window's board and stayed black.
+    // Its clip is the part to draw, from the window's top left: a click in the sheet's name field drew the whole
+    // background again, over the button and the label. The origin and clip the handler leaves are put back
+    // (REALbasic moves both to the view).
+    GuestAddr port = currentPort, handle = w->handle;
+    b32::appkit::PortState before = b32::appkit::portState(handle);
+    b32::appkit::setCurrentPort(c.rt, handle);
+    const int16_t clipBox[5] = {10, int16_t(NSMinY(part) + frame.origin.y), int16_t(NSMinX(part) + frame.origin.x),
+                                int16_t(NSMaxY(part) + frame.origin.y), int16_t(NSMaxX(part) + frame.origin.x)};
+    b32::appkit::editPortState(handle, [&](b32::appkit::PortState &p) {
+        p.originH = p.originV = 0;
+        p.clip.resize(sizeof clipBox);
+        for (size_t i = 0; i < 5; i++) {  // a region's words, in the guest's byte order
+            int16_t word = GuestMemory::inGuestOrder(clipBox[i]);
+            std::memcpy(&p.clip[i * 2], &word, 2);
+        }
+    });
+    b32::appkit::syncWindowPort(c.rt, handle);
     dispatchTo(event, control->target);
+    if (windowOf(handle) == w) {  // unless the handler closed the window
+        b32::appkit::editPortState(handle, [&](b32::appkit::PortState &p) {
+            p.originH = before.originH, p.originV = before.originV, p.clip = before.clip;
+        });
+        b32::appkit::syncWindowPort(c.rt, handle);
+    }
+    b32::appkit::setCurrentPort(c.rt, port);
     releaseEvent(c.rt, event);
     CGContextRelease(ctx);
 }

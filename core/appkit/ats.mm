@@ -1376,28 +1376,56 @@ B32_THUNK(_ATSUGetSoftLineBreaks) {
     if (countOut) c.mem.write<uint32_t>(countOut, out ? std::min(count, maximum) : count);
     c.ret(uint32_t(kNoErr));
 }
-// OSStatus ATSUTextInserted(ATSUTextLayout, UniCharArrayOffset, UniCharCount): the layout's text is that much
-// longer.
+// OSStatus ATSUTextInserted(ATSUTextLayout, UniCharArrayOffset, UniCharCount): the layout's text is that much longer,
+// and so is the style run containing the insertion point, the first of two when it is between them
+// (ATSUnicodeObjects.h); the runs and soft breaks after it move along. REALbasic's text field sets its style once and
+// reports each typed character, which was drawn black on its black background (Atomic Combat).
 B32_THUNK(_ATSUTextInserted) {
-    uint32_t handle = c.args.u32();
-    c.args.u32();
-    uint32_t count = c.args.u32();
+    uint32_t handle = c.args.u32(), at = c.args.u32(), count = c.args.u32();
     std::lock_guard guard(atsuiLock);
     auto it = layouts.find(handle);
     if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
-    it->second.length += count;
+    Layout &layout = it->second;
+    if (at == kFromTextBeginning) at = layout.offset;
+    auto endOf = [&](const Run &r) { return r.toEnd ? std::max(r.offset, layout.offset + layout.length) : r.offset + r.length; };
+    bool follows = std::any_of(layout.runs.begin(), layout.runs.end(), [&](const Run &r) { return r.offset < at && at <= endOf(r); });
+    for (Run &r : layout.runs) {
+        if (r.offset > at || (r.offset == at && follows)) r.offset += count;
+        else if (at <= endOf(r)) r.length += count;
+    }
+    std::set<uint32_t> breaks;
+    for (uint32_t b : layout.softBreaks) breaks.insert(b > at ? b + count : b);
+    layout.softBreaks = std::move(breaks);
+    layout.length += count;
     c.ret(uint32_t(kNoErr));
 }
 // OSStatus ATSUTextDeleted(ATSUTextLayout, UniCharArrayOffset start, UniCharCount length): the text's length shrinks
-// by the count, as ATSUTextInserted grows it (Spell-O-Gram, TickerType).
+// by the count, as ATSUTextInserted grows it (Spell-O-Gram, TickerType). The runs over the deleted text shrink with it,
+// one it covers whole goes, and so do the soft breaks inside it.
 B32_THUNK(_ATSUTextDeleted) {
-    uint32_t handle = c.args.u32();
-    c.args.u32();
-    uint32_t count = c.args.u32();
+    uint32_t handle = c.args.u32(), at = c.args.u32(), count = c.args.u32();
     std::lock_guard guard(atsuiLock);
     auto it = layouts.find(handle);
     if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
-    it->second.length -= std::min(count, it->second.length);
+    Layout &layout = it->second;
+    uint32_t end = layout.offset + layout.length;
+    if (at == kFromTextBeginning) at = layout.offset;
+    at = std::min(at, end);
+    count = std::min(count, end - at);  // kATSUToTextEnd too
+    uint32_t stop = at + count;
+    auto moved = [&](uint32_t place) { return place <= at ? place : place >= stop ? place - count : at; };
+    std::erase_if(layout.runs, [&](const Run &r) {
+        return count && !r.toEnd && r.length && r.offset >= at && r.offset + r.length <= stop;
+    });
+    for (Run &r : layout.runs) {
+        uint32_t first = moved(r.offset);
+        r.length = moved(r.offset + r.length) - first, r.offset = first;
+    }
+    std::set<uint32_t> breaks;
+    for (uint32_t b : layout.softBreaks)
+        if (b <= at || b >= stop) breaks.insert(moved(b));
+    layout.softBreaks = std::move(breaks);
+    layout.length -= count;
     c.ret(uint32_t(kNoErr));
 }
 // OSStatus ATSUSetFontFallbacks(ItemCount, const ATSUFontID[], ATSUFontFallbackMethod): CoreText's own fallbacks are
@@ -1803,6 +1831,10 @@ B32_THUNK(_ATSUDrawText) {
             bool flipped = ctm.a * ctm.d - ctm.b * ctm.c < 0;
             CGContextSetTextMatrix(context, flipped ? CGAffineTransformMakeScale(1, -1) : CGAffineTransformIdentity);
             CGContextSetTextPosition(context, xArg == kUsePenLocation ? 0 : fixed(xArg), yArg == kUsePenLocation ? 0 : fixed(yArg));
+            if (getenv("B32_TRACE_ATSU"))
+                log("ATSUDrawText layout %u: %u units at %u, at %g,%g in context %p (moved %g,%g, clip %s): %s", handle, length, offset,
+                    xArg == kUsePenLocation ? 0 : fixed(xArg), yArg == kUsePenLocation ? 0 : fixed(yArg), context, ctm.tx, ctm.ty,
+                    NSStringFromRect(NSRectFromCGRect(CGContextGetClipBoundingBox(context))).UTF8String, [(NSObject *)line description].UTF8String);
             // In a window's context while another port is current, the pixels around the text are kept before and
             // after, so that the text is drawn again over what QuickDraw puts there until the next flush
             // (b32::appkit::deferWindowText, qddraw.mm).
@@ -1875,6 +1907,10 @@ B32_THUNK(_ATSUDrawText) {
         }
         line = copyLine(c, it->second, offset, length);
     }
+    if (getenv("B32_TRACE_ATSU"))
+        log("ATSUDrawText layout %u: %u units at %u, at %g,%g in port 0x%08x (%d,%d to %d,%d, depth %d), ink %04x %04x %04x: %s", handle, length,
+            offset, x, y, port, px.left, px.top, px.right, px.bottom, px.depth, state.fore.red, state.fore.green, state.fore.blue,
+            [(NSObject *)line description].UTF8String);
     size_t width = size_t(px.right - px.left), height = size_t(px.bottom - px.top);
     CGFloat ink[3] = {state.fore.red / 65535.0, state.fore.green / 65535.0, state.fore.blue / 65535.0};
     auto draw = [&](CGContextRef context, bool smooth) {
