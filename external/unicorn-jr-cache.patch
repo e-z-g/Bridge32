@@ -1,0 +1,155 @@
+diff --git a/qemu/accel/tcg/tcg-runtime.c b/qemu/accel/tcg/tcg-runtime.c
+index 777287a..1833824 100644
+--- a/qemu/accel/tcg/tcg-runtime.c
++++ b/qemu/accel/tcg/tcg-runtime.c
+@@ -157,6 +157,14 @@ void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+     if (tb == NULL) {
+         return uc->tcg_ctx->code_gen_epilogue;
+     }
++#ifdef TARGET_I386
++    /* B32_JR_CACHE: the next jump there from translated code needs no call. */
++    if (cs_base == 0 && pc <= UINT32_MAX) {
++        unsigned int i = b32_jr_hash(pc);
++        cpu->b32_jr_cache[i].code = tb->tc.ptr;
++        cpu->b32_jr_cache[i].key = ((uint64_t)flags << 32) | (uint32_t)pc;
++    }
++#endif
+     return tb->tc.ptr;
+ }
+ 
+diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
+index 11567f3..631b81c 100644
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -1533,6 +1533,10 @@ static void do_tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, boo
+     if (cpu->tb_jmp_cache[h] == tb) {
+         cpu->tb_jmp_cache[h] = NULL;
+     }
++    h = b32_jr_hash(tb->pc);
++    if (cpu->b32_jr_cache[h].code == tb->tc.ptr) {
++        cpu->b32_jr_cache[h].key = B32_JR_NO_KEY;
++    }
+ 
+     /* suppress this TB from the two jump lists */
+     tb_remove_from_jmp_list(tb, 0);
+@@ -2157,6 +2161,11 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, target_ulong page_addr)
+     for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
+         cpu->tb_jmp_cache[i0 + i] = NULL;
+     }
++    for (i = 0; i < B32_JR_CACHE_SIZE; i++) {
++        if ((((uint32_t)cpu->b32_jr_cache[i].key ^ (uint32_t)page_addr) & (uint32_t)TARGET_PAGE_MASK) == 0) {
++            cpu->b32_jr_cache[i].key = B32_JR_NO_KEY;
++        }
++    }
+ }
+ 
+ void tb_flush_jmp_cache(CPUState *cpu, target_ulong addr)
+diff --git a/qemu/include/hw/core/cpu.h b/qemu/include/hw/core/cpu.h
+index e01ff76..07f97db 100644
+--- a/qemu/include/hw/core/cpu.h
++++ b/qemu/include/hw/core/cpu.h
+@@ -172,6 +172,9 @@ struct CPUWatchpoint {
+ 
+ #define TB_JMP_CACHE_BITS 12
+ #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
++#define B32_JR_CACHE_BITS 12
++#define B32_JR_CACHE_SIZE (1 << B32_JR_CACHE_BITS)
++#define B32_JR_NO_KEY UINT64_MAX
+ 
+ /* work queue */
+ 
+@@ -285,6 +288,11 @@ struct CPUState {
+     /* Accessed in parallel; all accesses must be atomic */
+     struct TranslationBlock *tb_jmp_cache[TB_JMP_CACHE_SIZE];
+ 
++    /* B32_JR_CACHE: where returns and other indirect jumps go, read by the translated code itself (gen_b32_jr
++     * in target/i386/translate.c). The key is the block's flags in the top half and its address in the bottom.
++     * Only this CPU's thread uses it, and it is cleared wherever tb_jmp_cache is. */
++    struct { uint64_t key; void *code; } b32_jr_cache[B32_JR_CACHE_SIZE];
++
+     QTAILQ_ENTRY(CPUState) node;
+ 
+     /* ice debug support */
+@@ -332,6 +340,14 @@ static inline void cpu_tb_jmp_cache_clear(CPUState *cpu)
+     for (i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+         cpu->tb_jmp_cache[i] = NULL;
+     }
++    for (i = 0; i < B32_JR_CACHE_SIZE; i++) {
++        cpu->b32_jr_cache[i].key = B32_JR_NO_KEY;
++    }
++}
++
++static inline unsigned int b32_jr_hash(uint32_t pc)
++{
++    return (pc ^ (pc >> B32_JR_CACHE_BITS)) & (B32_JR_CACHE_SIZE - 1);
+ }
+ 
+ /**
+diff --git a/qemu/target/i386/translate.c b/qemu/target/i386/translate.c
+index f009c89..aa3977d 100644
+--- a/qemu/target/i386/translate.c
++++ b/qemu/target/i386/translate.c
+@@ -2825,6 +2825,55 @@ static void gen_bnd_jmp(DisasContext *s)
+     }
+ }
+ 
++/*
++ * B32_JR_CACHE: a return or another indirect jump whose target is in this CPU's table goes straight there. The
++ * helper that finds a block reads the block's record from memory each time, which was a quarter of the time of
++ * code with many small functions. The flags of the next block are this one's, as a direct jump between blocks
++ * takes them to be, unless the end of the block changes them: those blocks keep to the helper.
++ * B32_NO_JR_CACHE=1 turns it off, for comparisons.
++ */
++static void gen_b32_jr(DisasContext *s)
++{
++    TCGContext *tcg_ctx = s->uc->tcg_ctx;
++    static int disabled = -1;
++    int cpu_offset = (int)offsetof(CPUState, b32_jr_cache) - (int)offsetof(X86CPU, env);
++    TCGLabel *miss;
++    TCGv_i64 pc, key;
++    TCGv_ptr entry;
++
++    if (disabled < 0) {
++        const char *off = getenv("B32_NO_JR_CACHE");
++        disabled = off && *off && *off != '0';
++    }
++    if (disabled || s->cs_base != 0 || (s->flags & (HF_INHIBIT_IRQ_MASK | HF_RF_MASK | HF_TF_MASK | HF_CS64_MASK))) {
++        return;
++    }
++    miss = gen_new_label(tcg_ctx);
++    pc = tcg_temp_new_i64(tcg_ctx);
++    key = tcg_temp_new_i64(tcg_ctx);
++    entry = tcg_temp_local_new_ptr(tcg_ctx);
++
++    /* entry = &cpu->b32_jr_cache[b32_jr_hash(pc)] */
++    tcg_gen_ld_i64(tcg_ctx, pc, tcg_ctx->cpu_env, offsetof(CPUX86State, eip));
++    tcg_gen_shri_i64(tcg_ctx, key, pc, B32_JR_CACHE_BITS);
++    tcg_gen_xor_i64(tcg_ctx, key, key, pc);
++    tcg_gen_andi_i64(tcg_ctx, key, key, B32_JR_CACHE_SIZE - 1);
++    tcg_gen_shli_i64(tcg_ctx, key, key, 4);
++    tcg_gen_trunc_i64_ptr(tcg_ctx, entry, key);
++    tcg_gen_add_ptr(tcg_ctx, entry, entry, tcg_ctx->cpu_env);
++
++    tcg_gen_ld_i64(tcg_ctx, key, entry, cpu_offset);
++    tcg_gen_xori_i64(tcg_ctx, key, key, (uint64_t)s->base.tb->flags << 32);
++    tcg_gen_brcond_i64(tcg_ctx, TCG_COND_NE, key, pc, miss);
++    tcg_temp_free_i64(tcg_ctx, key);
++    tcg_temp_free_i64(tcg_ctx, pc);
++
++    tcg_gen_ld_ptr(tcg_ctx, entry, entry, cpu_offset + 8);
++    tcg_gen_op1i(tcg_ctx, INDEX_op_goto_ptr, tcgv_ptr_arg(tcg_ctx, entry));
++    gen_set_label(tcg_ctx, miss);
++    tcg_temp_free_ptr(tcg_ctx, entry);
++}
++
+ /* Generate an end of block. Trace exception is also generated if needed.
+    If INHIBIT, set HF_INHIBIT_IRQ_MASK if it isn't already set.
+    If RECHECK_TF, emit a rechecking helper for #DB, ignoring the state of
+@@ -2853,6 +2902,7 @@ do_gen_eob_worker(DisasContext *s, bool inhibit, bool recheck_tf, bool jr)
+     } else if (s->tf) {
+         gen_helper_single_step(tcg_ctx, tcg_ctx->cpu_env);
+     } else if (jr) {
++        gen_b32_jr(s);
+         tcg_gen_lookup_and_goto_ptr(tcg_ctx);
+     } else {
+         tcg_gen_exit_tb(tcg_ctx, NULL, 0);

@@ -22,6 +22,49 @@ static int compareInts(const void *a, const void *b) {
     return *(const int *)a - *(const int *)b;
 }
 
+// A tree of boxes walked recursively with a test at each node, as a game chooses what is in view (Slender's
+// menu): calls and returns, and single-precision minimum, maximum and compare.
+typedef struct Node { float lo[3], hi[3]; int left, right; } Node;
+static Node nodes[1 << 15];
+static int visible;
+
+__attribute__((noinline)) static int hits(const Node *n, const float *o, const float *d) {
+    float enter = 0.0f, leave = 1000.0f;
+    for (int i = 0; i < 3; i++) {
+        float a = (n->lo[i] - o[i]) * d[i], b = (n->hi[i] - o[i]) * d[i];
+        float near = a < b ? a : b, far = a > b ? a : b;
+        enter = enter > near ? enter : near;
+        leave = leave < far ? leave : far;
+    }
+    return enter <= leave;
+}
+
+__attribute__((noinline)) static void walk(int at, const float *o, const float *d) {
+    const Node *n = &nodes[at];
+    if (!hits(n, o, d)) return;
+    if (!n->left) { visible++; return; }
+    walk(n->left, o, d);
+    walk(n->right, o, d);
+}
+
+static void buildTree(int count) {
+    for (int i = count - 1; i >= 0; i--) {
+        Node *n = &nodes[i];
+        int l = 2 * i + 1, r = 2 * i + 2;
+        n->left = r < count ? l : 0;
+        n->right = r < count ? r : 0;
+        for (int k = 0; k < 3; k++) {
+            if (n->left) {
+                n->lo[k] = nodes[l].lo[k] < nodes[r].lo[k] ? nodes[l].lo[k] : nodes[r].lo[k];
+                n->hi[k] = nodes[l].hi[k] > nodes[r].hi[k] ? nodes[l].hi[k] : nodes[r].hi[k];
+            } else {
+                n->lo[k] = (float)((i * (k * 37 + 11)) % 997) * 0.1f;
+                n->hi[k] = n->lo[k] + 20.0f;
+            }
+        }
+    }
+}
+
 // Inputs come from argv so the native build can't fold the work away.
 int main(int argc, char **argv) {
     enum { kCalls = 2000000, kSieve = 20000000, kMandel = 400 };
@@ -72,6 +115,16 @@ int main(int argc, char **argv) {
         }
     t = now() - t;
     printf("mandelbrot(%dx%d)=%d inside: %.3f s\n", kMandel, kMandel, inside, t);
+
+    // The walk of a tree of boxes, 32767 nodes.
+    buildTree((1 << 15) - 1);
+    t = now();
+    for (int i = 0; i < 200; i++) {
+        float o[3] = {(float)(i % 7), (float)(argc * 3), 1.0f}, d[3] = {0.013f, 0.011f + i * 0.0001f, 0.017f};
+        walk(0, o, d);
+    }
+    t = now() - t;
+    printf("box tree walk x200=%d: %.3f s\n", visible, t);
 
     // Atomics: a locked add in a single thread.
     t = now();

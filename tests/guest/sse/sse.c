@@ -95,6 +95,86 @@ static uint64_t asd(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
 static float fromf(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 static double fromd(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
 
+// Minimum, maximum, compare and conversion from an integer. The bits go through memory only, as a float returned
+// from a function passes through the x87, which can change a NaN.
+#define TWO(name, type, insn, mov)                                                                      \
+    static type name##_r(type a, type b) {                                                              \
+        type r;                                                                                         \
+        __asm__ volatile(mov " %1, %%xmm0\n\t" mov " %2, %%xmm1\n\t" insn " %%xmm1, %%xmm0\n\t" mov     \
+                         " %%xmm0, %0" : "=m"(r) : "m"(a), "m"(b) : "xmm0", "xmm1");                    \
+        return r;                                                                                       \
+    }                                                                                                   \
+    static type name##_m(type a, type b) {                                                              \
+        type r;                                                                                         \
+        __asm__ volatile(mov " %1, %%xmm0\n\t" insn " %2, %%xmm0\n\t" mov " %%xmm0, %0"                 \
+                         : "=m"(r) : "m"(a), "m"(b) : "xmm0");                                          \
+        return r;                                                                                       \
+    }
+TWO(minss, uint32_t, "minss", "movss")
+TWO(maxss, uint32_t, "maxss", "movss")
+TWO(minsd, uint64_t, "minsd", "movsd")
+TWO(maxsd, uint64_t, "maxsd", "movsd")
+
+// The flags after a compare, by lahf and by conditional moves that read them (carry, zero, parity).
+#define FLAGS(name, type, insn, mov)                                                                    \
+    static uint32_t name(type a, type b) {                                                              \
+        uint32_t f, above = 0, equal = 0, odd = 0, one = 1;                                             \
+        __asm__ volatile(mov " %4, %%xmm0\n\t" insn " %5, %%xmm0\n\t"                                   \
+                         "cmova %6, %1\n\tcmove %6, %2\n\tcmovp %6, %3\n\tlahf\n\tmovzbl %%ah, %%eax"   \
+                         : "=&a"(f), "+r"(above), "+r"(equal), "+r"(odd)                                \
+                         : "m"(a), "m"(b), "r"(one) : "xmm0", "cc");                                    \
+        return f | above << 8 | equal << 9 | odd << 10;                                                 \
+    }
+FLAGS(ucomiss, uint32_t, "ucomiss", "movss")
+FLAGS(comiss, uint32_t, "comiss", "movss")
+FLAGS(ucomisd, uint64_t, "ucomisd", "movsd")
+FLAGS(comisd, uint64_t, "comisd", "movsd")
+
+static uint32_t si2ss_r(int32_t v) {
+    uint32_t r;
+    __asm__ volatile("cvtsi2ss %1, %%xmm0\n\tmovss %%xmm0, %0" : "=m"(r) : "r"(v) : "xmm0");
+    return r;
+}
+static uint32_t si2ss_m(int32_t v) {
+    uint32_t r;
+    __asm__ volatile("cvtsi2ssl %1, %%xmm0\n\tmovss %%xmm0, %0" : "=m"(r) : "m"(v) : "xmm0");
+    return r;
+}
+static uint64_t si2sd_r(int32_t v) {
+    uint64_t r;
+    __asm__ volatile("cvtsi2sd %1, %%xmm0\n\tmovsd %%xmm0, %0" : "=m"(r) : "r"(v) : "xmm0");
+    return r;
+}
+
+static void compares(int pairs) {
+    for (int i = 0; i < pairs; i++) {
+        uint32_t a = f32bits(), b = next() % 4 == 0 ? a ^ ((uint32_t)next() & 1) : f32bits();
+        uint64_t c = f64bits(), d = next() % 4 == 0 ? c ^ (next() & 1) : f64bits();
+        mix((uint64_t)minss_r(a, b) << 32 | minss_m(a, b));
+        mix((uint64_t)maxss_r(a, b) << 32 | maxss_m(a, b));
+        mix(minsd_r(c, d)); mix(minsd_m(c, d)); mix(maxsd_r(c, d)); mix(maxsd_m(c, d));
+        mix((uint64_t)ucomiss(a, b) << 32 | comiss(a, b));
+        mix((uint64_t)ucomisd(c, d) << 32 | comisd(c, d));
+        int32_t v = (int32_t)next() >> (next() % 32);
+        mix((uint64_t)si2ss_r(v) << 32 | si2ss_m(v)); mix(si2sd_r(v));
+        if (i % 97 == 0) mix(getcsr());
+    }
+}
+
+static int knownCompares(void) {
+    const uint32_t one = 0x3F800000, two = 0x40000000, nan = 0x7FC00000, zero = 0, minus0 = 0x80000000;
+    int bad = 0;
+    // (first, second): the second operand comes back for a NaN and for two zeros.
+    if (minss_r(one, two) != one || minss_r(two, one) != one || maxss_r(one, two) != two) bad++;
+    if (minss_r(nan, one) != one || minss_r(one, nan) != nan || maxss_r(nan, one) != one || maxss_r(one, nan) != nan) bad++;
+    if (minss_r(zero, minus0) != minus0 || minss_r(minus0, zero) != zero || maxss_r(zero, minus0) != minus0) bad++;
+    // carry is 0x01, parity 0x04, zero 0x40; bit 1 is always set.
+    if ((ucomiss(one, two) & 0x45) != 0x01 || (ucomiss(two, one) & 0x45) || (ucomiss(one, one) & 0x45) != 0x40) bad++;
+    if ((ucomiss(nan, one) & 0x45) != 0x45 || (comiss(one, nan) & 0x45) != 0x45 || (ucomiss(zero, minus0) & 0x45) != 0x40) bad++;
+    if (si2ss_r(-3) != 0xC0400000 || si2ss_r(0) != 0 || si2ss_r(16777217) != 0x4B800000 || si2sd_r(-1) != 0xBFF0000000000000ull) bad++;
+    return bad;
+}
+
 int main(void) {
     // Default; flags cleared (so the first inexact result sets them); round down, up, toward
     // zero; flush to zero; denormals are zero; both.
@@ -115,6 +195,7 @@ int main(void) {
             mix(asd(sd_m[op](fromd(c), &db)));
             if (i % 97 == 0) mix(getcsr());
         }
+        compares(pairs / 2);
         mix(getcsr());
         printf("setting %04X: %016llX\n", settings[s], (unsigned long long)(hash ^ before));
     }
@@ -125,6 +206,7 @@ int main(void) {
     if (div_ss_r(1.0f, 3.0f) != 1.0f / 3.0f) bad++;
     if (mul_sd_r(0.1, 3.0) != 0.30000000000000004) bad++;
     if (sub_sd_r(1e308, -1e308) != __builtin_inf()) bad++;
+    bad += knownCompares();
     printf("sse hash %016llX%s\n", (unsigned long long)hash, bad ? " FAIL" : "");
     if (!bad) printf("sse passed\n");
     return bad;

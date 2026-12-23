@@ -51,7 +51,10 @@ else()
         # unicorn-temps-limit ends a block before its temporaries fill TCG's array, whose
         # overflow wrecked the op lists beside it. unicorn-rotl-zero makes the arm64 host's
         # rotation left by a constant 0 a rotation by 0 (it was one by the register's width,
-        # an encoding the host refuses with SIGILL). The last
+        # an encoding the host refuses with SIGILL). unicorn-jr-cache lets translated i386 code
+        # find where a return goes in a table of its CPU's, with no call to the helper.
+        # unicorn-inline-fop2 adds SSE's scalar minimum, maximum, compare and conversion from an
+        # integer to unicorn-inline-fop. The last
         # is the PowerPC target's: a running time base, the AltiVec registers, XER's
         # carry, and a per-target helper name.
         set(B32_UNICORN_PATCHES unicorn-parallel:B32_CF_PARALLEL:qemu/include/exec/exec-all.h
@@ -63,7 +66,9 @@ else()
                                 unicorn-env:B32_ENV_PTR:uc.c
                                 unicorn-sysenter:B32_SYSENTER:qemu/target/i386/seg_helper.c
                                 unicorn-temps-limit:B32_TEMPS_LIMIT:qemu/accel/tcg/translator.c
-                                unicorn-rotl-zero:B32_ROTL_ZERO:qemu/tcg/aarch64/tcg-target.inc.c)
+                                unicorn-rotl-zero:B32_ROTL_ZERO:qemu/tcg/aarch64/tcg-target.inc.c
+                                unicorn-jr-cache:B32_JR_CACHE:qemu/include/hw/core/cpu.h
+                                unicorn-inline-fop2:B32_FOP2:qemu/target/i386/translate.c)
         if(B32_GUEST_ARCH STREQUAL "ppc")
             list(APPEND B32_UNICORN_PATCHES unicorn-ppc:B32_PPC:qemu/target/ppc/timebase_helper.c)
         endif()
@@ -319,10 +324,10 @@ if(B32_HAVE_ENGINE AND B32_GUEST_ARCH STREQUAL "i386")
     set_tests_properties(run-smc PROPERTIES PASS_REGULAR_EXPRESSION "smc passed")
     # The same hash with SSE arithmetic inline on the host FPU and all through softfloat.
     add_test(NAME run-sse COMMAND b32-run "${B32_GUEST_DIR}/sse")
-    set_tests_properties(run-sse PROPERTIES PASS_REGULAR_EXPRESSION "sse hash 48FFCD3BE143F1C5\nsse passed")
+    set_tests_properties(run-sse PROPERTIES PASS_REGULAR_EXPRESSION "sse hash D32BEC13DF8BA698\nsse passed")
     add_test(NAME run-sse-softfloat COMMAND b32-run "${B32_GUEST_DIR}/sse")
     set_tests_properties(run-sse-softfloat PROPERTIES ENVIRONMENT B32_NO_INLINE_FOP=1
-        PASS_REGULAR_EXPRESSION "sse hash 48FFCD3BE143F1C5\nsse passed")
+        PASS_REGULAR_EXPRESSION "sse hash D32BEC13DF8BA698\nsse passed")
     add_test(NAME run-fault COMMAND b32-run "${B32_GUEST_DIR}/fault")
     set_tests_properties(run-fault PROPERTIES PASS_REGULAR_EXPRESSION "fault passed")
     add_test(NAME run-cxx COMMAND b32-run "${B32_GUEST_DIR}/cxx")

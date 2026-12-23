@@ -1,0 +1,188 @@
+diff --git a/qemu/target/i386/translate.c b/qemu/target/i386/translate.c
+index aa3977d..2f7a9ab 100644
+--- a/qemu/target/i386/translate.c
++++ b/qemu/target/i386/translate.c
+@@ -3359,6 +3359,128 @@ static const struct SSEOpHelper_eppi sse_op_table7[256] = {
+ };
+ 
+ #if TCG_TARGET_HAS_b32_fop
++static bool b32_inline_fop_off(void)
++{
++    static int disabled = -1;
++    if (disabled < 0) {
++        const char *off = getenv("B32_NO_INLINE_FOP");
++        disabled = off && *off && *off != '0';
++    }
++    return disabled;
++}
++
++/* Go to `slow` unless the bytes of the SSE status that `mask` covers have the value `want`. */
++static void gen_b32_sse_status(DisasContext *s, uint64_t mask, uint64_t want, TCGLabel *slow)
++{
++    TCGContext *tcg_ctx = s->uc->tcg_ctx;
++    TCGv_i64 status = tcg_temp_new_i64(tcg_ctx);
++    tcg_gen_ld_i64(tcg_ctx, status, tcg_ctx->cpu_env, offsetof(CPUX86State, sse_status));
++    tcg_gen_andi_i64(tcg_ctx, status, status, mask);
++    tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_NE, status, want, slow);
++    tcg_temp_free_i64(tcg_ctx, status);
++}
++
++/*
++ * B32_FOP2: minss, maxss, ucomiss, comiss and their sd forms on the host's FPU. A comparison doesn't round, so the
++ * only setting that matters is denormals-are-zero, and with it the helper runs as before. Minimum and maximum give
++ * the second operand for a NaN and for two zeros, as Intel has it.
++ */
++static bool gen_b32_sse_compare(DisasContext *s, int b, int b1, int op1_offset, int op2_offset,
++                                SSEFunc_0_epp fn)
++{
++    TCGContext *tcg_ctx = s->uc->tcg_ctx;
++    bool flags = b == 0x2e || b == 0x2f;
++    bool dbl = flags ? b1 == 1 : b1 == 3;
++    int kind = flags ? 6 : b == 0x5d ? 4 : 5;
++    TCGLabel *slow, *done;
++    TCGv_i64 r = NULL;
++
++    if (b32_inline_fop_off() || (!flags && ((b != 0x5d && b != 0x5f) || (b1 != 2 && b1 != 3)))) {
++        return false;
++    }
++    slow = gen_new_label(tcg_ctx);
++    done = gen_new_label(tcg_ctx);
++    gen_b32_sse_status(s, 0x0000FF0000000000ULL, 0, slow);
++
++    r = tcg_temp_new_i64(tcg_ctx);
++    if (dbl) {
++        TCGv_i64 x = tcg_temp_new_i64(tcg_ctx), y = tcg_temp_new_i64(tcg_ctx);
++        tcg_gen_ld_i64(tcg_ctx, x, tcg_ctx->cpu_env, op1_offset + offsetof(ZMMReg, ZMM_D(0)));
++        tcg_gen_ld_i64(tcg_ctx, y, tcg_ctx->cpu_env, op2_offset + offsetof(ZMMReg, ZMM_D(0)));
++        tcg_gen_op4i_i64(tcg_ctx, INDEX_op_b32_fop_i64, r, x, y, kind);
++        if (!flags) {
++            tcg_gen_st_i64(tcg_ctx, r, tcg_ctx->cpu_env, op1_offset + offsetof(ZMMReg, ZMM_D(0)));
++        }
++        tcg_temp_free_i64(tcg_ctx, x);
++        tcg_temp_free_i64(tcg_ctx, y);
++    } else {
++        TCGv_i32 x = tcg_temp_new_i32(tcg_ctx), y = tcg_temp_new_i32(tcg_ctx), q = tcg_temp_new_i32(tcg_ctx);
++        tcg_gen_ld_i32(tcg_ctx, x, tcg_ctx->cpu_env, op1_offset + offsetof(ZMMReg, ZMM_S(0)));
++        tcg_gen_ld_i32(tcg_ctx, y, tcg_ctx->cpu_env, op2_offset + offsetof(ZMMReg, ZMM_S(0)));
++        tcg_gen_op4i_i32(tcg_ctx, INDEX_op_b32_fop_i32, q, x, y, kind);
++        if (flags) {
++            tcg_gen_extu_i32_i64(tcg_ctx, r, q);
++        } else {
++            tcg_gen_st_i32(tcg_ctx, q, tcg_ctx->cpu_env, op1_offset + offsetof(ZMMReg, ZMM_S(0)));
++        }
++        tcg_temp_free_i32(tcg_ctx, x);
++        tcg_temp_free_i32(tcg_ctx, y);
++        tcg_temp_free_i32(tcg_ctx, q);
++    }
++    if (flags) {
++        /* The host's NZCV is 8 for less, 6 for equal, 2 for greater and 3 for unordered. Its low three bits pick a
++         * byte of the constant: comis_eflags' carry, zero, nothing, and zero with parity and carry. */
++        TCGv_i64 table = tcg_const_i64(tcg_ctx, 0x0040000045000001ULL);
++        tcg_gen_shri_i64(tcg_ctx, r, r, 25);
++        tcg_gen_andi_i64(tcg_ctx, r, r, 0x38);
++        tcg_gen_shr_i64(tcg_ctx, r, table, r);
++        tcg_gen_andi_i64(tcg_ctx, r, r, 0xFF);
++        tcg_gen_mov_i64(tcg_ctx, tcg_ctx->cpu_cc_src, r);
++        tcg_temp_free_i64(tcg_ctx, table);
++    }
++    tcg_temp_free_i64(tcg_ctx, r);
++    tcg_gen_br(tcg_ctx, done);
++
++    gen_set_label(tcg_ctx, slow);
++    tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
++    tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op2_offset);
++    fn(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1);
++    gen_set_label(tcg_ctx, done);
++    return true;
++}
++
++/* B32_FOP2: cvtsi2ss (when the status is as gen_b32_sse_fop needs it) and cvtsi2sd (always exact). */
++static bool gen_b32_cvtsi2s(DisasContext *s, bool dbl, int op1_offset, TCGv_i32 value, SSEFunc_0_epi fn)
++{
++    TCGContext *tcg_ctx = s->uc->tcg_ctx;
++
++    if (b32_inline_fop_off()) {
++        return false;
++    }
++    if (dbl) {
++        TCGv_i64 x = tcg_temp_new_i64(tcg_ctx);
++        tcg_gen_extu_i32_i64(tcg_ctx, x, value);
++        tcg_gen_op4i_i64(tcg_ctx, INDEX_op_b32_fop_i64, x, x, x, 7);
++        tcg_gen_st_i64(tcg_ctx, x, tcg_ctx->cpu_env, op1_offset + offsetof(ZMMReg, ZMM_D(0)));
++        tcg_temp_free_i64(tcg_ctx, x);
++    } else {
++        TCGLabel *slow = gen_new_label(tcg_ctx), *done = gen_new_label(tcg_ctx);
++        TCGv_i32 v = tcg_temp_local_new_i32(tcg_ctx), r = tcg_temp_new_i32(tcg_ctx);
++        tcg_gen_mov_i32(tcg_ctx, v, value);
++        gen_b32_sse_status(s, 0x000000000020FF00ULL, 0x0000000000200000ULL, slow);
++        tcg_gen_op4i_i32(tcg_ctx, INDEX_op_b32_fop_i32, r, v, v, 7);
++        tcg_gen_st_i32(tcg_ctx, r, tcg_ctx->cpu_env, op1_offset + offsetof(ZMMReg, ZMM_S(0)));
++        tcg_temp_free_i32(tcg_ctx, r);
++        tcg_gen_br(tcg_ctx, done);
++        gen_set_label(tcg_ctx, slow);
++        tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
++        fn(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, v);
++        gen_set_label(tcg_ctx, done);
++        tcg_temp_free_i32(tcg_ctx, v);
++    }
++    return true;
++}
++
+ /*
+  * B32_FOP: addss, subss, mulss, divss and their sd forms done inline on the host's FPU, instead of a call to
+  * the helper for every one. Taken when the SSE status is the default (round to nearest, no flush to zero,
+@@ -3946,6 +4068,11 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+             if (ot == MO_32) {
+                 SSEFunc_0_epi sse_fn_epi = sse_op_table3ai[(b >> 8) & 1];
+                 tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, s->T0);
++#if TCG_TARGET_HAS_b32_fop
++                if (gen_b32_cvtsi2s(s, (b >> 8) & 1, op1_offset, s->tmp2_i32, sse_fn_epi)) {
++                    break;
++                }
++#endif
+                 sse_fn_epi(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->tmp2_i32);
+             } else {
+ #ifdef TARGET_X86_64
+@@ -4899,7 +5026,8 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+             break;
+         default:
+ #if TCG_TARGET_HAS_b32_fop
+-            if (is_xmm && gen_b32_sse_fop(s, b, b1, op1_offset, op2_offset, sse_fn_epp)) {
++            if (is_xmm && (gen_b32_sse_fop(s, b, b1, op1_offset, op2_offset, sse_fn_epp) ||
++                           gen_b32_sse_compare(s, b, b1, op1_offset, op2_offset, sse_fn_epp))) {
+                 break;
+             }
+ #endif
+diff --git a/qemu/tcg/aarch64/tcg-target.inc.c b/qemu/tcg/aarch64/tcg-target.inc.c
+index cf59d72..7033d55 100644
+--- a/qemu/tcg/aarch64/tcg-target.inc.c
++++ b/qemu/tcg/aarch64/tcg-target.inc.c
+@@ -1895,9 +1895,27 @@ static void tcg_out_op(TCGContext *s, TCGOpcode opc,
+         static const uint32_t ops[4] = { 0x1E202800, 0x1E203800, 0x1E200800, 0x1E201800 };
+         bool dbl = opc == INDEX_op_b32_fop_i64;
+         uint32_t to_fp = dbl ? 0x9E670000 : 0x1E270000, from_fp = dbl ? 0x9E660000 : 0x1E260000;
++        uint32_t size = dbl ? 0x00400000 : 0;
++        if (args[3] == 7) {
++            /* B32_FOP2: scvtf from the 32-bit integer in the first operand. */
++            tcg_out32(s, 0x1E220000 | size | ((uint32_t)a1 << 5) | 30);
++            tcg_out32(s, from_fp | (30u << 5) | (uint32_t)a0);
++            break;
++        }
+         tcg_out32(s, to_fp | ((uint32_t)a1 << 5) | 30);
+         tcg_out32(s, to_fp | ((uint32_t)a2 << 5) | 31);
+-        tcg_out32(s, ops[args[3] & 3] | (dbl ? 0x00400000 : 0) | (31u << 16) | (30u << 5) | 30);
++        if (args[3] >= 4) {
++            /* B32_FOP2: fcmp, then for minimum and maximum an fcsel (mi is less than, gt greater than, and both are
++             * false for a NaN), and for a compare the host's NZCV. */
++            tcg_out32(s, 0x1E202000 | size | (31u << 16) | (30u << 5));
++            if (args[3] == 6) {
++                tcg_out32(s, 0xD53B4200 | (uint32_t)a0);
++                break;
++            }
++            tcg_out32(s, 0x1E200C00 | size | (31u << 16) | ((args[3] == 4 ? 4u : 12u) << 12) | (30u << 5) | 30);
++        } else {
++            tcg_out32(s, ops[args[3]] | size | (31u << 16) | (30u << 5) | 30);
++        }
+         tcg_out32(s, from_fp | (30u << 5) | (uint32_t)a0);
+         break;
+     }
