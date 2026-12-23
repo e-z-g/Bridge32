@@ -6482,6 +6482,15 @@ B32_THUNK(_InstallEventHandler) {
     GuestAddr target = c.args.ptr(), function = c.args.ptr();
     uint32_t count = c.args.u32();
     GuestAddr list = c.args.ptr(), user = c.args.u32(), out = c.args.ptr();
+    // "You can only install a specific handler once": the same function and user data on a target that has them is
+    // eventHandlerAlreadyInstalledErr (CarbonEventsCore.h). Torque Game Builder installs its whole set again when it
+    // sets the video mode, and with both sets each press ran twice (Harmonic Convergence started two games at once).
+    if (auto at = targets.find(target); at != targets.end())
+        for (Handler *h : at->second->handlers)
+            if (h->function == function && h->user == user) {
+                if (getenv("B32_TRACE_EVENTS")) log("InstallEventHandler on 0x%x: 0x%x with 0x%x is there already", target, function, user);
+                return c.ret(uint32_t(-9866));
+            }
     auto *handler = new Handler{function, user, newHandle(c), {}};
     for (uint32_t i = 0; i < count; i++) handler->types.push_back({c.mem.read<uint32_t>(list + i * 8), c.mem.read<uint32_t>(list + i * 8 + 4)});
     // B32_TRACE_EVENTS=1: each handler, its target and the events it takes.
