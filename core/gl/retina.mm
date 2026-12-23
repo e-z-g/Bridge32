@@ -283,9 +283,33 @@ bool isDepthOrStencil(GLenum format) {
     return format == GL_DEPTH_COMPONENT || format == GL_STENCIL_INDEX || format == 0x84F9 /* GL_DEPTH_STENCIL */;
 }
 
+// The viewport and scissor box start as the surface's size, at the screen's scale, and one the program never sets would
+// stay doubled on a framebuffer of its own: before the first is bound, they are recorded in points as if it had set
+// them. epacse sets no viewport and draws its 200 x 150 scene in a texture, and a quarter of it filled the window.
+void recordDefaultBoxes() {
+    int scale = contextScale();
+    CGLContextObj cgl = CGLGetCurrentContext();
+    if (scale == 1 || !cgl || !drawingOnScreen()) return;
+    GLint viewport[4] = {}, scissor[4] = {};
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    glGetIntegerv(GL_SCISSOR_BOX, scissor);
+    std::lock_guard<std::mutex> guard(boxesLock);
+    Boxes &boxes = boxesByContext[cgl];
+    if (boxes.popped) return;
+    if (!boxes.viewportSet && viewport[2] > 0 && viewport[3] > 0) {
+        for (int i = 0; i < 4; i++) boxes.viewport[i] = viewport[i] / scale;
+        boxes.viewportSet = true, boxes.appliedScale = scale;
+    }
+    if (!boxes.scissorSet && scissor[2] > 0 && scissor[3] > 0) {
+        for (int i = 0; i < 4; i++) boxes.scissor[i] = scissor[i] / scale;
+        boxes.scissorSet = true, boxes.appliedScale = scale;
+    }
+}
+
 void bindFramebuffer(Call &c, void (*bind)(GLenum, GLuint)) {
     GLenum target = c.args.u32();
     GLuint framebuffer = c.args.u32();
+    if (framebuffer && target != kReadFramebuffer) recordDefaultBoxes();
     bind(target, framebuffer);
     if (target == kReadFramebuffer) return;
     reapplyBoxes();
