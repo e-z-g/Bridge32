@@ -51,6 +51,9 @@ private:
     // Blocks of the Mac's tiny zone (zoneOf) are in regions of their own, tinyRegions_ by address >> 20, as on a Mac:
     // a program's write past the end of a bigger block doesn't reach them.
     FreeBlocks free_, freeTiny_;
+    // The block freed last in the tiny and the small zone, out of the free lists until the next free there, as the Mac's
+    // malloc keeps it: only a request of its exact size takes it, and until then what was in it can still be read.
+    struct Held { GuestAddr addr = 0; uint32_t size = 0; } held_[2];
     std::unordered_set<uint32_t> tinyRegions_;
     FreeBlocks &blocksAt(GuestAddr addr) { return tinyRegions_.count(addr >> 20) ? freeTiny_ : free_; }
     std::unordered_map<GuestAddr, uint32_t> live_;  // start -> size

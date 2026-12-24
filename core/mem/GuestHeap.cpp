@@ -85,6 +85,17 @@ GuestAddr GuestHeap::allocLocked(uint32_t size, uint32_t align, uint32_t keep) {
     bool tiny = zoneOf(size) == 0 && align < kTinyRegion;
     FreeBlocks &blocks = tiny ? freeTiny_ : free_;
 
+    if (uint8_t zone = zoneOf(size); keep && zone < 2 && held_[zone].size == size && held_[zone].addr % align == 0) {
+        GuestAddr addr = held_[zone].addr;
+        held_[zone] = {};
+        freedZone_.erase(addr);
+        keep = std::min(keep, size);
+        std::memset(mem_.ptr<uint8_t>(addr + keep), 0, size - keep);
+        live_[addr] = size;
+        traceBlock("block", addr, size);
+        return addr;
+    }
+
     // The smallest free block that fits: games make millions of small blocks,
     // and walking the fragments in address order takes most of their time.
     for (auto it = blocks.bySize.lower_bound({size, 0}); it != blocks.bySize.end(); ++it) {
@@ -147,6 +158,10 @@ GuestAddr GuestHeap::allocAt(GuestAddr addr, uint32_t size) {
     size = roundUp(std::max(size, 1u), kGrain);
     uint64_t end = uint64_t(addr) + size;
     if (addr % kGrain || addr < layout::heapBase() || end > layout::kHeapEnd) return 0;
+    for (Held &held : held_) {
+        if (held.size) insertFree(held.addr, held.size);
+        held = {};
+    }
     // What is below top_ has to be one free block; what is above it is the heap's to grow into.
     if (addr < top_) {
         auto it = free_.byStart.upper_bound(addr);
@@ -264,6 +279,14 @@ void GuestHeap::freeLocked(GuestAddr addr) {
     static const bool quarantine = std::getenv("B32_HEAP_QUARANTINE") != nullptr;
     if (quarantine) {
         for (uint32_t i = 0; i + 4 <= size; i += 4) mem_.write<uint32_t>(addr + i, 0xdeadbeef);
+        return;
+    }
+    // Jigsaw Boom returns the text of a std::string it has destroyed and copies it into another: joined with the free
+    // block before it and given out for the copy, its first words were cleared as they were read.
+    if (uint8_t zone = zoneOf(size); zone < 2) {
+        Held before = held_[zone];
+        held_[zone] = {addr, size};
+        if (before.size) insertFree(before.addr, before.size);
         return;
     }
     insertFree(addr, size);

@@ -29,6 +29,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <regex>
 #include <string>
 #include <vector>
@@ -686,6 +687,69 @@ const CFunction kGLU[] = {
 namespace {
 void present(NSOpenGLContext *context);  // below
 }
+// Single buffering. A single-buffered context's picture doesn't reach a layer-backed view, which every view is now. A
+// format with no double buffer in the guest's list, and +[NSOpenGLView defaultPixelFormat], which a view made without a
+// format has too and which is single-buffered today, are double-buffered here with the back buffer kept after a swap
+// (NSOpenGLPFABackingStore). On a context of such a format glFlush and glFinish show the picture, as drawing in the front
+// buffer did. Jigsaw Boom's title was drawn and never seen, and Light Hero (GameMaker's YYGLView) ends its frames with
+// glFinish.
+namespace {
+std::mutex singleLock;
+std::unordered_set<CGLPixelFormatObj> singleFormats;
+void rememberSingle(NSOpenGLPixelFormat *format) {
+    if (!format) return;
+    CGLRetainPixelFormat(format.CGLPixelFormatObj);  // kept, so that no other format has its address
+    std::lock_guard guard(singleLock);
+    singleFormats.insert(format.CGLPixelFormatObj);
+}
+NSOpenGLPixelFormat *shownDefaultFormat() {
+    static NSOpenGLPixelFormat *format = [] {
+        const NSOpenGLPixelFormatAttribute attributes[] = {NSOpenGLPFADoubleBuffer, NSOpenGLPFABackingStore,
+                                                           NSOpenGLPFAColorSize, 32, NSOpenGLPFAAlphaSize, 8, 0};
+        NSOpenGLPixelFormat *made = [[NSOpenGLPixelFormat alloc] initWithAttributes:attributes];
+        rememberSingle(made);
+        return made;
+    }();
+    return format;
+}
+const bool defaultFormatReplaced = [] {
+    Method method = class_getClassMethod(NSOpenGLView.class, @selector(defaultPixelFormat));
+    if (method) method_setImplementation(method, imp_implementationWithBlock(^(id) { return shownDefaultFormat(); }));
+    return method != nullptr;
+}();
+NSOpenGLContext *singleContext() {  // the current context, when the guest takes it for a single-buffered one
+    {
+        std::lock_guard guard(singleLock);
+        if (singleFormats.empty()) return nil;
+    }
+    NSOpenGLContext *context = NSOpenGLContext.currentContext;
+    if (!context) return nil;
+    std::lock_guard guard(singleLock);
+    return singleFormats.count(context.pixelFormat.CGLPixelFormatObj) ? context : nil;
+}
+// The front buffer such a program names is the back one here.
+GLenum namedBuffer(GLenum buffer) {
+    bool front = buffer == GL_FRONT || buffer == GL_FRONT_LEFT;
+    return front && singleContext() ? GLenum(GL_BACK) : buffer;
+}
+void presentSingle() {
+    NSOpenGLContext *context = singleContext();
+    if (!context || !context.view) return;
+    GLint framebuffer = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
+    if (framebuffer == 0) present(context);
+}
+}  // namespace
+B32_THUNK(_glFlush) {
+    glFlush();
+    presentSingle();
+}
+B32_THUNK(_glFinish) {
+    glFinish();
+    presentSingle();
+}
+B32_THUNK(_glDrawBuffer) { glDrawBuffer(namedBuffer(c.args.u32())); }
+B32_THUNK(_glReadBuffer) { glReadBuffer(namedBuffer(c.args.u32())); }
 // void glSwapAPPLE(void): the current context's swap, as CGLFlushDrawable shows it. Today's glSwapAPPLE shows nothing for a
 // view's context (Jigsaw Boom's window stayed black).
 B32_THUNK(_glSwapAPPLE) {
@@ -767,8 +831,15 @@ B32_OVERRIDE_WHEN(isPixelFormat, "initWithAttributes:") {
         out.push_back(attribute);
         if (hasValue) out.push_back(value);
     }
+    // Single-buffered: see presentSingle above. A renderer for no window (90, 96 and 97: a pixel buffer, a compute
+    // renderer) is left as it is.
+    bool single = true;
+    for (size_t i = 0; i < out.size(); i += withValue.count(out[i]) ? 2 : 1)
+        if (out[i] == NSOpenGLPFADoubleBuffer || out[i] == 90 || out[i] == 96 || out[i] == 97) single = false;
+    if (single) out.insert(out.begin(), {NSOpenGLPFADoubleBuffer, NSOpenGLPFABackingStore});
     out.push_back(0);
     NSOpenGLPixelFormat *format = [(NSOpenGLPixelFormat *)o.receiver initWithAttributes:out.data()];
+    if (single && format) rememberSingle(format);
     if (!format) {
         std::string text;
         for (size_t i = 0; i + 1 < out.size(); i++) text += (i ? " " : "") + std::to_string(out[i]);
