@@ -1026,6 +1026,9 @@ void windowsAbove(GuestAddr port, std::vector<std::array<int, 4>> &out) {
     for (NSWindow *ns in NSApp.orderedWindows) {
         if (ns == w->window) return;
         if (!ns.visible) continue;
+        bool overlay = false;  // its pixels aren't in the screen's, and what is behind it shows through
+        for (auto &[handle, other] : windows) overlay = overlay || (other->window == ns && other->overlay);
+        if (overlay) continue;
         NSRect f = ns.frame;
         NSPoint corner = quartzToDesk(NSMakePoint(f.origin.x, screen - NSMaxY(f)));
         out.push_back({int(corner.y), int(corner.x), int(corner.y + f.size.height), int(corner.x + f.size.width)});
@@ -2162,11 +2165,9 @@ B32_THUNK(_NewCWindow) {
 // The class and attributes (MacWindows.h) give the frame: none for help (10), toolbar (12), plain (13), overlay (14),
 // alternate plain (16) and simple (18) windows, a sheet (11, and 15 for an alert's) and any with
 // kWindowNoTitleBarAttribute (1 << 9); the others a title bar, with the close box (attribute bit 0), collapse box (3) and resizing (4) the attributes ask for.
-B32_THUNK(_CreateNewWindow) {
+namespace {
+void makeCarbonWindow(Call &c, uint32_t windowClass, uint32_t attributes, NSRect rect, GuestAddr out) {
     ensureCarbonApplication();
-    uint32_t windowClass = c.args.u32(), attributes = c.args.u32();
-    NSRect rect = readRect(c, c.args.ptr());
-    GuestAddr out = c.args.ptr();
     NSWindowStyleMask style = NSWindowStyleMaskBorderless;
     bool sheet = windowClass == 11 || windowClass == 15, overlay = windowClass == 14;
     bool plain = windowClass == 10 || windowClass == 12 || windowClass == 13 || windowClass == 16 || windowClass == 18 || (attributes & (1 << 9));
@@ -2202,6 +2203,26 @@ B32_THUNK(_CreateNewWindow) {
     window->compositing = attributes & (1u << 19);
     c.mem.write<uint32_t>(out, window->handle);
     c.ret(0);
+}
+NSRect readHIRect(Call &c, GuestAddr rect);  // below
+}  // namespace
+B32_THUNK(_CreateNewWindow) {
+    uint32_t windowClass = c.args.u32(), attributes = c.args.u32();
+    NSRect rect = readRect(c, c.args.ptr());
+    makeCarbonWindow(c, windowClass, attributes, rect, c.args.ptr());
+}
+// OSStatus HIWindowCreate(WindowClass, const int *attributes, const WindowDefSpec *, HICoordinateSpace, const HIRect *,
+// WindowRef *) (10.5): CreateNewWindow with the attributes as a list of bit numbers from 1, ended by 0 (kHIWindowBit... in
+// MacWindows.h; those above 32 have no attribute bit), and the bounds in floats (fishdog.net's games).
+B32_THUNK(_HIWindowCreate) {
+    uint32_t windowClass = c.args.u32(), attributes = 0;
+    if (GuestAddr list = c.args.ptr())
+        for (uint32_t bit; (bit = c.mem.read<uint32_t>(list)) != 0; list += 4)
+            if (bit <= 32) attributes |= 1u << (bit - 1);
+    c.args.ptr();
+    c.args.u32();
+    NSRect rect = readHIRect(c, c.args.ptr());
+    makeCarbonWindow(c, windowClass, attributes, rect, c.args.ptr());
 }
 // OSStatus CreateCustomWindow(const WindowDefSpec *, WindowClass, WindowAttributes, const Rect *bounds, WindowRef *):
 // a window whose frame the application's own definition draws (Gratuitous Space Battles' plain one); here a
@@ -3340,6 +3361,30 @@ NSRect sendBoundsEvent(Call &c, CWindow *w, uint32_t kind, NSRect before, NSRect
 NSRect sendBoundsChanging(Call &c, CWindow *w, NSRect before, NSRect proposed) { return sendBoundsEvent(c, w, 26, before, proposed); }
 void sendBoundsChanged(Call &c, CWindow *w, NSRect before) { sendBoundsEvent(c, w, 27, before, globalBounds(w)); }
 }
+// OSStatus HIWindowSetBounds(WindowRef, WindowRegionCode, HICoordinateSpace, const HIRect *) and HIWindowGetBounds(..., HIRect
+// *) (10.5): SetWindowBounds and GetWindowBounds with floats.
+B32_THUNK(_HIWindowSetBounds) {
+    CWindow *w = windowOf(c.args.ptr());
+    c.args.u32();
+    c.args.u32();
+    setWindowBoundsNow(c, w, readHIRect(c, c.args.ptr()));
+}
+B32_THUNK(_HIWindowGetBounds) {
+    CWindow *w = windowOf(c.args.ptr());
+    c.args.u32();
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (w && out) {
+        NSRect r = globalBounds(w);
+        c.mem.write<float>(out, float(r.origin.x)), c.mem.write<float>(out + 4, float(r.origin.y));
+        c.mem.write<float>(out + 8, float(r.size.width)), c.mem.write<float>(out + 12, float(r.size.height));
+    }
+    c.ret(0);
+}
+// OSStatus ShowFloatingWindows(void), HideFloatingWindows(void): AppKit hides the panels of an application that is not
+// in front itself, so nothing is done.
+B32_THUNK(_ShowFloatingWindows) { c.ret(0); }
+B32_THUNK(_HideFloatingWindows) { c.ret(0); }
 B32_THUNK(_SetWindowBounds) {
     CWindow *w = windowOf(c.args.ptr());
     c.args.u32();
@@ -3614,7 +3659,27 @@ B32_THUNK(_CreateWindowGroup) {
 // OSStatus SetWindowGroupName(WindowGroupRef, CFStringRef): a name for debugging (MacWindows.h); accepted (Second Life's
 // plug-in host).
 B32_THUNK(_SetWindowGroupName) { c.ret(0); }
-B32_THUNK(_SetWindowGroup) { c.ret(0); }
+// OSStatus SetWindowGroup(WindowRef, WindowGroupRef): a window put in the group of the alert, modal or floating classes
+// (1 to 5) is above the document windows, whatever its own class; in another class's group it is among them. The program's
+// own groups change nothing. fishdog.net's games put each picture, an overlay window, in the modal windows' group, above
+// the backdrop.
+namespace {
+std::map<uint32_t, GuestAddr> &classGroups() {
+    static std::map<uint32_t, GuestAddr> groups;  // by window class
+    return groups;
+}
+}  // namespace
+B32_THUNK(_SetWindowGroup) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr group = c.args.ptr();
+    for (auto &[windowClass, token] : classGroups()) {
+        if (!w || token != group) continue;
+        NSWindow *ns = w->window;
+        NSInteger level = windowClass >= 1 && windowClass <= 5 ? NSFloatingWindowLevel : NSNormalWindowLevel;
+        runOnMainThread(^{ ns.level = level; });
+    }
+    c.ret(0);
+}
 // OSStatus SetWindowGroupParent(WindowGroupRef, WindowGroupRef): window groups aren't kept here (SetWindowGroup).
 B32_THUNK(_SetWindowGroupParent) { c.ret(0); }
 // OSStatus CopyWindowGroupName(WindowGroupRef, CFStringRef *): groups have no names here (an empty string).
@@ -3793,10 +3858,10 @@ B32_THUNK(_SetUserFocusWindow) {
     }
     c.ret(0);
 }
-// WindowGroupRef GetWindowGroupOfClass(WindowClass): a token; window groups are not kept.
+// WindowGroupRef GetWindowGroupOfClass(WindowClass): a token for the class; the windows in a group are not kept.
 B32_THUNK(_GetWindowGroupOfClass) {
-    c.args.u32();
-    static GuestAddr token = 0;
+    uint32_t windowClass = c.args.u32();
+    GuestAddr &token = classGroups()[windowClass];
     if (!token) token = c.heap.calloc(1, 16);
     c.ret(token);
 }
@@ -5420,7 +5485,23 @@ B32_THUNK(_HIViewIsCompositingEnabled) {
 }
 // OSErr EmbedControl(ControlRef, ControlRef container), AutoEmbedControl(ControlRef, WindowRef): the controls of a
 // window here are one flat list, drawn in order, so embedding changes nothing.
-B32_THUNK(_EmbedControl) { c.ret(0); }
+// OSErr EmbedControl(ControlRef, ControlRef container): only a radio group takes the control into its view, since the
+// others are drawn right as they are, beside each other in the window.
+@class B32RadioGroup;
+B32_THUNK(_EmbedControl) {
+    CControl *control = controlOf(c.args.ptr()), *container = controlOf(c.args.ptr());
+    if (control && container && container->kind == Kind::RadioGroup && control->kind == Kind::CheckBox) {
+        NSView *view = (NSView *)control->view, *group = (NSView *)container->view;
+        runOnMainThread(^{
+            NSRect frame = [view.superview convertRect:view.frame toView:group];
+            [group addSubview:view];
+            view.frame = frame;
+        });
+        container->maximum++;
+        if (container->value == container->maximum) applyValue(container);
+    }
+    c.ret(0);
+}
 B32_THUNK(_AutoEmbedControl) { c.ret(0); }
 // OSErr GetKeyboardFocus(WindowRef, ControlRef *): the control SetKeyboardFocus last gave the window, else none (0).
 namespace {
@@ -8416,6 +8497,33 @@ B32_THUNK(_FindWindow) {
     }
     c.ret(v < 22 ? 1 : 0);
 }
+// OSStatus HIWindowFindAtLocation(const HIPoint *, HICoordinateSpace, WindowRef start, OptionBits, WindowRef *, WindowPartCode
+// *, HIPoint *inWindow) (10.5): the front window with the point in its frame, the part inContent (3) or inDrag (4), and
+// the point from the window's corner; errWindowNotFound (-5603) when none is there.
+B32_THUNK(_HIWindowFindAtLocation) {
+    GuestAddr where = c.args.ptr();
+    c.args.u32();
+    c.args.ptr();
+    c.args.u32();
+    GuestAddr out = c.args.ptr(), part = c.args.ptr(), local = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    if (part) c.mem.write<int16_t>(part, 0);
+    if (!where) return c.ret(uint32_t(int32_t(-50)));
+    float x = c.mem.read<float>(where), y = c.mem.read<float>(where + 4);
+    NSPoint cocoa = guestToCocoa(x, y);
+    for (NSWindow *ns in NSApp.orderedWindows) {
+        if (!ns.visible || !NSPointInRect(cocoa, ns.frame)) continue;
+        for (auto &[handle, w] : windows) {
+            if (w->window != ns) continue;
+            NSRect bounds = globalBounds(w);
+            if (out) c.mem.write<uint32_t>(out, handle);
+            if (part) c.mem.write<int16_t>(part, NSPointInRect(cocoa, [ns contentRectForFrameRect:ns.frame]) ? 3 : 4);
+            if (local) c.mem.write<float>(local, x - float(bounds.origin.x)), c.mem.write<float>(local + 4, y - float(bounds.origin.y));
+            return c.ret(0);
+        }
+    }
+    c.ret(uint32_t(int32_t(-5603)));
+}
 // OSStatus FindWindowOfClass(const Point *where, WindowClass, WindowRef *out, WindowPartCode *part): FindWindow's
 // answer for a point given by address (the class not checked: Lazarus asks for kAllWindowClasses);
 // errWindowNotFound (-5603) when no window is there.
@@ -8958,6 +9066,9 @@ void eraseDialogPixels(CDialog *d) { eraseWindowPixels(d->window); }
 // another), but for the parts of it the windows in front cover: a
 // window shown behind another (Street Cred's backdrop, behind its stage) leaves the other's picture alone.
 void eraseWindowPixels(CWindow *window) {
+    // An overlay window's pixels are its own (overlayPixels), clear where nothing is drawn. The screen's under it are the
+    // windows' behind it (fishdog.net's games: the backdrop turned white under every picture).
+    if (window->overlay) return;
     Runtime &rt = runtime();
     GuestMemory &mem = rt.mem();
     GuestAddr map = mem.read<uint32_t>(b32::appkit::screenPixMap(rt));
@@ -10817,6 +10928,22 @@ void createToggle(Call &c, bool radio) {
 }  // namespace
 B32_THUNK(_CreateCheckBoxControl) { createToggle(c, false); }
 B32_THUNK(_CreateRadioButtonControl) { createToggle(c, true); }
+// OSStatus CreateRadioGroupControl(WindowRef, const Rect *, ControlRef *): an empty view, to which EmbedControl adds radio
+// buttons. Its value is the number of the button that is on, from 1.
+@interface B32RadioGroup : NSView
+@end
+@implementation B32RadioGroup
+- (BOOL)isFlipped { return YES; }
+@end
+B32_THUNK(_CreateRadioGroupControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
+    GuestAddr out = c.args.ptr();
+    CControl *control = madeControl(c, w, Kind::RadioGroup, ^NSView *{ return [[[B32RadioGroup alloc] initWithFrame:frame] autorelease]; });
+    control->maximum = 0;
+    giveControl(c, out, control);
+}
 // OSStatus CreateDisclosureTriangleControl(WindowRef, const Rect *, ControlDisclosureTriangleOrientation,
 // CFStringRef title, SInt32 initialValue, Boolean drawTitle, Boolean autoToggles, ControlRef *): AppKit's
 // disclosure button, its value 0 or 1 as a check box's.

@@ -804,6 +804,7 @@ B32_THUNK(_SetPtrSize) {
     lastMemError = size <= c.heap.sizeOf(p) ? kNoErr : kMemFullErr;  // a Ptr can't move
 }
 B32_THUNK(_MemError) { c.ret(uint32_t(lastMemError)); }
+B32_THUNK(_LMGetMemErr) { c.ret(uint32_t(lastMemError)); }  // the same, as a low-memory global
 
 // --- Pascal strings ---------------------------------------------------------------------
 
@@ -1095,6 +1096,29 @@ B32_THUNK(_CGEventCreate) {
     c.args.ptr();
     CGEventRef e = CGEventCreate(nullptr);
     c.ret(e ? c.rt.bridge().toGuest((id)e) : 0);  // +1: the guest releases it
+}
+// CGEventRef CGEventCreateMouseEvent(CGEventSourceRef, CGEventType, CGPoint, CGMouseButton) and void CGEventPost(
+// CGEventTapLocation, CGEventRef). Posting to the whole system needs the Accessibility permission, so a posted move
+// (kCGEventMouseMoved 5) moves the pointer as CGWarpMouseCursorPosition does, and anything else is dropped. Two
+// hidden-object games place the pointer so (Sacra Terra, The Treasures of Mystery Island 2).
+B32_THUNK(_CGEventCreateMouseEvent) {
+    c.args.ptr();
+    auto type = CGEventType(c.args.u32());
+    float x = c.args.structFloat();
+    float y = c.args.structFloat();
+    CGEventRef e = CGEventCreateMouseEvent(nullptr, type, CGPointMake(x, y), CGMouseButton(c.args.u32()));
+    c.ret(e ? c.rt.bridge().toGuest((id)e) : 0);
+}
+B32_THUNK(_CGEventPost) {
+    c.args.u32();
+    auto event = (CGEventRef)c.rt.bridge().toHost(c.args.ptr());
+    if (!event) return;
+    if (CGEventGetType(event) == kCGEventMouseMoved) {
+        b32::appkit::scriptedPointerWarped();
+        CGWarpMouseCursorPosition(b32::appkit::gameScreenPoint(CGEventGetLocation(event)));
+        return;
+    }
+    log("CGEventPost: an event of type %u isn't posted to the system", unsigned(CGEventGetType(event)));
 }
 // CFMachPortRef CGEventTapCreate(tap, place, options, mask, callback, refcon): a tap that only listens, made here,
 // since a real one needs the Input Monitoring permission. The pointer's moves and drags (kCGEventMouseMoved,
@@ -1632,6 +1656,14 @@ B32_THUNK(_ConvertFromUnicodeToText) {
 // void SetOutlinePreferred(Boolean): outline fonts are all there is.
 B32_THUNK(_SetOutlinePreferred) { c.args.u32(); }
 // OSErr AEInstallSpecialHandler(AEKeyword, AEEventHandlerUPP, Boolean): accepted; no special handler is ever called.
+// OSErr AEInstallCoercionHandler(DescType from, DescType to, AECoercionHandlerUPP, refcon, Boolean fromTypeIsDesc, Boolean
+// isSysHandler): accepted; no Apple event here has its data coerced by the program. UInt32 QDSwapTextFlags(UInt32): the
+// anti-aliasing flags, kept only to hand back.
+B32_THUNK(_AEInstallCoercionHandler) { c.ret(0); }
+B32_THUNK(_QDSwapTextFlags) {
+    static std::atomic<uint32_t> flags{0};
+    c.ret(flags.exchange(c.args.u32()));
+}
 B32_THUNK(_AEInstallSpecialHandler) {
     c.args.u32();
     c.args.ptr();
@@ -2384,13 +2416,20 @@ GuestAddr intlHandle(Call &c, const std::vector<uint8_t> &bytes) {
     c.mem.copyIn(c.mem.read<uint32_t>(handle), bytes.data(), bytes.size());
     return handle;
 }
-void putBE16(std::vector<uint8_t> &out, size_t at, uint32_t value) {
-    out[at] = uint8_t(value >> 8);
-    out[at + 1] = uint8_t(value);
+// In the guest's byte order: the Resource Manager flips the system's resource types on an Intel Mac (Molecular Mayhem
+// copies the number parts from the offset in the 'itl4', and read it reversed).
+#if defined(B32_GUEST_BIG_ENDIAN)
+constexpr bool kBigEndianTables = true;
+#else
+constexpr bool kBigEndianTables = false;
+#endif
+void putNative16(std::vector<uint8_t> &out, size_t at, uint32_t value) {
+    out[at + (kBigEndianTables ? 0 : 1)] = uint8_t(value >> 8);
+    out[at + (kBigEndianTables ? 1 : 0)] = uint8_t(value);
 }
-void putBE32(std::vector<uint8_t> &out, size_t at, uint32_t value) {
-    putBE16(out, at, value >> 16);
-    putBE16(out, at + 2, value);
+void putNative32(std::vector<uint8_t> &out, size_t at, uint32_t value) {
+    putNative16(out, at + (kBigEndianTables ? 0 : 2), value >> 16);
+    putNative16(out, at + (kBigEndianTables ? 2 : 0), value);
 }
 std::vector<uint8_t> intl0() {
     std::vector<uint8_t> r(32, 0);
@@ -2408,7 +2447,7 @@ std::vector<uint8_t> intl0() {
     std::memcpy(&r[16], " PM", 3);
     r[20] = ':';   // timeSep
     r[29] = 0;     // metricSys
-    putBE16(r, 30, 1);  // intl0Vers: region 0 (U.S.), version 1
+    putNative16(r, 30, 1);  // intl0Vers: region 0 (U.S.), version 1
     return r;
 }
 std::vector<uint8_t> intl1() {
@@ -2429,37 +2468,38 @@ std::vector<uint8_t> intl1() {
     std::memcpy(&r[312], ", ", 2);
     std::memcpy(&r[316], " ", 1);
     std::memcpy(&r[320], ", ", 2);
-    putBE16(r, 328, 1);  // intl1Vers: region 0, version 1
+    putNative16(r, 328, 1);  // intl1Vers: region 0, version 1
     return r;
 }
 // The 'itl4': an NItl4Rec (68 bytes) whose defPartsOffset and whtSpListOffset lead to the tables after it.
 constexpr uint32_t kItl4NumberParts = 68, kItl4NumberPartsLength = 172, kItl4WhiteSpace = 240, kItl4WhiteSpaceLength = 12;
 std::vector<uint8_t> itl4() {
     std::vector<uint8_t> r(kItl4WhiteSpace + kItl4WhiteSpaceLength, 0);
-    putBE32(r, 2, 'itl4');
-    putBE16(r, 10, 1);        // format
-    putBE16(r, 18, 8);   // numTables
-    putBE32(r, 36, kItl4NumberParts);         // defPartsOffset
-    putBE32(r, 40, kItl4WhiteSpace);          // whtSpListOffset
-    putBE16(r, 60, kItl4NumberPartsLength);   // defPartsLength
-    putBE16(r, 62, kItl4WhiteSpaceLength);    // whtSpListLength
+    putNative32(r, 2, 'itl4');
+    putNative16(r, 10, 1);        // format
+    putNative16(r, 18, 8);   // numTables
+    putNative32(r, 36, kItl4NumberParts);         // defPartsOffset
+    putNative32(r, 40, kItl4WhiteSpace);          // whtSpListOffset
+    putNative16(r, 60, kItl4NumberPartsLength);   // defPartsLength
+    putNative16(r, 62, kItl4WhiteSpaceLength);    // whtSpListLength
     // NumberParts: version 1; data[], indexed from tokLeftQuote; pePlus "E+", peMinus "E-", peMinusPlus "E";
     // altNumTable "0" to "9".
     size_t p = kItl4NumberParts;
-    putBE16(r, p, 1);
+    putNative16(r, p, 1);
     static const uint8_t data[] = {'\'', '\'', '^', 0xca, '#', '0', '%', '+', '-', ',', 0, ';', '\\', '.', '(', ')'};
-    for (size_t i = 0; i < sizeof data; i++) putBE16(r, p + 2 + 2 * i, data[i]);
+    for (size_t i = 0; i < sizeof data; i++) putNative16(r, p + 2 + 2 * i, data[i]);
     auto wide = [&](size_t at, int16_t size, const char *chars) {
-        putBE16(r, at, uint16_t(size));
-        for (size_t i = 0; chars[i]; i++) putBE16(r, at + 2 + 2 * i, uint8_t(chars[i]));
+        putNative16(r, at, uint16_t(size));
+        for (size_t i = 0; chars[i]; i++) putNative16(r, at + 2 + 2 * i, uint8_t(chars[i]));
     };
     wide(p + 64, 1, "E+");
     wide(p + 86, 1, "E-");
     wide(p + 108, 0, "E");
     wide(p + 130, 9, "0123456789");
     // The white space list: its length, two strings, their offsets, then " " and tab as Pascal strings.
-    static const uint8_t white[] = {0x00, 0x0c, 0x00, 0x02, 0x00, 0x08, 0x00, 0x0a, 0x01, ' ', 0x01, '\t'};
-    std::memcpy(&r[kItl4WhiteSpace], white, sizeof white);
+    static const uint16_t white[] = {12, 2, 8, 10};
+    for (size_t i = 0; i < 4; i++) putNative16(r, kItl4WhiteSpace + 2 * i, white[i]);
+    std::memcpy(&r[kItl4WhiteSpace + 8], "\x01 \x01\t", 4);
     return r;
 }
 GuestAddr intlResource(Call &c, int16_t id) {
@@ -2521,6 +2561,14 @@ B32_THUNK(_LMGetKeyThresh) { c.ret(uint32_t(int32_t(int16_t(lround(NSEvent.keyRe
 B32_THUNK(_LMGetKeyRepThresh) { c.ret(uint32_t(int32_t(int16_t(lround(NSEvent.keyRepeatInterval * 60))))); }
 // ScriptCode GetApplicationScript(void): smRoman (0), the script everything here is in.
 B32_THUNK(_GetApplicationScript) { c.ret(0); }
+// SInt16 LMGetSysMap(void): the System file's resource map, 0 (LowMem.h). OSErr GetVRefNum(FSIORefNum, FSVolumeRefNum *): the
+// boot volume, -1 (Molecular Mayhem).
+B32_THUNK(_LMGetSysMap) { c.ret(0); }
+B32_THUNK(_GetVRefNum) {
+    c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<int16_t>(out, -1);
+    c.ret(0);
+}
 B32_THUNK(_GetScriptManagerVariable) {
     constexpr int16_t kKCHRCache = 38;
     c.ret(int16_t(c.args.u32()) == kKCHRCache ? keyboardLayoutToken(c) : 0);
@@ -2643,6 +2691,12 @@ B32_THUNK(_NumToString) {
     int length = std::snprintf(text, sizeof text, "%d", number);
     c.mem.write<uint8_t>(out, uint8_t(length));
     c.mem.copyIn(out + 1, text, size_t(length));
+}
+// void numtostring(long, char *): NumToString's text as a C string (NumberFormatting.h).
+B32_THUNK(_numtostring) {
+    char text[16];
+    int length = std::snprintf(text, sizeof text, "%d", c.args.i32());
+    if (GuestAddr out = c.args.ptr()) c.mem.copyIn(out, text, size_t(length) + 1);
 }
 // OSErr GetCurrentThread(ThreadID *): the application's own thread (kApplicationThreadID)
 B32_THUNK(_GetCurrentThread) {
@@ -3058,6 +3112,10 @@ B32_THUNK(_RegisterIconRefFromIconFamily) {
     c.ret(0);
 }
 B32_THUNK(_AcquireIconRef) { c.ret(0); }
+// OSStatus RegisterIconRefFromFSRef(OSType creator, OSType type, const FSRef *, IconRef *) and Boolean IsValidIconRef(
+// IconRef): a NULL IconRef as above, which is not a valid one (fishdog.net's games).
+B32_THUNK(_RegisterIconRefFromFSRef) { thunk__RegisterIconRefFromIconFamily(c); }
+B32_THUNK(_IsValidIconRef) { c.ret(0); }
 // OSStatus GetIconRefFromIconFamilyPtr(const IconFamilyResource *, Size, IconRef *): a NULL IconRef as above (TinyTumblers
 // Editor's toolbar icons).
 B32_THUNK(_GetIconRefFromIconFamilyPtr) {

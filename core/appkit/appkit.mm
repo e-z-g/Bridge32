@@ -1008,8 +1008,13 @@ void reannounceAfterResign() {
 }
 void announceKey(NSWindow *window) {
     reannounceAfterResign();
+    __block NSWindow *announced = window;  // not retained: it may be on its way out
     dispatch_async(dispatch_get_main_queue(), ^{
-        [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:window];
+        // Closed and gone since: posted with it, the notification crashed the run (Building the Great Wall of China).
+        bool there = false;
+        for (NSWindow *each in NSApp.windows) there = there || each == announced;
+        if (!there) return;
+        [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:announced];
     });
 }
 }  // namespace

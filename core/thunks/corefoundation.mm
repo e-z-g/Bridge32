@@ -359,6 +359,18 @@ B32_THUNK(_CFGregorianDateGetAbsoluteTime) {
     c.retF64(CFGregorianDateGetAbsoluteTime(date, zone));
 #pragma clang diagnostic pop
 }
+// Boolean CFGregorianDateIsValid(CFGregorianDate, CFOptionFlags unitFlags)
+B32_THUNK(_CFGregorianDateIsValid) {
+    CFGregorianDate date;
+    date.year = c.args.i32();
+    uint32_t packed = c.args.u32();
+    date.month = SInt8(packed), date.day = SInt8(packed >> 8), date.hour = SInt8(packed >> 16), date.minute = SInt8(packed >> 24);
+    date.second = c.args.f64();
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    c.ret(CFGregorianDateIsValid(date, c.args.u32()));
+#pragma clang diagnostic pop
+}
 B32_THUNK(_CFURLCreateWithFileSystemPath) {
     c.args.ptr();
     NSString *path = (NSString *)bridge(c).toHost(c.args.ptr());

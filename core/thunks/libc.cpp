@@ -1119,6 +1119,20 @@ B32_THUNK(_clock_gettime) {
     }
     c.ret(uint32_t(result));
 }
+// int ftime(struct timeb *): { time_t time; unsigned short millitm; short timezone, dstflag; }
+B32_THUNK(_ftime) {
+    struct timeval now;
+    ::gettimeofday(&now, nullptr);
+    struct tm local;
+    ::localtime_r(&now.tv_sec, &local);
+    if (GuestAddr out = c.args.ptr()) {
+        c.mem.write<uint32_t>(out, uint32_t(now.tv_sec));
+        c.mem.write<uint16_t>(out + 4, uint16_t(now.tv_usec / 1000));
+        c.mem.write<int16_t>(out + 6, int16_t(-local.tm_gmtoff / 60 + (local.tm_isdst > 0 ? 60 : 0)));
+        c.mem.write<int16_t>(out + 8, int16_t(local.tm_isdst > 0));
+    }
+    c.ret(0);
+}
 B32_THUNK(_gettimeofday) {
     GuestAddr tv = c.args.ptr();
     struct timeval now;

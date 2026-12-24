@@ -1931,19 +1931,12 @@ B32_THUNK(_PBXGetVolInfoSync) { volumeInfo(c, true); }
 // four UTCDateTimes, fileCount 32, folderCount 36, totalBytes 40, freeBytes 48, blockSize 56,
 // totalBlocks 60, freeBlocks 64, ... signature 120, 126 bytes in all. Only the sizes are known; the
 // rest is zero.
-B32_THUNK(_FSGetVolumeInfo) {
+namespace {
+int32_t readVolumeInfo(Call &c, int16_t reference, uint32_t index, GuestAddr actual, GuestAddr info, GuestAddr name, GuestAddr root) {
     constexpr int32_t kNoSuchVolume = -35;
-    int16_t reference = int16_t(c.args.u32());
-    uint32_t index = c.args.u32();
-    GuestAddr actual = c.args.ptr();
-    c.args.u32();  // whichInfo
-    GuestAddr info = c.args.ptr(), name = c.args.ptr(), root = c.args.ptr();
     std::vector<Volume> volumes = mountedVolumes();
     int position = positionOf(volumes, int16_t(index), reference);
-    if (position < 0 || size_t(position) >= volumes.size()) {
-        c.ret(uint32_t(kNoSuchVolume));
-        return;
-    }
+    if (position < 0 || size_t(position) >= volumes.size()) return kNoSuchVolume;
     const Volume &volume = volumes[size_t(position)];
     if (actual) c.mem.write<int16_t>(actual, int16_t(-(position + 1)));
     if (info) {
@@ -1971,7 +1964,25 @@ B32_THUNK(_FSGetVolumeInfo) {
         if (FSPathMakeRef(reinterpret_cast<const UInt8 *>(volume.mount.c_str()), &ref, nullptr) == noErr)
             c.mem.copyIn(root, &ref, sizeof ref);
     }
-    c.ret(0);
+    return 0;
+}
+}  // namespace
+B32_THUNK(_FSGetVolumeInfo) {
+    int16_t reference = int16_t(c.args.u32());
+    uint32_t index = c.args.u32();
+    GuestAddr actual = c.args.ptr();
+    c.args.u32();  // whichInfo
+    GuestAddr info = c.args.ptr(), name = c.args.ptr(), root = c.args.ptr();
+    c.ret(uint32_t(readVolumeInfo(c, reference, index, actual, info, name, root)));
+}
+// OSErr PBGetVolumeInfoSync(FSVolumeInfoParam *): the same through a parameter block (Files.h, packed to 2): ioResult 16,
+// ioVRefNum 22, volumeIndex 24, whichInfo 28, volumeInfo 32, volumeName 36, ref 40 (Molecular Mayhem).
+B32_THUNK(_PBGetVolumeInfoSync) {
+    GuestAddr pb = c.args.ptr();
+    auto at = [&](uint32_t offset) { return c.mem.read<uint32_t>(pb + offset); };
+    int32_t result = readVolumeInfo(c, c.mem.read<int16_t>(pb + 22), at(24), pb + 22, at(32), at(36), at(40));
+    c.mem.write<int16_t>(pb + 16, int16_t(result));
+    c.ret(uint32_t(result));
 }
 
 // OSErr PBHGetVolParmsSync(HParmBlkPtr): ioNamePtr 18, ioVRefNum 22, ioBuffer 32, ioReqCount 36,
@@ -3185,6 +3196,8 @@ B32_THUNK(_PurgeSpace) {
     if (total) c.mem.write<uint32_t>(total, 64u << 20);
     if (contig) c.mem.write<uint32_t>(contig, 64u << 20);
 }
+// void PurgeMem(Size needed): nothing is purgeable here (Molecular Mayhem).
+B32_THUNK(_PurgeMem) { c.args.u32(); }
 B32_THUNK(_TempMaxMem) {
     if (GuestAddr grow = c.args.ptr()) c.mem.write<uint32_t>(grow, 0);
     c.ret(64u << 20);

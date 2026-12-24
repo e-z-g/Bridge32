@@ -562,10 +562,18 @@ B32_THUNK(_readdir_r$INODE64) { readDirectoryInto(c, true); }
 #endif
 
 // int scandir(const char *dir, struct dirent ***names, int (*select)(struct dirent *),
-//             int (*compar)(const void *, const void *)): the entries as the old 32-bit
-// layout, in a guest array the caller frees; the callbacks are guest functions.
+//             int (*compar)(const void *, const void *)): the entries in the layout of the symbol called (with
+// $INODE64 the host's own, the name at 21; else the old 32-bit one, the name at 8), in a guest array the caller frees;
+// the callbacks are guest functions. Alawar's games call scandir$INODE64, and with the old layout for it they read every
+// name from the wrong place and found none of their files (Stray Souls, The Lake House).
 namespace {
-GuestAddr guestDirent(Call &c, const struct dirent &e) {
+GuestAddr guestDirent(Call &c, const struct dirent &e, bool inode64) {
+    if (inode64) {
+        uint32_t size = std::max<uint32_t>(e.d_reclen, uint32_t(offsetof(struct dirent, d_name)) + e.d_namlen + 1);
+        GuestAddr entry = c.heap.calloc(1, size);
+        c.mem.copyIn(entry, &e, offsetof(struct dirent, d_name) + e.d_namlen + 1);
+        return entry;
+    }
     constexpr uint32_t kOldNameMax = 255;
     uint32_t length = std::min<uint32_t>(e.d_namlen, kOldNameMax);
     uint32_t size = ((8 + length + 1) + 3) & ~3u;
@@ -577,8 +585,7 @@ GuestAddr guestDirent(Call &c, const struct dirent &e) {
     c.mem.copyIn(entry + 8, e.d_name, length);
     return entry;
 }
-}  // namespace
-B32_THUNK(_scandir) {
+void scanDirectory(Call &c, bool inode64) {
     const char *path = c.mem.cstr(c.args.ptr());
     GuestAddr out = c.args.ptr(), select = c.args.ptr(), compar = c.args.ptr();
     DIR *dir = ::opendir(path);
@@ -589,7 +596,7 @@ B32_THUNK(_scandir) {
     }
     std::vector<GuestAddr> entries;
     while (struct dirent *e = ::readdir(dir)) {
-        GuestAddr entry = guestDirent(c, *e);
+        GuestAddr entry = guestDirent(c, *e, inode64);
         if (select && !uint32_t(c.cpu.call(select, {entry}))) {
             c.heap.free(entry);
             continue;
@@ -613,10 +620,18 @@ B32_THUNK(_scandir) {
     c.ret(uint32_t(entries.size()));
 }
 // int alphasort(const void *, const void *): the elements are pointers to dirent pointers.
-B32_THUNK(_alphasort) {
+void alphaSort(Call &c, bool inode64) {
     GuestAddr a = c.mem.read<uint32_t>(c.args.ptr()), b = c.mem.read<uint32_t>(c.args.ptr());
-    c.ret(uint32_t(std::strcmp(c.mem.cstr(a + 8), c.mem.cstr(b + 8))));
+    uint32_t name = inode64 ? uint32_t(offsetof(struct dirent, d_name)) : 8;
+    c.ret(uint32_t(std::strcmp(c.mem.cstr(a + name), c.mem.cstr(b + name))));
 }
+}  // namespace
+B32_THUNK(_scandir) { scanDirectory(c, false); }
+B32_THUNK(_alphasort) { alphaSort(c, false); }
+#if defined(B32_GUEST_MAC) && !defined(B32_GUEST_BIG_ENDIAN)
+B32_THUNK(_scandir$INODE64) { scanDirectory(c, true); }
+B32_THUNK(_alphasort$INODE64) { alphaSort(c, true); }
+#endif
 
 // --- fts: walking a file hierarchy ------------------------------------------------------------
 //

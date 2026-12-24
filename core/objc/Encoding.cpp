@@ -64,6 +64,7 @@ std::string layoutKey(const Type &t) {
     return key;
 }
 
+thread_local std::string lastSignature;  // the one last parsed, for the error about a type in it
 }  // namespace
 
 Type parseType(const char *&p) {
@@ -73,7 +74,8 @@ Type parseType(const char *&p) {
         if (*p == 'N') inout = true;
     Type t;
     t.inout = inout;
-    t.code = *p ? *p++ : 'v';
+    // No type before the stack size ("8@0:4", Dream Star): the compiler had no code for the one returned (a SIMD vector's).
+    t.code = *p && !(*p >= '0' && *p <= '9') ? *p++ : 'v';
     switch (t.code) {
     case '{': {
         const char *nameEnd = p;
@@ -123,9 +125,26 @@ Type parseType(const char *&p) {
         if (*p == ']') p++;
         break;
     }
-    case '^':
+    case '^': {
+        // GCC and LLVM-GCC write an object argument of a class they have seen as a pointer to its structure, isa first:
+        // "^{NSImage=#@{_NSSize=ff}...}". It is an object: taken as a pointer, Game Center's picture for a Unity game's
+        // block was read as a structure in guest memory (Bomb Rocket).
+        const char *name = p;
+        if (*name == '{')
+            while (*name && *name != '=' && *name != '}') name++;
+        if (*p == '{' && name[0] == '=' && name[1] == '#') {
+            t.code = '@';
+            int depth = 0;
+            do {
+                if (*p == '{') depth++;
+                else if (*p == '}') depth--;
+                p++;
+            } while (*p && depth > 0);
+            break;
+        }
         t.pointee = std::make_shared<Type>(parseType(p));
         break;
+    }
     case '@':
         if (*p == '?') {  // block, with its own signature in <...> in extended encodings
             p++;
@@ -155,6 +174,7 @@ Type parseType(const char *&p) {
 
 Signature parseSignature(const char *encoding) {
     Signature sig;
+    lastSignature = encoding;
     const char *p = encoding;
     sig.ret = parseType(p);
     while (*p) sig.args.push_back(parseType(p));
@@ -268,7 +288,7 @@ ffi_type *ffiType(const Type &type) {
         cache.emplace(key, &t);
         return &t;
     }
-    default: fatal("no host type for encoding '%c'", type.code);
+    default: fatal("no host type for encoding '%c' in \"%s\"", type.code, lastSignature.c_str());
     }
 }
 

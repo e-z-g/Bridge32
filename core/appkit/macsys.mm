@@ -52,6 +52,7 @@ const CFunction kDisplays[] = {
     {"CGGetActiveDisplayList", "i:upp"},
 #endif
     {"CGDisplayIsMain", "i:u"},
+    {"CGDisplayPrimaryDisplay", "u:u"},
     {"CGDisplayMirrorsDisplay", "u:u"},
     {"CGDisplayIDToOpenGLDisplayMask", "u:u"},
     {"CGDisplayUnitNumber", "u:u"},
@@ -422,6 +423,12 @@ B32_THUNK(_CGDisplaySwitchToMode) {
     }
     if (getenv("B32_TRACE_WINDOWS")) log("CGDisplaySwitchToMode %d x %d (%s)", width.intValue, height.intValue, [[mode description] UTF8String] ?: "nil");
     c.ret(0);
+}
+// CGError CGConfigureDisplayMode(CGDisplayConfigRef, display, CFDictionaryRef mode): the mode is taken at once, as
+// CGDisplaySwitchToMode takes it, and not at the end of the configuration (E.P.I.C. Wishmaster Adventures).
+B32_THUNK(_CGConfigureDisplayMode) {
+    c.args.ptr();
+    thunk__CGDisplaySwitchToMode(c);
 }
 B32_THUNK(_CGDisplayCurrentMode) {
     CGDirectDisplayID display = c.args.u32();
@@ -2173,6 +2180,8 @@ B32_NOTHING(_IOHIDDeviceScheduleWithRunLoop)
 B32_NOTHING(_IOHIDDeviceUnscheduleFromRunLoop)
 B32_NOTHING(_IOHIDElementGetChildren)
 B32_NOTHING(_IOHIDElementGetCookie)
+B32_NOTHING(_IOHIDElementGetDevice)
+B32_NOTHING(_IOHIDElementGetParent)
 B32_NOTHING(_IOHIDElementGetLogicalMax)
 B32_NOTHING(_IOHIDElementGetLogicalMin)
 B32_NOTHING(_IOHIDElementGetType)
