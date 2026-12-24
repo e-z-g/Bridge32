@@ -41,6 +41,10 @@ struct Device {
     AudioUnit unit = nullptr;
     bool running = false;
     std::atomic<uint64_t> sampleTime{0};
+    // The host time from which the guest's IOProc is called; until then the output is silent. AudioOutputUnitStart waits
+    // for the host's output, so the first callback could come while the guest was still in AudioDeviceStart. irrKlang
+    // makes the lock its IOProc uses right after that call (Swords & Soldiers: a null read in some starts).
+    std::atomic<uint64_t> callsFrom{UINT64_MAX};
     GuestAddr scratch = 0;
     uint32_t scratchSize = 0;
 } device;
@@ -92,6 +96,10 @@ GuestHeap &guestHeap() { return objc::Bridge::shared()->runtime().heap(); }
 
 OSStatus render(void *, AudioUnitRenderActionFlags *, const AudioTimeStamp *time, UInt32, UInt32 frames, AudioBufferList *io) {
     AudioBuffer &output = io->mBuffers[0];
+    if (AudioGetCurrentHostTime() < device.callsFrom.load()) {
+        std::memset(output.mData, 0, output.mDataByteSize);
+        return noErr;
+    }
     uint32_t bytes = frames * kFrameBytes;
     uint32_t inputList = kTimesSize, outputList = inputList + 4, samples = outputList + 16;
     if (samples + bytes > device.scratchSize) {
@@ -596,8 +604,10 @@ B32_THUNK(_AudioDeviceStart) {
     std::lock_guard guard(device.lock);
     OSStatus status = noErr;
     if (!device.running && device.proc) {
+        device.callsFrom = UINT64_MAX;
         status = startUnit();
         device.running = status == noErr;
+        if (device.running) device.callsFrom = AudioGetCurrentHostTime() + AudioConvertNanosToHostTime(50'000'000);
     }
     c.ret(uint32_t(status));
 }
