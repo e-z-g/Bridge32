@@ -28,6 +28,10 @@ public:
     GuestAddr allocAt(GuestAddr addr, uint32_t size);
     GuestAddr realloc(GuestAddr addr, uint32_t size);
     void free(GuestAddr addr);
+    // The guest's free. A block that belongs to a host object (setHostOwned: the text UTF8String gives out) stays until
+    // the object goes, as on a Mac, where such a pointer is inside the object and malloc ignores the free.
+    void freeFromGuest(GuestAddr addr);
+    void setHostOwned(GuestAddr addr);
     // Usable size of a live allocation, 0 for anything else.
     uint32_t sizeOf(GuestAddr addr) const;
 
@@ -50,6 +54,7 @@ private:
     std::unordered_set<uint32_t> tinyRegions_;
     FreeBlocks &blocksAt(GuestAddr addr) { return tinyRegions_.count(addr >> 20) ? freeTiny_ : free_; }
     std::unordered_map<GuestAddr, uint32_t> live_;  // start -> size
+    std::unordered_set<GuestAddr> hostOwned_;
     // Where a freed block started, and the Mac malloc zone its size belongs to (zoneOf): the guest's malloc keeps what
     // was there only for a block of the same zone handed out at the same start (allocLocked).
     std::map<GuestAddr, uint8_t> freedZone_;

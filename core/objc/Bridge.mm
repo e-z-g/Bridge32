@@ -1772,6 +1772,7 @@ GuestAddr Bridge::guestBytes(const void *bytes, uint32_t size, id owner) {
             [buffers release];
         }
         buffers->buffers->push_back(buf);
+        rt_.heap().setHostOwned(buf);
     }
     return buf;
 }

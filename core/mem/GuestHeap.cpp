@@ -215,6 +215,24 @@ void GuestHeap::free(GuestAddr addr) {
     freeLocked(addr);
 }
 
+void GuestHeap::setHostOwned(GuestAddr addr) {
+    std::lock_guard guard(lock_);
+    hostOwned_.insert(addr);
+}
+
+void GuestHeap::freeFromGuest(GuestAddr addr) {
+    if (!addr) return;
+    std::lock_guard guard(lock_);
+    if (hostOwned_.count(addr)) {
+        // Crimsonworld deletes the UTF8String of a path. Freed here, the block went to its list of textures, and was
+        // freed again under it when the string went.
+        Cpu *cpu = Runtime::currentCpu();
+        log("guest free of 0x%08x (from 0x%08x), which belongs to an object; ignored", addr, cpu ? cpu->returnAddress() : 0);
+        return;
+    }
+    freeLocked(addr);
+}
+
 void GuestHeap::freeLocked(GuestAddr addr) {
     if (redzones) checkRedzone(addr);
     auto it = live_.find(addr);
@@ -231,6 +249,7 @@ void GuestHeap::freeLocked(GuestAddr addr) {
     }
     uint32_t size = it->second;
     live_.erase(it);
+    if (!hostOwned_.empty()) hostOwned_.erase(addr);
     traceBlock("freed", addr, size);
     freedZone_[addr] = zoneOf(size);
     // A block comes back zeroed past what was asked for, padding to the grain included, as fresh heap memory is:

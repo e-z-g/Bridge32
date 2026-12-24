@@ -820,6 +820,12 @@ B32_THUNK(_CFNumberGetValue) {
     c.ret(ok);
 }
 
+// CFComparisonResult CFNumberCompare(CFNumberRef, CFNumberRef, void *context) (Gardenscapes)
+B32_THUNK(_CFNumberCompare) {
+    CFNumberRef number = (CFNumberRef)bridge(c).toHost(c.args.ptr());
+    CFNumberRef other = (CFNumberRef)bridge(c).toHost(c.args.ptr());
+    c.ret(number && other ? uint32_t(int32_t(CFNumberCompare(number, other, nullptr))) : 0);
+}
 // CFNumberType CFNumberGetType(CFNumberRef): types whose size differs in the
 // guest (long, CFIndex, NSInteger, CGFloat are 64-bit here) are reported by
 // their explicit 64-bit names, which mean the same in both.

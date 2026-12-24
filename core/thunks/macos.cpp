@@ -442,7 +442,7 @@ B32_THUNK(_malloc_zone_realloc) {
 }
 B32_THUNK(_malloc_zone_free) {
     c.args.ptr();
-    if (GuestAddr p = c.args.ptr()) c.heap.free(p);
+    if (GuestAddr p = c.args.ptr()) c.heap.freeFromGuest(p);
 }
 B32_THUNK(_malloc_zone_valloc) {
     c.args.ptr();

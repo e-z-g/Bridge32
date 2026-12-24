@@ -91,7 +91,7 @@ B32_THUNK(___sprintf_chk) {
 // --- stdlib ----------------------------------------------------------------
 
 B32_THUNK(_malloc) { c.ret(c.heap.allocForMalloc(c.args.u32())); }
-B32_THUNK(_free) { c.heap.free(c.args.ptr()); }
+B32_THUNK(_free) { c.heap.freeFromGuest(c.args.ptr()); }
 B32_THUNK(_calloc) {
     uint32_t count = c.args.u32();
     c.ret(c.heap.calloc(count, c.args.u32()));
