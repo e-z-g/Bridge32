@@ -912,6 +912,72 @@ B32_THUNK(_CFRunLoopTimerCreate) {
     c.ret(t->timer);
 }
 
+#if B32_GUEST_MAC
+// FSEventStreamRef FSEventStreamCreate(CFAllocatorRef, FSEventStreamCallback, FSEventStreamContext *, CFArrayRef paths,
+//     FSEventStreamEventId sinceWhen, CFTimeInterval latency, FSEventStreamCreateFlags): a host stream whose events go to
+// the guest's callback(stream, info, count, paths, flags, ids) on the run loop it is scheduled with. The paths are C
+// strings, or an array with kFSEventStreamCreateFlagUseCFTypes (1). The stream is a handle, as the other calls for it
+// have it (forwarded_calls.mm). With no such call, Apeiron X releases two strings it never made.
+namespace {
+struct GuestFileEvents {
+    Runtime *rt;
+    GuestAddr callback, info;
+    bool cfTypes;
+};
+void fileEventsCame(ConstFSEventStreamRef stream, void *data, size_t count, void *paths, const FSEventStreamEventFlags *flags,
+                    const FSEventStreamEventId *ids) {
+    auto *e = static_cast<GuestFileEvents *>(data);
+    Runtime &rt = *e->rt;
+    std::vector<GuestAddr> blocks;
+    auto block = [&](size_t size) {
+        blocks.push_back(rt.heap().calloc(1, uint32_t(std::max<size_t>(size, 4))));
+        return blocks.back();
+    };
+    GuestAddr guestPaths;
+    if (e->cfTypes) {
+        guestPaths = rt.bridge().toGuest((id)paths);
+    } else {
+        guestPaths = block(count * 4);
+        for (size_t i = 0; i < count; i++) {
+            const char *path = static_cast<const char *const *>(paths)[i];
+            GuestAddr copy = block(std::strlen(path) + 1);
+            std::memcpy(rt.mem().ptr<char>(copy), path, std::strlen(path) + 1);
+            rt.mem().write<uint32_t>(guestPaths + uint32_t(i) * 4, copy);
+        }
+    }
+    GuestAddr guestFlags = block(count * 4), guestIds = block(count * 8);
+    for (size_t i = 0; i < count; i++) {
+        rt.mem().write<uint32_t>(guestFlags + uint32_t(i) * 4, flags[i]);
+        rt.mem().write<uint64_t>(guestIds + uint32_t(i) * 8, ids[i]);
+    }
+    Runtime::threadCpu().call(e->callback, {hostHandle(const_cast<void *>(static_cast<const void *>(stream))), e->info, uint32_t(count),
+                                            guestPaths, guestFlags, guestIds});
+    for (GuestAddr b : blocks) rt.heap().free(b);
+}
+}  // namespace
+B32_THUNK(_FSEventStreamCreate) {
+    c.args.ptr();
+    GuestAddr callback = c.args.ptr(), context = c.args.ptr();
+    auto paths = (__bridge CFArrayRef)c.rt.bridge().toHost(c.args.ptr());
+    FSEventStreamEventId since = c.args.u64();
+    CFTimeInterval latency = c.args.f64();
+    FSEventStreamCreateFlags flags = c.args.u32();
+    if (!callback || !paths) return c.ret(0);
+    // An array made with no callbacks holds the guest's references as they are (Apeiron X's).
+    NSMutableArray *watched = [NSMutableArray array];
+    for (CFIndex i = 0; i < CFArrayGetCount(paths); i++) {
+        auto value = uintptr_t(CFArrayGetValueAtIndex(paths, i));
+        id path = value >> 32 ? (id)value : c.rt.bridge().toHost(GuestAddr(value));
+        if ([path isKindOfClass:NSString.class]) [watched addObject:path];
+    }
+    if (!watched.count) return c.ret(0);
+    auto *e = new GuestFileEvents{&c.rt, callback, context ? c.mem.read<uint32_t>(context + 4) : 0, (flags & 1) != 0};
+    FSEventStreamContext host = {0, e, nullptr, [](const void *info) { delete static_cast<const GuestFileEvents *>(info); }, nullptr};
+    FSEventStreamRef stream = FSEventStreamCreate(nullptr, fileEventsCame, &host, (CFArrayRef)watched, since, latency, flags);
+    c.ret(stream ? hostHandle(stream) : 0);
+}
+#endif
+
 // void CFRunLoopTimerGetContext(CFRunLoopTimerRef, CFRunLoopTimerContext *): the guest's context as
 // CFRunLoopTimerCreate had it (Velvet Assassin's eON timers). A timer made some other way, by NSTimer and the
 // like, gives a context of zeros.

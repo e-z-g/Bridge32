@@ -2026,12 +2026,16 @@ void validate(Call &c, CWindow *w, GuestAddr window, const std::vector<uint8_t> 
     std::vector<uint8_t> global = b32::appkit::offsetRegionRecord(local, int(g.origin.x) - st.originH, int(g.origin.y) - st.originV);
     b32::appkit::setRegionRecord(c, handle, b32::appkit::combineRegionRecords(2 /* diff */, b32::appkit::regionRecordOf(c, handle), global));
 }
-bool takeUpdateEvent(Call &c, uint32_t &message) {
+// classic: for an update event in an EventRecord, which a compositing window never has (kEventWindowUpdate "is only sent
+// to non-compositing windows", CarbonEvents.h). Killing Time (Runtime Revolution) takes update events until none is left,
+// passes over its compositing windows', and never came to its first card.
+bool takeUpdateEvent(Call &c, uint32_t &message, bool classic = false) {
     linkWindows(c);
     for (NSWindow *ns in NSApp.orderedWindows) {
         if (!ns.visible) continue;
         for (auto &[handle, window] : windows)
-            if (window->window == ns && !regionEmpty(c.mem, c.mem.read<uint32_t>(handle + kUpdateRgn))) {
+            if (window->window == ns && !(classic && window->compositing) &&
+                !regionEmpty(c.mem, c.mem.read<uint32_t>(handle + kUpdateRgn))) {
                 message = handle;
                 return true;
             }
@@ -6965,7 +6969,10 @@ B32_THUNK(_SendEventToEventTarget) {
         if (auto w = it->second->params.find(kWindowRefParam); w != it->second->params.end() && w->second.size() == 4)
             if (CWindow *window = windowOf(GuestMemory::inGuestOrder(*reinterpret_cast<const uint32_t *>(w->second.data()))))
                 if (window->target) target = window->target;
-    int32_t result = dispatchTo(event, target);
+    // The handlers on the dispatcher target itself first: Fishdom Harvest Splash takes its clicks and keys there.
+    int32_t result = kEventNotHandled;
+    if (toFocus && target != dispatcherTarget) result = dispatchTo(event, dispatcherTarget, false);
+    if (result == kEventNotHandled) result = dispatchTo(event, target);
     // An Apple event no handler took: the standard application handler gives it to the Apple Event Manager, which
     // calls the program's handler for its class and ID.
     if (result == kEventNotHandled && it->second->cls == kClassAppleEvent && it->second->kind == 1) {
@@ -7216,6 +7223,17 @@ PumpedEvent pumpClassic(Call &c, double seconds) {
     uint32_t message;
     while (takeUpdateEvent(c, message)) {
         CWindow *w = windowOf(message);
+        // A compositing window has no update event: its views over the update region are drawn (Killing Time).
+        if (w && w->compositing) {
+            GuestAddr region = c.mem.read<uint32_t>(w->handle + kUpdateRgn);
+            int box[4];  // top, left, bottom, right, global
+            regionBox(c.mem, region, box);
+            writeRectRegion(c.mem, region, 0, 0, 0, 0);
+            NSRect g = globalBounds(w);
+            drawWindowRect(c, w, NSMakeRect(box[1] - g.origin.x, box[0] - g.origin.y, box[3] - box[1], box[2] - box[0]));
+            showWindowPixels(c.rt, w);
+            continue;
+        }
         if (!w || !w->standardHandler) {
             event.valid = true, event.what = 6, event.message = message, event.where = globalMouse();
             return event;
@@ -7386,7 +7404,7 @@ constexpr uint16_t kUpdateMask = 1 << 6, kActivMask = 1 << 8;
 // An update event in an EventRecord: a window with something in its update region, for a mask with updateMask.
 bool updateEventFor(Call &c, uint16_t mask, GuestAddr record) {
     uint32_t message;
-    if (!(mask & kUpdateMask) || !takeUpdateEvent(c, message)) return false;
+    if (!(mask & kUpdateMask) || !takeUpdateEvent(c, message, true)) return false;
     if (record) {
         NSPoint where = globalMouse();
         c.mem.write<int16_t>(record, 6);
