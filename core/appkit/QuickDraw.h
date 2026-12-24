@@ -83,12 +83,15 @@ struct PortState {
     GuestAddr backPixPat = 0;  // BackPixPat's: erasing paints with it
     GuestAddr penPixPat = 0;   // PenPixPat's: painting in patCopy paints with it; PenPat and PenNormal end it
 };
+// Where a PixMap's pixels are: its baseAddr, or for one built by hand as an offscreen world's (pmVersion 2) what the
+// handle in its baseAddr leads to, as LockPixels and GetPixBaseAddr gave it (handles don't move here).
+GuestAddr pixelsOf(GuestMemory &mem, GuestAddr map);
 PortState portState(GuestAddr port);
 // The current port's font family, style and size, as TextFont, TextFace and TextSize set them (UseThemeFont).
 void setCurrentPortText(int16_t font, int16_t face, int16_t size);
 // A 'PICT' resource's bytes (as its file holds them) drawn at width x height on white, as RGB rows: a Carbon
 // dialog's picture items (CrossCards' registration dialog is all picture but its buttons).
-bool renderPicture(Call &c, const std::vector<uint8_t> &pict, int width, int height, std::vector<uint8_t> &rgb);
+bool renderPicture(Call &c, const std::vector<uint8_t> &pict, int width, int height, std::vector<uint8_t> &rgb, uint32_t background = 0xFFFFFF);
 // SetPort's work: the current port, also written to the program's qd.thePort (quickdraw.mm).
 void setCurrentPort(Runtime &rt, GuestAddr port);
 // Changes a port's state under QuickDraw's lock.

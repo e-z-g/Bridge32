@@ -467,6 +467,15 @@ extern double lastClassicPull;
 - (BOOL)canBecomeMainWindow { return !(coveringWindow && coveringWindow.visible); }
 @end
 
+// A dialog's picture item with parts it leaves clear: clicks go to what is under it.
+@interface B32ClearPicture : NSImageView
+@end
+@implementation B32ClearPicture
+- (NSView *)hitTest:(NSPoint)point {
+    return nil;
+}
+@end
+
 // An HIView a program made of its own class (HIObjectCreate): drawn by its handlers, in the flipped coordinates
 // HIViews have; mouse events go on to the content view, which hands them to the handlers.
 @interface B32HIObjectView : NSView
@@ -1404,7 +1413,12 @@ void clickContent(NSView *view, NSEvent *event, GuestAddr target) {
         setParam<uint16_t>(click, kMouseButtonParam, uint16_t(event.buttonNumber + 1));
         setParam<uint32_t>(click, kClickCountParam, uint32_t(event.clickCount));
         setParam<uint32_t>(click, kMouseChordParam, uint32_t(NSEvent.pressedMouseButtons));
-        dispatchTo(click, target);
+        // Left alone, it is followed by kEventWindowHandleContentClick (85) with the same parameters, for the click a
+        // window's content has itself (CarbonEvents.h). Apeiron X's menu answers that one alone.
+        if (dispatchTo(click, target) == kEventNotHandled) {
+            events[click]->kind = 85;
+            dispatchTo(click, target);
+        }
         releaseEvent(rt, click);
         return;
     }
@@ -1875,6 +1889,19 @@ B32_THUNK(_SetMenuBarFromNib) {
     }
     appTarget(c);
     NSApp.mainMenu = buildMenu(c, doc, e)->menu;
+    c.ret(0);
+}
+// OSStatus CreateMenuFromNib(IBNibRef, CFStringRef name, MenuRef *out): the nib's menu, in no menu bar yet.
+B32_THUNK(_CreateMenuFromNib) {
+    ensureCarbonApplication();
+    NSXMLDocument *doc = nibs[c.args.ptr()];
+    NSString *name = object(c);
+    GuestAddr out = c.args.ptr();
+    NSXMLElement *e = namedObject(doc, name);
+    if (out) c.mem.write<uint32_t>(out, 0);
+    if (!e) return c.ret(uint32_t(kBadNib));
+    appTarget(c);
+    if (out) c.mem.write<uint32_t>(out, buildMenu(c, doc, e)->handle);
     c.ret(0);
 }
 // OSStatus CreateWindowFromNib(IBNibRef, CFStringRef name, WindowRef *out)
@@ -2539,9 +2566,11 @@ B32_THUNK(_GetWindowPort) { c.ret(c.args.ptr()); }
 B32_THUNK(_GetWindowFromPort) { c.ret(c.args.ptr()); }
 // void SetPortWindowPort(WindowRef): the window's port, which is the window.
 B32_THUNK(_SetPortWindowPort) { currentPort = c.args.ptr(); }
-// void GetWindowPortBounds(WindowRef, Rect *): the port's rect, the content's size at the port's origin.
+// Rect *GetWindowPortBounds(WindowRef, Rect *): the port's rect, the content's size at the port's origin, and the
+// address it is written to, which AmbrosiaTools reads it from (Apeiron X drew none of its sprites with that left out).
 B32_THUNK(_GetWindowPortBounds) {
     GuestAddr port = c.args.ptr(), out = c.args.ptr();
+    c.ret(out);
     if (!b32::appkit::syncWindowPort(c.rt, port) || !out) return;
     for (uint32_t i = 0; i < 8; i++) c.mem.write<uint8_t>(out + i, c.mem.read<uint8_t>(port + b32::appkit::kPortRect + i));
     // A compositing window's port is the whole window, its title bar too, as HIViewConvertPoint's window coordinates
@@ -5916,6 +5945,18 @@ B32_THUNK(_GetIndMenuItemWithCommandID) {
     }
     c.ret(uint32_t(-5622));
 }
+// ItemCount CountMenuItemsWithCommandID(MenuRef, MenuCommand): how many GetIndMenuItemWithCommandID finds.
+B32_THUNK(_CountMenuItemsWithCommandID) {
+    GuestAddr handle = c.args.ptr();
+    uint32_t command = c.args.u32(), count = 0;
+    appMenu(c.rt);
+    for (auto &[h, menu] : menus) {
+        if (handle && h != handle) continue;
+        for (NSMenuItem *item in menu->menu.itemArray)
+            if (command && uint32_t(item.tag) == command) count++;
+    }
+    c.ret(count);
+}
 // void DeleteMenuItem(MenuRef, MenuItemIndex)
 B32_THUNK(_DeleteMenuItem) {
     CMenu *menu = menuOf(c.args.ptr());
@@ -6107,6 +6148,18 @@ void enableCommand(Call &c, bool enabled) {
 }  // namespace
 B32_THUNK(_EnableMenuCommand) { enableCommand(c, true); }
 B32_THUNK(_DisableMenuCommand) { enableCommand(c, false); }
+// Boolean IsMenuCommandEnabled(MenuRef, MenuCommand): the first item carrying the command, in the menu or, for none,
+// in every menu.
+B32_THUNK(_IsMenuCommandEnabled) {
+    GuestAddr handle = c.args.ptr();
+    uint32_t command = c.args.u32();
+    for (auto &[h, menu] : menus) {
+        if (handle && h != handle) continue;
+        for (NSMenuItem *item in menu->menu.itemArray)
+            if (command && uint32_t(item.tag) == command) return c.ret(item.enabled ? 1 : 0);
+    }
+    c.ret(0);
+}
 // MenuRef GetMenuHandle(MenuID): a menu GetMenu, GetNewMBar or InsertMenu made known by its id, else 0.
 B32_THUNK(_GetMenuHandle) {
     int16_t id = int16_t(c.args.u32());
@@ -6770,6 +6823,53 @@ B32_THUNK(_GetMenuItemCommandID) {
 // --- events -------------------------------------------------------------------------------
 
 // OSStatus InstallEventHandler(target, handler, count, const EventTypeSpec *types, user, EventHandlerRef *out)
+// kEventAppActivated (class 'appl', kind 1) and kEventAppDeactivated (2), to all the application target's handlers for
+// them (CarbonEvents.h), when the Mac activates and deactivates the application, from the main run loop, as an event
+// waits in the queue for the program's loop. The activation at the start waits for the first handler: Apeiron X's
+// Sparkle bridge runs the event loop until its handler for the activation ends it. With B32_ASSUME_ACTIVE the
+// application is active from the start and stays so.
+namespace {
+bool activationOwed = getenv("B32_ASSUME_ACTIVE") != nullptr;
+bool hasActivationHandler(uint32_t kind) {
+    auto at = targets.find(applicationTarget);
+    if (!applicationTarget || at == targets.end()) return false;
+    for (Handler *h : at->second->handlers)
+        for (auto [cls, k] : h->types)
+            if (cls == kClassApplication && k == kind) return true;
+    return false;
+}
+void queueActivation(uint32_t kind) {
+    if (!hasActivationHandler(kind)) {
+        activationOwed = kind == 1;
+        return;
+    }
+    activationOwed = false;
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+        auto at = targets.find(applicationTarget);
+        if (at == targets.end()) return;
+        Runtime &rt = b32::objc::Bridge::shared()->runtime();
+        GuestAddr event = makeEvent(rt, kClassApplication, kind);
+        static const GuestAddr callRef = rt.heap().calloc(1, 16);
+        std::vector<std::pair<GuestAddr, GuestAddr>> calls;  // copied: a handler may remove itself
+        for (Handler *h : at->second->handlers)
+            for (auto [cls, k] : h->types)
+                if (cls == kClassApplication && k == kind) calls.push_back({h->function, h->user});
+        if (getenv("B32_TRACE_EVENTS")) log("kEventApp%s to %zu handlers", kind == 1 ? "Activated" : "Deactivated", calls.size());
+        for (auto [function, user] : calls) Runtime::threadCpu().call(function, {callRef, event, user});
+        releaseEvent(rt, event);
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+__attribute__((constructor)) void followActivation() {
+    [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil
+                                                usingBlock:^(NSNotification *) {
+        if (NSApp.active) queueActivation(1);
+    }];
+    if (getenv("B32_ASSUME_ACTIVE")) return;
+    [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil
+                                                usingBlock:^(NSNotification *) { queueActivation(2); }];
+}
+}  // namespace
 B32_THUNK(_InstallEventHandler) {
     GuestAddr target = c.args.ptr(), function = c.args.ptr();
     uint32_t count = c.args.u32();
@@ -6799,6 +6899,7 @@ B32_THUNK(_InstallEventHandler) {
     }
     auto it = targets.find(target);
     if (it != targets.end()) it->second->handlers.push_back(handler);
+    if (activationOwed && target == applicationTarget && hasActivationHandler(1)) queueActivation(1);
     if (out) c.mem.write<uint32_t>(out, handler->ref);
     c.ret(0);
 }
@@ -8594,16 +8695,26 @@ NSView *pictureItemView(Call &c, const uint8_t *data, NSRect rect) {
     int16_t id = int16_t(data[0] << 8 | data[1]), swapped = int16_t(data[1] << 8 | data[0]);
     if (!b32::appkit::resourceBytes('PICT', id, pict) && !b32::appkit::resourceBytes('PICT', swapped, pict)) return nil;
     int width = int(rect.size.width), height = int(rect.size.height);
-    std::vector<uint8_t> rgb;
-    if (!b32::appkit::renderPicture(c, pict, width, height, rgb)) return nil;
+    // Drawn on white and on black: how far a pixel differs is how clear the picture leaves it, with the items under it
+    // shown and clicked there (Apeiron X's settings: a picture of a frame around the check boxes).
+    std::vector<uint8_t> rgb, onBlack;
+    if (!b32::appkit::renderPicture(c, pict, width, height, rgb) || !b32::appkit::renderPicture(c, pict, width, height, onBlack, 0)) return nil;
     NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:width pixelsHigh:height
-                                                                  bitsPerSample:8 samplesPerPixel:3 hasAlpha:NO isPlanar:NO
-                                                                 colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:width * 3
-                                                                   bitsPerPixel:24] autorelease];
-    std::memcpy(rep.bitmapData, rgb.data(), rgb.size());
+                                                                  bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+                                                                 colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:width * 4
+                                                                   bitsPerPixel:32] autorelease];
+    bool clear = false;
+    for (size_t i = 0; i < size_t(width) * size_t(height); i++) {
+        int through = 0;
+        for (size_t k = 0; k < 3; k++) through = std::max(through, rgb[i * 3 + k] - onBlack[i * 3 + k]);
+        for (size_t k = 0; k < 3; k++) rep.bitmapData[i * 4 + k] = std::min<int>(onBlack[i * 3 + k], 255 - through);  // premultiplied
+        rep.bitmapData[i * 4 + 3] = uint8_t(255 - through);
+        clear |= through == 255;
+    }
     NSImage *image = [[[NSImage alloc] initWithSize:NSMakeSize(width, height)] autorelease];
     [image addRepresentation:rep];
-    NSImageView *view = [NSImageView imageViewWithImage:image];
+    NSImageView *view = clear ? [[[B32ClearPicture alloc] initWithFrame:rect] autorelease] : [NSImageView imageViewWithImage:image];
+    view.image = image;
     view.imageScaling = NSImageScaleAxesIndependently;
     view.frame = rect;
     return view;

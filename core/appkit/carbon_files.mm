@@ -2966,8 +2966,23 @@ B32_THUNK(_GetMemFragment) {
 // whole when the handle is made (Director's IMLLib); -1 for a handle that is no resource.
 B32_THUNK(_GetMaxResourceSize) {
     GuestAddr guest = c.args.ptr();
-    if (!guest || !hostHandleOf(guest)) return c.ret(uint32_t(-1));
-    c.ret(blockSize(c, c.mem.read<uint32_t>(guest)));
+    Handle host = guest ? hostHandleOf(guest) : nullptr;
+    if (!host) return c.ret(uint32_t(-1));
+    GuestAddr bytes = c.mem.read<uint32_t>(guest);
+    c.ret(bytes ? blockSize(c, bytes) : uint32_t(GetResourceSizeOnDisk(host)));  // not loaded yet: SetResLoad(false)
+}
+// void ReadPartialResource(Handle, long offset, void *buffer, long count): part of a resource read from its file, the
+// handle left as it is; an error is in ResError. AmbrosiaTools reads each resource in pieces so (Apeiron X).
+B32_THUNK(_ReadPartialResource) {
+    GuestAddr guest = c.args.ptr();
+    long offset = c.args.i32();
+    GuestAddr buffer = c.args.ptr();
+    long count = c.args.i32();
+    Handle host = guest ? hostHandleOf(guest) : nullptr;
+    if (!host || !buffer || count <= 0) return;
+    std::vector<uint8_t> bytes(size_t(count), 0);
+    ReadPartialResource(host, offset, bytes.data(), count);
+    if (ResError() == noErr || ResError() == resourceInMemory) c.mem.copyIn(buffer, bytes.data(), bytes.size());
 }
 B32_THUNK(_GetResourceSizeOnDisk) { thunk__GetMaxResourceSize(c); }
 B32_THUNK(_GetResInfo) {

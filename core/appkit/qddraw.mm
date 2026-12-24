@@ -225,7 +225,7 @@ bool surfaceForPort(Runtime &rt, GuestAddr port, Surface &s) {
         GuestAddr handle = mem.read<uint32_t>(port + b32::appkit::kPortPixMap);
         GuestAddr map = handle ? mem.read<uint32_t>(handle) : 0;
         if (!map) return false;
-        s.base = mem.read<uint32_t>(map);
+        s.base = b32::appkit::pixelsOf(mem, map);
         uint16_t rb = mem.read<uint16_t>(map + 4);
         s.rowBytes = rb & 0x3FFF;
         s.top = mem.read<int16_t>(map + 6), s.left = mem.read<int16_t>(map + 8);
@@ -287,7 +287,7 @@ Surface surfaceForBits(GuestMemory &mem, GuestAddr map) {
             if (GuestAddr pixMap = mem.read<uint32_t>(handle); pixMap && mem.isMapped(pixMap) && mem.isMapped(pixMap + 49) &&
                                                                (mem.read<uint16_t>(pixMap + 4) & 0x8000))
                 map = pixMap;
-    s.base = mem.read<uint32_t>(map);
+    s.base = b32::appkit::pixelsOf(mem, map);
     uint16_t rb = mem.read<uint16_t>(map + 4);
     s.rowBytes = rb & 0x3FFF;
     s.top = mem.read<int16_t>(map + 6), s.left = mem.read<int16_t>(map + 8);
@@ -1145,7 +1145,7 @@ done:
 }  // namespace
 
 namespace b32::appkit {
-bool renderPicture(Call &c, const std::vector<uint8_t> &pict, int width, int height, std::vector<uint8_t> &rgb) {
+bool renderPicture(Call &c, const std::vector<uint8_t> &pict, int width, int height, std::vector<uint8_t> &rgb, uint32_t background) {
     if (width <= 0 || height <= 0 || pict.size() < 12) return false;
     GuestAddr bytes = c.heap.alloc(uint32_t(pict.size())), handle = c.heap.calloc(1, 4);
     c.mem.copyIn(bytes, pict.data(), pict.size());
@@ -1157,9 +1157,9 @@ bool renderPicture(Call &c, const std::vector<uint8_t> &pict, int width, int hei
     s.base = pixels, s.rowBytes = rowBytes, s.depth = 32;
     s.top = 0, s.left = 0, s.bottom = height, s.right = width;
     s.clipTop = 0, s.clipLeft = 0, s.clipBottom = height, s.clipRight = width;
-    uint32_t white = valueOf(s, 0xFFFFFF);
+    uint32_t empty = valueOf(s, background);
     for (int y = 0; y < height; y++)
-        for (int x = 0; x < width; x++) putRaw(s, x, y, white);
+        for (int x = 0; x < width; x++) putRaw(s, x, y, empty);
     drawPictureOn(c, handle, Rect16{0, 0, height, width}, s, PortState{});
     rgb.resize(size_t(width) * size_t(height) * 3);
     for (int y = 0; y < height; y++)

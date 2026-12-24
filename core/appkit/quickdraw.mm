@@ -765,7 +765,19 @@ B32_THUNK(_LockPixels) { c.ret(1); }
 // void UnlockPixels(PixMapHandle)
 B32_THUNK(_UnlockPixels) { c.args.ptr(); }
 // Ptr GetPixBaseAddr(PixMapHandle)
-B32_THUNK(_GetPixBaseAddr) { c.ret(c.mem.read<uint32_t>(c.mem.read<uint32_t>(c.args.ptr()))); }
+// AmbrosiaTools builds its images' PixMaps itself with the pixels' handle in baseAddr, and wrote them over its handle
+// blocks when it was given that (Apeiron X).
+GuestAddr b32::appkit::pixelsOf(GuestMemory &mem, GuestAddr map) {
+    GuestAddr base = mem.read<uint32_t>(map);
+    if (!base || !(mem.read<uint16_t>(map + 4) & 0x8000) || mem.read<int16_t>(map + 14) != 2 || !mem.isMapped(base) || !mem.isMapped(base + 3))
+        return base;
+    GuestAddr pixels = mem.read<uint32_t>(base);
+    return pixels && mem.isMapped(pixels) ? pixels : base;
+}
+B32_THUNK(_GetPixBaseAddr) {
+    GuestAddr handle = c.args.ptr(), map = handle ? c.mem.read<uint32_t>(handle) : 0;
+    c.ret(map ? b32::appkit::pixelsOf(c.mem, map) : 0);
+}
 // long GetPixRowBytes(PixMapHandle)
 B32_THUNK(_GetPixRowBytes) { c.ret(c.mem.read<uint16_t>(c.mem.read<uint32_t>(c.args.ptr()) + 4) & 0x3fff); }
 // void GetPixBounds(PixMapHandle, Rect *out)

@@ -283,8 +283,9 @@ namespace {
 // The keys are CGDirectDisplay.h's (10.6 SDK), the flags those of a mode that is valid, safe and plain: Back to the
 // Future's engine keeps only modes marked safe for the hardware and not stretched, and with none its settings menu
 // stopped on a nil list of resolutions and the main menu never opened (8 December 2026).
+// "Mode" (kCGDisplayMode) is the mode's number, one for each size here: AmbrosiaTools takes no mode without it (Apeiron X).
 NSDictionary *modeDictionary(size_t width, size_t height, double refresh) {
-    return @{@"Width" : @(width), @"Height" : @(height), @"BitsPerPixel" : @32, @"BitsPerSample" : @8,
+    return @{@"Mode" : @(int(width << 13 | height)), @"Width" : @(width), @"Height" : @(height), @"BitsPerPixel" : @32, @"BitsPerSample" : @8,
              @"SamplesPerPixel" : @3, @"RefreshRate" : @(refresh), @"UsableForDesktopGUI" : @YES,
              @"kCGDisplayBytesPerRow" : @(width * 4), @"IOFlags" : @(0x1 | 0x2), @"kCGDisplayModeIsSafeForHardware" : @YES,
              @"kCGDisplayModeIsInterlaced" : @NO, @"kCGDisplayModeIsStretched" : @NO, @"kCGDisplayModeIsTelevisionOutput" : @NO};

@@ -197,6 +197,12 @@ B32_THUNK(_CFBundleCreate) {
         [url.path.stringByStandardizingPath isEqualToString:@"/System/Library/PrivateFrameworks/JavaApplicationLauncher.framework"] &&
         ![[NSFileManager defaultManager] fileExistsAtPath:url.path])
         url = [NSURL fileURLWithPath:@"/System/Library/Frameworks/JavaVM.framework" isDirectory:YES];
+    // QuickTime.framework, gone since macOS 10.15: CoreServices.framework stands for it, as a function is looked up here by its
+    // name and not in the bundle. AmbrosiaTools asks it for BeginFullScreen, and Apeiron X then found no monitor.
+    if ([url isKindOfClass:[NSURL class]] &&
+        [url.path.stringByStandardizingPath isEqualToString:@"/System/Library/Frameworks/QuickTime.framework"] &&
+        ![[NSFileManager defaultManager] fileExistsAtPath:url.path])
+        url = [NSURL fileURLWithPath:@"/System/Library/Frameworks/CoreServices.framework" isDirectory:YES];
     c.ret(bridge(c).toGuest((__bridge id)CFBundleCreate(nullptr, (__bridge CFURLRef)url)));
 }
 B32_THUNK(_CFURLCreateCopyAppendingPathComponent) {
