@@ -1577,7 +1577,7 @@ int Runtime::run(const std::vector<std::string> &argv, const std::vector<std::st
 // program run here (the receipt the wrapped copy holds is the original's), so the status becomes 1 and is logged.
 // A triage of 600 programs on 11 December 2026 left a sign-in dialog for each of 91 App Store programs.
 void Runtime::exit(int status) {
-    if (status == 173) {
+    if ((status & 0xff) == 173) {  // the byte the parent sees; Marmalade's programs exit with -83
         log("exit(173): the program's App Store receipt check failed; exiting with 1 instead, so that macOS doesn't "
             "ask for an App Store sign-in");
         status = 1;

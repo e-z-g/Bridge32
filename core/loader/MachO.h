@@ -23,6 +23,7 @@ struct Section {
     std::string segment, name;
     GuestAddr addr;
     uint32_t size;
+    uint32_t type = 0;  // flags & SECTION_TYPE
 };
 
 struct Image {

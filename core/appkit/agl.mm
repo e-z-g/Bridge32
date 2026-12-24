@@ -686,6 +686,14 @@ uint32_t b32::appkit::guestCGLRecord(Call &c, NSOpenGLContext *context) {
     }
     return recordOfCGL[cgl];
 }
+// void CGLGetVersion(GLint *major, GLint *minor)
+B32_THUNK(_CGLGetVersion) {
+    GuestAddr majorOut = c.args.ptr(), minorOut = c.args.ptr();
+    GLint major = 0, minor = 0;
+    CGLGetVersion(&major, &minor);
+    if (majorOut) c.mem.write<int32_t>(majorOut, major);
+    if (minorOut) c.mem.write<int32_t>(minorOut, minor);
+}
 B32_THUNK(_CGLGetCurrentContext) {
     CGLContextObj current = CGLGetCurrentContext();
     if (current && !recordOfCGL.count(current)) {

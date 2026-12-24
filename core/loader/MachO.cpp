@@ -378,7 +378,8 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
                 section sect;
                 sect = fetch<decltype(sect)>(cmd + sizeof seg + s * sizeof sect);
                 image.sections.push_back(
-                    {fixedName(sect.segname, 16), fixedName(sect.sectname, 16), sect.addr + slide, sect.size});
+                    {fixedName(sect.segname, 16), fixedName(sect.sectname, 16), sect.addr + slide, sect.size,
+                     sect.flags & SECTION_TYPE});
             }
             break;
         }
@@ -775,7 +776,9 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
 
     if (routine) image.initializers.push_back(routine + slide);
     for (const auto &s : image.sections) {
-        if (s.name == "__mod_init_func")
+        // By the section's type, as dyld does, and not its name: Marmalade's .s86 programs have a __mod_init_func of
+        // another type, which the engine runs itself once its functions are bound (Eternal Journey, House of 1,000 Doors).
+        if (s.type == S_MOD_INIT_FUNC_POINTERS)
             for (uint32_t k = 0; k < s.size / 4; k++) image.initializers.push_back(mem_.read<uint32_t>(s.addr + k * 4));
         if (s.segment == "__DATA" && s.name == "__dyld") image.dyldSection = s.addr, image.dyldSectionSize = s.size;
     }

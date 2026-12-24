@@ -683,6 +683,15 @@ const CFunction kGLU[] = {
     {"gluSphere", "v:hdii"}, {"gluCylinder", "v:hdddii"}, {"gluDisk", "v:hddii"}, {"gluPartialDisk", "v:hddiidd"},
 };
 
+namespace {
+void present(NSOpenGLContext *context);  // below
+}
+// void glSwapAPPLE(void): the current context's swap, as CGLFlushDrawable shows it. Today's glSwapAPPLE shows nothing for a
+// view's context (Jigsaw Boom's window stayed black).
+B32_THUNK(_glSwapAPPLE) {
+    if (NSOpenGLContext *context = NSOpenGLContext.currentContext) present(context);
+    else if (CGLContextObj current = CGLGetCurrentContext()) CGLFlushDrawable(current);
+}
 B32_C_FUNCTIONS(kFunctions, library);
 B32_C_FUNCTIONS(kGLU, library);
 B32_C_FUNCTIONS(kExtensionNames, library);
@@ -1093,18 +1102,21 @@ void fitToEmulatedDisplay(NSOpenGLContext *context) {
     }
 }
 }  // namespace
-B32_OVERRIDE_WHEN(isOpenGLContext, "flushBuffer") {
+namespace {
+void present(NSOpenGLContext *context) {
     b32::appkit::announceKeyWindowsOnce();
     b32::gl::anaglyphBeforePresent();
     countPresent();
     snapshotIfAsked();
-    [(NSOpenGLContext *)o.receiver flushBuffer];
+    [context flushBuffer];
     // A view is layer-backed, and its context's picture reaches the screen through the layer, in a Core Animation
     // transaction. On a thread with no run loop nothing commits that transaction: eON's games draw and flush on the
     // thread of the Windows program, and the window stayed black (Velvet Assassin).
     if (!NSThread.isMainThread) [CATransaction flush];
     b32::gl::retinaAfterPresent();
 }
+}  // namespace
+B32_OVERRIDE_WHEN(isOpenGLContext, "flushBuffer") { present((NSOpenGLContext *)o.receiver); }
 B32_THUNK(_CGLFlushDrawable) {
     b32::appkit::announceKeyWindowsOnce();
     b32::gl::anaglyphBeforePresent();
