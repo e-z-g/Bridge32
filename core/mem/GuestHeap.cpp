@@ -16,6 +16,7 @@ constexpr uint32_t kGrain = 16;
 constexpr uint32_t kRedzone = 16;
 const bool redzones = std::getenv("B32_HEAP_REDZONE") != nullptr;
 constexpr uint32_t kCommitChunk = 1 << 22;
+constexpr uint32_t kTinyRegion = 1 << 20;  // the Mac's tiny region
 // B32_TRACE_ALLOCS=n: each block of n bytes or more is logged as it is handed out and freed, with the guest return
 // address of the call (to find which block a stray write belongs to).
 const uint32_t traceAllocs = std::getenv("B32_TRACE_ALLOCS") ? uint32_t(std::strtoul(std::getenv("B32_TRACE_ALLOCS"), nullptr, 0)) : 0;
@@ -78,15 +79,20 @@ uint8_t zoneOf(uint32_t size) { return size <= 496 ? 0 : size <= 127 * 1024 ? 1 
 GuestAddr GuestHeap::allocLocked(uint32_t size, uint32_t align, uint32_t keep) {
     size = roundUp(std::max(size, 1u), kGrain);
     align = std::max(align, kGrain);
+    // eON scales Spec Ops' 8-bit icon as 32-bit pixels into a buffer of 1,068 bytes. On a Mac the 3 KB past its end are
+    // other blocks of the small zone, mostly free; here they were eON's list of memory regions, 40 bytes a node, and
+    // the game stopped as it started.
+    bool tiny = zoneOf(size) == 0 && align < kTinyRegion;
+    FreeBlocks &blocks = tiny ? freeTiny_ : free_;
 
     // The smallest free block that fits: games make millions of small blocks,
     // and walking the fragments in address order takes most of their time.
-    for (auto it = freeBySize_.lower_bound({size, 0}); it != freeBySize_.end(); ++it) {
+    for (auto it = blocks.bySize.lower_bound({size, 0}); it != blocks.bySize.end(); ++it) {
         auto [freeSize, start] = *it;
         GuestAddr aligned = roundUp(start, align);
         if (aligned - start + uint64_t(size) > freeSize) continue;
-        freeBySize_.erase(it);
-        free_.erase(start);
+        blocks.bySize.erase(it);
+        blocks.byStart.erase(start);
         if (aligned > start) insertFree(start, aligned - start);
         uint32_t tail = start + freeSize - (aligned + size);
         if (tail) insertFree(aligned + size, tail);
@@ -103,6 +109,13 @@ GuestAddr GuestHeap::allocLocked(uint32_t size, uint32_t align, uint32_t keep) {
         live_[aligned] = size;
         traceBlock("block", aligned, size);
         return aligned;
+    }
+    if (tiny) {  // another region, from the rest of the heap
+        GuestAddr region = allocLocked(kTinyRegion, kTinyRegion);
+        live_.erase(region);
+        tinyRegions_.insert(region >> 20);
+        insertFree(region, kTinyRegion);
+        return allocLocked(size, align, keep);
     }
 
     GuestAddr aligned = roundUp(top_, align);
@@ -136,15 +149,15 @@ GuestAddr GuestHeap::allocAt(GuestAddr addr, uint32_t size) {
     if (addr % kGrain || addr < layout::heapBase() || end > layout::kHeapEnd) return 0;
     // What is below top_ has to be one free block; what is above it is the heap's to grow into.
     if (addr < top_) {
-        auto it = free_.upper_bound(addr);
-        if (it == free_.begin()) return 0;
+        auto it = free_.byStart.upper_bound(addr);
+        if (it == free_.byStart.begin()) return 0;
         --it;
         auto [start, freeSize] = *it;
         uint64_t freeEnd = uint64_t(start) + freeSize;
         if (freeEnd < std::min<uint64_t>(end, top_)) return 0;
         if (freeEnd != top_ && freeEnd < end) return 0;
-        freeBySize_.erase({freeSize, start});
-        free_.erase(it);
+        free_.bySize.erase({freeSize, start});
+        free_.byStart.erase(it);
         if (start < addr) insertFree(start, addr - start);
         if (freeEnd > end) insertFree(GuestAddr(end), uint32_t(freeEnd - end));
         else if (freeEnd == top_) top_ = GuestAddr(end);  // the block ran up to the top: the rest is new
@@ -238,23 +251,24 @@ void GuestHeap::freeLocked(GuestAddr addr) {
 }
 
 void GuestHeap::insertFree(GuestAddr addr, uint32_t size) {
-    auto next = free_.lower_bound(addr);
-    if (next != free_.end() && addr + size == next->first) {
+    FreeBlocks &blocks = blocksAt(addr);
+    auto next = blocks.byStart.lower_bound(addr);
+    if (next != blocks.byStart.end() && addr + size == next->first) {
         size += next->second;
-        freeBySize_.erase({next->second, next->first});
-        next = free_.erase(next);
+        blocks.bySize.erase({next->second, next->first});
+        next = blocks.byStart.erase(next);
     }
-    if (next != free_.begin()) {
+    if (next != blocks.byStart.begin()) {
         auto prev = std::prev(next);
         if (prev->first + prev->second == addr) {
-            freeBySize_.erase({prev->second, prev->first});
+            blocks.bySize.erase({prev->second, prev->first});
             prev->second += size;
-            freeBySize_.insert({prev->second, prev->first});
+            blocks.bySize.insert({prev->second, prev->first});
             return;
         }
     }
-    free_.emplace(addr, size);
-    freeBySize_.insert({size, addr});
+    blocks.byStart.emplace(addr, size);
+    blocks.bySize.insert({size, addr});
 }
 
 uint32_t GuestHeap::sizeOf(GuestAddr addr) const {

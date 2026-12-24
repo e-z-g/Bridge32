@@ -9,6 +9,7 @@
 #include <mutex>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace b32 {
@@ -39,8 +40,15 @@ private:
     mutable std::mutex lock_;
     GuestAddr top_;       // first never-allocated address
     GuestAddr committed_; // memory below this is mapped
-    std::map<GuestAddr, uint32_t> free_;          // start -> size, coalesced
-    std::set<std::pair<uint32_t, GuestAddr>> freeBySize_;  // the same blocks, smallest first
+    struct FreeBlocks {
+        std::map<GuestAddr, uint32_t> byStart;  // start -> size, coalesced
+        std::set<std::pair<uint32_t, GuestAddr>> bySize;  // the same blocks, smallest first
+    };
+    // Blocks of the Mac's tiny zone (zoneOf) are in regions of their own, tinyRegions_ by address >> 20, as on a Mac:
+    // a program's write past the end of a bigger block doesn't reach them.
+    FreeBlocks free_, freeTiny_;
+    std::unordered_set<uint32_t> tinyRegions_;
+    FreeBlocks &blocksAt(GuestAddr addr) { return tinyRegions_.count(addr >> 20) ? freeTiny_ : free_; }
     std::unordered_map<GuestAddr, uint32_t> live_;  // start -> size
     // Where a freed block started, and the Mac malloc zone its size belongs to (zoneOf): the guest's malloc keeps what
     // was there only for a block of the same zone handed out at the same start (allocLocked).
