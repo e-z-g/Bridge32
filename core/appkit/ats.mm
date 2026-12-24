@@ -1796,6 +1796,80 @@ B32_THUNK(_ATSUGlyphGetScreenMetrics) {
     c.ret(kNoErr);
 }
 
+// OSStatus ATSUGlyphGetCubicPaths(ATSUStyle, GlyphID, ATSCubicMoveToUPP, ATSCubicLineToUPP, ATSCubicCurveToUPP,
+//     ATSCubicClosePathUPP, void *data, OSStatus *callbackResult): the glyph's outline through the guest's functions,
+// at the style's size, with y down. A status other than 0 from one of them ends it (ATSUnicodeGlyphs.h).
+B32_THUNK(_ATSUGlyphGetCubicPaths) {
+    uint32_t handle = c.args.u32();
+    CGGlyph glyph = CGGlyph(c.args.u32() & 0xffff);
+    struct Outline {
+        Runtime *rt;
+        GuestAddr moveTo, lineTo, curveTo, close, data, points;
+        CGPoint pen;
+        uint32_t status;
+        void point(int i, CGPoint p) {
+            rt->mem().write<float>(points + uint32_t(i) * 8, float(p.x));
+            rt->mem().write<float>(points + uint32_t(i) * 8 + 4, float(-p.y));
+        }
+    } outline{&c.rt, 0, 0, 0, 0, 0, 0, CGPointZero, 0};
+    outline.moveTo = c.args.ptr();
+    outline.lineTo = c.args.ptr();
+    outline.curveTo = c.args.ptr();
+    outline.close = c.args.ptr();
+    outline.data = c.args.ptr();
+    GuestAddr resultOut = c.args.ptr();
+    CTFontRef font;
+    {
+        std::lock_guard guard(atsuiLock);
+        auto it = styles.find(handle);
+        if (it == styles.end()) {
+            c.ret(uint32_t(kInvalidStyleStatus));
+            return;
+        }
+        font = copyStyleFont(it->second);
+    }
+    CGPathRef path = CTFontCreatePathForGlyph(font, glyph, nullptr);  // none for a space
+    CFRelease(font);
+    if (path) {
+        outline.points = c.heap.calloc(1, 3 * 8);
+        CGPathApply(path, &outline, [](void *info, const CGPathElement *e) {
+            auto &o = *static_cast<Outline *>(info);
+            if (o.status) return;
+            GuestAddr p = o.points;
+            auto call = [&](GuestAddr function, std::initializer_list<uint32_t> args) {
+                if (function) o.status = uint32_t(Runtime::threadCpu().call(function, args));
+            };
+            switch (e->type) {
+                case kCGPathElementMoveToPoint:
+                case kCGPathElementAddLineToPoint:
+                    o.point(0, e->points[0]);
+                    call(e->type == kCGPathElementMoveToPoint ? o.moveTo : o.lineTo, {p, o.data});
+                    o.pen = e->points[0];
+                    break;
+                case kCGPathElementAddQuadCurveToPoint: {  // a TrueType font's curve, raised to a cubic one
+                    CGPoint q = e->points[0], end = e->points[1];
+                    o.point(0, CGPointMake(o.pen.x + (q.x - o.pen.x) * 2 / 3, o.pen.y + (q.y - o.pen.y) * 2 / 3));
+                    o.point(1, CGPointMake(end.x + (q.x - end.x) * 2 / 3, end.y + (q.y - end.y) * 2 / 3));
+                    o.point(2, end);
+                    call(o.curveTo, {p, p + 8, p + 16, o.data});
+                    o.pen = end;
+                    break;
+                }
+                case kCGPathElementAddCurveToPoint:
+                    for (int i = 0; i < 3; i++) o.point(i, e->points[i]);
+                    call(o.curveTo, {p, p + 8, p + 16, o.data});
+                    o.pen = e->points[2];
+                    break;
+                case kCGPathElementCloseSubpath: call(o.close, {o.data}); break;
+            }
+        });
+        c.heap.free(outline.points);
+        CGPathRelease(path);
+    }
+    if (resultOut) c.mem.write<uint32_t>(resultOut, outline.status);
+    c.ret(outline.status);
+}
+
 // OSStatus ATSUDrawText(ATSUTextLayout, UniCharArrayOffset, UniCharCount, ATSUTextMeasurement x,
 //                       ATSUTextMeasurement y): into the current QuickDraw port's pixels, at the pen
 // (kATSUUseGrafPortPenLoc) or at (x, y) in the port's coordinates, in the port's foreground color unless the

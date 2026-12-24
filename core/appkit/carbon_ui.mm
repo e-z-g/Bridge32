@@ -126,6 +126,7 @@ struct CWindow {
     NSRect fullScreenFrom = NSZeroRect;
     // The content's colour (SetWindowContentColor), 0x00RRGGBB, which the window's place is erased to as it shows.
     uint32_t contentColor = 0xFFFFFF;
+    bool themeBackground = false;  // SetThemeWindowBackground gave it a brush: an update erases to it (drawUpdate)
 };
 // The program's desk in a window (B32_WINDOWED): below, before makeNSWindow.
 NSPoint guestToCocoa(double h, double v);
@@ -1930,6 +1931,11 @@ bool regionEmpty(GuestMemory &mem, GuestAddr handle) {
 }
 
 
+}  // namespace
+namespace b32::appkit {
+void qdEraseRect(Call &c, int top, int left, int bottom, int right);
+}
+namespace {
 void queueApplicationUpdates();
 // The update region grows by the rect, as a region (not its bounds): an update drawn by the standard window handler
 // keeps inside it (drawUpdate), and MrBriscola's table, redrawn where its New Game buttons were hidden, covered its
@@ -1983,13 +1989,32 @@ void endUpdate(Call &c, CWindow *w, GuestAddr window) {
     writeRectRegion(c.mem, c.mem.read<uint32_t>(w->handle + kUpdateRgn), 0, 0, 0, 0);
 }
 // The standard window handler's drawing of an update: kEventWindowDrawContent to the window between the two.
+// With the port set to the window, as SetPort sets it, and the update region erased first in a window with a theme
+// brush: the Window Manager erased a non-compositing window's background (MacWindows.h, InstallWindowContentPaintProc),
+// and REALbasic draws a text with nothing under it (Spell-O-Gram's countdown, each number over the last). The brush is
+// white, as SetThemeBackground's here.
 void drawUpdate(Call &c, CWindow *w, GuestAddr window) {
-    beginUpdate(c, w, window);
+    GuestAddr port = currentPort;
+    currentPort = window;
+    if (beginUpdate(c, w, window) && w->themeBackground && !w->compositing) {
+        b32::appkit::PortState before = b32::appkit::portState(window);
+        b32::appkit::editPortState(window, [](b32::appkit::PortState &s) {
+            s.back = {0xffff, 0xffff, 0xffff}, s.backPixPat = 0;
+            std::fill(s.backPattern, s.backPattern + 8, 0);
+        });
+        NSRect g = globalBounds(w);
+        b32::appkit::qdEraseRect(c, before.originV, before.originH, before.originV + int(g.size.height), before.originH + int(g.size.width));
+        b32::appkit::editPortState(window, [&](b32::appkit::PortState &s) {
+            s.back = before.back, s.backPixPat = before.backPixPat;
+            std::copy(before.backPattern, before.backPattern + 8, s.backPattern);
+        });
+    }
     GuestAddr draw = makeEvent(c.rt, kClassWindow, kWindowDrawContent);
     setParam<uint32_t>(draw, kDirectObject, window);
     dispatchTo(draw, w->target);
     releaseEvent(c.rt, draw);
     endUpdate(c, w, window);
+    if (currentPort == window) currentPort = port;
 }
 // Part of the update region taken out (ValidWindowRect, ValidWindowRgn, ValidRect, ValidRgn): a region in the port's
 // local coordinates.
@@ -2185,6 +2210,7 @@ B32_THUNK(_UnregisterToolboxObjectClass) {
     c.ret(0);
 }
 B32_THUNK(_RegisterAppearanceClient) { c.ret(0); }
+B32_THUNK(_UnregisterAppearanceClient) { c.ret(0); }  // nothing on Mac OS X (Appearance.h)
 // void SetWTitle(WindowRef, ConstStr255Param): the title from a Pascal string.
 B32_THUNK(_SetWTitle) {
     CWindow *w = windowOf(c.args.ptr());
@@ -4781,7 +4807,7 @@ B32_THUNK(_GetIndexedSubControl) {
 }
 // OSStatus SetThemeWindowBackground(WindowRef, ThemeBrush, Boolean): the window's own background stays.
 B32_THUNK(_SetThemeWindowBackground) {
-    c.args.ptr();
+    if (CWindow *w = windowOf(c.args.ptr())) w->themeBackground = true;
     c.args.u32();
     c.args.u32();
     c.ret(0);
@@ -5004,6 +5030,10 @@ B32_THUNK(_GetControlPopupMenuHandle) {
 }
 #define B32_IDENTITY_UPP(symbol) B32_THUNK(symbol) { c.ret(c.args.ptr()); }
 B32_IDENTITY_UPP(_NewControlActionUPP)
+B32_IDENTITY_UPP(_NewATSCubicMoveToUPP)
+B32_IDENTITY_UPP(_NewATSCubicLineToUPP)
+B32_IDENTITY_UPP(_NewATSCubicCurveToUPP)
+B32_IDENTITY_UPP(_NewATSCubicClosePathUPP)
 B32_IDENTITY_UPP(_NewSICompletionUPP)
 B32_IDENTITY_UPP(_NewIOCompletionUPP)
 B32_IDENTITY_UPP(_NewOTNotifyUPP)
@@ -5032,6 +5062,10 @@ B32_IDENTITY_UPP(_NewNavEventUPP)
 B32_IDENTITY_UPP(_NewEventLoopTimerUPP)
 B32_IDENTITY_UPP(_NewEventLoopIdleTimerUPP)
 B32_THUNK(_DisposeControlActionUPP) {}
+B32_THUNK(_DisposeATSCubicMoveToUPP) {}
+B32_THUNK(_DisposeATSCubicLineToUPP) {}
+B32_THUNK(_DisposeATSCubicCurveToUPP) {}
+B32_THUNK(_DisposeATSCubicClosePathUPP) {}
 B32_THUNK(_DisposeControlUserPaneDrawUPP) {}
 B32_THUNK(_DisposeEventHandlerUPP) {}
 B32_THUNK(_DisposeDeviceLoopDrawingUPP) {}
@@ -5338,6 +5372,11 @@ B32_THUNK(_AdvanceKeyboardFocus) {
     if (CWindow *w = windowOf(c.args.ptr())) [w->window selectNextKeyView:nil];
     c.ret(0);
 }
+// Boolean HIViewIsCompositingEnabled(HIViewRef): the window's compositing attribute, which all its views follow here.
+B32_THUNK(_HIViewIsCompositingEnabled) {
+    CControl *control = controlOf(c.args.ptr());
+    c.ret(control && control->window && control->window->compositing ? 1 : 0);
+}
 // OSErr EmbedControl(ControlRef, ControlRef container), AutoEmbedControl(ControlRef, WindowRef): the controls of a
 // window here are one flat list, drawn in order, so embedding changes nothing.
 B32_THUNK(_EmbedControl) { c.ret(0); }
@@ -5397,6 +5436,72 @@ void setKeyboardFocus(Call &c, GuestAddr window, GuestAddr handle, int16_t part)
     }
 }
 }  // namespace
+// OSStatus HIViewAdvanceFocus(HIViewRef root, EventModifiers): the focus to the next view under the root that accepts
+// it, or to the one before with Shift held (shiftKey, 1 << 9). A view with a handler for kEventControlSetFocusPart (7) is
+// sent it with kControlFocusNextPart (-1) or kControlFocusPrevPart (-2), and the part in the event afterwards is the one
+// it focused, 0 for none (CarbonEvents.h). JUCE's window view gets its focus this way, and drops keys without it (Plort).
+B32_THUNK(_HIViewAdvanceFocus) {
+    CControl *root = controlOf(c.args.ptr());
+    bool back = c.args.u32() & (1u << 9);
+    if (!root || !root->window || !root->view) return c.ret(uint32_t(kControlNotFound));
+    CWindow *w = root->window;
+    auto takesFocus = [](CControl *control) {
+        auto found = targets.find(control->target);
+        if (found == targets.end()) return false;
+        for (Handler *h : found->second->handlers)
+            for (auto [cls, kind] : h->types)
+                if (cls == kClassControl && kind == 7) return true;
+        return false;
+    };
+    std::vector<CControl *> views;
+    if (takesFocus(root)) views.push_back(root);
+    for (CControl *control : w->controls) {
+        if (control == root || !control->view || !takesFocus(control)) continue;
+        __block bool inside = false;
+        NSView *view = (NSView *)control->view, *rootView = (NSView *)root->view;
+        runOnMainThread(^{ inside = [view isDescendantOf:rootView] && !view.hiddenOrHasHiddenAncestor; });
+        if (inside) views.push_back(control);
+    }
+    if (back) std::reverse(views.begin(), views.end());
+    GuestAddr focused = keyboardFocus.count(w->handle) ? keyboardFocus[w->handle] : 0;
+    size_t first = 0;
+    for (size_t i = 0; i < views.size(); i++)
+        if (views[i]->handle == focused) first = i;  // its next part, then the views after it
+    for (size_t i = 0; i < views.size(); i++) {
+        CControl *control = views[(first + i) % views.size()];
+        GuestAddr event = makeEvent(c.rt, kClassControl, 7);
+        setParam<uint32_t>(event, kDirectObject, control->handle);
+        setParam<int16_t>(event, fourCC("cprt"), int16_t(back ? -2 : -1));
+        int32_t result = dispatchTo(event, control->target);
+        int16_t part = 0;
+        if (auto &bytes = events[event]->params[fourCC("cprt")]; bytes.size() == 2) {
+            std::memcpy(&part, bytes.data(), 2);
+            part = GuestMemory::inGuestOrder(part);
+        }
+        releaseEvent(c.rt, event);
+        if (result != kNoErr || !part) continue;
+        if (focused && focused != control->handle) {
+            CControl *previous = controlOf(focused);
+            if (previous && takesFocus(previous)) {
+                GuestAddr lost = makeEvent(c.rt, kClassControl, 7);
+                setParam<uint32_t>(lost, kDirectObject, focused);
+                setParam<int16_t>(lost, fourCC("cprt"), 0);
+                dispatchTo(lost, previous->target);
+                releaseEvent(c.rt, lost);
+            }
+        }
+        keyboardFocus[w->handle] = control->handle;
+        keyboardFocusPart[w->handle] = part;
+        return c.ret(0);
+    }
+    if (!views.empty()) return c.ret(uint32_t(-30585));  // errCouldntSetFocus
+    NSWindow *window = w->window;
+    runOnMainThread(^{
+        if (back) [window selectPreviousKeyView:nil];
+        else [window selectNextKeyView:nil];
+    });
+    c.ret(0);
+}
 B32_THUNK(_SetKeyboardFocus) {
     GuestAddr window = c.args.ptr(), handle = c.args.ptr();
     int16_t part = int16_t(c.args.u32());
@@ -5853,7 +5958,11 @@ B32_THUNK(_GetNextWindow) {
 B32_THUNK(_IsWindowHilited) {
     GuestAddr window = c.args.ptr();
     linkWindows(c);
-    c.ret(window && windows.count(window) && c.mem.read<uint8_t>(window + kWindowHilited) ? 1 : 0);
+    // As IsWindowActive in a test run's background application (TurboRacing reads the mouse only while both are true).
+    static const bool assume = getenv("B32_ASSUME_ACTIVE") != nullptr;
+    __block bool shown = false;
+    if (CWindow *w = assume ? windowOf(window) : nullptr) runOnMainThread(^{ shown = w->window.visible; });
+    c.ret(shown || (window && windows.count(window) && c.mem.read<uint8_t>(window + kWindowHilited)) ? 1 : 0);
 }
 // void DrawGrowIcon(WindowRef): the window's frame has its own resize corner.
 B32_THUNK(_DrawGrowIcon) { c.args.ptr(); }

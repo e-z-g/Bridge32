@@ -579,6 +579,19 @@ bool assumeKeyWindow(id receiver) {
 }
 }  // namespace
 B32_OVERRIDE_WHEN(assumeKeyWindow, "isKeyWindow", "isMainWindow") { o.c.ret(1u); }
+// With it, a key event the guest passes to -[NSApplication sendEvent:] goes to the window it was made for: AppKit gives
+// it to the key window, and the application in the background has none (GLFW 2's event loop, Pax Britannica).
+B32_OVERRIDE_WHEN_SUPER(assumeActive, "sendEvent:") {
+    NSEvent *event = (NSEvent *)o.bridge.toHost(o.args.ptr());
+    NSEventType type = event ? event.type : NSEventTypeApplicationDefined;
+    bool key = type == NSEventTypeKeyDown || type == NSEventTypeKeyUp || type == NSEventTypeFlagsChanged;
+    if (key && !NSApp.keyWindow && event.window) {
+        [event.window sendEvent:event];
+        return;
+    }
+    Class lookup = o.superClass ? o.superClass : object_getClass(o.receiver);
+    ((void (*)(id, SEL, id))class_getMethodImplementation(lookup, o.sel))(o.receiver, o.sel, event);
+}
 // -[NSView getRectsBeingDrawn:(const NSRect **)rects count:(NSInteger *)count]: the host's list of rects is its own
 // memory, in doubles; the guest gets them as its own NSRects (four floats each) in a block of its memory kept for
 // the purpose, valid until the next call, as the real list is valid during -drawRect:. Adobe AIR's view asks.
