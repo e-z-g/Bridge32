@@ -753,6 +753,11 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
         stepper.target = responder();
         stepper.action = @selector(fire:);
         view = stepper;
+    } else if ([cls isEqualToString:@"IBCarbonImageView"]) {  // its image from HIImageViewSetImage
+        control->kind = Kind::Image;
+        NSImageView *image = [[NSImageView alloc] initWithFrame:frame];
+        image.imageScaling = NSImageScaleAxesIndependently;
+        view = image;
     } else {
         control->kind = [cls isEqualToString:@"IBCarbonIcon"] ? Kind::Image : Kind::Pane;
         view = [[NSView alloc] initWithFrame:frame];
@@ -3606,6 +3611,9 @@ B32_THUNK(_CreateWindowGroup) {
     c.mem.write<uint32_t>(c.args.ptr(), newHandle(c));
     c.ret(0);
 }
+// OSStatus SetWindowGroupName(WindowGroupRef, CFStringRef): a name for debugging (MacWindows.h); accepted (Second Life's
+// plug-in host).
+B32_THUNK(_SetWindowGroupName) { c.ret(0); }
 B32_THUNK(_SetWindowGroup) { c.ret(0); }
 // OSStatus SetWindowGroupParent(WindowGroupRef, WindowGroupRef): window groups aren't kept here (SetWindowGroup).
 B32_THUNK(_SetWindowGroupParent) { c.ret(0); }
@@ -8557,6 +8565,22 @@ B32_THUNK(_LocalToGlobal) {
             c.mem.read<int16_t>(point), c.mem.read<int16_t>(point + 2));
     }
 }
+// Point *QDLocalToGlobalPoint(CGrafPtr, Point *), QDGlobalToLocalPoint(CGrafPtr, Point *): the same for the port given,
+// and the point's address back (wxWidgets 2.8: the Swords & Soldiers launcher).
+namespace {
+void convertPortPoint(Call &c, int sign) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr point = c.args.ptr();
+    if (w && point) {
+        NSRect bounds = globalBounds(w);
+        c.mem.write<int16_t>(point, int16_t(c.mem.read<int16_t>(point) + sign * int(bounds.origin.y)));
+        c.mem.write<int16_t>(point + 2, int16_t(c.mem.read<int16_t>(point + 2) + sign * int(bounds.origin.x)));
+    }
+    c.ret(point);
+}
+}  // namespace
+B32_THUNK(_QDLocalToGlobalPoint) { convertPortPoint(c, 1); }
+B32_THUNK(_QDGlobalToLocalPoint) { convertPortPoint(c, -1); }
 // void GlobalToLocal(Point *): from the screen's coordinates to the current window's, LocalToGlobal undone.
 B32_THUNK(_GlobalToLocal) {
     GuestAddr point = c.args.ptr();
@@ -10986,13 +11010,55 @@ B32_THUNK(_SetMenuCommandMark) {
     }
     c.ret(0);
 }
-// OSStatus HIImageViewSetScaleToFit(HIViewRef, Boolean) (StuntPlayground) and HIWindowSetContentBorderThickness(
-// HIWindowRef, const HIContentBorderMetrics *) (Jetbot): accepted; neither changes what is drawn here.
-B32_THUNK(_HIImageViewSetScaleToFit) {
-    c.args.ptr();
-    c.args.u32();
-    c.ret(0);
+// OSStatus HIImageViewCreate(CGImageRef, HIViewRef *), HIImageViewSetImage(HIViewRef, CGImageRef),
+// HIImageViewSetScaleToFit(HIViewRef, Boolean), HIImageViewSetAlpha(HIViewRef, CGFloat), HIImageViewSetOpaque(HIViewRef,
+// Boolean): an NSImageView with the image, scaled to the view unless told otherwise (HIImageViews.h). Ogre's
+// configuration window has its logo in one from a nib (StuntPlayground).
+namespace {
+NSImageView *imageViewOf(CControl *control) {
+    NSView *view = control ? (NSView *)control->view : nil;
+    return [view isKindOfClass:NSImageView.class] ? (NSImageView *)view : nil;
 }
+void setImage(NSImageView *view, CGImageRef image) {
+    if (image && CFGetTypeID(image) != CGImageGetTypeID()) image = nullptr;
+    NSImage *made = image ? [[[NSImage alloc] initWithCGImage:image size:NSZeroSize] autorelease] : nil;
+    runOnMainThread(^{ view.image = made; });
+}
+}  // namespace
+B32_THUNK(_HIImageViewCreate) {
+    auto image = (__bridge CGImageRef)bridge(c).toHost(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    CControl *control = madeControl(c, nullptr, Kind::Image, ^NSView *{
+        NSImageView *view = [[[NSImageView alloc] initWithFrame:NSZeroRect] autorelease];
+        view.imageScaling = NSImageScaleAxesIndependently;
+        return [view retain];
+    });
+    setImage(imageViewOf(control), image);
+    giveControl(c, out, control);
+}
+B32_THUNK(_HIImageViewSetImage) {
+    NSImageView *view = imageViewOf(controlOf(c.args.ptr()));
+    if (view) setImage(view, (__bridge CGImageRef)bridge(c).toHost(c.args.ptr()));
+    c.ret(view ? 0 : uint32_t(kControlNotFound));
+}
+B32_THUNK(_HIImageViewSetScaleToFit) {
+    NSImageView *view = imageViewOf(controlOf(c.args.ptr()));
+    bool fit = c.args.u32() & 0xff;
+    runOnMainThread(^{
+        view.imageScaling = fit ? NSImageScaleAxesIndependently : NSImageScaleNone;
+        view.imageAlignment = fit ? NSImageAlignCenter : NSImageAlignTopLeft;
+    });
+    c.ret(view ? 0 : uint32_t(kControlNotFound));
+}
+B32_THUNK(_HIImageViewSetAlpha) {
+    NSImageView *view = imageViewOf(controlOf(c.args.ptr()));
+    CGFloat alpha = c.args.f32();
+    runOnMainThread(^{ view.alphaValue = alpha; });
+    c.ret(view ? 0 : uint32_t(kControlNotFound));
+}
+B32_THUNK(_HIImageViewSetOpaque) { c.ret(0); }
+// OSStatus HIWindowSetContentBorderThickness(HIWindowRef, const HIContentBorderMetrics *) (Jetbot): accepted; it changes
+// nothing drawn here.
 B32_THUNK(_HIWindowSetContentBorderThickness) {
     c.args.ptr();
     c.args.ptr();

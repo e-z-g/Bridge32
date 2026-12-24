@@ -2176,18 +2176,44 @@ B32_THUNK(_GetStandardAlertDefaultParams) {
     c.mem.write<uint32_t>(param + 24, 0);
     c.ret(0);
 }
-// OSStatus CreateStandardAlert(type, CFStringRef error, CFStringRef explanation, params, DialogRef *out)
+// OSStatus CreateStandardAlert(type, CFStringRef error, CFStringRef explanation, const AlertStdCFStringAlertParamRec *,
+// DialogRef *out). The buttons from the record (its layout above), OK, Cancel and Other from the right, items 1, 2 and 3;
+// a text of -1 is the standard one (Dialogs.h), and no record is OK alone. With OK alone and item 1 always answered, every
+// question could only be agreed to (Second Life: whether to send a crash report).
+namespace {
+const char kAlertItems = 0;  // the key of the NSAlert's list of dialog items, one for each button
+}
 B32_THUNK(_CreateStandardAlert) {
     c.args.u32();
     NSString *title = object(c), *text = object(c);
-    c.args.ptr();
-    GuestAddr out = c.args.ptr();
+    GuestAddr params = c.args.ptr(), out = c.args.ptr();
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *items = [NSMutableArray array];
+    NSString *const standard[3] = {@"OK", @"Cancel", @"Don't Save"};
+    int defaultItem = 1, cancelItem = 0;
+    if (params) {
+        for (uint32_t i = 0; i < 3; i++) {
+            uint32_t name = c.mem.read<uint32_t>(params + 6 + i * 4);
+            if (!name) continue;
+            id given = name == 0xFFFFFFFFu ? nil : bridge(c).toHost(name);
+            [names addObject:[given isKindOfClass:NSString.class] ? given : standard[i]];
+            [items addObject:@(i + 1)];
+        }
+        defaultItem = c.mem.read<int16_t>(params + 18), cancelItem = c.mem.read<int16_t>(params + 20);
+    }
+    if (!names.count) [names addObject:@"OK"], [items addObject:@1];
     __block NSAlert *alert = nil;
     // On the main thread, which AppKit wants for its windows (Improviso raises one from a game thread).
     b32::appkit::onMainThread(^{
         alert = [[NSAlert alloc] init];
         alert.messageText = title ?: @"";
         alert.informativeText = text ?: @"";
+        for (NSUInteger i = 0; i < names.count; i++) {
+            NSButton *button = [alert addButtonWithTitle:names[i]];
+            int item = items[i].intValue;
+            button.keyEquivalent = item == defaultItem ? @"\r" : item == cancelItem ? @"\x1b" : @"";
+        }
+        objc_setAssociatedObject(alert, &kAlertItems, items, OBJC_ASSOCIATION_RETAIN);
     });
     // The guest's frames too: an alert with empty text still says who is asking.
     std::string frames;
@@ -2200,13 +2226,16 @@ B32_THUNK(_CreateStandardAlert) {
     c.mem.write<uint32_t>(out, bridge(c).toGuest(alert));
     c.ret(0);
 }
-// OSStatus RunStandardAlert(DialogRef, filter, DialogItemIndex *hit): item 1 is the default button.
+// OSStatus RunStandardAlert(DialogRef, filter, DialogItemIndex *hit): the item of the button pressed.
 B32_THUNK(_RunStandardAlert) {
     NSAlert *alert = object(c);
     c.args.ptr();
     GuestAddr hit = c.args.ptr();
-    b32::appkit::onMainThread(^{ [alert runModal]; });
-    if (hit) c.mem.write<uint16_t>(hit, 1);
+    __block NSModalResponse response = NSAlertFirstButtonReturn;
+    b32::appkit::onMainThread(^{ response = [alert runModal]; });
+    NSArray<NSNumber *> *items = alert ? objc_getAssociatedObject(alert, &kAlertItems) : nil;
+    NSInteger pressed = response - NSAlertFirstButtonReturn;
+    if (hit) c.mem.write<uint16_t>(hit, pressed >= 0 && pressed < NSInteger(items.count) ? items[NSUInteger(pressed)].unsignedShortValue : 1);
     c.ret(0);
 }
 
@@ -2490,9 +2519,6 @@ B32_THUNK(_MIDIClientDispose) { c.ret(0); }
 // between repeats, from today's settings (NSEvent's keyRepeatDelay and keyRepeatInterval, in seconds).
 B32_THUNK(_LMGetKeyThresh) { c.ret(uint32_t(int32_t(int16_t(lround(NSEvent.keyRepeatDelay * 60))))); }
 B32_THUNK(_LMGetKeyRepThresh) { c.ret(uint32_t(int32_t(int16_t(lround(NSEvent.keyRepeatInterval * 60))))); }
-// OSStatus HIImageViewSetImage(HIViewRef, CGImageRef): no image views are made here (HIImageViewCreate isn't
-// served), so there is nothing to show it in; accepted.
-B32_THUNK(_HIImageViewSetImage) { c.ret(0); }
 // ScriptCode GetApplicationScript(void): smRoman (0), the script everything here is in.
 B32_THUNK(_GetApplicationScript) { c.ret(0); }
 B32_THUNK(_GetScriptManagerVariable) {
@@ -2977,6 +3003,23 @@ B32_THUNK(_LSOpenFromRefSpec) {
     log("LSOpenFromRefSpec %s: pid %d", reinterpret_cast<const char *>(path), int(pid));
     if (pid < 0) return c.ret(uint32_t(int32_t(kLSLaunchInProgressErr)));
     if (launched) c.mem.copyIn(launched, fsRef(c, target), sizeof(FSRef));
+    b32::appkit::followOpenedApplication(pid);
+    c.ret(0);
+}
+
+// OSStatus LSOpenFromURLSpec(const LSLaunchURLSpec *, CFURLRef *outLaunchedURL), the spec { CFURLRef appURL, CFArrayRef
+// itemURLs, const AEDesc *passThruParams, LSLaunchFlags, void *asyncRefCon }: as LSOpenFromRefSpec, for files (wxWidgets
+// 2.8's wxExecute of an application: the Swords & Soldiers launcher).
+B32_THUNK(_LSOpenFromURLSpec) {
+    GuestAddr spec = c.args.ptr(), launched = c.args.ptr();
+    id app = spec ? bridge(c).toHost(c.mem.read<uint32_t>(spec)) : nil;
+    id items = spec ? bridge(c).toHost(c.mem.read<uint32_t>(spec + 4)) : nil;
+    NSURL *target = [app isKindOfClass:NSURL.class] ? app : [items isKindOfClass:NSArray.class] ? [(NSArray *)items firstObject] : nil;
+    if (![target isKindOfClass:NSURL.class] || !target.fileURL) return c.ret(uint32_t(int32_t(kLSApplicationNotFoundErr)));
+    pid_t pid = b32::openApplication(target.path.fileSystemRepresentation);
+    log("LSOpenFromURLSpec %s: pid %d", target.path.UTF8String, int(pid));
+    if (pid < 0) return c.ret(uint32_t(int32_t(kLSLaunchInProgressErr)));
+    if (launched) c.mem.write<uint32_t>(launched, bridge(c).toGuest([target retain]));
     b32::appkit::followOpenedApplication(pid);
     c.ret(0);
 }

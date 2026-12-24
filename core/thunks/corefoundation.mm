@@ -333,6 +333,17 @@ B32_THUNK(_CFDateFormatterGetAbsoluteTimeFromString) {
     if (ok && atOut) c.mem.write<double>(atOut, at);
     c.ret(ok ? 1 : 0);
 }
+// CFAbsoluteTime CFAbsoluteTimeAddGregorianUnits(CFAbsoluteTime, CFTimeZoneRef, CFGregorianUnits) (CFDate.h): the units passed
+// by value, five SInt32 and a double (the Swords & Soldiers launcher).
+B32_THUNK(_CFAbsoluteTimeAddGregorianUnits) {
+    CFAbsoluteTime at = c.args.f64();
+    auto zone = (__bridge CFTimeZoneRef)c.rt.bridge().toHost(c.args.ptr());
+    CFGregorianUnits units;
+    units.years = c.args.i32(), units.months = c.args.i32(), units.days = c.args.i32();
+    units.hours = c.args.i32(), units.minutes = c.args.i32();
+    units.seconds = c.args.f64();
+    c.retF64(CFAbsoluteTimeAddGregorianUnits(at, zone, units));
+}
 // CFAbsoluteTime CFGregorianDateGetAbsoluteTime(CFGregorianDate, CFTimeZoneRef) (10.5 CFDate.h): the date passed
 // by value, 16 bytes on i386: year SInt32 at 0, month, day, hour, minute SInt8 at 4 to 7, second double at 8
 // (Christmas Crisis).

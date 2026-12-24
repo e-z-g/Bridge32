@@ -99,7 +99,53 @@ B32_THUNK(_lseek) {
 B32_THUNK(_fcntl) {
     int fd = c.args.i32();
     int cmd = c.args.i32();
-    retErrno(c, ::fcntl(fd, cmd, c.args.i32()));
+    // The commands whose argument is an address. Handed on as a number, each failed with EFAULT: Second Life took its own
+    // marker file for one locked by another copy.
+    switch (cmd) {
+    case F_GETLK:
+    case F_SETLK:
+    case F_SETLKW: {  // struct flock { off_t l_start, l_len; pid_t l_pid; short l_type, l_whence; }
+        GuestAddr at = c.args.ptr();
+        if (!at) break;
+        struct flock lock {};
+        lock.l_start = off_t(c.mem.read<int64_t>(at)), lock.l_len = off_t(c.mem.read<int64_t>(at + 8));
+        lock.l_pid = c.mem.read<int32_t>(at + 16);
+        lock.l_type = c.mem.read<int16_t>(at + 20), lock.l_whence = c.mem.read<int16_t>(at + 22);
+        int rc = ::fcntl(fd, cmd, &lock);
+        if (rc == 0 && cmd == F_GETLK) {
+            c.mem.write<int64_t>(at, lock.l_start), c.mem.write<int64_t>(at + 8, lock.l_len);
+            c.mem.write<int32_t>(at + 16, lock.l_pid);
+            c.mem.write<int16_t>(at + 20, lock.l_type), c.mem.write<int16_t>(at + 22, lock.l_whence);
+        }
+        return retErrno(c, rc);
+    }
+    case F_PREALLOCATE: {  // fstore_t { u_int32_t fst_flags; int fst_posmode; off_t fst_offset, fst_length, fst_bytesalloc; }
+        GuestAddr at = c.args.ptr();
+        if (!at) break;
+        fstore_t store {};
+        store.fst_flags = c.mem.read<uint32_t>(at), store.fst_posmode = c.mem.read<int32_t>(at + 4);
+        store.fst_offset = off_t(c.mem.read<int64_t>(at + 8)), store.fst_length = off_t(c.mem.read<int64_t>(at + 16));
+        int rc = ::fcntl(fd, cmd, &store);
+        c.mem.write<int64_t>(at + 24, store.fst_bytesalloc);
+        return retErrno(c, rc);
+    }
+    case F_GETPATH: {  // char[PATH_MAX]
+        GuestAddr at = c.args.ptr();
+        char path[PATH_MAX] = "";
+        int rc = ::fcntl(fd, cmd, path);
+        if (rc == 0 && at) c.mem.copyIn(at, path, std::strlen(path) + 1);
+        return retErrno(c, rc);
+    }
+    case F_RDADVISE: {  // struct radvisory { off_t ra_offset; int ra_count; }
+        GuestAddr at = c.args.ptr();
+        if (!at) break;
+        struct radvisory advice {off_t(c.mem.read<int64_t>(at)), c.mem.read<int32_t>(at + 8)};
+        return retErrno(c, ::fcntl(fd, cmd, &advice));
+    }
+    default: return retErrno(c, ::fcntl(fd, cmd, c.args.i32()));
+    }
+    errno = EFAULT;
+    retErrno(c, -1);
 }
 
 namespace b32 {
@@ -1897,6 +1943,10 @@ B32_THUNK(_system) {
             c.ret(ok ? 0 : uint32_t(1 << 8));
             return;
         }
+    }
+    if (openByCommand(text)) {
+        log("system(\"%s\"): the application opened", text.c_str());
+        return c.ret(0);
     }
     log("system(\"%s\") ignored", text.c_str());
     c.ret(uint32_t(-1));

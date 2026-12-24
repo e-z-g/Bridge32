@@ -196,6 +196,44 @@ bool ciderWithoutOptions(const std::string &bundle) {
     return without;
 }
 
+// The words of a shell command that is one `open` and nothing more: quotes and backslashes taken as a shell takes them,
+// a last & dropped. Empty for any other command, one with a variable, a pattern, a pipe or a second command among them.
+std::vector<std::string> openWords(const std::string &command) {
+    std::vector<std::string> words;
+    std::string word;
+    bool inWord = false;
+    char quote = 0;
+    size_t end = command.find_last_not_of(" \t\n");
+    if (end == std::string::npos) return {};
+    if (command[end] == '&' && end && command[end - 1] != '\\' && command[end - 1] != '&') end--;
+    for (size_t i = 0; i <= end; i++) {
+        char ch = command[i];
+        if (quote) {
+            if (ch == quote) quote = 0;
+            else if (quote == '"' && (ch == '$' || ch == '`')) return {};
+            else if (quote == '"' && ch == '\\' && i < end && std::strchr("\"\\$`", command[i + 1])) word += command[++i];
+            else word += ch;
+        } else if (ch == '\'' || ch == '"') {
+            quote = ch, inWord = true;
+        } else if (ch == '\\') {
+            if (i == end) return {};
+            word += command[++i], inWord = true;
+        } else if (ch == ' ' || ch == '\t') {
+            if (inWord) words.push_back(word);
+            word.clear(), inWord = false;
+        } else if (std::strchr("$`;|&<>*?[]{}()#!\n", ch) || (ch == '~' && !inWord)) {
+            return {};
+        } else {
+            word += ch, inWord = true;
+        }
+    }
+    if (quote) return {};
+    if (inWord) words.push_back(word);
+    if (words.size() < 2 || (words[0] != "open" && words[0] != "/usr/bin/open")) return {};
+    words[0] = "/usr/bin/open";
+    return words;
+}
+
 // `open X.app [--args ...]`, as a guest runs it to start another application (Mono's Process.Start with
 // UseShellExecute: Anna's launcher and its two editions): when X.app is one this guest's CPU runs, macOS can't
 // open it, so it runs in a new copy of this launcher instead, given the arguments after --args. False if
@@ -253,7 +291,12 @@ pid_t start(const std::string &path, const std::vector<std::string> &argv, const
     std::string opened;
     std::vector<std::string> openedArgs;
     bool wrapped = false;
-    if (openedGuestApp(path, argv, opened, openedArgs, wrapped)) {
+    // A shell started for the one command (Here Comes Launchman's launcher, REALbasic's Shell class).
+    std::vector<std::string> shellOpen;
+    if (argv.size() == 3 && argv[1] == "-c" && (path == "/bin/sh" || path == "/bin/bash" || path == "/bin/tcsh" || path == "/bin/csh" || path == "/bin/zsh"))
+        shellOpen = openWords(argv[2]);
+    if (shellOpen.empty() ? openedGuestApp(path, argv, opened, openedArgs, wrapped)
+                          : openedGuestApp(shellOpen[0], shellOpen, opened, openedArgs, wrapped)) {
         if (traceSpawn) log("open %s: run as the guest's%s", opened.c_str(), wrapped ? " (a wrapped app)" : "");
         if (wrapped) {
             // A wrapped app is a whole Bridge32 application, its window, menus and bundle its own.
@@ -267,6 +310,14 @@ pid_t start(const std::string &path, const std::vector<std::string> &argv, const
     } else if (runsAsGuest(path)) {
         program = launcher();
         args = {program, "--b32-exec", path};
+    }
+    // open returns at once, and the shell with it: the application is started in the background by a shell of the host's,
+    // away from the program's pipes, which REALbasic's Shell reads to the end (the launcher's window stayed open).
+    if (!shellOpen.empty() && !opened.empty()) {
+        args.insert(args.begin(), {"/bin/sh", "-c", "\"$0\" \"$@\" </dev/null >/dev/null 2>&1 &"});
+        args[3] = program;
+        program = "/bin/sh";
+        wrapped = true;  // the environment an application it opens gets, below
     }
     if (opened.empty()) args.insert(args.end(), argv.begin(), argv.end());
     if (args.empty()) args.push_back(path);
@@ -505,6 +556,12 @@ std::string shellQuoted(const std::string &s) {
 
 // Opens an application as `open` would: one this guest's CPU runs in a copy of the launcher (or by itself, when
 // wrapped), any other by the host. The pid, or -errno.
+bool b32::openByCommand(const std::string &command) {
+    std::vector<std::string> words = openWords(command), args;
+    std::string program;
+    bool wrapped = false;
+    return !words.empty() && openedGuestApp(words[0], words, program, args, wrapped) && start(words[0], words, nullptr, nullptr) > 0;
+}
 pid_t b32::openApplication(const std::string &bundle) {
     return start("/usr/bin/open", {"/usr/bin/open", bundle}, nullptr, nullptr);
 }
