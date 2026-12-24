@@ -1606,3 +1606,18 @@ B32_THUNK(_CVPixelBufferRetain) {
     if (auto buffer = (CVPixelBufferRef)c.rt.bridge().toHost(guest)) CFRetain(buffer);
     c.ret(guest);
 }
+
+// QuickTime's atom containers, which hold the parameters of its video effects, and its effects: there are none here. A
+// program that finds none draws a transition itself (Runtime Revolution's wipe between pages: Killing Time).
+// OSErr QTNewAtomContainer(QTAtomContainer *), QTInsertChild(...): invalidAtomContainerErr (MacErrors.h).
+B32_THUNK(_QTNewAtomContainer) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(-2107));
+}
+B32_THUNK(_QTInsertChild) { c.ret(uint32_t(-2107)); }
+// OSErr MakeImageDescriptionForEffect(OSType, ImageDescriptionHandle *): noCodecErr.
+B32_THUNK(_MakeImageDescriptionForEffect) {
+    c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(-8961));
+}

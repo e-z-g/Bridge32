@@ -1375,16 +1375,32 @@ B32_THUNK(_UnholdMemory) {
     c.args.u32();
     c.ret(0);
 }
-// void UppercaseText(Ptr, short length, ScriptCode): in place, ASCII and Mac Roman's accented letters as the
-// Roman script's uppercase tables would.
-B32_THUNK(_UppercaseText) {
+// void UppercaseText(Ptr, short length, ScriptCode), LowercaseText(Ptr, short length, ScriptCode): in place, each byte by
+// itself in Mac Roman, a letter with no such partner there left as it is. Runtime Revolution makes its table of 256 bytes
+// with one call. With the whole text converted at once, the Greek capital omega, which has no small one in Mac Roman, left
+// every letter as it was, and no script with a capital in a keyword compiled (Killing Time).
+namespace {
+void changeCase(Call &c, bool upper) {
+    static uint8_t tables[2][256];
+    static std::once_flag once;
+    std::call_once(once, [] {
+        for (int k = 0; k < 2; k++)
+            for (int byte = 0; byte < 256; byte++) {
+                uint8_t from = uint8_t(byte);
+                NSString *one = [[NSString alloc] initWithBytes:&from length:1 encoding:NSMacOSRomanStringEncoding];
+                NSData *changed = [(k ? one.uppercaseString : one.lowercaseString) dataUsingEncoding:NSMacOSRomanStringEncoding];
+                tables[k][byte] = changed.length == 1 ? *static_cast<const uint8_t *>(changed.bytes) : from;
+                [one release];
+            }
+    });
     GuestAddr text = c.args.ptr();
     int16_t length = int16_t(c.args.u32());
-    for (int16_t i = 0; i < length; i++) {
-        uint8_t ch = c.mem.read<uint8_t>(text + uint32_t(i));
-        if (ch >= 'a' && ch <= 'z') c.mem.write<uint8_t>(text + uint32_t(i), uint8_t(ch - 32));
-    }
+    for (int16_t i = 0; i < length; i++)
+        c.mem.write<uint8_t>(text + uint32_t(i), tables[upper][c.mem.read<uint8_t>(text + uint32_t(i))]);
 }
+}  // namespace
+B32_THUNK(_UppercaseText) { changeCase(c, true); }
+B32_THUNK(_LowercaseText) { changeCase(c, false); }
 // void EmptyHandle(Handle): the handle's block gone, its master pointer NULL.
 B32_THUNK(_EmptyHandle) {
     GuestAddr handle = c.args.ptr();
@@ -1554,6 +1570,13 @@ B32_THUNK(_CreateUnicodeToTextInfoByEncoding) {
     c.mem.write<uint32_t>(out, info);
     c.ret(0);
 }
+// Whether a converter's Unicode is UTF-8 (kUnicodeUTF8Format in its mapping), counted and copied in bytes. Taken as 16-bit
+// units, a text of an odd length lost its last byte (Runtime Revolution's paths: Killing Time's "cover.gif").
+namespace {
+bool unicodeInBytes(Call &c, GuestAddr info) {
+    return GetTextEncodingFormat(guestMapping(c, info).unicodeEncoding) == kUnicodeUTF8Format;
+}
+}  // namespace
 // OSStatus ConvertFromTextToUnicode(TextToUnicodeInfo, ByteCount, ConstLogicalAddress, OptionBits, ItemCount,
 // const ByteOffset[], ItemCount *, ByteOffset[], ByteCount, ByteCount *, ByteCount *, UniChar[]).
 B32_THUNK(_ConvertFromTextToUnicode) {
@@ -1575,7 +1598,8 @@ B32_THUNK(_ConvertFromTextToUnicode) {
     OSStatus err = ConvertFromTextToUnicode(host, length, in.data(), a.flags, a.offsetCount,
                                             a.inOffsets.empty() ? nullptr : a.inOffsets.data(), &outCount,
                                             a.outOffsetsHost.data(), a.outputSize, &read, &written, out.data());
-    for (ByteCount i = 0; i < written / 2; i++) c.mem.write<uint16_t>(a.output + uint32_t(i) * 2, out[i]);
+    if (unicodeInBytes(c, info)) c.mem.copyIn(a.output, out.data(), written);
+    else for (ByteCount i = 0; i < written / 2; i++) c.mem.write<uint16_t>(a.output + uint32_t(i) * 2, out[i]);
     finishConvert(c, a, read, written, outCount);
     c.ret(uint32_t(err));
 }
@@ -1593,7 +1617,8 @@ B32_THUNK(_ConvertFromUnicodeToText) {
         if (OSStatus err = CreateUnicodeToTextInfo(&mapping, &host)) return c.ret(uint32_t(err));
     }
     std::vector<UniChar> in(length / 2 + 1);
-    for (uint32_t i = 0; i < length / 2; i++) in[i] = c.mem.read<uint16_t>(source + i * 2);
+    if (unicodeInBytes(c, info)) for (uint32_t i = 0; i < length; i++) reinterpret_cast<uint8_t *>(in.data())[i] = c.mem.read<uint8_t>(source + i);
+    else for (uint32_t i = 0; i < length / 2; i++) in[i] = c.mem.read<uint16_t>(source + i * 2);
     std::vector<uint8_t> out(a.outputSize + 1);
     ByteCount read = 0, written = 0;
     ItemCount outCount = 0;
@@ -2731,13 +2756,6 @@ B32_THUNK(_CompareText) {
     NSComparisonResult r = [x compare:y options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch];
     if (r == NSOrderedSame) r = [x compare:y];
     c.ret(uint32_t(int32_t(r == NSOrderedAscending ? -1 : r == NSOrderedDescending ? 1 : 0)));
-}
-// void LowercaseText(Ptr text, short len, ScriptCode): in place.
-B32_THUNK(_LowercaseText) {
-    GuestAddr text = c.args.ptr();
-    int16_t length = int16_t(c.args.u32());
-    NSData *lower = [romanText(c, text, length).lowercaseString dataUsingEncoding:NSMacOSRomanStringEncoding];
-    if (lower.length == NSUInteger(std::max<int16_t>(length, 0))) c.mem.copyIn(text, lower.bytes, uint32_t(lower.length));
 }
 // short CharacterType(Ptr text, short offset, ScriptCode): the class (smCharPunct 0, smCharAscii 1, smCharEuro 7), for
 // punctuation its kind (smPunctNumber 0x100, smPunctSymbol 0x200, smPunctBlank 0x300), and smCharUpper (0x4000).
