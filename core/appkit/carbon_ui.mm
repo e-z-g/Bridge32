@@ -115,6 +115,11 @@ struct CWindow {
     uint32_t windowClass = 6;  // CreateNewWindow's WindowClass (MacWindows.h; 6 kDocumentWindowClass), for GetWindowClass
     bool standardHandler = false;  // kWindowStandardHandlerAttribute (1 << 25): the system answers its updates
     bool compositing = false;      // kWindowCompositingAttribute (1 << 19), or a nib's compositing window
+    // kOverlayWindowClass (14): transparent but for what its CGContexts draw, which are over these pixels and not the
+    // screen's, as windows over one another each have theirs (Tiles' tiles are a window each).
+    bool overlay = false;
+    std::vector<uint32_t> overlayPixels;
+    size_t overlayWidth = 0, overlayHeight = 0;
     NSRect hostFrame = NSZeroRect;  // the frame when last seen to move (windowDidMove:)
     bool userMoved = false;         // dragged by its title bar since the picture was last shown
     // In full screen (B32_WINDOWED's title bar's button): the frame it had before, where the program still sees it.
@@ -193,6 +198,7 @@ void keepTimer(GuestAddr handle, NSTimer *timer) {
     [old release];
 }
 std::unordered_map<void *, CControl *> controlByView;
+std::unordered_map<GuestAddr, CControl *> rootViews;  // by window
 using b32::appkit::currentPort;  // QuickDraw's, where SetPort and SetGWorld leave it
 GuestAddr applicationTarget = 0, dispatcherTarget = 0;
 
@@ -864,7 +870,34 @@ NSHashTable<NSView *> *openGLViews() {
 }
 std::mutex showLock;
 std::unordered_map<GuestAddr, std::atomic<bool> *> showQueued;
+bool sizeOverlay(CWindow *w) {
+    __block NSSize size;
+    runOnMainThread(^{ size = w->content.bounds.size; });
+    size_t width = size_t(std::max(size.width, 1.0)), height = size_t(std::max(size.height, 1.0));
+    if (w->overlayWidth == width && w->overlayHeight == height) return true;
+    w->overlayPixels.assign(width * height, 0);
+    w->overlayWidth = width, w->overlayHeight = height;
+    return true;
+}
+void showOverlay(CWindow *w) {
+    if (w->overlayPixels.empty()) return;
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef over = CGBitmapContextCreate(w->overlayPixels.data(), w->overlayWidth, w->overlayHeight, 8, w->overlayWidth * 4, space,
+                                              kCGBitmapByteOrder32Little | CGBitmapInfo(kCGImageAlphaPremultipliedFirst));
+    CGColorSpaceRelease(space);
+    CGImageRef image = over ? CGBitmapContextCreateImage(over) : nullptr;  // a copy, made as the pixels next change
+    if (over) CGContextRelease(over);
+    if (!image) return;
+    NSView *view = [w->content retain];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        view.wantsLayer = YES;
+        view.layer.contents = (id)image;
+        CGImageRelease(image);
+        [view release];
+    });
+}
 void showWindowPixels(Runtime &rt, CWindow *w) {
+    if (w->overlay) return showOverlay(w);
     std::atomic<bool> *queued;
     {
         std::lock_guard guard(showLock);
@@ -2065,23 +2098,39 @@ B32_THUNK(_NewCWindow) {
     c.ret(newClassicWindow(c, rect, title, visible, procID, refcon, behind));
 }
 // OSStatus CreateNewWindow(class, attributes, const Rect *bounds, WindowRef *out)
-// The class and attributes (MacWindows.h) give the frame: a plain window (class 13) and a sheet (11, and 15 for an
-// alert's) none; the others a title bar, with the close box (attribute bit 0), collapse box (3) and resizing (4) the attributes ask for.
+// The class and attributes (MacWindows.h) give the frame: none for help (10), toolbar (12), plain (13), overlay (14),
+// alternate plain (16) and simple (18) windows, a sheet (11, and 15 for an alert's) and any with
+// kWindowNoTitleBarAttribute (1 << 9); the others a title bar, with the close box (attribute bit 0), collapse box (3) and resizing (4) the attributes ask for.
 B32_THUNK(_CreateNewWindow) {
     ensureCarbonApplication();
     uint32_t windowClass = c.args.u32(), attributes = c.args.u32();
     NSRect rect = readRect(c, c.args.ptr());
     GuestAddr out = c.args.ptr();
     NSWindowStyleMask style = NSWindowStyleMaskBorderless;
-    bool sheet = windowClass == 11 || windowClass == 15;
-    if (windowClass != 13 && !sheet) {
+    bool sheet = windowClass == 11 || windowClass == 15, overlay = windowClass == 14;
+    bool plain = windowClass == 10 || windowClass == 12 || windowClass == 13 || windowClass == 16 || windowClass == 18 || (attributes & (1 << 9));
+    if (!plain && !sheet && !overlay) {
         style = NSWindowStyleMaskTitled;
         if (attributes & (1 << 0)) style |= NSWindowStyleMaskClosable;
         if (attributes & (1 << 3)) style |= NSWindowStyleMaskMiniaturizable;
         if (attributes & (1 << 4)) style |= NSWindowStyleMaskResizable;
     }
-    CWindow *window = registerWindow(c, makeNSWindow(rect, style, sheet));
+    CWindow *window = registerWindow(c, makeNSWindow(rect, style, sheet || overlay));
+    if (getenv("B32_TRACE_WINDOWS"))
+        log("CreateNewWindow 0x%08x class %u attributes 0x%08x %s", window->handle, windowClass, attributes, NSStringFromRect(rect).UTF8String);
     window->windowClass = windowClass;
+    if (overlay) {
+        window->overlay = true;
+        NSWindow *ns = window->window;
+        bool passes = attributes & (1 << 29), shadow = !(attributes & (1 << 21));  // kWindowIgnoreClicks-, kWindowNoShadowAttribute
+        runOnMainThread(^{
+            ns.opaque = NO;
+            ns.backgroundColor = NSColor.clearColor;
+            ns.hasShadow = shadow;
+            // Never set to NO: AppKit passes clicks on its transparent pixels to what is under them until this is set.
+            if (passes) ns.ignoresMouseEvents = YES;
+        });
+    }
     // A floating window (5) stays above the program's document windows, a utility window (8) above every program's
     // (MacWindows.h): both at AppKit's floating level (Zoltan!'s banner, "Temple of Zoltan", over its main window).
     if (windowClass == 5 || windowClass == 8) {
@@ -2867,6 +2916,12 @@ void drawWindowRect(Call &c, CWindow *w, NSRect r) {
     if (!content) return;
     __block std::vector<std::pair<NSView *, NSRect>> found;
     runOnMainThread(^{ addViewsInRect(content, content.bounds, content, r, found); });
+    // The content view itself first, under the views in it, when the program draws in it: wxWidgets puts a frame's
+    // handlers on it (iXiangQi's board).
+    if (auto root = rootViews.find(w->handle); root != rootViews.end() && hasOwnDrawHandler(root->second)) {
+        NSRect part = NSIntersectionRect(r, content.bounds);
+        if (!NSIsEmptyRect(part)) drawViewWithContext(c, root->second, part);
+    }
     for (auto &[v, part] : found) {
         auto it = controlByView.find((void *)v);
         if (it == controlByView.end()) continue;
@@ -3413,6 +3468,12 @@ bool b32::appkit::setCarbonControlReference(GuestAddr handle, uint32_t refcon) {
     CControl *control = controlOf(handle);
     if (control) control->refcon = refcon;
     return control != nullptr;
+}
+bool b32::appkit::overlayPixels(GuestAddr port, void *&pixels, size_t &width, size_t &height) {
+    CWindow *w = windowOf(port);
+    if (!w || !w->overlay || !sizeOverlay(w)) return false;
+    pixels = w->overlayPixels.data(), width = w->overlayWidth, height = w->overlayHeight;
+    return true;
 }
 bool b32::appkit::windowIsCompositing(GuestAddr window) {
     CWindow *w = windowOf(window);
@@ -4203,7 +4264,6 @@ B32_THUNK(_GetControlByID) {
 // the window's controls. Rects are HIRects (four floats), in the view's parent's coordinates for the frame, its own
 // for the bounds. (The Great Jitters asks for the root and finds its controls by ID; Lazarus programs use more.)
 namespace {
-std::unordered_map<GuestAddr, CControl *> rootViews;  // by window
 CControl *rootViewOf(Call &c, CWindow *w) {
     auto it = rootViews.find(w->handle);
     if (it != rootViews.end()) return it->second;
@@ -4583,6 +4643,10 @@ void drawViewWithContext(Call &c, CControl *control, NSRect clip) {
     NSRect g = globalBounds(w);
     int vx = int(g.origin.x + frame.origin.x), vy = int(g.origin.y + frame.origin.y);
     int vw = int(frame.size.width), vh = int(frame.size.height);
+    if (w->overlay && sizeOverlay(w)) {  // its pixels, from its content's top left
+        vx = int(frame.origin.x), vy = int(frame.origin.y);
+        left = top = 0, right = int(w->overlayWidth), bottom = int(w->overlayHeight);
+    }
     int cx = std::max(vx, left), cy = std::max(vy, top);
     int cw = std::min(vx + vw, right) - cx, ch = std::min(vy + vh, bottom) - cy;
     if (cw <= 0 || ch <= 0) return;
@@ -4596,6 +4660,11 @@ void drawViewWithContext(Call &c, CControl *control, NSRect clip) {
     // draws its toolbar with it later. One for other pixels (the view moved or sized) is made anew, and the one before
     // it stays, for a program that still has it.
     void *pixels = mem.ptr<uint8_t>(base + uint32_t(cy - top) * rowBytes + uint32_t(cx - left) * 4);
+    if (w->overlay) {
+        pixels = w->overlayPixels.data() + size_t(cy) * w->overlayWidth + size_t(cx);
+        rowBytes = uint32_t(w->overlayWidth * 4);
+        info = kCGBitmapByteOrder32Little | CGBitmapInfo(kCGImageAlphaPremultipliedFirst);
+    }
     CGContextRef ctx = control->drawContext;
     if (!ctx || control->drawPixels != pixels || CGBitmapContextGetWidth(ctx) != size_t(cw) || CGBitmapContextGetHeight(ctx) != size_t(ch)) {
         ctx = CGBitmapContextCreate(pixels, size_t(cw), size_t(ch), 8, rowBytes, space, info);

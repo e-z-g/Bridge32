@@ -191,6 +191,8 @@ bool sizeCarbonControl(GuestAddr control, int width, int height);
 void drawCarbonControls(Call &c, GuestAddr window);
 // core/audio/qtmusic.mm: a movie's music track ('musi') as a Standard MIDI File, empty when it has none.
 std::vector<uint8_t> quickTimeMusicAsMIDI(const std::string &path);
+// An overlay window's pixels (premultiplied BGRA, the content's size, transparent at first): false for any other port.
+bool overlayPixels(GuestAddr port, void *&pixels, size_t &width, size_t &height);
 bool windowIsCompositing(GuestAddr window);  // made with kWindowCompositingAttribute, or changed to it
 
 }  // namespace b32::appkit

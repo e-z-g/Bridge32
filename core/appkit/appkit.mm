@@ -335,8 +335,21 @@ void scheduleScriptedInput() {
                 CGFloat height = NSScreen.screens.firstObject.frame.size.height;
                 NSPoint cocoa = NSMakePoint(screenPoint.x, height - screenPoint.y);
                 NSWindow *target = nil;
+                static const bool traceClicks = getenv("B32_TRACE_EVENTS") != nullptr;
                 for (NSWindow *w in visibleWindows())
-                    if (NSPointInRect(cocoa, w.frame)) {
+                    if (NSPointInRect(cocoa, w.frame) && !w.ignoresMouseEvents) {
+                        // A clear window is passed over where it is transparent, as the window server passes it.
+                        CGImageRef picture = w.opaque ? nullptr : (CGImageRef)w.contentView.layer.contents;
+                        if (picture && CFGetTypeID(picture) == CGImageGetTypeID()) {
+                            uint8_t pixel[4] = {};
+                            CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+                            CGContextRef one = CGBitmapContextCreate(pixel, 1, 1, 8, 4, space, uint32_t(kCGImageAlphaPremultipliedLast));
+                            CGColorSpaceRelease(space);
+                            CGContextDrawImage(one, CGRectMake(w.frame.origin.x - cocoa.x, w.frame.origin.y - cocoa.y, w.frame.size.width, w.frame.size.height), picture);
+                            CGContextRelease(one);
+                            if (traceClicks) log("    over a clear window %s: alpha %d there", NSStringFromRect(w.frame).UTF8String, pixel[3]);
+                            if (!pixel[3]) continue;
+                        }
                         target = w;
                         break;
                     }

@@ -2562,6 +2562,21 @@ void drawWindowText(Runtime &rt, GuestAddr port) {
 namespace {
 uint32_t makePortContext(Call &c, GuestAddr port, GuestAddr out, const char *caller) {
     if (out) c.mem.write<uint32_t>(out, 0);
+    void *over;
+    size_t overWidth, overHeight;
+    if (out && port && b32::appkit::overlayPixels(port, over, overWidth, overHeight)) {
+        CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(over, overWidth, overHeight, 8, overWidth * 4, rgb,
+                                                 kCGBitmapByteOrder32Little | CGBitmapInfo(kCGImageAlphaPremultipliedFirst));
+        CGColorSpaceRelease(rgb);
+        if (!ctx) return uint32_t(kParamErr);
+        {
+            std::lock_guard guard(portContextsLock);
+            portContexts[ctx] = port;
+        }
+        c.mem.write<uint32_t>(out, c.rt.bridge().toGuest((id)ctx));
+        return 0;
+    }
     Surface ps;
     GuestAddr rect = port + b32::appkit::kPortRect;
     int pt = port ? c.mem.read<int16_t>(rect) : 0, pl = port ? c.mem.read<int16_t>(rect + 2) : 0;
