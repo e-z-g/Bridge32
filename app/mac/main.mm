@@ -1,3 +1,4 @@
+#include <sys/ucontext.h>
 #include <CoreAudio/CoreAudio.h>
 // The AppKit shell for i386 and PowerPC Mac apps. tools/make-app.sh wraps a guest .app into
 // a copy of this app: the guest's Resources become the shell's, so NSBundle
@@ -280,7 +281,7 @@ int main(int argc, char **argv) {
         // showWindowPixels, Spec Ops at 41 s, 8 December 2026), and the run's log said nothing.
         for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) {
             struct sigaction sa = {};
-            sa.sa_sigaction = [](int sig, siginfo_t *info, void *) {
+            sa.sa_sigaction = [](int sig, siginfo_t *info, void *context) {
                 void *frames[64];
                 int n = backtrace(frames, 64);
                 // The faulting address against this thread's stack: a fault just below the stack's
@@ -292,6 +293,14 @@ int main(int argc, char **argv) {
                 b32::log("host signal %d (%s) at address %p; this thread's stack %p-%p (%zu KB), now at %p", sig,
                          strsignal(sig), info ? info->si_addr : nullptr, static_cast<void *>(top - size),
                          static_cast<void *>(top), size / 1024, static_cast<void *>(&here));
+#if defined(__arm64__)
+                if (auto *uc = static_cast<ucontext_t *>(context); uc && uc->uc_mcontext) {
+                    std::string registers;
+                    char text[32];
+                    for (int i = 0; i < 29; i++) std::snprintf(text, sizeof text, " x%d=%llx", i, uc->uc_mcontext->__ss.__x[i]), registers += text;
+                    b32::log("registers:%s", registers.c_str());
+                }
+#endif
                 b32::log("the host's stack:");
                 char **names = backtrace_symbols(frames, n);
                 for (int i = 0; i < n; i++) b32::log("  %s", names ? names[i] : "?");

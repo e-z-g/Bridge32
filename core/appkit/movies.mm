@@ -50,6 +50,7 @@ using namespace b32;
     NSUInteger generation_;  // counted on each stop and pause, so a finished play's loop does not start again
 }
 - (instancetype)initWithURL:(NSURL *)url;
+- (instancetype)initWithData:(NSData *)data;
 @property(nonatomic) NSTimeInterval currentTime;
 @property(nonatomic, readonly) NSTimeInterval duration;
 @property(nonatomic) NSInteger numberOfLoops;
@@ -62,10 +63,11 @@ using namespace b32;
 @end
 
 @implementation B32MIDIMoviePlayer
-- (instancetype)initWithURL:(NSURL *)url {
+- (instancetype)initWithURL:(NSURL *)url { return [self initWithData:[NSData dataWithContentsOfURL:url]]; }
+- (instancetype)initWithData:(NSData *)data {
     if (!(self = [super init])) return nil;
     NSError *error = nil;
-    midi_ = [[AVMIDIPlayer alloc] initWithContentsOfURL:url soundBankURL:nil error:&error];
+    midi_ = data ? [[AVMIDIPlayer alloc] initWithData:data soundBankURL:nil error:&error] : nil;
     if (!midi_) {
         [self release];
         return nil;
@@ -267,7 +269,9 @@ void task(Call &c, MoviePicture *p) {
 int32_t openMovie(GuestHeap &heap, const std::string &path, bool allowPicture, GuestAddr *out, const char *caller) {
     *out = 0;
     NSURL *url = path.empty() ? nil : [NSURL fileURLWithPath:@(path.c_str())];
-    AVURLAsset *asset = url ? [AVURLAsset URLAssetWithURL:url options:nil] : nil;
+    // A movie of notes alone, which AVFoundation doesn't play.
+    std::vector<uint8_t> midi = url ? b32::appkit::quickTimeMusicAsMIDI(path) : std::vector<uint8_t>();
+    AVURLAsset *asset = url && midi.empty() ? [AVURLAsset URLAssetWithURL:url options:nil] : nil;
     AVAssetTrack *video = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
     bool hasSound = [asset tracksWithMediaType:AVMediaTypeAudio].count > 0;
     if (video && !allowPicture) {
@@ -275,7 +279,9 @@ int32_t openMovie(GuestHeap &heap, const std::string &path, bool allowPicture, G
         return kInvalidMovie;
     }
     NSError *error = nil;
-    AVAudioPlayer *player = url && (hasSound || !video) ? [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&error] : nil;
+    AVAudioPlayer *player = nil;
+    if (!midi.empty()) player = (AVAudioPlayer *)[[B32MIDIMoviePlayer alloc] initWithData:[NSData dataWithBytes:midi.data() length:midi.size()]];
+    else if (url && (hasSound || !video)) player = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&error];
     // A Standard MIDI File (its first four bytes MThd) plays on a B32MIDIMoviePlayer, which answers the same calls.
     if (!player && !video && url) {
         char head[4] = {};
@@ -379,6 +385,16 @@ B32_THUNK(_QTNewDataReferenceFromFullPathCFString) {
     c.args.u32(), c.args.u32();
     GuestAddr out = c.args.ptr(), type = c.args.ptr();
     const char *utf8 = [path isKindOfClass:[NSString class]] ? path.fileSystemRepresentation : nullptr;
+    if (!utf8) return c.ret(uint32_t(int32_t(-50)));  // paramErr
+    newPathDataRef(c, utf8, out, type);
+}
+// OSErr QTNewDataReferenceFromCFURL(CFURLRef, UInt32 flags, Handle *dataRef, OSType *dataRefType): the same handle, from
+// a file's URL (Pac the Man X's music).
+B32_THUNK(_QTNewDataReferenceFromCFURL) {
+    NSURL *url = (NSURL *)c.rt.bridge().toHost(c.args.ptr());
+    c.args.u32();
+    GuestAddr out = c.args.ptr(), type = c.args.ptr();
+    const char *utf8 = [url isKindOfClass:[NSURL class]] && url.path ? url.path.fileSystemRepresentation : nullptr;
     if (!utf8) return c.ret(uint32_t(int32_t(-50)));  // paramErr
     newPathDataRef(c, utf8, out, type);
 }
@@ -671,6 +687,20 @@ B32_THUNK(_StopMovie) {
         std::lock_guard guard(moviesLock);
         started[movie] = false;
     }
+}
+// void SetMovieRate(Movie, Fixed): 0 stops the movie and any other rate plays it, at normal speed. Fixed
+// GetMovieRate(Movie): 1.0 while it plays, else 0.
+B32_THUNK(_SetMovieRate) {
+    c.args.ptr();
+    Call again{c.rt, c.cpu, c.mem, c.heap, Args(c.cpu), "_StartMovie"};
+    if (c.args.i32()) thunk__StartMovie(again);
+    else thunk__StopMovie(again);
+}
+B32_THUNK(_GetMovieRate) {
+    GuestAddr movie = c.args.ptr();
+    MoviePicture *p = pictureOf(movie);
+    AVAudioPlayer *player = playerOf(movie);
+    c.ret(p && p->running ? 0x10000 : player.playing ? 0x10000 : 0);
 }
 // short GetMoviesError(void): the last call's result is what each call returned.
 B32_THUNK(_GetMoviesError) { c.ret(0); }

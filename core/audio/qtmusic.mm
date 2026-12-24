@@ -19,6 +19,7 @@
 
 #include "core/Log.h"
 #include "core/Runtime.h"
+#include "core/appkit/Carbon.h"
 #include "core/thunks/Thunks.h"
 
 #import <AVFoundation/AVFoundation.h>
@@ -596,4 +597,156 @@ B32_THUNK(_NADisposeNoteChannel) {
         giveChannel(ch);
     }
     c.ret(0);
+}
+
+// --- movies of notes ----------------------------------------------------------------------------------
+
+// A QuickTime movie whose sound is a music track ('musi'): the tune header is in the track's sample description, after
+// its flags, and each sample is a tune as TuneQueue takes, whose rests add up to the sample's duration. The host's
+// frameworks don't play such a track, so its notes are written as a Standard MIDI File (format 0, the track's time
+// scale to the quarter note, a quarter note a second), empty when the file has no music track. Pac the Man X's music.
+namespace {
+struct MovieBytes {
+    std::vector<uint8_t> b;
+    uint32_t u32(size_t at) const { return at + 4 <= b.size() ? uint32_t(b[at]) << 24 | uint32_t(b[at + 1]) << 16 | uint32_t(b[at + 2]) << 8 | b[at + 3] : 0; }
+    // The contents of the first atom `type` in [from, to), as offsets; {0, 0} without one.
+    std::pair<size_t, size_t> atom(std::pair<size_t, size_t> in, uint32_t type, int skip = 0) const {
+        for (size_t at = in.first; at + 8 <= in.second;) {
+            uint32_t size = u32(at);
+            if (size < 8 || at + size > in.second) break;
+            if (u32(at + 4) == type && skip-- == 0) return {at + 8, at + size};
+            at += size;
+        }
+        return {0, 0};
+    }
+};
+}  // namespace
+std::vector<uint8_t> b32::appkit::quickTimeMusicAsMIDI(const std::string &path) {
+    MovieBytes f;
+    FILE *file = std::fopen(path.c_str(), "rb");
+    if (!file) return {};
+    std::fseek(file, 0, SEEK_END);
+    long total = std::ftell(file);
+    std::rewind(file);
+    if (total > 0 && total < 8 << 20) {  // notes are small
+        f.b.resize(size_t(total));
+        f.b.resize(std::fread(f.b.data(), 1, f.b.size(), file));
+    }
+    std::fclose(file);
+    auto moov = f.atom({0, f.b.size()}, 'moov');
+    std::pair<size_t, size_t> mdia{0, 0}, stsd, stts, stsz, stco, stsc;
+    for (int i = 0; moov.second; i++) {
+        auto trak = f.atom(moov, 'trak', i);
+        if (!trak.second) return {};
+        mdia = f.atom(trak, 'mdia');
+        auto handler = f.atom(mdia, 'hdlr');
+        uint32_t kind = handler.second ? f.u32(handler.first + 8) : 0;
+        if (kind == 'vide' || kind == 'soun') return {};  // a picture or recorded sound is AVFoundation's
+        if (kind == 'musi') break;
+    }
+    if (!mdia.second) return {};
+    auto stbl = f.atom(f.atom(mdia, 'minf'), 'stbl');
+    stsd = f.atom(stbl, 'stsd'), stts = f.atom(stbl, 'stts'), stsz = f.atom(stbl, 'stsz'), stco = f.atom(stbl, 'stco'), stsc = f.atom(stbl, 'stsc');
+    if (!stsd.second || !stts.second || !stsz.second || !stco.second || !stsc.second) return {};
+    uint32_t scale = f.u32(f.atom(mdia, 'mdhd').first + 12);
+    if (!scale || scale > 32767) return {};
+
+    // Each event's words, from `at` to `to`; the walk ends when the visitor returns false.
+    auto walk = [&](size_t at, size_t to, auto visit) {
+        while (at + 4 <= to) {
+            uint32_t w = f.u32(at), kind = w >> 30, length = kind < 2 ? 1 : kind == 2 ? 2 : std::max(w & 0xFFFF, 2u);
+            uint32_t type = w >> 29 > 3 ? w >> 28 : w >> 29;
+            if (at + 4 * size_t(length) > to || !visit(type, w, at, length)) return;
+            at += 4 * size_t(length);
+        }
+    };
+    struct Event {
+        uint64_t time;
+        int order;  // at the same time: controllers, then notes ending, then notes starting
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<Event> events;
+    std::unordered_map<int, int> channels;
+    int nextChannel = 0;
+    size_t description = stsd.first + 8;
+    walk(description + 20, description + f.u32(description), [&](uint32_t type, uint32_t w, size_t at, uint32_t length) {
+        if (w == 0x60000000) return false;
+        if (type != 15 || (f.u32(at + 4 * (length - 1)) >> 16 & 0x3FFF) != 1 || length < 23) return true;
+        int32_t gm = int32_t(f.u32(at + 84));
+        int channel = kDrumChannel;
+        if (gm <= 16384) channel = nextChannel % 16, nextChannel += (nextChannel + 1) % 16 == kDrumChannel ? 2 : 1;
+        int program = gm > 16384 ? gm - 16385 : gm >= 129 ? (gm - 129) % 128 : gm - 1;
+        channels[int(w >> 16 & 0xFFF)] = channel;
+        events.push_back({0, 0, {uint8_t(0xC0 | channel), uint8_t(std::clamp(program, 0, 127))}});
+        return true;
+    });
+    if (channels.empty()) return {};
+
+    uint32_t count = f.u32(stsz.first + 8), one = f.u32(stsz.first + 4), chunks = f.u32(stco.first + 4), runs = f.u32(stsc.first + 4);
+    uint32_t sample = 0, durationRun = 0, durationLeft = 0;
+    uint64_t start = 0, end = 0;
+    for (uint32_t chunk = 0, run = 0; chunk < chunks && sample < count; chunk++) {
+        while (run + 1 < runs && f.u32(stsc.first + 8 + 12 * (run + 1)) <= chunk + 1) run++;
+        size_t at = f.u32(stco.first + 8 + 4 * size_t(chunk));
+        for (uint32_t i = 0, n = f.u32(stsc.first + 12 + 12 * size_t(run)); i < n && sample < count; i++, sample++) {
+            size_t size = one ? one : f.u32(stsz.first + 12 + 4 * size_t(sample));
+            uint64_t time = start;
+            auto note = [&](int part, int pitch, int velocity, uint32_t duration) {
+                auto it = channels.find(part);
+                if (it == channels.end() || velocity <= 0) return;
+                uint8_t key = uint8_t(std::clamp(midiPitch(pitch), 0, 127)), channel = uint8_t(it->second);
+                events.push_back({time, 2, {uint8_t(0x90 | channel), key, uint8_t(std::clamp(velocity, 1, 127))}});
+                events.push_back({time + std::max(duration, 1u), 1, {uint8_t(0x80 | channel), key, 0}});
+                end = std::max(end, time + duration);
+            };
+            auto control = [&](int part, int number, int16_t value) {
+                auto it = channels.find(part);
+                if (it == channels.end()) return;
+                uint8_t channel = uint8_t(it->second), whole = uint8_t(std::clamp(value >> 8, 0, 127));
+                if (number == 32) {
+                    int bend = std::clamp(8192 + int(std::lround(value * 4096.0 / 256)), 0, 16383);
+                    events.push_back({time, 0, {uint8_t(0xE0 | channel), uint8_t(bend & 0x7F), uint8_t(bend >> 7)}});
+                } else if (number == 33) {
+                    events.push_back({time, 0, {uint8_t(0xD0 | channel), whole}});
+                } else if (number == 10) {
+                    whole = uint8_t(value == 0 ? 64 : std::clamp(int(std::lround((value - 256) * 127.0 / 256)), 0, 127));
+                    events.push_back({time, 0, {uint8_t(0xB0 | channel), 10, whole}});
+                } else if (number >= 1 && number < 113) {
+                    if (number >= 64 && number <= 67) whole = value > 0 ? 127 : 0;
+                    events.push_back({time, 0, {uint8_t(0xB0 | channel), uint8_t(number), whole}});
+                }
+            };
+            walk(at, std::min(at + size, f.b.size()), [&](uint32_t type, uint32_t w, size_t word, uint32_t) {
+                uint32_t w2 = f.u32(word + 4);
+                if (w == 0x60000000) return false;
+                if (type == 0) time += w & 0xFFFFFF;
+                if (type == 1) note(int(w >> 24 & 0x1F), int((w >> 18 & 0x3F) + 32), int(w >> 11 & 0x7F), w & 0x7FF);
+                if (type == 2) control(int(w >> 24 & 0x1F), int(w >> 16 & 0xFF), int16_t(w));
+                if (type == 9) note(int(w >> 16 & 0xFFF), int(w & 0xFFFF), int(w2 >> 22 & 0x7F), w2 & 0x3FFFFF);
+                if (type == 10) control(int(w >> 16 & 0xFFF), int(w2 & 0xFFFF), int16_t(w));
+                return true;
+            });
+            while (!durationLeft && durationRun < f.u32(stts.first + 4)) durationLeft = f.u32(stts.first + 8 + 8 * size_t(durationRun++));
+            if (durationLeft) durationLeft--, start += f.u32(stts.first + 4 + 8 * size_t(durationRun));
+        }
+    }
+    end = std::max(end, start);
+    std::stable_sort(events.begin(), events.end(), [](const Event &a, const Event &b) { return a.time != b.time ? a.time < b.time : a.order < b.order; });
+
+    std::vector<uint8_t> track = {0, 0xFF, 0x51, 3, 0x0F, 0x42, 0x40};  // a quarter note is 1,000,000 microseconds
+    uint64_t last = 0;
+    auto delta = [&](uint64_t time) {
+        uint32_t d = uint32_t(time - last);
+        last = time;
+        for (int shift = 21; shift > 0; shift -= 7)
+            if (d >> shift) track.push_back(uint8_t(d >> shift & 0x7F) | 0x80);
+        track.push_back(d & 0x7F);
+    };
+    for (const Event &e : events) delta(e.time), track.insert(track.end(), e.bytes.begin(), e.bytes.end());
+    delta(std::max(end, last));
+    track.insert(track.end(), {0xFF, 0x2F, 0});
+    std::vector<uint8_t> midi = {'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 0, 0, 1, uint8_t(scale >> 8), uint8_t(scale), 'M', 'T', 'r', 'k'};
+    for (int shift = 24; shift >= 0; shift -= 8) midi.push_back(uint8_t(track.size() >> shift));
+    midi.insert(midi.end(), track.begin(), track.end());
+    return midi;
 }

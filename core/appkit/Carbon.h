@@ -189,6 +189,8 @@ bool sizeCarbonControl(GuestAddr control, int width, int height);
 // Super Nisqually's window, on the update that follows its loading, draws its game's user pane so, and that pane's
 // handler makes the picture the game draws each frame into.
 void drawCarbonControls(Call &c, GuestAddr window);
+// core/audio/qtmusic.mm: a movie's music track ('musi') as a Standard MIDI File, empty when it has none.
+std::vector<uint8_t> quickTimeMusicAsMIDI(const std::string &path);
 bool windowIsCompositing(GuestAddr window);  // made with kWindowCompositingAttribute, or changed to it
 
 }  // namespace b32::appkit

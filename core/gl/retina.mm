@@ -508,6 +508,14 @@ RETINA_THUNK(_glScissor) {
     recordListBox(GL_SCISSOR_BOX, box);
     applyScissor(box, drawScale());
 }
+// GL_INVALID_FRAMEBUFFER_OPERATION (0x0506) with the default framebuffer bound is a context drawing before it has a
+// surface (glCheckFramebufferStatus gives GL_FRAMEBUFFER_UNDEFINED), which the Macs of the time let pass: the program
+// is not told. Pac the Man X clears its context before aglSetDrawable and stops at any error.
+RETINA_THUNK(_glGetError) {
+    GLenum error = glGetError();
+    if (error == 0x0506 && CGLGetCurrentContext() && binding(kDrawFramebufferBinding) == 0) error = glGetError();
+    c.ret(error);
+}
 RETINA_THUNK(_glLineWidth) { glLineWidth(c.args.f32() * float(drawScale())); }
 RETINA_THUNK(_glPointSize) { glPointSize(c.args.f32() * float(drawScale())); }
 // glPopAttrib may put back a viewport or scissor box set at another scale: the host's box answers again, measured

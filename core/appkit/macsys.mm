@@ -829,11 +829,12 @@ B32_THUNK(_CGDisplayBeamPosition) { c.args.u32(); c.ret(0); }
 B32_THUNK(_CGDisplayWaitForBeamPositionOutsideLines) { c.ret(0); }
 B32_THUNK(_CGGetDisplayTransferByFormula) { c.ret(1000); }  // kCGErrorFailure
 B32_THUNK(_CGSetDisplayTransferByFormula) { c.ret(1000); }
-// CGDataProviderRef CGDataProviderCreateWithURL(CFURLRef)
+// CGDataProviderRef CGDataProviderCreateWithURL(CFURLRef): the program's to release, as each Create call's result is.
+// It was autoreleased as well, and Pac the Man X, which releases it, stopped when the pool was drained.
 B32_THUNK(_CGDataProviderCreateWithURL) {
     NSURL *url = (NSURL *)bridge(c).toHost(c.args.ptr());
     CGDataProviderRef provider = url ? CGDataProviderCreateWithURL((__bridge CFURLRef)url) : nullptr;
-    c.ret(provider ? bridge(c).toGuest((id)CFBridgingRelease(provider)) : 0);
+    c.ret(provider ? bridge(c).toGuest((id)provider) : 0);
 }
 
 // The screen stays the user's.

@@ -103,7 +103,7 @@ B32_THUNK(_CFStringCreateMutableWithExternalCharactersNoCopy) {
     int32_t length = c.args.i32(), capacity = c.args.i32();
     UniChar *buffer = chars ? c.mem.ptr<UniChar>(chars) : nullptr;
     CFMutableStringRef string = CFStringCreateMutableWithExternalCharactersNoCopy(nullptr, buffer, buffer ? length : 0, buffer ? capacity : 0, kCFAllocatorNull);
-    c.ret(bridge(c).toGuest((id)CFBridgingRelease(string)));
+    c.ret(bridge(c).toGuest((id)string));
 }
 // void CFStringSetExternalCharactersNoCopy(CFMutableStringRef, UniChar *, CFIndex length, CFIndex capacity)
 B32_THUNK(_CFStringSetExternalCharactersNoCopy) {
@@ -125,7 +125,7 @@ B32_THUNK(_CFStringCreateMutableWithExternalCharactersNoCopy) {
         std::vector<UniChar> text = c.mem.readArray<UniChar>(chars, size_t(length));
         CFStringAppendCharacters(string, text.data(), length);
     }
-    c.ret(bridge(c).toGuest((id)CFBridgingRelease(string)));
+    c.ret(bridge(c).toGuest((id)string));
 }
 // void CFStringSetExternalCharactersNoCopy(CFMutableStringRef, UniChar *, CFIndex, CFIndex): the same copy,
 // replacing what the string holds.

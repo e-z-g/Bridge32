@@ -96,6 +96,9 @@ struct CControl {
     bool ownClass = false;    // made by HIObjectCreate from the program's own class: drawn by its handlers
     std::string hiClass;      // that class's ID
     bool drawQueued = false;  // marked to be drawn (HIViewSetNeedsDisplay), its draw waiting on the main run loop
+    // The CGContext its draw events carry, kept while the view covers the same pixels (drawViewWithContext).
+    CGContextRef drawContext = nullptr;
+    void *drawPixels = nullptr;
 };
 struct CWindow {
     int references = 1;  // the creator's; RetainWindow and CFRetain add one each, ReleaseWindow and CFRelease take one
@@ -1858,6 +1861,9 @@ B32_THUNK(_CreateWindowFromNib) {
     CWindow *window = registerWindow(c, ns);
     bool compositing = [[childText(e, @"compositing") uppercaseString] isEqualToString:@"TRUE"];
     window->compositing = compositing;
+    // A nib's window has the standard handler: Xcode's Carbon template shows one and runs the event loop with no more,
+    // and a nib has no setting for it. Pac the Man X's window draws in kEventWindowDrawContent alone.
+    window->standardHandler = true;
     if (NSXMLElement *root = child(e, @"rootControl")) addSubviews(c, doc, resolve(doc, root), window, NSZeroPoint, compositing);
     for (CControl *control : window->controls)
         if (control->kind != Kind::Pane && control->kind != Kind::Image) window->panesOnly = true;
@@ -2609,9 +2615,17 @@ B32_THUNK(_RemoveWindowProxy) {
     c.ret(0);
 }
 B32_THUNK(_SetWindowModified) {
-    c.args.ptr();
-    c.args.u32();
+    CWindow *w = windowOf(c.args.ptr());
+    bool modified = c.args.u32() & 0xFF;
+    if (w) runOnMainThread(^{ w->window.documentEdited = modified; });
     c.ret(0);
+}
+// Boolean IsWindowModified(WindowRef)
+B32_THUNK(_IsWindowModified) {
+    CWindow *w = windowOf(c.args.ptr());
+    __block bool modified = false;
+    if (w) runOnMainThread(^{ modified = w->window.documentEdited; });
+    c.ret(modified ? 1 : 0);
 }
 // OSStatus SetWindowContentColor(WindowRef, const RGBColor *): the colour the window's content is erased to as it is
 // shown. Director projectors make their screen-sized backdrop black so; it was white around Super Sleuth's stage.
@@ -2813,6 +2827,9 @@ B32_THUNK(_HIViewSetZOrder) {
 }
 namespace {
 void drawViewWithContext(Call &c, CControl *control, NSRect clip = NSZeroRect);
+}  // namespace
+extern "C" void CGContextResetClip(CGContextRef);  // CoreGraphics', not in its headers
+namespace {
 // A view of the program's own class marked to be drawn is drawn by its handlers, with the views in it, when the main
 // run loop next comes round, as HIToolbox drew a compositing window's invalid views from its event loop: Qt 4's
 // Carbon widgets mark their views (HIViewSetNeedsDisplayInRegion) and draw only on the kEventControlDraw that
@@ -4523,6 +4540,17 @@ B32_THUNK(_HIViewSetText) {
     });
     c.ret(0);
 }
+// CFStringRef HIViewCopyText(HIViewRef): the text HIViewSetText sets.
+B32_THUNK(_HIViewCopyText) {
+    CControl *control = controlOf(c.args.ptr());
+    __block NSString *text = nil;
+    id view = control ? control->view : nil;
+    runOnMainThread(^{
+        if ([view isKindOfClass:[NSTextField class]]) text = [((NSTextField *)view).stringValue copy];
+        else if ([view respondsToSelector:@selector(title)]) text = [[view title] copy];
+    });
+    c.ret(text ? bridge(c).toGuest(text) : 0);
+}
 // OSStatus HIViewSetNeedsDisplayInRegion(HIViewRef, RgnHandle, Boolean): as HIViewSetNeedsDisplay; the region isn't
 // kept, the next HIViewRender draws the whole view.
 B32_THUNK(_HIViewSetNeedsDisplayInRegion) {
@@ -4564,16 +4592,26 @@ void drawViewWithContext(Call &c, CControl *control, NSRect clip) {
 #else
     CGBitmapInfo info = kCGBitmapByteOrder32Little | CGBitmapInfo(kCGImageAlphaNoneSkipFirst);
 #endif
-    CGContextRef ctx = CGBitmapContextCreate(mem.ptr<uint8_t>(base + uint32_t(cy - top) * rowBytes + uint32_t(cx - left) * 4),
-                                             size_t(cw), size_t(ch), 8, rowBytes, space, info);
+    // The same context for each draw, as a Mac's window has one for good: Gene Pool 6 stores the first event's and
+    // draws its toolbar with it later. One for other pixels (the view moved or sized) is made anew, and the one before
+    // it stays, for a program that still has it.
+    void *pixels = mem.ptr<uint8_t>(base + uint32_t(cy - top) * rowBytes + uint32_t(cx - left) * 4);
+    CGContextRef ctx = control->drawContext;
+    if (!ctx || control->drawPixels != pixels || CGBitmapContextGetWidth(ctx) != size_t(cw) || CGBitmapContextGetHeight(ctx) != size_t(ch)) {
+        ctx = CGBitmapContextCreate(pixels, size_t(cw), size_t(ch), 8, rowBytes, space, info);
+        control->drawContext = ctx, control->drawPixels = pixels;
+    }
     CGColorSpaceRelease(space);
     if (!ctx) return;
+    CGContextSaveGState(ctx);
+    CGContextResetClip(ctx);
+    CGContextConcatCTM(ctx, CGAffineTransformInvert(CGContextGetCTM(ctx)));
     CGContextTranslateCTM(ctx, vx - cx, ch + (cy - vy));
     CGContextScaleCTM(ctx, 1, -1);
     // The part to draw, in the view's coordinates: the clip given (content coordinates), or the whole view.
     NSRect part = NSIsEmptyRect(clip) ? NSMakeRect(0, 0, vw, vh) : NSOffsetRect(clip, -frame.origin.x, -frame.origin.y);
     part = NSIntegralRect(NSIntersectionRect(part, NSMakeRect(0, 0, vw, vh)));
-    if (NSIsEmptyRect(part)) return CGContextRelease(ctx);
+    if (NSIsEmptyRect(part)) return CGContextRestoreGState(ctx);
     CGContextClipToRect(ctx, part);
     GuestAddr region = c.heap.calloc(1, 10), rgn = c.heap.calloc(1, 4);
     mem.write<uint32_t>(rgn, region);
@@ -4613,7 +4651,9 @@ void drawViewWithContext(Call &c, CControl *control, NSRect clip) {
     }
     b32::appkit::setCurrentPort(c.rt, port);
     releaseEvent(c.rt, event);
-    CGContextRelease(ctx);
+    c.heap.free(rgn);
+    c.heap.free(region);
+    CGContextRestoreGState(ctx);
 }
 }  // namespace
 // OSStatus HIViewRender(HIViewRef): the view and the views in it drawn now by their handlers, then shown.
@@ -4921,11 +4961,13 @@ B32_IDENTITY_UPP(_NewGrowZoneUPP)
 B32_IDENTITY_UPP(_NewIconActionUPP)
 B32_IDENTITY_UPP(_NewNavEventUPP)
 B32_IDENTITY_UPP(_NewEventLoopTimerUPP)
+B32_IDENTITY_UPP(_NewEventLoopIdleTimerUPP)
 B32_THUNK(_DisposeControlActionUPP) {}
 B32_THUNK(_DisposeControlUserPaneDrawUPP) {}
 B32_THUNK(_DisposeEventHandlerUPP) {}
 B32_THUNK(_DisposeDeviceLoopDrawingUPP) {}
 B32_THUNK(_DisposeEventLoopTimerUPP) {}
+B32_THUNK(_DisposeEventLoopIdleTimerUPP) {}
 // The rest of the identity UPPs' Dispose calls: nothing was made (Subway Scramble's projector disposes of its
 // window definition's as it quits).
 B32_THUNK(_DisposeSICompletionUPP) {}
@@ -5145,6 +5187,24 @@ B32_THUNK(_GetControlData) {
         c.mem.write<uint32_t>(actual, 0);
     }
     c.ret(0);
+}
+// OSErr GetControlDataSize(ControlRef, ControlPartCode, ResType tag, Size *out): the size GetControlData would give.
+B32_THUNK(_GetControlDataSize) {
+    CControl *control = controlOf(c.args.ptr());
+    c.args.u32();
+    uint32_t tag = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    __block NSString *text = nil;
+    id view = control ? control->view : nil;
+    runOnMainThread(^{
+        if ([view isKindOfClass:[NSTextField class]]) text = [[((NSTextField *)view).stringValue copy] autorelease];
+        else if ([view isKindOfClass:[NSTextView class]]) text = [[((NSTextView *)view).string copy] autorelease];
+    });
+    uint32_t size = 0;
+    if (text && tag == fourCC("cfst")) size = 4;
+    if (text && tag == fourCC("text")) size = uint32_t([text dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES].length);
+    if (out) c.mem.write<uint32_t>(out, size);
+    c.ret(text && size ? 0 : uint32_t(-30581));  // errDataNotSupported
 }
 // OSStatus CreateScrollingTextBoxControl(window, bounds, contentID, autoScroll, delayBeforeScroll,
 // delayBetween, ticksPerPixel, ControlRef *out)
@@ -7405,8 +7465,71 @@ B32_THUNK(_InstallEventLoopTimer) {
     if (out) c.mem.write<uint32_t>(out, handle);
     c.ret(0);
 }
+// OSStatus InstallEventLoopIdleTimer(loop, delay, interval, EventLoopIdleTimerUPP (timer, message, user), user, out): a
+// timer for while no key or mouse button is used (CarbonEventsCore.h). `delay` after the last one its routine is
+// called with message 1 (started), then each `interval` with 2 (idling), and with 3 (stopped) at the next key or
+// press, which starts the delay again. Pac the Man X runs its game from one.
+namespace {
+struct IdleTimer {
+    GuestAddr function, user;
+    double delay, interval;
+    bool started = false;
+};
+std::map<GuestAddr, IdleTimer> idleTimers;
+double lastInput = 0;
+void callIdle(GuestAddr handle, uint32_t message) {
+    auto it = idleTimers.find(handle);
+    if (it != idleTimers.end()) Runtime::threadCpu().call(it->second.function, {handle, message, it->second.user});
+}
+void watchInput() {
+    static bool watching = false;
+    if (std::exchange(watching, true)) return;
+    NSEventMask mask = NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDragged |
+                       NSEventMaskRightMouseDown | NSEventMaskRightMouseUp | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDown |
+                       NSEventMaskOtherMouseUp | NSEventMaskOtherMouseDragged | NSEventMaskScrollWheel;
+    [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
+        lastInput = NSProcessInfo.processInfo.systemUptime;
+        for (auto &[handle, idle] : idleTimers) {
+            [timers[handle] setFireDate:[NSDate dateWithTimeIntervalSinceNow:idle.delay]];
+            if (!std::exchange(idle.started, false)) continue;
+            GuestAddr stopped = handle;
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ callIdle(stopped, 3); });
+        }
+        return event;
+    }];
+}
+}  // namespace
+B32_THUNK(_InstallEventLoopIdleTimer) {
+    c.args.u32();
+    double delay = std::max(c.args.f64(), 0.0), interval = c.args.f64();
+    GuestAddr function = c.args.ptr(), user = c.args.u32(), out = c.args.ptr();
+    if (interval < 0) interval = 0;  // kEventDurationForever: once
+    GuestAddr handle = newHandle(c);
+    idleTimers[handle] = IdleTimer{function, user, delay, interval};
+    runOnMainThread(^{
+        watchInput();
+        NSTimer *timer = [NSTimer timerWithTimeInterval:1e8 repeats:YES block:^(NSTimer *t) {
+            auto it = idleTimers.find(handle);
+            if (it == idleTimers.end()) return;
+            double idleFor = NSProcessInfo.processInfo.systemUptime - lastInput;
+            if (b32::appkit::presentPumping || idleFor < it->second.delay) {
+                t.fireDate = [NSDate dateWithTimeIntervalSinceNow:std::max(0.001, it->second.delay - idleFor)];
+                return;
+            }
+            uint32_t message = std::exchange(it->second.started, true) ? 2 : 1;
+            t.fireDate = interval > 0 ? [NSDate dateWithTimeIntervalSinceNow:interval] : NSDate.distantFuture;
+            callIdle(handle, message);
+        }];
+        timer.fireDate = [NSDate dateWithTimeIntervalSinceNow:delay];
+        [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+        keepTimer(handle, timer);
+    });
+    if (out) c.mem.write<uint32_t>(out, handle);
+    c.ret(0);
+}
 B32_THUNK(_RemoveEventLoopTimer) {
     GuestAddr handle = c.args.ptr();
+    idleTimers.erase(handle);
     [timers[handle] invalidate];
     [timers[handle] release];
     timers.erase(handle);
@@ -7437,7 +7560,14 @@ B32_THUNK(_SetEventLoopTimerNextFireTime) {
 // Calls pyglet's Carbon window makes (gw0rp) that have nothing to do here: the standard handlers are AppKit's,
 // events never wait in a guest-visible queue, and the window's zoom, collapse, limits and tracking regions are
 // left to AppKit.
-B32_THUNK(_InstallStandardEventHandler) { c.ret(0); }
+// OSStatus InstallStandardEventHandler(EventTargetRef): a window's updates are then answered as for a window made with
+// kWindowStandardHandlerAttribute.
+B32_THUNK(_InstallStandardEventHandler) {
+    GuestAddr target = c.args.ptr();
+    for (auto &[handle, w] : windows)
+        if (target && w->target == target) w->standardHandler = true;
+    c.ret(0);
+}
 B32_THUNK(_IsEventInQueue) { c.ret(0); }
 B32_THUNK(_RemoveEventFromQueue) { c.ret(0); }
 // OSErr AEProcessAppleEvent(const EventRecord *): a high-level event's handler called (callAppleEventHandler).
