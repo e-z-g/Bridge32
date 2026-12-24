@@ -251,39 +251,119 @@ B32_THUNK(_SecKeychainOpen) {
 }
 #pragma clang diagnostic pop
 // OSStatus SecKeychainSearchCreateFromAttributes(CFTypeRef keychains, SecItemClass, const SecKeychainAttributeList *,
-// SecKeychainSearchRef *out): a search that finds nothing, as this file's keychains do; SecKeychainSearchCopyNext(
-// SecKeychainSearchRef, SecKeychainItemRef *) says so (errSecItemNotFound). Mac App Store games look for Apple's root
-// certificate so to check their receipt, which the copies here can't pass anyway; unanswered, they asked again for ever.
+// SecKeychainSearchRef *out) and SecKeychainSearchCopyNext(SecKeychainSearchRef, SecKeychainItemRef *): a search for
+// certificates goes through this Mac's trusted roots (SecTrustCopyAnchorCertificates, the contents of the system roots
+// keychain); any other search finds nothing. Mac App Store programs look up Apple's public root certificate this way to
+// verify their receipt. With nothing found, the check failed even for a receipt Apple issued for this Mac.
+@interface B32CertificateSearch : NSObject {
+@public
+    NSArray *certificates;
+    NSUInteger next;
+}
+@end
+@implementation B32CertificateSearch
+- (void)dealloc {
+    [certificates release];
+    [super dealloc];
+}
+@end
+namespace {
+constexpr uint32_t kCertificateItems = 0x80001000;  // kSecCertificateItemClass (CSSM_DL_DB_RECORD_X509_CERTIFICATE)
+constexpr uint32_t kLabelAttribute = 'labl';        // kSecLabelItemAttr, a certificate's common name
+constexpr uint32_t kNotFound = uint32_t(int32_t(-25300));  // errSecItemNotFound (SecBase.h)
+std::mutex contentLock;
+std::unordered_set<GuestAddr> contentGiven;  // the blocks SecKeychainItemCopyContent gave out
+
+NSString *certificateLabel(id certificate) {
+    return [(NSString *)SecCertificateCopySubjectSummary((SecCertificateRef)certificate) autorelease] ?: @"";
+}
+GuestAddr giveContent(Call &c, const void *bytes, uint32_t n) {
+    GuestAddr at = c.heap.alloc(std::max<uint32_t>(n, 1));
+    c.mem.copyIn(at, bytes, n);
+    std::lock_guard guard(contentLock);
+    contentGiven.insert(at);
+    return at;
+}
+void freeContent(Call &c, GuestAddr at) {
+    if (!at) return;
+    {
+        std::lock_guard guard(contentLock);
+        if (!contentGiven.erase(at)) return;
+    }
+    c.heap.free(at);
+}
+}  // namespace
 B32_THUNK(_SecKeychainSearchCreateFromAttributes) {
     c.args.ptr();
-    c.args.u32();
-    c.args.ptr();
-    GuestAddr out = c.args.ptr();
-    static id search = [[NSObject alloc] init];
-    if (out) c.mem.write<uint32_t>(out, c.rt.bridge().toGuest([search retain]));
+    uint32_t itemClass = c.args.u32();
+    GuestAddr attributes = c.args.ptr(), out = c.args.ptr();
+    B32CertificateSearch *search = [[B32CertificateSearch alloc] init];
+    if (itemClass == kCertificateItems) {
+        CFArrayRef anchors = nullptr;
+        SecTrustCopyAnchorCertificates(&anchors);
+        NSMutableArray *found = [[NSMutableArray alloc] init];
+        // SecKeychainAttributeList { UInt32 count; SecKeychainAttribute *attr }, each { tag, length, data }.
+        uint32_t count = attributes ? c.mem.read<uint32_t>(attributes) : 0;
+        GuestAddr list = count ? c.mem.read<uint32_t>(attributes + 4) : 0;
+        for (id certificate in (NSArray *)anchors) {
+            bool matches = true;
+            for (uint32_t i = 0; i < count && matches; i++) {
+                uint32_t length = c.mem.read<uint32_t>(list + i * 12 + 4);
+                NSData *wanted = [NSData dataWithBytes:c.mem.ptr<char>(c.mem.read<uint32_t>(list + i * 12 + 8)) length:length];
+                matches = c.mem.read<uint32_t>(list + i * 12) == kLabelAttribute &&
+                          [[certificateLabel(certificate) dataUsingEncoding:NSUTF8StringEncoding] isEqualToData:wanted];
+            }
+            if (matches) [found addObject:certificate];
+        }
+        if (anchors) CFRelease(anchors);
+        search->certificates = found;
+    }
+    if (out) c.mem.write<uint32_t>(out, c.rt.bridge().toGuest(search));
     c.ret(0);
 }
 B32_THUNK(_SecKeychainSearchCopyNext) {
-    c.args.ptr();
-    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
-    c.ret(uint32_t(int32_t(-25300)));  // errSecItemNotFound (SecBase.h)
+    id search = c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    id found = nil;
+    if ([search isKindOfClass:B32CertificateSearch.class]) {
+        auto *s = (B32CertificateSearch *)search;
+        if (s->next < s->certificates.count) found = s->certificates[s->next++];
+    }
+    if (out) c.mem.write<uint32_t>(out, found ? c.rt.bridge().toGuest([found retain]) : 0);
+    c.ret(found ? 0 : kNotFound);
 }
 
 // OSStatus SecKeychainItemCopyContent(SecKeychainItemRef, SecItemClass *, SecKeychainAttributeList *, UInt32 *length,
-// void **data): no item is ever found here (see SecKeychainSearchCopyNext), so none has content: errSecItemNotFound.
+// void **data): a certificate's label and its DER bytes; an attribute it lacks is empty.
 B32_THUNK(_SecKeychainItemCopyContent) {
-    c.args.ptr();
-    c.args.ptr();
-    c.args.ptr();
-    GuestAddr length = c.args.ptr(), data = c.args.ptr();
+    id item = c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr itemClass = c.args.ptr(), attributes = c.args.ptr(), length = c.args.ptr(), data = c.args.ptr();
     if (length) c.mem.write<uint32_t>(length, 0);
     if (data) c.mem.write<uint32_t>(data, 0);
-    c.ret(uint32_t(int32_t(-25300)));
+    if (!item || CFGetTypeID((CFTypeRef)item) != SecCertificateGetTypeID()) return c.ret(kNotFound);
+    if (itemClass) c.mem.write<uint32_t>(itemClass, kCertificateItems);
+    uint32_t count = attributes ? c.mem.read<uint32_t>(attributes) : 0;
+    GuestAddr list = count ? c.mem.read<uint32_t>(attributes + 4) : 0;
+    for (uint32_t i = 0; i < count; i++) {
+        NSData *value = c.mem.read<uint32_t>(list + i * 12) == kLabelAttribute
+                            ? [certificateLabel(item) dataUsingEncoding:NSUTF8StringEncoding] : nil;
+        c.mem.write<uint32_t>(list + i * 12 + 4, uint32_t(value.length));
+        c.mem.write<uint32_t>(list + i * 12 + 8, value.length ? giveContent(c, value.bytes, uint32_t(value.length)) : 0);
+    }
+    if (length || data) {
+        NSData *der = [(NSData *)SecCertificateCopyData((SecCertificateRef)item) autorelease];
+        if (length) c.mem.write<uint32_t>(length, uint32_t(der.length));
+        if (data) c.mem.write<uint32_t>(data, giveContent(c, der.bytes, uint32_t(der.length)));
+    }
+    c.ret(0);
 }
-// OSStatus SecKeychainItemFreeContent(SecKeychainAttributeList *, void *data): nothing was given out to free.
+// OSStatus SecKeychainItemFreeContent(SecKeychainAttributeList *, void *data): frees what the call above gave out.
 B32_THUNK(_SecKeychainItemFreeContent) {
-    c.args.ptr();
-    c.args.ptr();
+    GuestAddr attributes = c.args.ptr(), data = c.args.ptr();
+    uint32_t count = attributes ? c.mem.read<uint32_t>(attributes) : 0;
+    GuestAddr list = count ? c.mem.read<uint32_t>(attributes + 4) : 0;
+    for (uint32_t i = 0; i < count; i++) freeContent(c, c.mem.read<uint32_t>(list + i * 12 + 8));
+    freeContent(c, data);
     c.ret(0);
 }
 // OSStatus SecCertificateGetData(SecCertificateRef, CSSM_DATA_PTR): the certificate's DER bytes, copied into the
