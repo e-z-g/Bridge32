@@ -686,6 +686,7 @@ const CFunction kGLU[] = {
 
 namespace {
 void present(NSOpenGLContext *context);  // below
+void updateForNewSize(NSOpenGLContext *context);
 }
 // Single buffering. A single-buffered context's picture doesn't reach a layer-backed view, which every view is now. A
 // format with no double buffer in the guest's list, and +[NSOpenGLView defaultPixelFormat], which a view made without a
@@ -743,6 +744,7 @@ void presentSingle() {
 B32_THUNK(_glFlush) {
     glFlush();
     presentSingle();
+    updateForNewSize(NSOpenGLContext.currentContext);
 }
 B32_THUNK(_glFinish) {
     glFinish();
@@ -1174,12 +1176,38 @@ void fitToEmulatedDisplay(NSOpenGLContext *context) {
 }
 }  // namespace
 namespace {
+// A view put in a window of another size with no -update from the program: AppKit updated the context of an
+// NSOpenGLView itself, and a surface of the old size shows only its corner of the picture (To the Rescue! 2 puts its view
+// of 1024 x 768 in a window the screen's size).
+char surfaceSizeKey;
+void updateForNewSize(NSOpenGLContext *context) {
+    if (!context || !NSThread.isMainThread || !context.view) return;
+    NSSize size = context.view.bounds.size;
+    NSValue *last = objc_getAssociatedObject(context, &surfaceSizeKey);
+    NSSize before = last ? last.sizeValue : NSZeroSize;
+    if (last && NSEqualSizes(before, size)) return;
+    objc_setAssociatedObject(context, &surfaceSizeKey, [NSValue valueWithSize:size], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (last) {
+        log("a view of %g x %g is %g x %g now: its context updated", before.width, before.height, size.width, size.height);
+        [context update];
+        // The scissor box is the surface's size when the context first has one. Here that can be before the program
+        // changes windows, and on a Mac it was at the first drawing: a box still of the old size follows the view.
+        if (NSOpenGLContext.currentContext == context) {
+            GLint box[4] = {};
+            glGetIntegerv(GL_SCISSOR_BOX, box);
+            for (int scale = 1; scale <= 2; scale++)
+                if (!box[0] && !box[1] && box[2] == GLint(before.width) * scale && box[3] == GLint(before.height) * scale)
+                    glScissor(0, 0, GLint(size.width) * scale, GLint(size.height) * scale);
+        }
+    }
+}
 void present(NSOpenGLContext *context) {
     b32::appkit::announceKeyWindowsOnce();
     b32::gl::anaglyphBeforePresent();
     countPresent();
     snapshotIfAsked();
     [context flushBuffer];
+    updateForNewSize(context);
     // A view is layer-backed, and its context's picture reaches the screen through the layer, in a Core Animation
     // transaction. On a thread with no run loop nothing commits that transaction: eON's games draw and flush on the
     // thread of the Windows program, and the window stayed black (Velvet Assassin).
@@ -1196,6 +1224,7 @@ B32_THUNK(_CGLFlushDrawable) {
     CGLContextObj context = b32::appkit::cglFromGuest(c.args.u32());
     b32::appkit::showPendingFullScreen(context);
     c.ret(uint32_t(CGLFlushDrawable(context)));
+    if (NSOpenGLContext *current = NSOpenGLContext.currentContext; current.CGLContextObj == context) updateForNewSize(current);
     b32::gl::retinaAfterPresent();
 }
 
