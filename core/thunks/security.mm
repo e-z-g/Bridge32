@@ -250,6 +250,13 @@ B32_THUNK(_SecKeychainOpen) {
     c.ret(uint32_t(status));
 }
 #pragma clang diagnostic pop
+// OSStatus SecKeychainCopyDomainDefault(SecPreferencesDomain, SecKeychainRef *): none, so errSecNoDefaultKeychain. Adobe
+// AIR's encrypted store calls it when the user has no default keychain.
+B32_THUNK(_SecKeychainCopyDomainDefault) {
+    c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(errSecNoDefaultKeychain));
+}
 // OSStatus SecKeychainSearchCreateFromAttributes(CFTypeRef keychains, SecItemClass, const SecKeychainAttributeList *,
 // SecKeychainSearchRef *out) and SecKeychainSearchCopyNext(SecKeychainSearchRef, SecKeychainItemRef *): a search for
 // certificates goes through this Mac's trusted roots (SecTrustCopyAnchorCertificates, the contents of the system roots
