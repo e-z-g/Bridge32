@@ -3,6 +3,7 @@
 // layout differs from the host's (stat, statvfs, tm, z_stream) are converted
 // field by field.
 
+#include "core/GuestClock.h"
 #include "Format.h"
 #include "Thunks.h"
 
@@ -1049,16 +1050,15 @@ B32_DATA(_tzname, 8) {
 // --- Mach -----------------------------------------------------------------------------------
 
 B32_DATA(_mach_task_self_, 4) { rt.mem().write<uint32_t>(addr, mach_task_self()); }
-B32_THUNK(_mach_absolute_time) { c.ret64(mach_absolute_time()); }
-B32_THUNK(_mach_approximate_time) { c.ret64(mach_approximate_time()); }
+B32_THUNK(_mach_absolute_time) { c.ret64(b32::guestNow()); }
+B32_THUNK(_mach_approximate_time) { c.ret64(b32::guestTime(mach_approximate_time())); }
 // struct mach_timebase_info is { uint32_t numer, denom }.
 B32_THUNK(_mach_timebase_info) {
     GuestAddr out = c.args.ptr();
-    mach_timebase_info_data_t info;
-    kern_return_t kr = mach_timebase_info(&info);
+    mach_timebase_info_data_t info = b32::guestTimebase();
     c.mem.write<uint32_t>(out, info.numer);
     c.mem.write<uint32_t>(out + 4, info.denom);
-    c.ret(kr);
+    c.ret(0);
 }
 
 // Semaphores are Mach port names, the same 32-bit values in both.

@@ -3,6 +3,7 @@
 // the iOS side never needed. Carbon's windows, dialogs and QuickDraw have no
 // 64-bit host to forward to and aren't here.
 
+#include "core/GuestClock.h"
 #include "core/Log.h"
 #include "core/appkit/Carbon.h"
 #include "core/appkit/Fonts.h"
@@ -825,22 +826,8 @@ B32_THUNK(_p2cstrcpy) {
 // --- time -------------------------------------------------------------------------------
 
 namespace {
-uint64_t nanosFromTicks(uint64_t ticks) {
-    static mach_timebase_info_data_t base = [] {
-        mach_timebase_info_data_t b;
-        mach_timebase_info(&b);
-        return b;
-    }();
-    return ticks * base.numer / base.denom;
-}
-uint64_t ticksFromNanos(uint64_t nanos) {
-    static mach_timebase_info_data_t base = [] {
-        mach_timebase_info_data_t b;
-        mach_timebase_info(&b);
-        return b;
-    }();
-    return nanos * base.denom / base.numer;
-}
+uint64_t nanosFromTicks(uint64_t ticks) { return b32::nanosFromGuestTime(ticks); }
+uint64_t ticksFromNanos(uint64_t nanos) { return b32::guestTimeFromNanos(nanos); }
 // A Duration is milliseconds, or microseconds if negative.
 uint64_t durationNanos(int32_t duration) {
     return duration >= 0 ? uint64_t(duration) * 1000000 : uint64_t(-int64_t(duration)) * 1000;
@@ -868,7 +855,7 @@ B32_THUNK(_AbsoluteToNanoseconds) {
 // Mac and { lo, hi } on Intel (MacTypes.h), so it is the guest's 64-bit integer either way.
 B32_THUNK(_Microseconds) {
     GuestAddr out = c.args.ptr();
-    uint64_t us = nanosFromTicks(mach_absolute_time()) / 1000;
+    uint64_t us = nanosFromTicks(b32::guestNow()) / 1000;
 #if defined(B32_GUEST_BIG_ENDIAN)
     c.mem.write<uint32_t>(out, uint32_t(us >> 32));
     c.mem.write<uint32_t>(out + 4, uint32_t(us));
@@ -1284,7 +1271,7 @@ B32_THUNK(_CreateTextEncoding) {
 }
 // OSStatus MPDelayUntil(AbsoluteTime *)
 B32_THUNK(_MPDelayUntil) {
-    mach_wait_until(c.mem.read<uint64_t>(c.args.ptr()));
+    mach_wait_until(b32::hostTime(c.mem.read<uint64_t>(c.args.ptr())));
     c.ret(0);
 }
 // void GetTime(DateTimeRec *): year, month, day, hour, minute, second, day of week, as shorts.

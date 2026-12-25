@@ -347,6 +347,7 @@ void deliverKey(NSView *view, NSEvent *event, uint32_t kind);
 bool postGoAwayClick(NSWindow *window);
 extern double lastClassicPull;
 // AppKit sends a control's action and a window's close here.
+static bool isPictureWindow(NSWindow *window);
 @interface B32CarbonResponder : NSObject <NSWindowDelegate>
 @end
 @implementation B32CarbonResponder
@@ -454,7 +455,12 @@ extern double lastClassicPull;
         dispatch_async(dispatch_get_main_queue(), ^{ [ns toggleFullScreen:nil]; });
     }
 }
-- (void)windowDidResignKey:(NSNotification *)note { [self sendActivation:note kind:6]; }
+- (void)windowDidResignKey:(NSNotification *)note {
+    // The full-screen picture's window is made here and became key. On a Mac aglSetFullScreen left the program's window
+    // active under the picture. Amelie's Cafe stops its loading while its window is deactivated, and stayed black.
+    if (isPictureWindow(NSApp.keyWindow)) return;
+    [self sendActivation:note kind:6];
+}
 @end
 
 // A borderless window refuses the keyboard unless it says otherwise, and a full-screen game needs it.
@@ -466,6 +472,7 @@ extern double lastClassicPull;
 - (BOOL)canBecomeKeyWindow { return !(coveringWindow && coveringWindow.visible); }
 - (BOOL)canBecomeMainWindow { return !(coveringWindow && coveringWindow.visible); }
 @end
+static bool isPictureWindow(NSWindow *window) { return [window isKindOfClass:[B32GameWindow class]]; }
 
 // A dialog's picture item with parts it leaves clear: clicks go to what is under it.
 @interface B32ClearPicture : NSImageView

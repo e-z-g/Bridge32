@@ -7,6 +7,7 @@
 // AudioBufferLists. Everything handed to the guest, and the samples it hands
 // back, are in its byte order, which for a PowerPC guest isn't the host's.
 
+#include "core/GuestClock.h"
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
@@ -75,7 +76,7 @@ AudioStreamBasicDescription guestFormat() {
 // SMPTETime (24 bytes), flags, reserved }.
 void writeTimeStamp(GuestMemory &mem, GuestAddr at, const AudioTimeStamp &s) {
     mem.write<double>(at, s.mSampleTime);
-    mem.write<uint64_t>(at + 8, s.mHostTime);
+    mem.write<uint64_t>(at + 8, b32::guestTime(s.mHostTime));
     mem.write<double>(at + 16, s.mRateScalar);
     mem.write<uint64_t>(at + 24, s.mWordClockTime);
     mem.write<int16_t>(at + 32, s.mSMPTETime.mSubframes);
@@ -268,13 +269,13 @@ bool deviceProperty(Call &c, bool isInput, uint32_t property, std::vector<uint8_
 
 // --- the system object ---------------------------------------------------------------
 
-B32_THUNK(_AudioGetCurrentHostTime) { c.ret64(AudioGetCurrentHostTime()); }
-// UInt64 AudioConvertHostTimeToNanos(UInt64), AudioConvertNanosToHostTime(UInt64): the host's clock is the guest's.
-B32_THUNK(_AudioConvertHostTimeToNanos) { c.ret64(AudioConvertHostTimeToNanos(c.args.u64())); }
-B32_THUNK(_AudioConvertNanosToHostTime) { c.ret64(AudioConvertNanosToHostTime(c.args.u64())); }
+B32_THUNK(_AudioGetCurrentHostTime) { c.ret64(b32::guestNow()); }
+// UInt64 AudioConvertHostTimeToNanos(UInt64), AudioConvertNanosToHostTime(UInt64): in the guest's clock (GuestClock.h).
+B32_THUNK(_AudioConvertHostTimeToNanos) { c.ret64(b32::nanosFromGuestTime(c.args.u64())); }
+B32_THUNK(_AudioConvertNanosToHostTime) { c.ret64(b32::guestTimeFromNanos(c.args.u64())); }
 // OSStatus AudioHardwareUnload(void): the host's HAL stays loaded for the process.
 B32_THUNK(_AudioHardwareUnload) { c.ret(0); }
-B32_THUNK(_AudioGetHostClockFrequency) { c.retF64(AudioGetHostClockFrequency()); }
+B32_THUNK(_AudioGetHostClockFrequency) { c.retF64(1e9 * b32::guestTimebase().denom / b32::guestTimebase().numer); }
 
 // OSStatus AudioHardwareGetPropertyInfo(id, UInt32 *size, Boolean *writable)
 B32_THUNK(_AudioHardwareGetPropertyInfo) {

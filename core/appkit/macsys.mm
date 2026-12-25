@@ -5,6 +5,7 @@
 // succeed and do nothing, so a misbehaving guest can't take over the screen.
 // HID presents a keyboard and a mouse of Bridge32's own and no game controllers.
 
+#include "core/GuestClock.h"
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
@@ -928,8 +929,11 @@ CVReturn displayLinkFired(CVDisplayLinkRef link, const CVTimeStamp *now, const C
     Cpu &cpu = Runtime::threadCpu();
     GuestAddr stamps = rt.heap().alloc(sizeof(CVTimeStamp) * 2 + 8);
     GuestAddr guestNow = stamps, guestOutput = stamps + sizeof(CVTimeStamp), guestFlags = stamps + sizeof(CVTimeStamp) * 2;
-    rt.mem().copyIn(guestNow, now, sizeof *now);
-    rt.mem().copyIn(guestOutput, output, sizeof *output);
+    CVTimeStamp nowStamp = *now, outputStamp = *output;
+    nowStamp.hostTime = b32::guestTime(nowStamp.hostTime);
+    outputStamp.hostTime = b32::guestTime(outputStamp.hostTime);
+    rt.mem().copyIn(guestNow, &nowStamp, sizeof nowStamp);
+    rt.mem().copyIn(guestOutput, &outputStamp, sizeof outputStamp);
     rt.mem().write<uint64_t>(guestFlags, 0);
     // CVOptionFlags is 64-bit, so it takes two words.
     uint32_t result = uint32_t(cpu.call(callback->function, {hostHandle(link), guestNow, guestOutput, uint32_t(flagsIn),
@@ -1585,7 +1589,7 @@ void noteHidKey(unsigned short code, bool down) {
         if (kHidToMacKey[u] == code) { usage = u; break; }
     if (!usage) return;
     uint32_t cookie = kCookieBase + usage;
-    uint64_t now = mach_absolute_time();
+    uint64_t now = b32::guestNow();
     std::lock_guard guard(hidQueueLock);
     for (auto &[self, q] : hidQueues) {
         if (!q.started || !q.cookies.count(cookie)) continue;
@@ -1698,7 +1702,7 @@ B32_THUNK(_b32hid_getElementValue) {
         c.ret(uint32_t(kUnsupported));
         return;
     }
-    uint64_t now = mach_absolute_time();
+    uint64_t now = b32::guestNow();
     c.mem.write<uint32_t>(event, 2);
     c.mem.write<uint32_t>(event + 4, cookie);
     c.mem.write<int32_t>(event + 8, b32::appkit::keyIsDown(kHidToMacKey[usage]) ? 1 : 0);
@@ -2393,29 +2397,26 @@ B32_THUNK(_Gestalt) {
 // as ticks of mach_absolute_time, which is what callers treat it as.
 B32_THUNK(_UpTime) {
     StructResult out(c, 8);
-    c.mem.write<uint64_t>(out, mach_absolute_time());
+    c.mem.write<uint64_t>(out, b32::guestNow());
 }
 // void GetTimeBaseInfo(UInt32 *minDelta, UInt32 *numerator, UInt32 *denominator, UInt32 *processorSpeed,
 // UInt32 *busSpeed): UpTime's units, mach_absolute_time's, as numerator / denominator nanoseconds.
 B32_THUNK(_GetTimeBaseInfo) {
-    mach_timebase_info_data_t base;
-    mach_timebase_info(&base);
+    mach_timebase_info_data_t base = b32::guestTimebase();
     const uint32_t values[5] = {1, base.numer, base.denom, 1000000000u, 100000000u};
     for (uint32_t value : values)
         if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, value);
 }
 // Duration: milliseconds if positive.
 B32_THUNK(_AbsoluteToDuration) {
-    mach_timebase_info_data_t base;
-    mach_timebase_info(&base);
+    mach_timebase_info_data_t base = b32::guestTimebase();
     uint64_t ticks = c.args.u64();
     c.ret(uint32_t(ticks * base.numer / base.denom / 1000000));
 }
 // Duration AbsoluteDeltaToDuration(AbsoluteTime left, AbsoluteTime right): left less right, as AbsoluteToDuration
 // gives it (milliseconds); 0 when right is the later (Amju Pet Zoo).
 B32_THUNK(_AbsoluteDeltaToDuration) {
-    mach_timebase_info_data_t base;
-    mach_timebase_info(&base);
+    mach_timebase_info_data_t base = b32::guestTimebase();
     uint64_t left = c.args.u64(), right = c.args.u64();
     uint64_t ms = left > right ? (left - right) * base.numer / base.denom / 1000000 : 0;
     c.ret(uint32_t(std::min<uint64_t>(ms, 0x7fffffff)));

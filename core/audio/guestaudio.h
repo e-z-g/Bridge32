@@ -6,6 +6,7 @@
 // (kAudioFormatFlagsNativeEndian is kAudioFormatFlagIsBigEndian there), and the host's converters read it so.
 #pragma once
 
+#include "core/GuestClock.h"
 #include "core/mem/GuestMemory.h"
 
 #include <AudioToolbox/AudioToolbox.h>
@@ -234,7 +235,7 @@ inline void writeStreamFormat(GuestMemory &mem, GuestAddr addr, const AudioStrea
 // AudioTimeStamp: 64 bytes, laid out alike in both ABIs.
 inline void writeTimeStamp(GuestMemory &mem, GuestAddr addr, const AudioTimeStamp &t) {
     mem.write<double>(addr, t.mSampleTime);
-    mem.write<uint64_t>(addr + 8, t.mHostTime);
+    mem.write<uint64_t>(addr + 8, b32::guestTime(t.mHostTime));
     mem.write<double>(addr + 16, t.mRateScalar);
     mem.write<uint64_t>(addr + 24, t.mWordClockTime);
     mem.write<int16_t>(addr + 32, t.mSMPTETime.mSubframes);
@@ -252,7 +253,7 @@ inline void writeTimeStamp(GuestMemory &mem, GuestAddr addr, const AudioTimeStam
 inline AudioTimeStamp readTimeStamp(GuestMemory &mem, GuestAddr addr) {
     AudioTimeStamp t = {};
     t.mSampleTime = mem.read<double>(addr);
-    t.mHostTime = mem.read<uint64_t>(addr + 8);
+    t.mHostTime = b32::hostTime(mem.read<uint64_t>(addr + 8));
     t.mRateScalar = mem.read<double>(addr + 16);
     t.mWordClockTime = mem.read<uint64_t>(addr + 24);
     t.mSMPTETime.mSubframes = mem.read<int16_t>(addr + 32);

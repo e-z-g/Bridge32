@@ -1,3 +1,4 @@
+#include "core/GuestClock.h"
 #include "Runtime.h"
 
 #include "core/Log.h"
@@ -1371,12 +1372,12 @@ int Runtime::run(const std::vector<std::string> &argv, const std::vector<std::st
         mem_->write<uint16_t>(kCommPage + 0x26, 64);                         // _COMM_PAGE_CACHE_LINESIZE
         for (uint32_t at : {0x34u, 0x35u, 0x36u}) mem_->write<uint8_t>(kCommPage + at, 2);  // active, physical, logical
         mem_->write<uint64_t>(kCommPage + 0x38, uint64_t(512) << 20);       // _COMM_PAGE_MEMORY_SIZE
-        mem_->write<uint64_t>(kCommPage + 0x80, mach_absolute_time());      // _COMM_PAGE_APPROX_TIME
+        mem_->write<uint64_t>(kCommPage + 0x80, guestNow());      // _COMM_PAGE_APPROX_TIME
         mem_->write<uint8_t>(kCommPage + 0x88, 1);                           // ..._SUPPORTED
         commClock_ = std::thread([this, mem = mem_.get()] {
             while (!commClockStop_.load(std::memory_order_relaxed)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                mem->atomicStore<uint64_t>(kCommPage + 0x80, mach_absolute_time());
+                mem->atomicStore<uint64_t>(kCommPage + 0x80, guestNow());
             }
         });
     }

@@ -2,6 +2,7 @@
 // the parts of the BSD socket API apps touch on launch. Networking isn't
 // bridged yet: sockets fail cleanly.
 
+#include "core/GuestClock.h"
 #include "Format.h"
 #include "Thunks.h"
 #include "core/Device.h"
@@ -869,7 +870,7 @@ B32_THUNK(___isfinited) { c.ret(std::isfinite(c.args.f64()) ? 1 : 0); }
 B32_THUNK(___isnanf) { c.ret(std::isnan(c.args.f32()) ? 1 : 0); }
 B32_THUNK(_logbf) { c.retF32(std::logb(c.args.f32())); }
 // kern_return_t mach_wait_until(uint64_t deadline): in mach_absolute_time units.
-B32_THUNK(_mach_wait_until) { c.ret(::mach_wait_until(c.args.u64())); }
+B32_THUNK(_mach_wait_until) { c.ret(::mach_wait_until(b32::hostTime(c.args.u64()))); }
 // Condition variables carry no attributes the guest can set.
 B32_THUNK(_pthread_condattr_init) { c.ret(0); }
 B32_THUNK(_pthread_condattr_destroy) { c.ret(0); }
