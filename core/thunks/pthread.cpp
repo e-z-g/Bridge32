@@ -715,19 +715,37 @@ B32_THUNK(_pthread_setspecific) {
 
 // --- sleeping ------------------------------------------------------------------------------
 
+// On the main thread, what other threads wait for it to do (postMainThreadWork) is done meanwhile, as in a mutex's
+// lock: Building the Great Wall of China's applicationDidFinishLaunching sleeps 1 ms at a time until its loading thread
+// is done, and that thread's window calls each waited out their ten seconds.
+namespace {
+void sleepServingMain(std::chrono::nanoseconds duration) {
+    if (!pthread_main_np()) {
+        std::this_thread::sleep_for(duration);
+        return;
+    }
+    const auto until = std::chrono::steady_clock::now() + duration;
+    for (;;) {
+        runMainThreadWork();
+        auto left = until - std::chrono::steady_clock::now();
+        if (left <= std::chrono::nanoseconds(0)) return;
+        std::this_thread::sleep_for(std::min<std::chrono::nanoseconds>(left, std::chrono::milliseconds(2)));
+    }
+}
+}  // namespace
 B32_THUNK(_usleep) {
-    std::this_thread::sleep_for(std::chrono::microseconds(c.args.u32()));
+    sleepServingMain(std::chrono::microseconds(c.args.u32()));
     c.ret(0);
 }
 B32_THUNK(_sleep) {
-    std::this_thread::sleep_for(std::chrono::seconds(c.args.u32()));
+    sleepServingMain(std::chrono::seconds(c.args.u32()));
     c.ret(0);
 }
 // struct timespec in the guest: two 32-bit words.
 B32_THUNK(_nanosleep) {
     GuestAddr req = c.args.ptr(), rem = c.args.ptr();
     auto duration = std::chrono::seconds(c.mem.read<int32_t>(req)) + std::chrono::nanoseconds(c.mem.read<int32_t>(req + 4));
-    std::this_thread::sleep_for(duration);
+    sleepServingMain(duration);
     if (rem) {
         c.mem.write<uint32_t>(rem, 0);
         c.mem.write<uint32_t>(rem + 4, 0);
@@ -778,6 +796,7 @@ B32_THUNK(_sigsetmask) {
 }
 
 B32_THUNK(_sched_yield) {
+    if (pthread_main_np()) runMainThreadWork();
     std::this_thread::yield();
     c.ret(0);
 }
