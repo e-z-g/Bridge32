@@ -162,6 +162,29 @@ B32_THUNK(_wcrtomb) {
     c.ret(uint32_t(std::wcrtomb(s, wc, ps)));
 }
 
+// int Tcl_UniCharToUtf(int ch, char *buf) (Tcl.framework, tcl.h): the character in UTF-8 with no terminator, and the
+// count of bytes. As Mac OS X's Tcl 8.5 does it, 0 is C0 80 and a character past FFFF is FFFD. Fishdom 3 reads each
+// letter typed for a name with it.
+B32_THUNK(_Tcl_UniCharToUtf) {
+    uint32_t ch = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (ch > 0xFFFF) ch = 0xFFFD;
+    uint8_t bytes[3];
+    uint32_t count = 0;
+    if (ch && ch < 0x80) {
+        bytes[count++] = uint8_t(ch);
+    } else if (ch < 0x800) {
+        bytes[count++] = uint8_t(0xC0 | ch >> 6);
+        bytes[count++] = uint8_t(0x80 | (ch & 0x3F));
+    } else {
+        bytes[count++] = uint8_t(0xE0 | ch >> 12);
+        bytes[count++] = uint8_t(0x80 | (ch >> 6 & 0x3F));
+        bytes[count++] = uint8_t(0x80 | (ch & 0x3F));
+    }
+    c.mem.copyIn(out, bytes, count);
+    c.ret(count);
+}
+
 B32_THUNK(_wcslen) { c.ret(uint32_t(std::wcslen(hostWide(c, c.args.ptr())))); }
 
 B32_THUNK(_wmemchr) {
