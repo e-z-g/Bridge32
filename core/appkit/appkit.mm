@@ -113,6 +113,15 @@ NSWindow *mouseInputWindow() {
         if (!other.ignoresMouseEvents) return other;
     return w;
 }
+// Whether a window shows nothing at a point of its content: borderless, not opaque, with a clear background, and only a
+// plain view there. The window server gives a click there to the window below it. Nevosoft's games (Mysteryville 2)
+// lay such a window, for their advertisement and buttons, over the game's.
+bool isClearAt(NSWindow *w, NSPoint at) {
+    if (w.isOpaque || (w.styleMask & NSWindowStyleMaskTitled) || w.backgroundColor.alphaComponent > 0) return false;
+    NSView *frameView = w.contentView.superview ?: w.contentView;
+    NSView *hit = [frameView hitTest:[frameView convertPoint:at fromView:nil]];
+    return !hit || (hit == w.contentView && hit.class == [NSView class] && !hit.layer.contents);
+}
 bool scripted = false, scriptedDown = false;
 NSPoint scriptedAt;  // on the screen, from the main display's top left
 NSPoint scriptedContent;  // in the window's content, from its top left
@@ -163,6 +172,17 @@ void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta) {
             w = sheet;
             at = [sheet convertPointFromScreen:onScreen];
         }
+    }
+    if (isClearAt(w, at)) {
+        NSPoint onScreen = [w convertPointToScreen:at];
+        for (NSWindow *below in visibleWindows())
+            if (below != w && !below.ignoresMouseEvents && NSPointInRect(onScreen, below.frame)) {
+                NSPoint there = [below convertPointFromScreen:onScreen];
+                if (isClearAt(below, there)) continue;
+                w = below;
+                at = there;
+                break;
+            }
     }
     scripted = true;
     scriptedContent = NSMakePoint(topLeft.x, topLeft.y);
