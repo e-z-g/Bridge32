@@ -7117,6 +7117,15 @@ B32_THUNK(_GetEventParameter) {
             bytes.assign(reinterpret_cast<const uint8_t *>(words), reinterpret_cast<const uint8_t *>(words) + 8);
         }
     }
+#if !defined(B32_GUEST_BIG_ENDIAN)
+    // Typed characters as typeUTF16ExternalRepresentation have a byte-order mark before them, which that type requires
+    // for little-endian text (AEDataModel.h): macOS gives FF FE 61 00 for an a. Gourmania 3 reads four bytes and uses
+    // the upper two.
+    if (name == kKeyUnicodesParam && desired == fourCC("ut16")) {
+        const uint8_t mark[2] = {0xFF, 0xFE};
+        bytes.insert(bytes.begin(), mark, mark + 2);
+    }
+#endif
     if (getenv("B32_TRACE_EVENT_PARAMS") && desired == kTypeQDPoint && bytes.size() == 4) {
         int16_t point[2];
         std::memcpy(point, bytes.data(), 4);
