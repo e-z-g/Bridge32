@@ -614,6 +614,49 @@ B32_THUNK(_FSFlushFork) {
     int fd = int16_t(c.args.i32());
     c.ret(uint32_t(int32_t(!isOpen(fd) ? rfNumErr : ::fsync(fd) == 0 ? noErr : ioErr)));
 }
+// OSErr FSGetForkCBInfo(FSIORefNum desired, FSVolumeRefNum, short *iterator, short *actual, FSForkInfo *, FSRef *,
+// HFSUniStr255 *forkName): an open fork by its number. FSForkInfo is 48 bytes: flags 0 (1 writable, 2 a resource fork),
+// permissions 1 (Files.h's fsRdPerm 1, fsWrPerm 2, fsRdWrPerm 3), volume 2, nodeID 8, forkID 12, position 16, logical and
+// physical EOF 24 and 32, process 40. Going through all open forks (desired 0) finds none.
+B32_THUNK(_FSGetForkCBInfo) {
+    int fd = int16_t(c.args.i32());
+    c.args.i32();
+    c.args.ptr();
+    GuestAddr actual = c.args.ptr(), info = c.args.ptr(), ref = c.args.ptr(), name = c.args.ptr();
+    if (fd == 0) return c.ret(uint32_t(int32_t(errFSNoMoreItems)));
+    struct stat st;
+    char path[PATH_MAX];
+    if (!isOpen(fd) || ::fstat(fd, &st) != 0 || ::fcntl(fd, F_GETPATH, path) != 0) return c.ret(uint32_t(int32_t(rfNumErr)));
+    std::string file = path;
+    const std::string rsrc = "/..namedfork/rsrc";
+    const bool resource = file.size() > rsrc.size() && file.compare(file.size() - rsrc.size(), rsrc.size(), rsrc) == 0;
+    if (resource) file.resize(file.size() - rsrc.size());
+    FSRef host;
+    OSStatus status = FSPathMakeRef(reinterpret_cast<const UInt8 *>(file.c_str()), &host, nullptr);
+    if (status != noErr) return c.ret(uint32_t(status));
+    if (actual) c.mem.write<int16_t>(actual, int16_t(fd));
+    if (info) {
+        FSCatalogInfo volume = {};
+        FSGetCatalogInfo(&host, kFSCatInfoVolume, &volume, nullptr, nullptr, nullptr);
+        const int mode = ::fcntl(fd, F_GETFL) & O_ACCMODE;
+        for (uint32_t i = 0; i < 48; i += 4) c.mem.write<uint32_t>(info + i, 0);
+        c.mem.write<uint8_t>(info, uint8_t((mode != O_RDONLY ? 1 : 0) | (resource ? 2 : 0)));
+        c.mem.write<uint8_t>(info + 1, mode == O_RDONLY ? fsRdPerm : mode == O_WRONLY ? fsWrPerm : fsRdWrPerm);
+        c.mem.write<int16_t>(info + 2, volume.volume);
+        c.mem.write<uint32_t>(info + 8, uint32_t(st.st_ino));
+        c.mem.write<uint64_t>(info + 16, uint64_t(std::max<off_t>(0, ::lseek(fd, 0, SEEK_CUR))));
+        c.mem.write<uint64_t>(info + 24, uint64_t(st.st_size));
+        c.mem.write<uint64_t>(info + 32, uint64_t(st.st_blocks) * 512);
+    }
+    if (ref) *fsRef(c, ref) = host;
+    if (name) {
+        HFSUniStr255 text = {};
+        if (resource) FSGetResourceForkName(&text);
+        c.mem.write<uint16_t>(name, text.length);
+        c.mem.writeArray<UniChar>(name + 2, text.unicode, text.length);
+    }
+    c.ret(0);
+}
 // OSErr FSGetForkSize(FSIORefNum, SInt64 *forkSize)
 B32_THUNK(_FSGetForkSize) {
     int fd = int16_t(c.args.i32());
@@ -888,6 +931,12 @@ B32_THUNK(_SubAbsoluteFromAbsolute) {
     StructResult out(c, 8);
     uint64_t a = c.args.u64(), b = c.args.u64();
     c.mem.write<uint64_t>(out, a > b ? a - b : 0);
+}
+// Nanoseconds AbsoluteDeltaToNanoseconds(AbsoluteTime left, AbsoluteTime right): left less right, 0 when right is later.
+B32_THUNK(_AbsoluteDeltaToNanoseconds) {
+    StructResult out(c, 8);
+    uint64_t left = c.args.u64(), right = c.args.u64();
+    c.mem.write<uint64_t>(out, left > right ? nanosFromTicks(left - right) : 0);
 }
 // AbsoluteTime AddNanosecondsToAbsolute(Nanoseconds, AbsoluteTime), and SubNanosecondsFromAbsolute (Peggle Deluxe).
 B32_THUNK(_AddNanosecondsToAbsolute) {
@@ -1851,6 +1900,7 @@ B32_THUNK(_GetScrapFlavorInfoList) {
 }
 // void UnloadScrap(void), MoreMasterPointers(UInt32): nothing to do here.
 B32_THUNK(_UnloadScrap) { c.ret(0); }
+B32_THUNK(_LoadScrap) { c.ret(0); }
 B32_THUNK(_MoreMasterPointers) { c.args.u32(); }
 // The Dialog Manager's UPPs: the procedure itself.
 B32_THUNK(_NewModalFilterUPP) { c.ret(c.args.ptr()); }

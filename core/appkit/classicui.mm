@@ -1418,6 +1418,12 @@ B32_THUNK(_TEGetHeight) {
     c.ret(uint32_t(std::max(0, last - first + 1) * std::max<int>(1, c.mem.read<int16_t>(p + kLineHeight))));
 }
 // void TEAutoView(Boolean, TEHandle): the view doesn't scroll by itself here.
+// void TECustomHook(TEIntHook which, UniversalProcPtr *addr, TEHandle) (TextEdit.h): the program's procedure for part of
+// TextEdit's work is not called here, so the text is drawn and measured in the usual way. The one it replaces is none.
+B32_THUNK(_TECustomHook) {
+    c.args.u32();
+    if (GuestAddr address = c.args.ptr()) c.mem.write<uint32_t>(address, 0);
+}
 B32_THUNK(_TEAutoView) {
     c.args.u32();
     c.args.ptr();

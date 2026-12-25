@@ -55,6 +55,10 @@ GuestAddr currentQuickDrawPort();
 // and a framed rectangle's area put into it (exclusive-or, as QuickDraw's inversion points combine).
 bool qdRegionOpen();
 void qdRegionAddRect(int top, int left, int bottom, int right);
+// The same with a region's record (big-endian words). qdRegionAddLines adds the outlines that lines have drawn since
+// OpenRgn (qddraw.mm).
+void qdRegionAddRecord(const std::vector<uint8_t> &record);
+void qdRegionAddLines();
 // Whether a point (the region's coordinates) is inside the region behind a handle.
 bool qdPointInRegion(Call &c, GuestAddr handle, int v, int h);
 // A port's pixels, when it has some of its own: a GWorld, or a port made over one. A window's port has none
@@ -94,6 +98,8 @@ void setCurrentPortText(int16_t font, int16_t face, int16_t size);
 bool renderPicture(Call &c, const std::vector<uint8_t> &pict, int width, int height, std::vector<uint8_t> &rgb, uint32_t background = 0xFFFFFF);
 // SetPort's work: the current port, also written to the program's qd.thePort (quickdraw.mm).
 void setCurrentPort(Runtime &rt, GuestAddr port);
+bool copyDescribedPixMap(Call &c, GuestAddr data, GuestAddr descHandle, GuestAddr pixMap, GuestAddr srcRect, GuestAddr dstRect,
+                         int mode, GuestAddr maskHandle);
 // Changes a port's state under QuickDraw's lock.
 void editPortState(GuestAddr port, const std::function<void(PortState &)> &change);
 // Whether a port is one QuickDraw made with pixels of its own (a GWorld, or a port made by CreateNewPort).

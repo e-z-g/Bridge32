@@ -3318,6 +3318,20 @@ B32_THUNK(_PtrAndHand) {
     if (old) c.heap.free(old);
     c.ret(0);
 }
+// OSErr HandAndHand(Handle from, Handle to): the first one's bytes added at the end of the second.
+B32_THUNK(_HandAndHand) {
+    GuestAddr from = c.args.ptr(), to = c.args.ptr();
+    if (!from || !to) return c.ret(uint32_t(int32_t(-109)));  // nilHandleErr
+    GuestAddr added = c.mem.read<uint32_t>(from), old = c.mem.read<uint32_t>(to);
+    const uint32_t size = blockSize(c, added), had = blockSize(c, old);
+    GuestAddr block = c.heap.calloc(1, had + size ? had + size : 1);
+    if (had) c.mem.copyIn(block, c.mem.ptr<char>(old), had);
+    if (size) c.mem.copyIn(block + had, c.mem.ptr<char>(added), size);
+    c.mem.write<uint32_t>(to, block);
+    setBlockSize(block, had + size);
+    if (old) c.heap.free(old);
+    c.ret(0);
+}
 // Handle NewHandle(Size), NewHandleClear(Size): a master pointer to a zeroed block of that size on the guest heap.
 GuestAddr b32::appkit::newHandleOfSize(Call &c, uint32_t size) { return newGuestHandle(c, size); }
 B32_THUNK(_NewHandle) {
@@ -3345,8 +3359,20 @@ GuestAddr guestResource(Call &c, uint32_t type, int16_t id) { return toGuestHand
 // PicHandle GetPicture(short id): the 'PICT' resource of that id. PaletteHandle GetNewPalette(short id): the
 // 'pltt' resource, as a palette is only handed back to SetPalette here.
 // PatHandle GetPattern(short id): the 'PAT ' resource of that id, 8 bytes of a one-bit pattern (Blades of Avernum).
+// void GetIndPattern(Pattern *, short listID, short index): a pattern of a 'PAT#' resource (a count, then 8 bytes each),
+// from 1.
+B32_THUNK(_GetIndPattern) {
+    GuestAddr out = c.args.ptr();
+    ResID id = ResID(int16_t(c.args.u32()));
+    int index = int16_t(c.args.u32());
+    Handle list = GetResource('PAT#', id);
+    if (!out || !list || index < 1 || GetHandleSize(list) < 2 + index * 8) return;
+    c.mem.copyIn(out, *list + 2 + (index - 1) * 8, 8);
+}
 B32_THUNK(_GetPattern) { c.ret(toGuestHandle(c, GetResource('PAT ', ResID(int16_t(c.args.u32()))))); }
 B32_THUNK(_GetPicture) { c.ret(toGuestHandle(c, GetResource('PICT', ResID(int16_t(c.args.u32()))))); }
+// Handle GetIcon(short id): the 'ICON' resource of that id.
+B32_THUNK(_GetIcon) { c.ret(toGuestHandle(c, GetResource('ICON', ResID(int16_t(c.args.u32()))))); }
 B32_THUNK(_GetNewPalette) { c.ret(toGuestHandle(c, GetResource('pltt', ResID(int16_t(c.args.u32()))))); }
 // StringHandle GetString(short id): the 'STR ' resource of that id.
 B32_THUNK(_GetString) { c.ret(toGuestHandle(c, GetResource('STR ', ResID(int16_t(c.args.u32()))))); }
@@ -3437,6 +3463,17 @@ B32_THUNK(_GetCollectionItem) {
             return c.ret(0);
         }
     c.ret(uint32_t(kCollectionItemNotFoundErr));
+}
+// OSErr RemoveCollectionItem(Collection, CollectionTag, SInt32 id)
+B32_THUNK(_RemoveCollectionItem) {
+    GuestAddr handle = c.args.ptr();
+    uint32_t tag = c.args.u32();
+    int32_t id = c.args.i32();
+    std::lock_guard guard(collectionsLock);
+    auto it = collections.find(handle);
+    if (it == collections.end()) return c.ret(uint32_t(int32_t(-50)));
+    size_t removed = std::erase_if(it->second, [&](const CollectionItem &item) { return item.tag == tag && item.id == id; });
+    c.ret(removed ? 0 : uint32_t(kCollectionItemNotFoundErr));
 }
 // SInt32 CountCollectionItems(Collection)
 B32_THUNK(_CountCollectionItems) {

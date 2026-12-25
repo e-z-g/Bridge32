@@ -202,6 +202,9 @@ struct Surface {
     // ports, in the host's order) rather than x, R, G, B (k32ARGBPixelFormat, a GWorld's: Nanosaur 2 swaps its
     // calibration pictures' words to ARGB on Intel, as their bytes were on Mac OS X).
     bool bgra = false;
+    // Values written have the pixel's alpha in their top byte (a QuickTime image with alpha drawn into a 32-bit GWorld);
+    // otherwise a pixel written is opaque.
+    bool keepAlpha = false;
     // A 16-bit map's pixelFormat when it names one (NewGWorldFromPtr's 'L565', 'B565', 'L555', 'B555': Jane's Hotel
     // draws in 'L565'): read and written with that layout and byte order, as the 1555 value the rest takes. 0: 1555
     // words in the guest's order.
@@ -333,8 +336,9 @@ void putRaw(const Surface &s, int x, int y, uint32_t v) {
     switch (s.depth) {
     case 32: {
         uint8_t *q = s.mem->ptr<uint8_t>(at + c * 4);
-        if (s.bgra) q[0] = uint8_t(v), q[1] = uint8_t(v >> 8), q[2] = uint8_t(v >> 16), q[3] = 0xFF;
-        else q[0] = 0xFF, q[1] = uint8_t(v >> 16), q[2] = uint8_t(v >> 8), q[3] = uint8_t(v);
+        const uint8_t alpha = s.keepAlpha ? uint8_t(v >> 24) : 0xFF;
+        if (s.bgra) q[0] = uint8_t(v), q[1] = uint8_t(v >> 8), q[2] = uint8_t(v >> 16), q[3] = alpha;
+        else q[0] = alpha, q[1] = uint8_t(v >> 16), q[2] = uint8_t(v >> 8), q[3] = uint8_t(v);
         break;
     }
     case 16: {
@@ -998,6 +1002,20 @@ void pictureRect(const Surface &s, Rect16 r, int verb, uint32_t foreRgb, uint32_
             putRaw(s, x, y, verb == 3 ? inverted(s, getRaw(s, x, y)) : value);
         }
 }
+// The color under the clear parts of the pictures with alpha drawn into a map's pixels, by the pixels' address.
+std::mutex mattesLock;
+std::unordered_map<GuestAddr, uint32_t> mattes;
+void noteMatte(GuestAddr base, uint32_t rgb) {
+    std::lock_guard guard(mattesLock);
+    mattes[base] = rgb;
+}
+bool matteOf(GuestAddr base, uint32_t &rgb) {
+    std::lock_guard guard(mattesLock);
+    auto it = mattes.find(base);
+    if (it == mattes.end()) return false;
+    rgb = it->second;
+    return true;
+}
 // A picture's compressed QuickTime image (opcode 0x8200, after its length): version, matrix (MatrixRecord, 36 bytes),
 // matteSize, matteRect, mode, srcRect, accuracy, maskSize, the matte's description and data, the mask region, then
 // the ImageDescription (idSize at 0, dataSize at 44) and the image's data. Images ImageIO reads (PNG, JPEG, TIFF,
@@ -1048,15 +1066,30 @@ void pictureQuickTime(const uint8_t *p, size_t size, const Surface &s, const Pic
         CGContextDrawImage(context, CGRectMake(0, 0, w, h), image);
         CGContextRelease(context);
     }
-    CGImageRelease(image);
     for (uint32_t &v : pixels) v &= 0xFFFFFF;
+    // Into a 32-bit GWorld the image's alpha goes along, as QuickTime's decompressors wrote it, over the colors as drawn on
+    // the back color: a copy in graphicsModeStraightAlpha uses it (copyBits), and other copies show the picture as before.
+    const CGImageAlphaInfo alphaInfo = CGImageGetAlphaInfo(image);
+    const bool hasAlpha = alphaInfo != kCGImageAlphaNone && alphaInfo != kCGImageAlphaNoneSkipFirst && alphaInfo != kCGImageAlphaNoneSkipLast;
+    Surface target = s;
+    if (hasAlpha && s.depth == 32 && !s.window && ((mode & 0x7F) == kSrcCopy || (mode & 0x7F) == 64)) {
+        std::vector<uint8_t> alpha(size_t(w) * size_t(h));
+        if (CGContextRef only = CGBitmapContextCreate(alpha.data(), size_t(w), size_t(h), 8, size_t(w), nullptr, uint32_t(kCGImageAlphaOnly))) {
+            CGContextDrawImage(only, CGRectMake(0, 0, w, h), image);
+            CGContextRelease(only);
+            for (size_t i = 0; i < pixels.size(); i++) pixels[i] |= uint32_t(alpha[i]) << 24;
+            target.keepAlpha = true;
+            noteMatte(s.base, backRgb);
+        }
+    }
+    CGImageRelease(image);
     if (src.right <= src.left || src.bottom <= src.top) src = {0, 0, h, w};
     // The matrix: Fixed scale at [0][0] and [1][1], offset at [2][0] and [2][1] (rotation is not drawn).
     double sx = m[0] / 65536.0, sy = m[4] / 65536.0, tx = m[6] / 65536.0, ty = m[7] / 65536.0;
     Rect16 at{int(std::lround(src.top * sy + ty)), int(std::lround(src.left * sx + tx)), int(std::lround(src.bottom * sy + ty)),
               int(std::lround(src.right * sx + tx))};
     int blitMode = (mode & 0x7F) == 64 ? 0 : (mode & 0x7F);
-    blitImage(s, pixels, w, h, Rect16{0, 0, h, w}, src, at, hasMask ? &mask : nullptr, map, blitMode, backRgb);
+    blitImage(target, pixels, w, h, Rect16{0, 0, h, w}, src, at, hasMask ? &mask : nullptr, map, blitMode, backRgb);
 }
 
 // Draws a picture (PicHandle) into the current port's dstRect. Version 2 pictures (and version 1 bits): their
@@ -1560,6 +1593,15 @@ B32_THUNK(_GetPenState) {
     c.mem.writeArray<int16_t>(out, fields, 5);
     for (int i = 0; i < 8; i++) c.mem.write<uint8_t>(out + 10 + uint32_t(i), st.penPattern[i]);
 }
+// Point *GetPortPenLocation(CGrafPtr, Point *), short GetPortPenVisibility(CGrafPtr): 0 when the pen draws, less when
+// HidePen hid it.
+B32_THUNK(_GetPortPenLocation) {
+    GuestAddr port = c.args.ptr(), out = c.args.ptr();
+    PortState st = b32::appkit::portState(port);
+    if (out) c.mem.write<int16_t>(out, st.penV), c.mem.write<int16_t>(out + 2, st.penH);
+    c.ret(out);
+}
+B32_THUNK(_GetPortPenVisibility) { c.ret(uint32_t(int32_t(-b32::appkit::portState(c.args.ptr()).penHidden))); }
 B32_THUNK(_SetPenState) {
     GuestAddr in = c.args.ptr();
     PortState read;
@@ -1573,6 +1615,42 @@ B32_THUNK(_SetPenState) {
     });
 }
 
+// Lines between OpenRgn and CloseRgn outline the region and draw nothing. A line that begins where the last one ended goes
+// on with its outline. SuperCard makes the region of each picture from a polygon's points this way.
+namespace {
+std::mutex regionLinesLock;
+std::vector<std::vector<std::pair<int, int>>> regionLines;
+bool lineInRegion(int h0, int v0, int h1, int v1) {
+    if (!b32::appkit::qdRegionOpen()) return false;
+    std::lock_guard guard(regionLinesLock);
+    if (regionLines.empty() || regionLines.back().back() != std::pair{h0, v0}) regionLines.push_back({{h0, v0}});
+    regionLines.back().push_back({h1, v1});
+    return true;
+}
+}  // namespace
+void b32::appkit::qdRegionAddLines() {
+    std::vector<std::vector<std::pair<int, int>>> outlines;
+    {
+        std::lock_guard guard(regionLinesLock);
+        outlines.swap(regionLines);
+    }
+    for (auto &outline : outlines) {
+        Region r = polyRegion(outline);
+        if (r.empty() || r.rows.empty()) continue;
+        std::vector<uint8_t> record;
+        auto word = [&](int value) { record.push_back(uint8_t(uint16_t(value) >> 8)), record.push_back(uint8_t(value)); };
+        for (int value : {0, r.top, r.left, r.bottom, r.right}) word(value);
+        for (auto &[y, changes] : r.rows) {
+            word(y);
+            for (int x : changes) word(x);
+            word(0x7FFF);
+        }
+        word(0x7FFF);
+        if (record.size() > 0xFFFF) continue;
+        record[0] = uint8_t(record.size() >> 8), record[1] = uint8_t(record.size());
+        qdRegionAddRecord(record);
+    }
+}
 // Lines: void LineTo(short h, short v), Line(short dh, short dv). In an open polygon they add a point.
 B32_THUNK(_LineTo) {
     int h = int16_t(c.args.i32()), v = int16_t(c.args.i32());
@@ -1585,7 +1663,7 @@ B32_THUNK(_LineTo) {
             polyPoints.push_back({h, v});
         }
     }
-    if (!polyOpen) drawLine(c, st.penH, st.penV, h, v);
+    if (!polyOpen && !lineInRegion(st.penH, st.penV, h, v)) drawLine(c, st.penH, st.penV, h, v);
     b32::appkit::editPortState(port, [&](PortState &p) { p.penH = int16_t(h), p.penV = int16_t(v); });
 }
 B32_THUNK(_Line) {
@@ -1600,7 +1678,7 @@ B32_THUNK(_Line) {
             polyPoints.push_back({h, v});
         }
     }
-    if (!polyOpen) drawLine(c, st.penH, st.penV, h, v);
+    if (!polyOpen && !lineInRegion(st.penH, st.penV, h, v)) drawLine(c, st.penH, st.penV, h, v);
     b32::appkit::editPortState(port, [&](PortState &p) { p.penH = int16_t(h), p.penV = int16_t(v); });
 }
 
@@ -1755,6 +1833,99 @@ B32_THUNK(_DrawText) {
     int first = int16_t(c.args.i32()), count = int16_t(c.args.i32());
     if (!text || count <= 0) return;
     drawTextAtPen(c, macRoman(c.mem.ptr<char>(text + uint32_t(first)), size_t(count)));
+}
+// The calls for justified text (QuickDrawText.h). The slop, a Fixed number of points, is spread over the text's spaces.
+// Every run counts as the only one on its line, and the scaling (numer, denom) is 1.
+namespace {
+int spacesIn(const char *text, int length) { return int(std::count(text, text + length, ' ')); }
+// The left edge of each character and then the text's right edge, in points from its left.
+std::vector<double> characterEdges(const char *text, int length, double slop) {
+    std::vector<double> edges(size_t(length) + 1, 0);
+    if (length <= 0) return edges;
+    CTFontRef font = fontOf(b32::appkit::portState(b32::appkit::currentQuickDrawPort()));
+    NSAttributedString *a = [[[NSAttributedString alloc] initWithString:macRoman(text, size_t(length))
+                                                             attributes:@{(id)kCTFontAttributeName : (__bridge id)font}] autorelease];
+    CTLineRef line = CTLineCreateWithAttributedString((CFAttributedStringRef)a);
+    const int spaces = spacesIn(text, length);
+    double added = 0;
+    for (int i = 0; i <= length; i++) {
+        edges[size_t(i)] = (i == length ? CTLineGetTypographicBounds(line, nullptr, nullptr, nullptr)
+                                        : double(CTLineGetOffsetForStringIndex(line, i, nullptr))) + added;
+        if (i < length && text[i] == ' ' && spaces) added += slop / spaces;
+    }
+    CFRelease(line);
+    CFRelease(font);
+    return edges;
+}
+}  // namespace
+// void DrawJustified(Ptr text, long length, Fixed slop, JustStyleCode, Point numer, Point denom)
+B32_THUNK(_DrawJustified) {
+    GuestAddr text = c.args.ptr();
+    int length = c.args.i32();
+    double slop = c.args.i32() / 65536.0;
+    if (!text || length <= 0) return;
+    std::string s(c.mem.ptr<char>(text), size_t(length));
+    const int spaces = spacesIn(s.data(), length);
+    if (!spaces || slop == 0) return drawTextAtPen(c, macRoman(s.data(), s.size()));
+    double owed = 0;
+    for (size_t from = 0; from < s.size();) {
+        size_t space = s.find(' ', from), to = space == std::string::npos ? s.size() : space + 1;
+        drawTextAtPen(c, macRoman(s.data() + from, to - from));
+        if (space != std::string::npos) {
+            owed += slop / spaces;
+            int whole = int(std::floor(owed));
+            owed -= whole;
+            b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &p) { p.penH = int16_t(p.penH + whole); });
+        }
+        from = to;
+    }
+}
+// Fixed PortionLine(Ptr text, long length, JustStyleCode, Point numer, Point denom): this run's share of a line's slop,
+// in the same measure for every run (its count of spaces).
+B32_THUNK(_PortionLine) {
+    GuestAddr text = c.args.ptr();
+    int length = c.args.i32();
+    c.ret(text && length > 0 ? uint32_t(spacesIn(c.mem.ptr<char>(text), length)) << 16 : 0);
+}
+// short CharToPixel(Ptr text, long length, Fixed slop, long offset, short direction, ...): where the character at an
+// offset begins.
+B32_THUNK(_CharToPixel) {
+    GuestAddr text = c.args.ptr();
+    int length = c.args.i32();
+    double slop = c.args.i32() / 65536.0;
+    int offset = c.args.i32();
+    if (!text || length <= 0) return c.ret(0);
+    std::vector<double> edges = characterEdges(c.mem.ptr<char>(text), length, slop);
+    c.ret(uint32_t(int32_t(std::lround(edges[size_t(std::clamp(offset, 0, length))]))));
+}
+// short PixelToChar(Ptr text, long length, Fixed slop, Fixed width, Boolean *leadingEdge, Fixed *widthRemaining, ...): the
+// character a point falls on when on its left half (leadingEdge true), else the next one. widthRemaining is -1, or what
+// is left of the width past the text's end.
+B32_THUNK(_PixelToChar) {
+    GuestAddr text = c.args.ptr();
+    int length = c.args.i32();
+    double slop = c.args.i32() / 65536.0;
+    int32_t width = c.args.i32();
+    GuestAddr leading = c.args.ptr(), remaining = c.args.ptr();
+    std::vector<double> edges = characterEdges(text ? c.mem.ptr<char>(text) : "", text ? std::max(length, 0) : 0, slop);
+    const double at = width / 65536.0;
+    const int count = int(edges.size()) - 1;
+    int found = count;
+    bool left = false;
+    int32_t rest = -1;
+    if (at >= edges.back()) {
+        rest = int32_t((at - edges.back()) * 65536);
+    } else {
+        for (int i = 0; i < count; i++)
+            if (at < edges[size_t(i) + 1]) {
+                left = at < (edges[size_t(i)] + edges[size_t(i) + 1]) / 2;
+                found = left ? i : i + 1;
+                break;
+            }
+    }
+    if (leading) c.mem.write<uint8_t>(leading, left ? 1 : 0);
+    if (remaining) c.mem.write<int32_t>(remaining, rest);
+    c.ret(uint32_t(found));
 }
 B32_THUNK(_DrawChar) {
     char ch = char(c.args.u32() & 0xFF);
@@ -2019,7 +2190,12 @@ void copyBits(Call &c, Surface &src, Surface &dst, Rect16 s, Rect16 d, int mode,
     if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || !src.base || !dst.base) return;
     PortState st = b32::appkit::portState(b32::appkit::currentQuickDrawPort());
     uint32_t backRgb = rgbOf(st.back), foreValue = valueOf(dst, rgbOf(st.fore)), backValue = valueOf(dst, backRgb);
-    mode &= 0x7F;
+    // graphicsModeStraightAlpha (256) and graphicsModeStraightAlphaBlend (272), from QuickTime (ImageCompression.h): the
+    // source's alpha blends it with what is there. A picture that Bridge32 drew into the source is over its matte color.
+    const bool blend = (mode == 256 || mode == 272) && src.depth == 32 && dst.depth >= 16;
+    uint32_t matte = 0;
+    const bool matted = blend && matteOf(src.base, matte);
+    mode = blend ? 256 : mode & 0x7F;
     bool same = sw == dw && sh == dh, direct = (mode == kSrcCopy || mode == 64 /*ditherCopy*/) && !maskRgn && !mask && !(dst.hasClip && !dst.clip.rect) &&
                                                 src.depth == dst.depth && src.depth >= 8 && (src.depth != 32 || src.bgra == dst.bgra) &&
                                                 (src.depth != 8 || src.palette == dst.palette ||
@@ -2149,6 +2325,23 @@ void copyBits(Call &c, Surface &src, Surface &dst, Rect16 s, Rect16 d, int mode,
             }
             uint32_t value = map.empty() ? (src.depth == dst.depth && direct ? sv : valueOf(dst, rgbOfValue(src, sv))) : map[sv];
             switch (mode) {
+            case 256: {
+                const uint8_t *q = rowAt(src, sy) + uint32_t(sx - src.left) * 4;
+                const int a = src.bgra ? q[3] : q[0];
+                if (a == 0) continue;
+                if (a < 255) {
+                    const uint32_t under = rgbOfValue(dst, getRaw(dst, x, y));
+                    uint32_t mixed = 0;
+                    for (int shift = 16; shift >= 0; shift -= 8) {
+                        const int over = int(sv >> shift & 0xFF), below = int(under >> shift & 0xFF), back = int(matte >> shift & 0xFF);
+                        const int v = matted ? over + (below - back) * (255 - a) / 255 : (over * a + below * (255 - a)) / 255;
+                        mixed |= uint32_t(std::clamp(v, 0, 255)) << shift;
+                    }
+                    value = valueOf(dst, mixed);
+                }
+                putRaw(dst, x, y, value);
+                break;
+            }
             case kTransparent:
                 if (rgbOfValue(src, sv) == backRgb) continue;
                 putRaw(dst, x, y, value);
@@ -2220,6 +2413,56 @@ B32_THUNK(_CopyBits) {
     copyBits(c, src, dst, readRect(c.mem, srcRect), readRect(c.mem, dstRect), mode, maskHandle ? &mask : nullptr, nullptr, {});
     b32::appkit::showAfterCopyInto(c.rt, dst.base);
 }
+// void StdBits(const BitMap *src, const Rect *srcRect, const Rect *dstRect, short mode, RgnHandle mask): CopyBits into the
+// current port. void StdRect(GrafVerb, const Rect *): frame 0, paint 1, erase 2, invert 3 and fill 4, the last painted.
+static void traceCopy(Call &c, const char *what, const Surface &src, const Surface &dst, Rect16 from, Rect16 to, int mode, GuestAddr maskHandle);
+B32_THUNK(_StdBits) {
+    GuestAddr srcMap = c.args.ptr(), srcRect = c.args.ptr(), dstRect = c.args.ptr();
+    int mode = int16_t(c.args.i32());
+    GuestAddr maskHandle = c.args.ptr();
+    Surface dst;
+    if (!srcMap || !srcRect || !dstRect || !surfaceForPort(c.rt, b32::appkit::currentQuickDrawPort(), dst)) return;
+    Surface src = surfaceForBits(c.mem, srcMap);
+    Region mask;
+    if (maskHandle) mask = readRegion(c.mem, maskHandle);
+    traceCopy(c, "StdBits", src, dst, readRect(c.mem, srcRect), readRect(c.mem, dstRect), mode, maskHandle);
+    copyBits(c, src, dst, readRect(c.mem, srcRect), readRect(c.mem, dstRect), mode, maskHandle ? &mask : nullptr, nullptr, {});
+    b32::appkit::showAfterCopyInto(c.rt, dst.base);
+}
+B32_THUNK(_StdRect) {
+    int verb = int8_t(c.args.i32());
+    static const Verb kVerbs[] = {Verb::Frame, Verb::Paint, Verb::Erase, Verb::Invert, Verb::Paint};
+    if (GuestAddr rect = c.args.ptr(); rect && verb >= 0 && verb < 5) drawShape(c, kVerbs[verb], Shape::Rect, readRect(c.mem, rect));
+}
+// void CalcMask(const void *src, void *dst, short srcRow, short dstRow, short height, short words): a one-bit picture's
+// mask: every bit but the white ones that can be reached from the edges.
+B32_THUNK(_CalcMask) {
+    GuestAddr src = c.args.ptr(), dst = c.args.ptr();
+    int srcRow = int16_t(c.args.i32()), dstRow = int16_t(c.args.i32()), height = int16_t(c.args.i32()), width = int16_t(c.args.i32()) * 16;
+    if (!src || !dst || height <= 0 || width <= 0) return;
+    std::vector<uint8_t> outside(size_t(width) * size_t(height));
+    std::vector<std::pair<int, int>> todo;
+    auto reach = [&](int x, int y) {
+        if (x < 0 || y < 0 || x >= width || y >= height) return;
+        uint8_t &seen = outside[size_t(y) * size_t(width) + size_t(x)];
+        if (seen || (c.mem.read<uint8_t>(src + uint32_t(y * srcRow + x / 8)) >> (7 - x % 8) & 1)) return;
+        seen = 1;
+        todo.push_back({x, y});
+    };
+    for (int x = 0; x < width; x++) reach(x, 0), reach(x, height - 1);
+    for (int y = 0; y < height; y++) reach(0, y), reach(width - 1, y);
+    while (!todo.empty()) {
+        auto [x, y] = todo.back();
+        todo.pop_back();
+        reach(x - 1, y), reach(x + 1, y), reach(x, y - 1), reach(x, y + 1);
+    }
+    for (int y = 0; y < height; y++)
+        for (int b = 0; b < width / 8; b++) {
+            uint8_t bits = 0;
+            for (int i = 0; i < 8; i++) bits = uint8_t(bits << 1 | !outside[size_t(y) * size_t(width) + size_t(b * 8 + i)]);
+            c.mem.write<uint8_t>(dst + uint32_t(y * dstRow + b), bits);
+        }
+}
 // void CopyMask(const BitMap *src, const BitMap *mask, const BitMap *dst, const Rect *srcRect, const Rect *maskRect,
 // const Rect *dstRect), CopyDeepMask(..., short mode, RgnHandle maskRgn)
 B32_THUNK(_CopyMask) {
@@ -2283,10 +2526,53 @@ B32_THUNK(_MakeImageDescriptionForPixMap) {
     c.mem.write<int16_t>(desc + 84, -1);
     {
         std::lock_guard guard(sequencesLock);
+        // The handle's address may have been another description's, disposed since.
+        if (auto old = describedPixMaps.find(handle); old != describedPixMaps.end()) {
+            bool used = false;
+            for (auto &[id, sequence] : sequences) used = used || sequence.layout == old->second;
+            if (!used) c.heap.free(old->second);
+        }
         describedPixMaps[handle] = layout;
     }
     c.mem.write<uint32_t>(out, handle);
     c.ret(0);
+}
+// B32_TRACE_COPYBITS=1: what StdBits and DecompressImage copy.
+static void traceCopy(Call &c, const char *what, const Surface &src, const Surface &dst, Rect16 from, Rect16 to, int mode, GuestAddr maskHandle) {
+    static const bool trace = getenv("B32_TRACE_COPYBITS") != nullptr;
+    if (!trace) return;
+    Rect16 m{};
+    if (GuestAddr p = maskHandle ? c.mem.read<uint32_t>(maskHandle) : 0) m = readRect(c.mem, p + 2);
+    log("%s from 0x%08x: src 0x%08x (%d,%d,%d,%d) %d-bit [%d,%d,%d,%d] -> dst 0x%08x (%d,%d,%d,%d) %d-bit [%d,%d,%d,%d] mode %d, mask %d,%d,%d,%d; "
+        "clipped to [%d,%d,%d,%d], %zu rects covered by windows in front",
+        what, c.cpu.returnAddress(), src.base, src.top, src.left, src.bottom, src.right, src.depth, from.top, from.left, from.bottom,
+        from.right, dst.base, dst.top, dst.left, dst.bottom, dst.right, dst.depth, to.top, to.left, to.bottom, to.right, mode, m.top,
+        m.left, m.bottom, m.right, dst.clipTop, dst.clipLeft, dst.clipBottom, dst.clipRight, dst.covered.size());
+}
+// DecompressImage of a described PixMap's pixels: CopyBits into the destination, the source rect counted from the image's
+// top left. False for any other description (quickdraw.mm decodes it).
+bool b32::appkit::copyDescribedPixMap(Call &c, GuestAddr data, GuestAddr descHandle, GuestAddr pixMap, GuestAddr srcRect,
+                                      GuestAddr dstRect, int mode, GuestAddr maskHandle) {
+    GuestAddr desc = descHandle ? c.mem.read<uint32_t>(descHandle) : 0, layout = 0;
+    if (!data || !pixMap || !desc || c.mem.read<uint32_t>(desc + 4) != 'raw ') return false;
+    {
+        std::lock_guard guard(sequencesLock);
+        auto it = describedPixMaps.find(descHandle);
+        if (it == describedPixMaps.end()) return false;
+        layout = it->second;
+    }
+    c.mem.write<uint32_t>(layout, data);
+    Surface src = surfaceForBits(c.mem, layout), dst = surfaceForBits(c.mem, pixMap);
+    clipToPort(c, dst);
+    Rect16 from = srcRect ? readRect(c.mem, srcRect) : Rect16{0, 0, src.bottom - src.top, src.right - src.left};
+    from = {from.top + src.top, from.left + src.left, from.bottom + src.top, from.right + src.left};
+    Rect16 to = dstRect ? readRect(c.mem, dstRect) : Rect16{dst.top, dst.left, dst.bottom, dst.right};
+    Region mask;
+    if (maskHandle) mask = readRegion(c.mem, maskHandle);
+    traceCopy(c, "DecompressImage", src, dst, from, to, mode, maskHandle);
+    copyBits(c, src, dst, from, to, mode, maskHandle ? &mask : nullptr, nullptr, {});
+    showAfterCopyInto(c.rt, dst.base);
+    return true;
 }
 // void RectMatrix(MatrixRecord *, const Rect *srcRect, const Rect *dstRect): the scale and offset that take one rect
 // onto the other.

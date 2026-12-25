@@ -561,7 +561,40 @@ B32_MACH_FAILS(_mach_msg)
 B32_MACH_FAILS(_exception_raise)
 B32_MACH_FAILS(_exception_raise_state)
 B32_MACH_FAILS(_exception_raise_state_identity)
-B32_MACH_FAILS(_task_info)
+// kern_return_t task_info(task_t, task_flavor_t, task_info_t out, mach_msg_type_number_t *count): TASK_BASIC_INFO_32 (4,
+// 8 words) and TASK_BASIC_INFO_64 (5, 10 words, packed to 4 bytes; mach/task_info.h) of this program: the memory mapped
+// for it, what the host's process has resident of that, and the CPU time. SuperCard measures its free memory with it
+// and gave up at start (Molecular Mayhem). Other flavors fail.
+B32_THUNK(_task_info) {
+    c.args.u32();
+    int32_t flavor = c.args.i32();
+    GuestAddr out = c.args.ptr(), count = c.args.ptr();
+    const bool wide = flavor == 5;
+    const uint32_t words = wide ? 10 : 8;
+    if ((flavor != 4 && !wide) || !out || !count || c.mem.read<uint32_t>(count) < words) return c.ret(KERN_FAILURE);
+    uint64_t mapped = 0;
+    for (uint64_t at = 0; at < GuestMemory::kSize; at += GuestMemory::kPageSize)
+        if (c.mem.isMapped(GuestAddr(at))) mapped += GuestMemory::kPageSize;
+    mach_task_basic_info host = {};
+    mach_msg_type_number_t hostCount = MACH_TASK_BASIC_INFO_COUNT;
+    kern_return_t result = ::task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&host), &hostCount);
+    if (result != KERN_SUCCESS) return c.ret(uint32_t(result));
+    const uint64_t resident = std::min<uint64_t>(host.resident_size, mapped);
+    GuestAddr at = out;
+    auto word = [&](uint32_t value) { c.mem.write<uint32_t>(at, value), at += 4; };
+    auto size = [&](uint64_t value) {
+        if (wide) c.mem.write<uint64_t>(at, value), at += 8;
+        else word(uint32_t(value));
+    };
+    word(0);
+    size(mapped);
+    size(resident);
+    word(uint32_t(host.user_time.seconds)), word(uint32_t(host.user_time.microseconds));
+    word(uint32_t(host.system_time.seconds)), word(uint32_t(host.system_time.microseconds));
+    word(uint32_t(host.policy));
+    c.mem.write<uint32_t>(count, words);
+    c.ret(KERN_SUCCESS);
+}
 B32_MACH_FAILS(_mach_make_memory_entry_64)
 // Mirrored mappings (TPCircularBuffer's ring buffers) can't be made in guest
 // memory; the callers give up on the buffer.

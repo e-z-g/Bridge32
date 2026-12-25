@@ -8669,9 +8669,25 @@ B32_THUNK(_IsWindowActive) {
 }
 // OSStatus SetWindowModality(WindowRef, WindowModality, WindowRef unavailable): the window works as before, modal
 // or not (nothing here blocks other windows' clicks); noErr.
+namespace {
+std::map<GuestAddr, std::pair<uint32_t, GuestAddr>> windowModality;  // as set: the kind and the unavailable window
+}
 B32_THUNK(_SetWindowModality) {
-    CWindow *w = windowOf(c.args.ptr());
-    c.ret(w ? 0 : uint32_t(int32_t(-5600)));
+    GuestAddr window = c.args.ptr();
+    uint32_t kind = c.args.u32();
+    GuestAddr unavailable = c.args.ptr();
+    if (!windowOf(window)) return c.ret(uint32_t(int32_t(-5600)));
+    windowModality[window] = {kind, unavailable};
+    c.ret(0);
+}
+// OSStatus GetWindowModality(WindowRef, WindowModality *, WindowRef *unavailable): what was set, else none (0).
+B32_THUNK(_GetWindowModality) {
+    GuestAddr window = c.args.ptr(), kind = c.args.ptr(), unavailable = c.args.ptr();
+    if (!windowOf(window)) return c.ret(uint32_t(int32_t(-5600)));
+    auto found = windowModality.find(window);
+    if (kind) c.mem.write<uint32_t>(kind, found == windowModality.end() ? 0 : found->second.first);
+    if (unavailable) c.mem.write<uint32_t>(unavailable, found == windowModality.end() ? 0 : found->second.second);
+    c.ret(0);
 }
 // OSStatus MoveWindowStructure(WindowRef, short h, short v): the frame's top left (title bar included) to (h, v).
 B32_THUNK(_MoveWindowStructure) {
@@ -9276,6 +9292,9 @@ B32_THUNK(_GetDialogFromWindow) {
     GuestAddr window = c.args.ptr();
     c.ret(dialogOf(window) ? window : 0);
 }
+// OSErr AppendDialogItemList(DialogRef, SInt16 ditlID, DITLMethod): the dialog stays as it is. SuperCard adds an icon to a
+// standard alert with it, which is the Mac's alert here.
+B32_THUNK(_AppendDialogItemList) { c.ret(0); }
 // OSErr SetDialogDefaultItem(DialogRef, short) / SetDialogCancelItem(DialogRef, short)
 B32_THUNK(_SetDialogDefaultItem) {
     CDialog *d = dialogOf(c.args.ptr());

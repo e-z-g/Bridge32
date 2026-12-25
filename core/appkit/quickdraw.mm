@@ -1478,10 +1478,10 @@ bool b32::appkit::qdRegionOpen() {
     std::lock_guard guard(openRegionLock);
     return regionIsOpen;
 }
-void b32::appkit::qdRegionAddRect(int top, int left, int bottom, int right) {
+void b32::appkit::qdRegionAddRect(int top, int left, int bottom, int right) { qdRegionAddRecord(rectRecord(top, left, bottom, right)); }
+void b32::appkit::qdRegionAddRecord(const std::vector<uint8_t> &add) {
     std::lock_guard guard(openRegionLock);
     if (!regionIsOpen) return;
-    std::vector<uint8_t> add = rectRecord(top, left, bottom, right);
     uint8_t *out = nullptr;
     long length = b32_region_combine(kB32RegionXor, openRegionRecord.data(), long(openRegionRecord.size()), add.data(), long(add.size()), &out);
     if (length >= 10 && out) openRegionRecord.assign(out, out + length);
@@ -1494,6 +1494,7 @@ B32_THUNK(_OpenRgn) {
 }
 B32_THUNK(_CloseRgn) {
     GuestAddr handle = c.args.ptr();
+    b32::appkit::qdRegionAddLines();
     std::vector<uint8_t> record;
     {
         std::lock_guard guard(openRegionLock);
@@ -2443,8 +2444,13 @@ B32_THUNK(_GraphicsImportDraw) {
 // (flag bits above 0x3fff), bounds 6, pixelSize 32, pixelFormat 38. Nanosaur 2's model and terrain textures.
 B32_THUNK(_DecompressImage) {
     GuestAddr data = c.args.ptr(), descHandle = c.args.ptr(), pmHandle = c.args.ptr();
-    c.args.ptr();
+    GuestAddr srcRect = c.args.ptr();
     GuestAddr dstRect = c.args.ptr();
+    int mode = int16_t(c.args.i32());
+    GuestAddr maskHandle = c.args.ptr();
+    // A PixMap's own pixels, described by MakeImageDescriptionForPixMap: SuperCard draws all its pictures so.
+    if (b32::appkit::copyDescribedPixMap(c, data, descHandle, pmHandle ? c.mem.read<uint32_t>(pmHandle) : 0, srcRect, dstRect, mode, maskHandle))
+        return c.ret(0);
     GuestAddr desc = descHandle ? c.mem.read<uint32_t>(descHandle) : 0;
     GuestAddr pm = pmHandle ? c.mem.read<uint32_t>(pmHandle) : 0;
     if (!data || !desc || !pm) return c.ret(uint32_t(kParamErr));
@@ -2502,6 +2508,43 @@ B32_THUNK(_GetImageDescriptionCTable) {
     c.args.ptr();
     GuestAddr out = c.args.ptr();
     if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(0);
+}
+// Boolean QDIsPortBufferDirty(CGrafPtr): taken to be, so that a program that flushes only then does (SuperCard).
+B32_THUNK(_QDIsPortBufferDirty) {
+    c.args.ptr();
+    c.ret(1);
+}
+// Boolean IsPortPictureBeingDefined(CGrafPtr): between OpenPicture and ClosePicture.
+B32_THUNK(_IsPortPictureBeingDefined) {
+    GuestAddr port = c.args.ptr();
+    std::lock_guard guard(recordingLock);
+    c.ret(recording.handle && (port == recording.world || port == recording.savedPort) ? 1 : 0);
+}
+// void SetPt(Point *, short h, short v)
+B32_THUNK(_SetPt) {
+    GuestAddr out = c.args.ptr();
+    int16_t h = int16_t(c.args.i32()), v = int16_t(c.args.i32());
+    if (!out) return;
+    c.mem.write<int16_t>(out, v);
+    c.mem.write<int16_t>(out + 2, h);
+}
+// void FetchFontInfo(SInt16 font, SInt16 size, SInt16 style, FontInfo *): as GetFontInfo, for the font named.
+B32_THUNK(_FetchFontInfo) {
+    int16_t family = int16_t(c.args.i32()), size = int16_t(c.args.i32()), style = int16_t(c.args.i32());
+    GuestAddr out = c.args.ptr();
+    CTFontRef font = b32::appkit::copyQuickDrawFont(family, size, style);
+    const int16_t info[4] = {int16_t(std::lround(CTFontGetAscent(font))), int16_t(std::lround(CTFontGetDescent(font))),
+                             int16_t(std::lround(CGRectGetWidth(CTFontGetBoundingBox(font)))),
+                             int16_t(std::lround(CTFontGetLeading(font)))};
+    CFRelease(font);
+    if (out) c.mem.writeArray<int16_t>(out, info, 4);
+    c.ret(0);
+}
+// OSStatus FMGetFontFamilyTextEncoding(FMFontFamily, TextEncoding *): Mac Roman (0), as the text calls here read it.
+B32_THUNK(_FMGetFontFamilyTextEncoding) {
+    c.args.i32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
     c.ret(0);
 }
 // Boolean QDIsPortBuffered(CGrafPtr): every window is, on Mac OS X.
