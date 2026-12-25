@@ -587,7 +587,8 @@ GuestAddr Bridge::resolveHostConstant(const std::string &symbol) {
     if (address && inDataSegment(address)) {
         value = *static_cast<void **>(address);
         if (!looksLikeObject(value)) return 0;
-    } else if (!address && (endsWith(symbol, "Notification") || endsWith(symbol, "Key"))) {
+    } else if (!address && (endsWith(symbol, "Notification") || endsWith(symbol, "Key") ||
+                            (symbol.compare(0, 3, "_QT") == 0 && endsWith(symbol, "Attribute")))) {
         // Gone from the host (MPMoviePlayerContentPreloadDidFinishNotification):
         // such names have always been strings equal to the symbol's name.
         value = [[NSString alloc] initWithUTF8String:symbol.c_str() + 1];

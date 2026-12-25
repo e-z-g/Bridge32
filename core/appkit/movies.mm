@@ -1389,7 +1389,50 @@ B32_THUNK(_GetMediaLanguage) {
     c.ret((media & 0xFFFF0000) == kMediaLanguageToken ? media & 0xFFFF : 0);
 }
 
-@interface B32Compat_QTMovie : NSObject {
+// QTKit's QTDataReference: a file, a URL or data in memory that a movie is made from (Building Academy's sounds, read
+// out of its archive).
+@interface B32Compat_QTDataReference : NSObject {
+    NSData *data_;
+    NSURL *url_;
+    NSString *name_, *type_;
+}
+@end
+@implementation B32Compat_QTDataReference
++ (id)dataReferenceWithReferenceToData:(NSData *)data { return [self dataReferenceWithReferenceToData:data name:nil MIMEType:nil]; }
++ (id)dataReferenceWithReferenceToData:(NSData *)data name:(NSString *)name MIMEType:(NSString *)type {
+    return [[[self alloc] initWithReferenceToData:data name:name MIMEType:type] autorelease];
+}
++ (id)dataReferenceWithReferenceToFile:(NSString *)path { return [[[self alloc] initWithReferenceToFile:path] autorelease]; }
++ (id)dataReferenceWithReferenceToURL:(NSURL *)url { return [[[self alloc] initWithReferenceToURL:url] autorelease]; }
+- (id)initWithReferenceToData:(NSData *)data { return [self initWithReferenceToData:data name:nil MIMEType:nil]; }
+- (id)initWithReferenceToData:(NSData *)data name:(NSString *)name MIMEType:(NSString *)type {
+    if ((self = [super init])) {
+        data_ = [data copy];
+        name_ = [name copy];
+        type_ = [type copy];
+    }
+    return self;
+}
+- (id)initWithReferenceToFile:(NSString *)path { return [self initWithReferenceToURL:path ? [NSURL fileURLWithPath:path] : nil]; }
+- (id)initWithReferenceToURL:(NSURL *)url {
+    if ((self = [super init])) url_ = [url copy];
+    return self;
+}
+- (void)dealloc {
+    [data_ release];
+    [url_ release];
+    [name_ release];
+    [type_ release];
+    [super dealloc];
+}
+- (NSData *)referenceData { return data_; }
+- (NSURL *)referenceURL { return url_; }
+- (NSString *)referenceFile { return url_.fileURL ? url_.path : nil; }
+- (NSString *)name { return name_; }
+- (NSString *)MIMEType { return type_; }
+@end
+
+@interface B32Compat_QTMovie : NSObject <AVAudioPlayerDelegate> {
     AVAudioPlayer *player_;
     AVPlayer *video_;
     id endObserver_;
@@ -1404,6 +1447,24 @@ B32_THUNK(_GetMediaLanguage) {
 + (id)movieWithURL:(NSURL *)url error:(NSError **)error { return [[[self alloc] initWithURL:url error:error] autorelease]; }
 - (id)initWithFile:(NSString *)path error:(NSError **)error {
     return [self initWithURL:path ? [NSURL fileURLWithPath:path] : nil error:error];
+}
++ (BOOL)canInitWithDataReference:(B32Compat_QTDataReference *)reference { return reference.referenceData || reference.referenceURL; }
++ (id)movieWithDataReference:(B32Compat_QTDataReference *)reference error:(NSError **)error {
+    return [[[self alloc] initWithDataReference:reference error:error] autorelease];
+}
+// Data in memory plays when it is sound.
+- (id)initWithDataReference:(B32Compat_QTDataReference *)reference error:(NSError **)error {
+    if (!reference.referenceData) return [self initWithURL:reference.referenceURL error:error];
+    if (!(self = [super init])) return nil;
+    NSError *failure = nil;
+    player_ = [[AVAudioPlayer alloc] initWithData:reference.referenceData error:&failure];
+    player_.delegate = self;
+    [player_ prepareToPlay];
+    log("QTMovie from %lu bytes (%s): %s", (unsigned long)reference.referenceData.length, reference.name.UTF8String ?: "", player_ ? "sound" : "not playable");
+    if (player_) return self;
+    if (error) *error = failure;
+    [self release];
+    return nil;
 }
 - (id)initWithURL:(NSURL *)url error:(NSError **)error {
     if (!(self = [super init])) return nil;
@@ -1424,6 +1485,7 @@ B32_THUNK(_GetMediaLanguage) {
     } else if (url) {
         NSError *failure = nil;
         player_ = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&failure];
+        player_.delegate = self;
         if (player_) [player_ prepareToPlay];
         log("QTMovie %s: %s", url.path.UTF8String ?: "", player_ ? "sound" : "not playable");
         if (!player_ && error) *error = failure;
@@ -1448,6 +1510,7 @@ B32_THUNK(_GetMediaLanguage) {
     [endObserver_ release];
     [video_ pause];
     [video_ release];
+    player_.delegate = nil;
     [player_ stop];
     [player_ release];
     [super dealloc];
@@ -1470,11 +1533,18 @@ B32_THUNK(_GetMediaLanguage) {
         ended_ = NO;
         [video_ play];
     }
+    if (player_) ended_ = NO;
     [player_ play];
 }
 - (void)stop {
     [video_ pause];
     [player_ pause];
+}
+// Plays as soon as enough is loaded, which it is.
+- (void)autoplay { [self play]; }
+- (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)ok {
+    ended_ = YES;
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"QTMovieDidEndNotification" object:self];
 }
 - (void)gotoBeginning {
     [video_ seekToTime:kCMTimeZero];
@@ -1528,6 +1598,7 @@ B32_THUNK(_GetMediaLanguage) {
 }
 - (id)attributeForKey:(NSString *)key {
     if ([key isEqualToString:@"QTMovieLoopsAttribute"]) return @(player_.numberOfLoops < 0);
+    if ([key isEqualToString:@"QTMovieLoadStateAttribute"]) return @(100000);  // QTMovieLoadStateComplete (QTMovie.h)
     return nil;
 }
 // QTKit's media types are AVFoundation's four-letter codes ("vide", "soun"). A movie that is sound only has one sound
@@ -1547,6 +1618,16 @@ B32_THUNK(_GetMediaLanguage) {
 - (NSArray *)tracks { return [self tracksOfMediaType:nil]; }
 @end
 
+// BOOL QTGetTimeInterval(QTTime, NSTimeInterval *) (QTTime.h): the time in seconds.
+B32_THUNK(_QTGetTimeInterval) {
+    int64_t value = int64_t(c.args.u64());
+    int32_t scale = c.args.i32();
+    uint32_t flags = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    bool known = scale && !(flags & 1);
+    if (out) c.mem.write<double>(out, known ? double(value) / scale : 0);
+    c.ret(known ? 1 : 0);
+}
 // QTTime QTMakeTime(long long timeValue, long timeScale)
 B32_THUNK(_QTMakeTime) {
     StructResult out(c, 16);

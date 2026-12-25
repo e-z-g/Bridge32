@@ -950,6 +950,25 @@ uint32_t Runtime::openLibrary(const std::string &requested, Cpu &cpu) {
     return uint32_t(index + 1);
 }
 
+GuestAddr Runtime::lookUpNext(GuestAddr caller, const std::string &symbol) {
+    {
+        std::lock_guard guard(openLock_);
+        auto leaf = [](const std::string &path) { return path.substr(path.rfind('/') + 1); };
+        const Image *from = nullptr;
+        for (const Image &library : libraries_)
+            if (library.contains(caller)) from = &library;
+        if (from) {
+            for (const std::string &linked : from->dylibs)
+                for (const Image &library : libraries_) {
+                    if (&library == from || leaf(library.path) != leaf(linked)) continue;
+                    if (auto it = library.exports.find(symbol); it != library.exports.end()) return it->second;
+                }
+            if (ThunkRegistry::find(symbol)) return thunks_->stubFor(symbol);
+        }
+    }
+    return lookUp(symbol, true);
+}
+
 GuestAddr Runtime::librarySymbol(uint32_t handle, const std::string &symbol) {
     std::lock_guard guard(openLock_);
     if (handle == 0 || handle > libraries_.size()) return 0;

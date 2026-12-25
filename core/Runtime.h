@@ -142,6 +142,9 @@ public:
     // Without `inApp` the app's own exports are skipped, as for a dlsym on a
     // system library: an app that defines malloc looks the real one up there.
     GuestAddr lookUp(const std::string &symbol, bool inApp = true);
+    // dlsym's RTLD_NEXT from code at `caller`: in the libraries its image links, then the host's. A plug-in loaded
+    // beside it with a function of the same name is not among them (Building Academy's OpenGL stubs).
+    GuestAddr lookUpNext(GuestAddr caller, const std::string &symbol);
     // Whether the program or a guest library loaded with it exports this symbol (nothing resolved or logged).
     bool guestExports(const std::string &symbol) const { return image_.exports.count(symbol) || libraryExports_.count(symbol); }
 

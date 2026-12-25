@@ -562,6 +562,7 @@ bool b32SteamOpen(const std::string &path, const std::string &programDir);
 namespace {
 thread_local GuestAddr dlErrorMessage = 0;
 constexpr uint32_t kMaxLibraryHandle = 0x10000;
+constexpr uint32_t kRtldNext = 0xFFFFFFFF;  // RTLD_NEXT, (void *)-1 (dlfcn.h)
 }  // namespace
 
 // dyld clears the last error at the start of dlopen and dlsym, so dlerror() after a dlsym that worked is NULL even
@@ -626,6 +627,7 @@ B32_THUNK(_dlsym) {
         return;
     }
     GuestAddr addr = handle && handle < kMaxLibraryHandle ? c.rt.librarySymbol(handle, name)
+                   : handle == kRtldNext ? c.rt.lookUpNext(c.cpu.returnAddress(), name)
                                                           : c.rt.lookUp(name, handle != kDlHandle);
     log("dlsym(%s) -> 0x%08x", name.c_str(), addr);
     if (!addr) dlErrorMessage = c.rt.internString("dlsym: symbol not found: " + name);
