@@ -1089,8 +1089,23 @@ B32_THUNK(_strcat) {
     c.ret(dst);
 }
 
-B32_THUNK(_srand) { std::srand(c.args.u32()); }
-B32_THUNK(_rand) { c.ret(uint32_t(std::rand())); }
+// rand's sequence is the program's alone, by Mac OS X's algorithm. With the host's rand, a call from the Mac's own code
+// in this process moved the sequence on: The Treasures of Mystery Island 2 uses its first rand() as an index, always
+// 16807 on a Mac, and crashed when it was the second value.
+namespace {
+std::atomic<uint32_t> randState{1};
+uint32_t nextRand(uint32_t state) {
+    if (!state) state = 123459876;
+    int64_t x = int64_t(16807) * (state % 127773) - int64_t(2836) * (state / 127773);
+    return uint32_t(x < 0 ? x + 0x7fffffff : x);
+}
+}  // namespace
+B32_THUNK(_srand) { randState = c.args.u32(); }
+B32_THUNK(_rand) {
+    uint32_t state = randState, next = nextRand(state);
+    while (!randState.compare_exchange_weak(state, next)) next = nextRand(state);
+    c.ret(next & 0x7fffffff);
+}
 // int rand_r(unsigned *seed): the seed is the caller's, read and written back (libxml2's dictionary, Number Pyramid).
 B32_THUNK(_rand_r) {
     GuestAddr seed = c.args.ptr();
@@ -1099,8 +1114,8 @@ B32_THUNK(_rand_r) {
     if (seed) c.mem.write<uint32_t>(seed, value);
     c.ret(uint32_t(result));
 }
-// void sranddev(void): rand's seed from the random device; rand is the host's, so is this (Spec Ops: The Line).
-B32_THUNK(_sranddev) { sranddev(); }
+// void sranddev(void): a seed for rand from the random device (Spec Ops: The Line).
+B32_THUNK(_sranddev) { randState = arc4random(); }
 B32_THUNK(_atan2f) {
     float y = c.args.f32();
     c.retF32(std::atan2(y, c.args.f32()));
