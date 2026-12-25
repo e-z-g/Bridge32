@@ -1,0 +1,95 @@
+--- a/qemu/target/i386/translate.c
++++ b/qemu/target/i386/translate.c
+@@ -3507,8 +3507,9 @@
+  * B32_FOP: addss, subss, mulss, divss and their sd forms done inline on the host's FPU, instead of a call to
+  * the helper for every one. Taken when the SSE status is the default (round to nearest, no flush to zero,
+  * no denormals-are-zero) and its inexact flag already set, which is when softfloat's own hardfloat path
+- * would use the host too: then a result that is a normal number is exactly softfloat's, with no flag to add.
+- * Anything else (the status, a zero, denormal, infinite or NaN result) goes to the helper as before, on
++ * would use the host too: then a result that is a normal number, or an exact zero, is exactly softfloat's, with no
++ * flag to add. Anything else (the status, an underflow to zero, a denormal, infinite or NaN result) goes to the
++ * helper as before, on
+  * the same operands. B32_NO_INLINE_FOP=1 turns it off, for comparisons.
+  */
+ static bool gen_b32_sse_fop(DisasContext *s, int b, int b1, int op1_offset, int op2_offset,
+@@ -3517,7 +3518,7 @@
+     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+     static int disabled = -1;
+     int kind;
+-    TCGLabel *slow, *done;
++    TCGLabel *slow, *done, *special, *store;
+     TCGv_i64 status;
+ 
+     if (disabled < 0) {
+@@ -3536,6 +3537,8 @@
+     }
+     slow = gen_new_label(tcg_ctx);
+     done = gen_new_label(tcg_ctx);
++    special = gen_new_label(tcg_ctx);
++    store = gen_new_label(tcg_ctx);
+ 
+     /* float_status: rounding mode byte 1, exception flags byte 2 (inexact 0x20), flush_to_zero byte 4,
+      * flush_inputs_to_zero byte 5. */
+@@ -3556,9 +3559,27 @@
+         /* normal: biased exponent 1..254 */
+         tcg_gen_extract_i32(tcg_ctx, e, r, 23, 8);
+         tcg_gen_subi_i32(tcg_ctx, e, e, 1);
+-        tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_GEU, e, 254, slow);
+-        tcg_temp_free_i32(tcg_ctx, e);
++        tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_GEU, e, 254, special);
++        gen_set_label(tcg_ctx, store);
+         tcg_gen_st_i32(tcg_ctx, r, tcg_ctx->cpu_env, op1_offset + offsetof(ZMMReg, ZMM_S(0)));
++        tcg_gen_br(tcg_ctx, done);
++        /* B32_FOP_ZERO: a zero result is exact for add and sub, for mul when an operand is zero, for div when the first is. */
++        gen_set_label(tcg_ctx, special);
++        tcg_gen_shli_i32(tcg_ctx, e, r, 1);
++        tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_NE, e, 0, slow);
++        if (kind < 2) {
++            tcg_gen_br(tcg_ctx, store);
++        } else {
++            tcg_gen_ld_i32(tcg_ctx, e, tcg_ctx->cpu_env, op1_offset + offsetof(ZMMReg, ZMM_S(0)));
++            tcg_gen_shli_i32(tcg_ctx, e, e, 1);
++            tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, e, 0, store);
++            if (kind == 2) {
++                tcg_gen_ld_i32(tcg_ctx, e, tcg_ctx->cpu_env, op2_offset + offsetof(ZMMReg, ZMM_S(0)));
++                tcg_gen_shli_i32(tcg_ctx, e, e, 1);
++                tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, e, 0, store);
++            }
++        }
++        tcg_temp_free_i32(tcg_ctx, e);
+         tcg_temp_free_i32(tcg_ctx, r);
+     } else {
+         TCGv_i64 x = tcg_temp_new_i64(tcg_ctx), y = tcg_temp_new_i64(tcg_ctx);
+@@ -3571,12 +3592,29 @@
+         /* normal: biased exponent 1..2046 */
+         tcg_gen_extract_i64(tcg_ctx, e, r, 52, 11);
+         tcg_gen_subi_i64(tcg_ctx, e, e, 1);
+-        tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_GEU, e, 2046, slow);
+-        tcg_temp_free_i64(tcg_ctx, e);
++        tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_GEU, e, 2046, special);
++        gen_set_label(tcg_ctx, store);
+         tcg_gen_st_i64(tcg_ctx, r, tcg_ctx->cpu_env, op1_offset + offsetof(ZMMReg, ZMM_D(0)));
++        tcg_gen_br(tcg_ctx, done);
++        /* B32_FOP_ZERO: a zero result is exact for add and sub, for mul when an operand is zero, for div when the first is. */
++        gen_set_label(tcg_ctx, special);
++        tcg_gen_shli_i64(tcg_ctx, e, r, 1);
++        tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_NE, e, 0, slow);
++        if (kind < 2) {
++            tcg_gen_br(tcg_ctx, store);
++        } else {
++            tcg_gen_ld_i64(tcg_ctx, e, tcg_ctx->cpu_env, op1_offset + offsetof(ZMMReg, ZMM_D(0)));
++            tcg_gen_shli_i64(tcg_ctx, e, e, 1);
++            tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_EQ, e, 0, store);
++            if (kind == 2) {
++                tcg_gen_ld_i64(tcg_ctx, e, tcg_ctx->cpu_env, op2_offset + offsetof(ZMMReg, ZMM_D(0)));
++                tcg_gen_shli_i64(tcg_ctx, e, e, 1);
++                tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_EQ, e, 0, store);
++            }
++        }
++        tcg_temp_free_i64(tcg_ctx, e);
+         tcg_temp_free_i64(tcg_ctx, r);
+     }
+-    tcg_gen_br(tcg_ctx, done);
+ 
+     gen_set_label(tcg_ctx, slow);
+     tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);

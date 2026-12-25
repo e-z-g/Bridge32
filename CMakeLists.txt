@@ -54,7 +54,8 @@ else()
         # an encoding the host refuses with SIGILL). unicorn-jr-cache lets translated i386 code
         # find where a return goes in a table of its CPU's, with no call to the helper.
         # unicorn-inline-fop2 adds SSE's scalar minimum, maximum, compare and conversion from an
-        # integer to unicorn-inline-fop. unicorn-direct-memory reads and writes plain pages at
+        # integer to unicorn-inline-fop. unicorn-fop-zero has exact zero results stay
+        # inline too. unicorn-direct-memory reads and writes plain pages at
         # the guest's base plus the address, after a look at one byte for the page, where the TLB
         # lookup took eleven instructions and four loads. unicorn-stack-order leaves out the
         # barrier that keeps x86's order between threads for i386 accesses to the thread's own
@@ -73,6 +74,7 @@ else()
                                 unicorn-rotl-zero:B32_ROTL_ZERO:qemu/tcg/aarch64/tcg-target.inc.c
                                 unicorn-jr-cache:B32_JR_CACHE:qemu/include/hw/core/cpu.h
                                 unicorn-inline-fop2:B32_FOP2:qemu/target/i386/translate.c
+                                unicorn-fop-zero:B32_FOP_ZERO:qemu/target/i386/translate.c
                                 unicorn-direct-memory:B32_DIRECT_MEMORY:qemu/accel/tcg/cputlb.c
                                 unicorn-stack-order:B32_STACK_ORDER:qemu/tcg/tcg-op.c)
         if(B32_GUEST_ARCH STREQUAL "ppc")
