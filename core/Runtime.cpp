@@ -42,6 +42,7 @@ namespace b32 {
 
 #if defined(B32_GUEST_I386)
 void setEonSetFence(GuestAddr function);  // core/thunks/eon.cpp
+void installOpcodeTree(GuestMemory &mem, const Section &text, GuestAddr stub);  // core/thunks/opcode_tree.cpp
 #endif
 
 namespace {
@@ -1439,6 +1440,9 @@ int Runtime::run(const std::vector<std::string> &argv, const std::vector<std::st
         }
         log("eON: SetFence at 0x%08x %s", at, same ? "walks its fence list natively" : "is another build, left as it is");
     }
+    // PhysX's box trees in Unity 3 and 4, built natively (core/thunks/opcode_tree.cpp).
+    if (const Section *text = image_.section("__TEXT", "__text"))
+        installOpcodeTree(*mem_, *text, thunks_->stubFor("___b32_opcode_build_hierarchy"));
 #endif
 #if !defined(B32_GUEST_PPC)
     // B32_TEST_RECEIPT_PASS=1, for development test runs only (bridge32_one.py sets it; Universal Mac Opener, the
