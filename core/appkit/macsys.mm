@@ -1066,6 +1066,10 @@ B32_THUNK(_TISCopyCurrentKeyboardInputSource) {
     TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
     c.ret(source ? c.rt.bridge().toGuest((id)source) : 0);  // +1: the guest releases it
 }
+B32_THUNK(_TISCopyCurrentASCIICapableKeyboardInputSource) {
+    TISInputSourceRef source = TISCopyCurrentASCIICapableKeyboardInputSource();
+    c.ret(source ? c.rt.bridge().toGuest((id)source) : 0);  // +1: the guest releases it
+}
 B32_THUNK(_TISCopyCurrentASCIICapableKeyboardLayoutInputSource) {
     TISInputSourceRef source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
     c.ret(source ? c.rt.bridge().toGuest((id)source) : 0);  // +1: the guest releases it
