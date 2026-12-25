@@ -64,7 +64,6 @@ const CFunction kCoreFoundation[] = {
     {"CFBundleUnloadExecutable", "v:o"},
     {"CFRunLoopContainsSource", "B:ooo"},
     {"CGColorSpaceCreateWithName", "o:o"},
-    {"LSOpenCFURLRef", "i:op"},
     {"IORegistryEntrySearchCFProperty", "o:upoou"},
     {"CFStringAppendPascalString", "v:opu"},
     {"CFLocaleCreateCanonicalLocaleIdentifierFromString", "o:oo"},
@@ -80,6 +79,17 @@ const CFunction kCoreFoundation[] = {
 }  // namespace
 
 B32_C_FUNCTIONS(kCoreFoundation, process);
+// OSStatus LSOpenCFURLRef(CFURLRef, CFURLRef *outLaunchedURL)
+B32_THUNK(_LSOpenCFURLRef) {
+    id url = Bridge::shared()->toHost(c.args.ptr());
+    GuestAddr launched = c.args.ptr();
+    if (launched) c.mem.write<uint32_t>(launched, 0);
+    if (b32::appkit::webLinkHeldBack(url)) return c.ret(0);
+    CFURLRef opened = nullptr;
+    OSStatus status = url ? LSOpenCFURLRef((__bridge CFURLRef)url, launched ? &opened : nullptr) : -50;
+    if (launched && opened) c.mem.write<uint32_t>(launched, Bridge::shared()->toGuest((__bridge id)opened));
+    c.ret(uint32_t(status));
+}
 
 // CFIndex arguments are 'z' above, but the range passed to CFStringFindAndReplace
 // is by value, so it needs its own thunk: { location, length } in two words.
@@ -915,6 +925,7 @@ B32_THUNK(_NewTSMDocument) {
 // TSMGetActiveDocument(void): Flash Player's projector asks (Celestial Mechanica).
 namespace {
 uint32_t activeTSMDocument = 0;
+std::map<uint32_t, std::map<uint32_t, std::vector<uint8_t>>> tsmProperties;  // by document, then tag
 }
 B32_THUNK(_ActivateTSMDocument) {
     activeTSMDocument = c.args.u32();
@@ -925,8 +936,40 @@ B32_THUNK(_DeactivateTSMDocument) {
     c.ret(0);
 }
 B32_THUNK(_DeleteTSMDocument) {
-    if (c.args.u32() == activeTSMDocument) activeTSMDocument = 0;
+    uint32_t document = c.args.u32();
+    if (document == activeTSMDocument) activeTSMDocument = 0;
+    tsmProperties.erase(document);
     c.ret(0);
+}
+// OSStatus TSMSetDocumentProperty(TSMDocumentID, TSMDocumentPropertyTag, UInt32 size, void *data),
+// TSMGetDocumentProperty(TSMDocumentID, TSMDocumentPropertyTag, UInt32 bufferSize, UInt32 *actualSize, void *buffer) and
+// TSMRemoveDocumentProperty(TSMDocumentID, TSMDocumentPropertyTag) (TextServices.h): any data by tag (E.P.I.C.:
+// Wishmaster Adventures). A missing one is tsmDocPropertyNotFoundErr, -2528, and a short buffer
+// tsmDocPropertyBufferTooSmallErr, -2529 (MacErrors.h).
+B32_THUNK(_TSMSetDocumentProperty) {
+    uint32_t document = c.args.u32(), tag = c.args.u32(), size = c.args.u32();
+    GuestAddr data = c.args.ptr();
+    std::vector<uint8_t> &value = tsmProperties[document][tag];
+    value.assign(data ? size : 0, 0);
+    if (!value.empty()) std::memcpy(value.data(), c.mem.ptr<uint8_t>(data), size);
+    c.ret(0);
+}
+B32_THUNK(_TSMGetDocumentProperty) {
+    uint32_t document = c.args.u32(), tag = c.args.u32(), room = c.args.u32();
+    GuestAddr actual = c.args.ptr(), buffer = c.args.ptr();
+    auto properties = tsmProperties.find(document);
+    if (properties == tsmProperties.end() || !properties->second.count(tag)) return c.ret(uint32_t(-2528));
+    const std::vector<uint8_t> &value = properties->second[tag];
+    if (actual) c.mem.write<uint32_t>(actual, uint32_t(value.size()));
+    if (!buffer) return c.ret(0);
+    if (room < value.size()) return c.ret(uint32_t(-2529));
+    c.mem.copyIn(buffer, value.data(), value.size());
+    c.ret(0);
+}
+B32_THUNK(_TSMRemoveDocumentProperty) {
+    uint32_t document = c.args.u32(), tag = c.args.u32();
+    auto properties = tsmProperties.find(document);
+    c.ret(properties != tsmProperties.end() && properties->second.erase(tag) ? 0 : uint32_t(-2528));
 }
 B32_THUNK(_TSMGetActiveDocument) { c.ret(activeTSMDocument); }
 B32_THUNK(_FixTSMDocument) { c.ret(0); }

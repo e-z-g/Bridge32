@@ -1059,6 +1059,9 @@ B32_THUNK(_TISGetInputSourceProperty) {
     void *value = source && key ? TISGetInputSourceProperty(source, key) : nullptr;
     c.ret(value ? c.rt.bridge().toGuest((id)value) : 0);
 }
+// OSStatus TISSelectInputSource(TISInputSourceRef) (TextInputSources.h): the Mac's keyboard stays as the user has it,
+// for a program that puts back the source it read (E.P.I.C.: Wishmaster Adventures).
+B32_THUNK(_TISSelectInputSource) { c.ret(0); }
 B32_THUNK(_TISCopyCurrentKeyboardInputSource) {
     TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
     c.ret(source ? c.rt.bridge().toGuest((id)source) : 0);  // +1: the guest releases it

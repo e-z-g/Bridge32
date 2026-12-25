@@ -102,6 +102,8 @@ bool emulatedDisplaySize(int &width, int &height);
 bool gameDisplaySize(int &width, int &height);
 // The window standing for the emulated display (nil when there is none), set from -[NSWindow setContentSize:].
 NSWindow *emulatedDisplayWindow();
+// Whether a test run keeps a web address from the browser (appkit.mm); it is then logged.
+bool webLinkHeldBack(NSURL *url);
 void setEmulatedDisplayWindow(NSWindow *window);
 // A point in that window as the game measures it (the mode's size), from one in the real window, and back.
 CGPoint toEmulatedWindowPoint(CGPoint point);

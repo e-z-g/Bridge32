@@ -858,6 +858,18 @@ B32_OVERRIDE_WHEN(isBundleClass, "loadNibNamed:owner:") {
 #pragma clang diagnostic pop
     o.c.ret(ok ? 1u : 0u);
 }
+// A sandboxed test run (B32_SANDBOX) only logs a web address, so that a scripted click on a link opens no browser.
+bool b32::appkit::webLinkHeldBack(NSURL *url) {
+    static const bool sandboxed = getenv("B32_SANDBOX") != nullptr;
+    if (!sandboxed || !url || url.fileURL) return false;
+    log("%s: not opened in a test run", url.absoluteString.UTF8String);
+    return true;
+}
+B32_OVERRIDE_WHEN(isWorkspace, "openURL:") {
+    id url = o.bridge.toHost(o.args.ptr());
+    if (b32::appkit::webLinkHeldBack(url)) return o.c.ret(1u);
+    o.c.ret([(NSWorkspace *)o.receiver openURL:url] ? 1u : 0u);
+}
 B32_OVERRIDE_WHEN(isWorkspace, "launchApplication:", "openFile:") {
     NSString *path = (NSString *)o.bridge.toHost(o.args.ptr());
     if ([path isKindOfClass:[NSString class]] && launchWrapped(path)) {
@@ -1157,6 +1169,14 @@ B32_OVERRIDE_WHEN(scriptedWindow, "mouseLocationOutsideOfEventStream") {
 // at the screen's, and pointer positions in it are scaled to the mode.
 namespace {
 bool isEmulatedDisplayWindow(id r) { return isWindow(r) && r == b32::appkit::emulatedDisplayWindow(); }
+// A window that is the child of another one with content of the mode's size is part of that one's picture, not the
+// display: E.P.I.C.: Wishmaster Adventures lays a web page of 1024 x 768 over the content of its titled window.
+bool coversParent(NSWindow *window, int width, int height) {
+    NSWindow *parent = window.parentWindow;
+    if (!parent || parent == b32::appkit::emulatedDisplayWindow()) return false;
+    NSSize content = [parent contentRectForFrameRect:parent.frame].size;
+    return int(content.width) == width && int(content.height) == height;
+}
 bool isEventInEmulatedDisplay(id r) {
     NSWindow *window = b32::appkit::emulatedDisplayWindow();
     return window && !object_isClass(r) && [r isKindOfClass:[NSEvent class]] && ((NSEvent *)r).window == window;
@@ -1170,7 +1190,7 @@ B32_OVERRIDE_WHEN_SUPER(isWindow, "setContentSize:") {
     size.height = o.args.structFloat();
     int width, height;
     if (b32::appkit::emulatedDisplaySize(width, height) && int(size.width) == width && int(size.height) == height &&
-        (window.styleMask & NSWindowStyleMaskTitled) == 0) {
+        (window.styleMask & NSWindowStyleMaskTitled) == 0 && !coversParent(window, width, height)) {
         b32::appkit::setEmulatedDisplayWindow(window);
         [window setFrame:(window.screen ?: NSScreen.mainScreen).frame display:YES];
         log("window %p stands for the emulated %d x %d display", window, width, height);
@@ -1201,7 +1221,8 @@ B32_OVERRIDE_WHEN_SUPER(isWindow, "setFrame:display:") {
     BOOL display = BOOL(o.args.u32() & 0xFF);
     int width, height;
     if (b32::appkit::emulatedDisplaySize(width, height) && int(frame.size.width) == width &&
-        int(frame.size.height) == height && (window.styleMask & NSWindowStyleMaskTitled) == 0) {
+        int(frame.size.height) == height && (window.styleMask & NSWindowStyleMaskTitled) == 0 &&
+        !coversParent(window, width, height)) {
         if (window != b32::appkit::emulatedDisplayWindow()) log("window %p stands for the emulated %d x %d display", window, width, height);
         b32::appkit::setEmulatedDisplayWindow(window);
         frame = (window.screen ?: NSScreen.mainScreen).frame;
