@@ -836,6 +836,13 @@ GuestAddr classicNewDefinedControl(Call &c, GuestAddr window, int top, int left,
     return h;
 }
 bool classicIsControl(GuestAddr control) { return controls.count(control) != 0; }
+std::vector<GuestAddr> classicWindowControls(Call &c, GuestAddr window) {
+    std::vector<GuestAddr> list;
+    for (GuestAddr h = window ? c.mem.read<uint32_t>(window + kControlList) : 0; h && list.size() < 10000;
+         h = c.mem.read<uint32_t>(ctlRec(c, h) + kNextControl))
+        list.push_back(h);
+    return list;
+}
 void classicDrawControl(Call &c, GuestAddr control) { drawControl(c, control); }
 void drawClassicControlsIn(Call &c, GuestAddr window, int top, int left, int bottom, int right) {
     std::vector<GuestAddr> list;

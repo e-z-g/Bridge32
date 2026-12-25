@@ -2,6 +2,7 @@
 // ask of each other.
 #pragma once
 
+#include <vector>
 #include "core/thunks/Thunks.h"
 
 #include <functional>
@@ -20,6 +21,7 @@ const std::string &classicParamTextOf(int i);
 using ControlDefinition = std::function<uint32_t(Call &, GuestAddr control, int message, uint32_t param)>;
 GuestAddr classicNewDefinedControl(Call &c, GuestAddr window, int top, int left, int bottom, int right, bool visible, ControlDefinition def);
 bool classicIsControl(GuestAddr control);
+std::vector<GuestAddr> classicWindowControls(Call &c, GuestAddr window);  // from its controlList
 void classicDrawControl(Call &c, GuestAddr control);
 bool classicControlRect(Call &c, GuestAddr control, int &top, int &left, int &bottom, int &right);
 // The window's visible classic controls that touch the rect (content coordinates) drawn, bottom to top: a

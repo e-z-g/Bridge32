@@ -4,6 +4,7 @@
 // ControlRef and so on is a small guest block whose address keys a host record.
 // Everything here runs on the main thread, as Carbon UI had to.
 
+#include "core/appkit/Fonts.h"
 #include "Carbon.h"
 #include "QuickDraw.h"
 #include "ClassicUI.h"
@@ -473,6 +474,22 @@ static bool isPictureWindow(NSWindow *window);
 - (BOOL)canBecomeMainWindow { return !(coveringWindow && coveringWindow.visible); }
 @end
 static bool isPictureWindow(NSWindow *window) { return [window isKindOfClass:[B32GameWindow class]]; }
+
+// A Carbon window. AppKit gives the keyboard to a borderless window only when the window accepts it, and a Carbon one
+// took it whatever its frame: one with a text field to type in accepts it (Addition's box for the player's name).
+@interface B32CarbonWindow : NSWindow
+@end
+@implementation B32CarbonWindow
+static bool hasField(NSView *view) {
+    if (view.hidden) return false;
+    if ([view isKindOfClass:[NSTextField class]] && ((NSTextField *)view).editable && ((NSTextField *)view).enabled) return true;
+    if ([view isKindOfClass:[NSTextView class]] && ((NSTextView *)view).editable) return true;
+    for (NSView *each in view.subviews)
+        if (hasField(each)) return true;
+    return false;
+}
+- (BOOL)canBecomeKeyWindow { return super.canBecomeKeyWindow || hasField(self.contentView); }
+@end
 
 // A dialog's picture item with parts it leaves clear: clicks go to what is under it.
 @interface B32ClearPicture : NSImageView
@@ -1174,7 +1191,7 @@ NSWindow *makeNSWindow(NSRect contentRect, NSWindowStyleMask style, bool sheet =
     NSRect cocoa = NSMakeRect(corner.x, corner.y, contentRect.size.width, contentRect.size.height);
     __block NSWindow *made = nil;
     runOnMainThread(^{
-        made = [[NSWindow alloc] initWithContentRect:cocoa styleMask:style backing:NSBackingStoreBuffered defer:NO];
+        made = [[B32CarbonWindow alloc] initWithContentRect:cocoa styleMask:style backing:NSBackingStoreBuffered defer:NO];
         if (titled) {
             made.title = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: @"";
             // The green button takes the picture to full screen, scaled (the program's window stays where it was).
@@ -2666,6 +2683,24 @@ B32_THUNK(_GetFrontWindowOfClass) {
     if (!visible)
         for (auto &[handle, window] : windows)
             if (matches(window)) return c.ret(handle);
+    c.ret(0);
+}
+// WindowRef GetNextWindowOfClass(WindowRef, WindowClass, Boolean mustBeVisible): the next one behind it of that class
+// (Sort the Socks).
+B32_THUNK(_GetNextWindowOfClass) {
+    CWindow *from = windowOf(c.args.ptr());
+    uint32_t windowClass = c.args.u32();
+    bool visible = (c.args.u32() & 0xff) != 0, behind = false;
+    if (from)
+        for (NSWindow *ns in NSApp.orderedWindows) {
+            if (ns == from->window) {
+                behind = true;
+                continue;
+            }
+            if (!behind || (visible && !ns.visible)) continue;
+            for (auto &[handle, window] : windows)
+                if (window->window == ns && (windowClass == 0xFFFFFFFF || window->windowClass == windowClass)) return c.ret(handle);
+        }
     c.ret(0);
 }
 // WindowRef FrontNonFloatingWindow(void): the front window; there are no floating ones here.
@@ -5091,11 +5126,32 @@ B32_THUNK(_IsControlVisible) {
     if (CControl *control = controlOf(handle)) return c.ret(((NSView *)control->view).hidden ? 0 : 1);
     c.ret(b32::appkit::classicControlVisible(c, handle) ? 1 : 0);
 }
-B32_THUNK(_DisposeControl) {
-    GuestAddr handle = c.args.ptr();
-    if (controlOf(handle) || !b32::appkit::classicIsControl(handle)) return;
+namespace {
+// The control is off its window and its handle names nothing any more. Its view is hidden, not released: an action of
+// that view can still be on its way.
+void disposeControl(Call &c, GuestAddr handle) {
+    if (CControl *control = controlOf(handle)) {
+        if (CWindow *w = control->window) std::erase(w->controls, control);
+        controlByView.erase(control->view);
+        controls.erase(handle);
+        runOnMainThread(^{ ((NSView *)control->view).hidden = YES, control->label.hidden = YES; });
+        return;
+    }
+    if (!b32::appkit::classicIsControl(handle)) return;
     b32::appkit::classicDisposeControl(c, handle);
     definedControlTargets.erase(handle);
+}
+}  // namespace
+B32_THUNK(_DisposeControl) { disposeControl(c, c.args.ptr()); }
+// void KillControls(WindowRef) (Controls.h): every control of the window disposed (Addition's Go button).
+B32_THUNK(_KillControls) {
+    GuestAddr window = c.args.ptr();
+    CWindow *w = windowOf(window);
+    if (!w) return;
+    std::vector<GuestAddr> handles;
+    for (CControl *control : w->controls) handles.push_back(control->handle);
+    for (GuestAddr handle : handles) disposeControl(c, handle);
+    for (GuestAddr h : b32::appkit::classicWindowControls(c, window)) disposeControl(c, h);
 }
 B32_THUNK(_Draw1Control) {
     GuestAddr handle = c.args.ptr();
@@ -5131,10 +5187,11 @@ B32_THUNK(_SetControlBounds) {
         b32::appkit::classicSetControlRect(c, handle, c.mem.read<int16_t>(rect), c.mem.read<int16_t>(rect + 2), c.mem.read<int16_t>(rect + 4),
                                            c.mem.read<int16_t>(rect + 6));
 }
-// OSErr SetControlFontStyle(ControlRef, const ControlFontStyleRec *): the host's controls keep the system font.
+// OSErr SetControlFontStyle(ControlRef, const ControlFontStyleRec *): as SetControlData's kControlFontStyleTag.
+namespace { void applyFontStyle(Call &c, CControl *control, GuestAddr rec); }
 B32_THUNK(_SetControlFontStyle) {
-    c.args.ptr();
-    c.args.ptr();
+    CControl *control = controlOf(c.args.ptr());
+    applyFontStyle(c, control, c.args.ptr());
     c.ret(0);
 }
 B32_THUNK(_GetControlPopupMenuHandle) {
@@ -5201,6 +5258,32 @@ B32_THUNK(_DisposeIconActionUPP) {}
 B32_THUNK(_DisposeNavEventUPP) {}
 
 // OSErr SetControlData(control, part, tag, size, const void *data)
+namespace {
+// A ControlFontStyleRec (Controls.h: flags, font, size, style, mode and just as SInt16s, then foreColor and backColor)
+// on a text field: the font, face, size, color and justification that its flags name. Other controls keep the
+// system font.
+void applyFontStyle(Call &c, CControl *control, GuestAddr rec) {
+    if (!control || !rec || ![control->view isKindOfClass:[NSTextField class]]) return;
+    auto word = [&](uint32_t at) { return c.mem.read<int16_t>(rec + at); };
+    const int flags = uint16_t(word(0));
+    constexpr int kUseFont = 0x1, kUseFace = 0x2, kUseSize = 0x4, kUseForeColor = 0x8, kUseJust = 0x40;
+    NSTextField *field = (NSTextField *)control->view;
+    NSFont *font = nil;
+    if ((flags & kUseSize) && word(4) > 0) {
+        CTFontRef made = b32::appkit::copyQuickDrawFont((flags & kUseFont) ? word(2) : 0, word(4), (flags & kUseFace) ? word(6) : 0);
+        font = [(NSFont *)made autorelease];
+    }
+    NSColor *color = (flags & kUseForeColor) ? [NSColor colorWithSRGBRed:uint16_t(word(12)) / 65535.0 green:uint16_t(word(14)) / 65535.0
+                                                                    blue:uint16_t(word(16)) / 65535.0 alpha:1] : nil;
+    const int just = word(10);  // teJustLeft 0, teJustCenter 1, teJustRight -1, teFlushLeft -2 (TextEdit.h)
+    runOnMainThread(^{
+        if (font) field.font = font;
+        if (color) field.textColor = color;
+        if (flags & kUseJust)
+            field.alignment = just == 1 ? NSTextAlignmentCenter : just == -1 ? NSTextAlignmentRight : NSTextAlignmentLeft;
+    });
+}
+}  // namespace
 B32_THUNK(_SetControlData) {
     CControl *control = controlOf(c.args.ptr());
     int part = int16_t(c.args.u32());
@@ -5229,6 +5312,8 @@ B32_THUNK(_SetControlData) {
         else if (tag == kTextTag) text = [[[NSString alloc] initWithBytes:c.mem.ptr<char>(data) length:size encoding:NSMacOSRomanStringEncoding] autorelease];
         if (text) ((NSTextField *)control->view).stringValue = text;
     }
+    // kControlFontStyleTag (Addition's box for the player's name).
+    if (tag == fourCC("font") && data && size >= 24) applyFontStyle(c, control, data);
     // A user pane's drawing procedure, called as the window is shown (DrawUserPanes).
     if (control && tag == kUserPaneDraw && size >= 4) control->drawProc = c.mem.read<uint32_t>(data);
     // A popup button's menu, by handle (kControlPopupButtonMenuHandleTag, 'mhan', and the owned menu, 'omrf') or by
@@ -10900,9 +10985,11 @@ B32_THUNK(_CreateStaticTextControl) {
     GuestAddr rect = c.args.ptr();
     NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
     NSString *text = titleArg(c);
-    c.args.ptr();
+    GuestAddr style = c.args.ptr();
     GuestAddr out = c.args.ptr();
-    giveControl(c, out, madeControl(c, w, Kind::StaticText, ^NSView *{ return makeLabel(text, frame, NO); }));
+    CControl *made = madeControl(c, w, Kind::StaticText, ^NSView *{ return makeLabel(text, frame, NO); });
+    applyFontStyle(c, made, style);
+    giveControl(c, out, made);
 }
 // OSStatus CreateEditUnicodeTextControl(WindowRef, const Rect *, CFStringRef text, Boolean isPassword,
 // const ControlFontStyleRec *, ControlRef *): a text field, a secure one for a password.
@@ -10912,13 +10999,15 @@ B32_THUNK(_CreateEditUnicodeTextControl) {
     NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
     NSString *text = titleArg(c);
     bool password = c.args.u32() & 0xff;
-    c.args.ptr();
+    GuestAddr style = c.args.ptr();
     GuestAddr out = c.args.ptr();
-    giveControl(c, out, madeControl(c, w, Kind::EditText, ^NSView *{
+    CControl *made = madeControl(c, w, Kind::EditText, ^NSView *{
         NSTextField *field = password ? [NSSecureTextField textFieldWithString:text] : [NSTextField textFieldWithString:text];
         field.frame = frame;
         return field;
-    }));
+    });
+    applyFontStyle(c, made, style);
+    giveControl(c, out, made);
 }
 // OSStatus CreateCheckBoxControl(WindowRef, const Rect *, CFStringRef title, SInt32 initialValue, Boolean autoToggle,
 // ControlRef *) and CreateRadioButtonControl(the same): AppKit's buttons toggle themselves either way.
