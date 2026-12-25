@@ -2564,6 +2564,8 @@ B32_THUNK(_GetApplicationScript) { c.ret(0); }
 // SInt16 LMGetSysMap(void): the System file's resource map, 0 (LowMem.h). OSErr GetVRefNum(FSIORefNum, FSVolumeRefNum *): the
 // boot volume, -1 (Molecular Mayhem).
 B32_THUNK(_LMGetSysMap) { c.ret(0); }
+// void KeyScript(short code): the keyboard stays the user's (Adobe AIR, as a text field loses the focus: Incredipede).
+B32_THUNK(_KeyScript) { c.args.u32(); }
 B32_THUNK(_GetVRefNum) {
     c.args.u32();
     if (GuestAddr out = c.args.ptr()) c.mem.write<int16_t>(out, -1);
