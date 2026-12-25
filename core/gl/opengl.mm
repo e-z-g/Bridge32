@@ -503,7 +503,23 @@ template <typename T, typename Get> void getValues(Call &c, Get get) {
 }  // namespace
 B32_THUNK(_glGetFloatv) { getValues<GLfloat>(c, [](GLenum name, GLfloat *out) { glGetFloatv(name, out); }); }
 B32_THUNK(_glGetDoublev) { getValues<GLdouble>(c, [](GLenum name, GLdouble *out) { glGetDoublev(name, out); }); }
-B32_THUNK(_glGetIntegerv) { getValues<GLint>(c, [](GLenum name, GLint *out) { glGetIntegerv(name, out); }); }
+// Whether the program set the window's draw or read buffer to none (glDrawBuffer, glReadBuffer).
+static std::atomic<bool> buffersSetToNone{false};
+// Today's GL has no draw or read buffer (GL_NONE) while the context has no window yet. On a Mac of the time a new
+// context had the back buffer, or the front one when it has no back buffer. GameMaker's runner reads it as it starts and
+// sets it again each frame: Light Hero drew nothing into its window.
+B32_THUNK(_glGetIntegerv) {
+    getValues<GLint>(c, [](GLenum name, GLint *out) {
+        glGetIntegerv(name, out);
+        if ((name != GL_DRAW_BUFFER && name != GL_READ_BUFFER) || *out != GL_NONE || buffersSetToNone) return;
+        GLint framebuffer = 0, twoBuffers = 1;
+        glGetIntegerv(name == GL_DRAW_BUFFER ? GL_DRAW_FRAMEBUFFER_BINDING_EXT : GL_READ_FRAMEBUFFER_BINDING_EXT, &framebuffer);
+        if (framebuffer) return;
+        if (CGLContextObj current = CGLGetCurrentContext())
+            if (CGLPixelFormatObj format = CGLGetPixelFormat(current)) CGLDescribePixelFormat(format, 0, kCGLPFADoubleBuffer, &twoBuffers);
+        *out = twoBuffers ? GL_BACK : GL_FRONT;
+    });
+}
 
 namespace {
 // glRenderbufferStorageMultisample[EXT](target, samples, internalformat, width, height). A game's quality settings
@@ -750,8 +766,16 @@ B32_THUNK(_glFinish) {
     glFinish();
     presentSingle();
 }
-B32_THUNK(_glDrawBuffer) { glDrawBuffer(namedBuffer(c.args.u32())); }
-B32_THUNK(_glReadBuffer) { glReadBuffer(namedBuffer(c.args.u32())); }
+B32_THUNK(_glDrawBuffer) {
+    uint32_t buffer = c.args.u32();
+    if (buffer == GL_NONE) buffersSetToNone = true;
+    glDrawBuffer(namedBuffer(buffer));
+}
+B32_THUNK(_glReadBuffer) {
+    uint32_t buffer = c.args.u32();
+    if (buffer == GL_NONE) buffersSetToNone = true;
+    glReadBuffer(namedBuffer(buffer));
+}
 // void glSwapAPPLE(void): the current context's swap, as CGLFlushDrawable shows it. Today's glSwapAPPLE shows nothing for a
 // view's context (Jigsaw Boom's window stayed black).
 B32_THUNK(_glSwapAPPLE) {
