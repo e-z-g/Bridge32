@@ -618,6 +618,29 @@ B32_OVERRIDE_WHEN_SUPER(assumeActive, "sendEvent:") {
 namespace {
 bool isView(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSView class]]; }
 }  // namespace
+// -[NSView addCursorRect:cursor:]: an early SDL 2 hides the pointer from -windowDidUpdate:, which AppKit sends after every
+// event, with a new cursor each time that is allocated and never initialized. Today's AppKit answers each new area under
+// the pointer with another event, and SDL's loop over the events never came to an end (Sacra Terra: Kiss of Death, with
+// the pointer over its window). A repeat of such an area within a quarter of a second is left out. A cursor with an
+// image is added every time, as a view's -resetCursorRects needs.
+B32_OVERRIDE_WHEN_SUPER(isView, "addCursorRect:cursor:") {
+    CGFloat v[4];
+    for (CGFloat &each : v) each = o.args.f32();
+    NSRect rect = NSMakeRect(v[0], v[1], v[2], v[3]);
+    NSCursor *cursor = (NSCursor *)o.bridge.toHost(o.args.ptr());
+    if (cursor && !cursor.image) {
+        static NSView *lastView = nil;  // not retained, only compared
+        static NSRect lastRect;
+        static NSTimeInterval lastTime = 0;
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        if (lastView == o.receiver && NSEqualRects(lastRect, rect) && now - lastTime < 0.25) return;
+        lastView = o.receiver;
+        lastRect = rect;
+        lastTime = now;
+    }
+    Class lookup = o.superClass ? o.superClass : object_getClass(o.receiver);
+    ((void (*)(id, SEL, NSRect, NSCursor *))class_getMethodImplementation(lookup, o.sel))(o.receiver, o.sel, rect, cursor);
+}
 B32_OVERRIDE_WHEN(isView, "getRectsBeingDrawn:count:") {
     GuestAddr rectsOut = o.args.ptr(), countOut = o.args.ptr();
     const NSRect *rects = nullptr;
