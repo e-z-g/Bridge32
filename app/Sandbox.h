@@ -137,6 +137,12 @@ inline void enterSandbox(NSString *bundlePath) {
     // achievements or scores to the account signed in on the Mac. Starbase Gunship signed in and read that account's
     // achievements (26 December 2026).
     if (getenv("B32_SANDBOX_NO_GAME_CENTER")) profile += "(deny mach-lookup (global-name \"com.apple.gamed\"))\n";
+    // B32_SANDBOX_NO_SETTINGS=1, for test runs: the preferences service (cfprefsd) is out of reach, since it writes a
+    // program's settings in the account's own ~/Library/Preferences whatever home folder the run has. The settings
+    // then last as long as the run, or are files in the run's home folder. Open XML Converter had entered itself in
+    // the settings of the Mac's Microsoft AutoUpdate (26 December 2026).
+    if (getenv("B32_SANDBOX_NO_SETTINGS"))
+        profile += "(deny mach-lookup (global-name \"com.apple.cfprefsd.agent\") (global-name \"com.apple.cfprefsd.daemon\"))\n";
 
     char *error = nullptr;
     if (sandbox_init(profile.c_str(), 0, &error) != 0) {

@@ -205,6 +205,17 @@ int main(int argc, char **argv) {
         setvbuf(stdout, nullptr, _IOLBF, 0);
         setvbuf(stderr, nullptr, _IONBF, 0);
 
+        // B32_SANDBOX_NO_SETTINGS (app/Sandbox.h): the system's libraries have opened their connection to the
+        // preferences service before main, and the sandbox does not cut off an open one. The process starts itself
+        // again in the sandbox, with the same number and no connections.
+        bool again = getenv("B32_SANDBOX_NO_SETTINGS") && !getenv("B32_SANDBOX_ENTERED");
+        b32::app::enterSandbox(bundle.bundlePath);
+        if (again && getenv("B32_SANDBOX_ENTERED")) {
+            execv(bundle.executablePath.fileSystemRepresentation, argv);
+            b32::log("could not start again in the sandbox: %s", std::strerror(errno));
+            return 1;
+        }
+
         // Old apps have no state to restore, and tabs and restoration both
         // change how their windows behave.
         [NSUserDefaults.standardUserDefaults registerDefaults:@{@"ApplePersistenceIgnoreState" : @YES}];
@@ -310,7 +321,6 @@ int main(int argc, char **argv) {
             sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
             sigaction(sig, &sa, nullptr);
         }
-        b32::app::enterSandbox(bundle.bundlePath);
         rt.load(path.fileSystemRepresentation);
         b32::log("loaded %s", path.fileSystemRepresentation);
 
