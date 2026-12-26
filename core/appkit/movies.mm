@@ -1455,6 +1455,8 @@ B32_THUNK(_GetMediaLanguage) {
 + (void)enterQTKitOnThreadDisablingThreadSafetyProtection {}
 + (void)exitQTKitOnThread {}
 + (BOOL)canInitWithFile:(NSString *)path { return [[NSFileManager defaultManager] isReadableFileAtPath:path]; }
++ (BOOL)canInitWithURL:(NSURL *)url { return url.isFileURL ? [self canInitWithFile:url.path] : url != nil; }
++ (BOOL)canInitWithPasteboard:(id)pasteboard { return NO; }
 + (id)movieWithFile:(NSString *)path error:(NSError **)error { return [[[self alloc] initWithFile:path error:error] autorelease]; }
 + (id)movieWithURL:(NSURL *)url error:(NSError **)error { return [[[self alloc] initWithURL:url error:error] autorelease]; }
 - (id)initWithFile:(NSString *)path error:(NSError **)error {

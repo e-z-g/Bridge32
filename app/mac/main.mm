@@ -290,6 +290,13 @@ int main(int argc, char **argv) {
         // A fault in the host's own code (Bridge32's, AppKit's) is logged with the host's stack before the process
         // dies as it would have: macOS parses such a crash and often keeps no report (TouchFly's segfault in
         // showWindowPixels, Spec Ops at 41 s, 8 December 2026), and the run's log said nothing.
+        // The handler has a stack of its own, for a main thread that has run out of its: without one the process ends
+        // with nothing said (Annotation Transcriber).
+        static char handlerStack[256 * 1024];
+        stack_t alternate = {};
+        alternate.ss_sp = handlerStack;
+        alternate.ss_size = sizeof handlerStack;
+        sigaltstack(&alternate, nullptr);
         for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) {
             struct sigaction sa = {};
             sa.sa_sigaction = [](int sig, siginfo_t *info, void *context) {

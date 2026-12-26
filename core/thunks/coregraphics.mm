@@ -471,8 +471,7 @@ constexpr CFunction kCoreGraphics[] = {
     {"CFCharacterSetCreateMutable", "o:o"}, {"CFCharacterSetAddCharactersInRange", "v:ozz"},
     {"CFCharacterSetInvert", "v:o"}, {"CFRunLoopCopyAllModes", "o:o"}, {"CFSetAddValue", "v:oo"},
     {"CFSetContainsValue", "B:oo"}, {"CGContextReplacePathWithStrokedPath", "v:o"},
-    {"CGImageCreateWithMask", "o:oo"}, {"CFGetRetainCount", "i:o"},
-    {"CGPDFDocumentCreateWithProvider", "o:o"}, {"CGPDFDocumentGetPage", "o:oz"},
+    {"CGImageCreateWithMask", "o:oo"},    {"CGPDFDocumentCreateWithProvider", "o:o"}, {"CGPDFDocumentGetPage", "o:oz"},
     {"CGPDFDocumentRelease", "v:o"}, {"CGPDFDocumentRetain", "o:o"}, {"CGContextDrawPDFPage", "v:oo"},
 };
 }  // namespace

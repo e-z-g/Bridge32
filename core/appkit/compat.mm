@@ -3,6 +3,7 @@
 // on the host, and stand in as views and objects that show nothing.
 
 #import <AppKit/AppKit.h>
+#include <objc/runtime.h>
 #import <AVFoundation/AVFoundation.h>
 
 // "A new flipped, non-opaque view" (AppKit's release notes for Mac OS X 10.1, in reference/apple-docs): SDL 1.2.11
@@ -142,6 +143,59 @@
 - (BOOL)areZoomButtonsVisible { return NO; }
 @end
 
+// Today's AppKit follows the application's mainWindow by key-value observing as a document is made. A delegate whose
+// -application:delegateHandlesKey: is YES for every key is given that key too, and one with no such property raises
+// (Annotation Edit, Annotation Transcriber, zeitAnker Teletext). The application answers for its own windows.
+namespace {
+id (*hostApplicationValueForKey)(id, SEL, NSString *);
+id applicationValueForKey(id self, SEL _cmd, NSString *key) {
+    if (([key isEqualToString:@"mainWindow"] || [key isEqualToString:@"keyWindow"]) &&
+        ![((NSApplication *)self).delegate respondsToSelector:NSSelectorFromString(key)])
+        return [key isEqualToString:@"mainWindow"] ? ((NSApplication *)self).mainWindow : ((NSApplication *)self).keyWindow;
+    return hostApplicationValueForKey(self, _cmd, key);
+}
+[[maybe_unused]] const bool applicationAnswers = [] {
+    Method m = class_getInstanceMethod([NSApplication class], @selector(valueForKey:));
+    hostApplicationValueForKey = reinterpret_cast<id (*)(id, SEL, NSString *)>(method_getImplementation(m));
+    class_replaceMethod([NSApplication class], @selector(valueForKey:), reinterpret_cast<IMP>(applicationValueForKey), "@@:@");
+    return true;
+}();
+}  // namespace
+
+// QTKit's camera view, which a nib can hold (Transcriva). There is no capture here, so it stays empty.
+@interface QTCaptureView : NSView {
+    id session_, delegate_;
+    NSColor *color_;
+}
+@end
+@implementation QTCaptureView
+- (void)dealloc {
+    [session_ release];
+    [color_ release];
+    [super dealloc];
+}
+- (id)captureSession { return session_; }
+- (void)setCaptureSession:(id)session {
+    [session retain];
+    [session_ release];
+    session_ = session;
+}
+- (id)delegate { return delegate_; }
+- (void)setDelegate:(id)delegate { delegate_ = delegate; }
+- (NSColor *)fillColor { return color_; }
+- (void)setFillColor:(NSColor *)color {
+    [color retain];
+    [color_ release];
+    color_ = color;
+}
+- (BOOL)preservesAspectRatio { return YES; }
+- (void)setPreservesAspectRatio:(BOOL)preserves {}
+- (NSArray *)availableVideoPreviewConnections { return @[]; }
+- (id)videoPreviewConnection { return nil; }
+- (void)setVideoPreviewConnection:(id)connection {}
+- (NSRect)previewBounds { return self.bounds; }
+@end
+
 @interface QTMovie : NSObject
 @end
 @implementation QTMovie
@@ -156,7 +210,6 @@
 // source and destination with plain stores into what are __weak ivars now, so the connector
 // reads them back as nil and the nib's outlets and actions never connect. Each is stored again
 // as the weak reference it is meant to be.
-#include <objc/runtime.h>
 
 #include "core/Log.h"
 

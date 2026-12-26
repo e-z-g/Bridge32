@@ -86,7 +86,8 @@ B32_THUNK(_launchJavaApplication) {
     if ([name isKindOfClass:[NSString class]]) args.push_back(std::string("-Xdock:name=") + name.UTF8String);
     for (NSString *option in strings(java[@"VMOptions"]))
         for (NSString *word in [expand(option, java, bundle) componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet])
-            if (word.length) args.push_back(word.UTF8String);
+            // -d32 asks for a 32-bit Java, which today's has not (Zipeg, Blocks That Matter's launcher).
+            if (word.length && ![word isEqualToString:@"-d32"]) args.push_back(word.UTF8String);
     NSMutableArray *classPath = [NSMutableArray array];
     for (NSString *entry in strings(java[@"ClassPath"])) [classPath addObject:expand(entry, java, bundle)];
     if (classPath.count) {

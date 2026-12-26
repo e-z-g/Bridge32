@@ -762,6 +762,14 @@ B32_THUNK(___CFRangeMake) {
     c.ret64(uint64_t(location) | (uint64_t(length) << 32));
 }
 B32_THUNK(__CFGetTSD) { c.ret(0); }
+// CFIndex CFGetRetainCount(CFTypeRef): of a window, control, menu or toolbar item 1, as none is counted here (wxWidgets
+// 2.8's toolbars, in pgAdmin III and Aria Maestosa).
+B32_THUNK(_CFGetRetainCount) {
+    GuestAddr object = c.args.ptr();
+    if (!object || isCarbonObject(object)) return c.ret(object ? 1 : 0);
+    CFTypeRef host = (CFTypeRef)c.rt.bridge().toHost(object);
+    c.ret(host ? uint32_t(CFGetRetainCount(host)) : 0);
+}
 // Boolean CFNetServiceSetClient(service, callback, context): a callback of Bridge32's, which does nothing. CFNetwork
 // crashes in CFNetServiceScheduleWithRunLoop for a service with none (XBMC).
 B32_THUNK(_CFNetServiceSetClient) {
@@ -1072,3 +1080,18 @@ B32_THUNK(_CompareString) {
 }
 // Boolean IsControlHilited(ControlRef): the hilite is a pressed part, and none stays pressed between calls.
 B32_THUNK(_IsControlHilited) { c.ret(0); }
+// OSStatus HIShapeGetAsQDRgn(HIShapeRef, RgnHandle): the shape's bounds as the region (wxWidgets).
+B32_THUNK(_HIShapeGetAsQDRgn) {
+    auto shape = ref<HIShapeRef>(c);
+    uint32_t region = c.args.u32();
+    CGRect bounds = CGRectZero;
+    if (shape) HIShapeGetBounds(shape, &bounds);
+    other(c, "_SetRectRgn", {region, uint32_t(int32_t(CGRectGetMinX(bounds))), uint32_t(int32_t(CGRectGetMinY(bounds))),
+                             uint32_t(int32_t(CGRectGetMaxX(bounds))), uint32_t(int32_t(CGRectGetMaxY(bounds)))});
+    c.ret(0);
+}
+// OSStatus TXNGetDataEncoded(TXNObject, TXNOffset start, TXNOffset end, Handle *, TXNDataType): TXNGetData's UTF-16.
+B32_THUNK(_TXNGetDataEncoded) {
+    uint32_t object = c.args.u32(), start = c.args.u32(), end = c.args.u32(), out = c.args.u32();
+    c.ret(other(c, "_TXNGetData", {object, start, end, out}));
+}

@@ -1348,6 +1348,10 @@ B32_THUNK(_CFStringGetBytes) {
     CFIndex maxLength = c.args.i32();
     GuestAddr used = c.args.ptr();
     CFIndex usedLength = 0;
+    // A range past the string's end stops there. Today's CoreFoundation throws for a short string (Paint it!).
+    CFIndex length = string ? CFStringGetLength(string) : 0;
+    r.location = std::clamp<CFIndex>(r.location, 0, length);
+    r.length = std::clamp<CFIndex>(r.length, 0, length - r.location);
     CFIndex converted = CFStringGetBytes(string, r, encoding, lossByte, external,
                                          buffer ? c.mem.ptr<UInt8>(buffer) : nullptr, maxLength, &usedLength);
     if (used) c.mem.write<int32_t>(used, int32_t(usedLength));

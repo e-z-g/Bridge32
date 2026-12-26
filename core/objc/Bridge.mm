@@ -126,8 +126,11 @@ void shadowSetValueForUndefinedKey(id self, SEL _cmd, id value, NSString *key) {
     const GuestIvar *ivar = bridge.ivarForKey(cls, [key UTF8String]);
     if (!ivar || ivar->type.empty() || ivar->type[0] != '@') {
         // Not ours: let the first real host superclass raise as usual.
+        // The first class above whose method is not this one. The object's class can be KVO's own subclass of a guest
+        // class, which is no shadow class and inherits this method (Annotation Transcriber ran out of stack here).
         Class super = object_getClass(self);
-        while (bridge.isShadowClass(super)) super = class_getSuperclass(super);
+        IMP here = class_getMethodImplementation(super, _cmd);
+        while (super && (bridge.isShadowClass(super) || class_getMethodImplementation(super, _cmd) == here)) super = class_getSuperclass(super);
         struct objc_super sup{self, super};
         reinterpret_cast<void (*)(struct objc_super *, SEL, id, NSString *)>(objc_msgSendSuper)(&sup, _cmd, value, key);
         return;
@@ -150,8 +153,11 @@ id shadowValueForUndefinedKey(id self, SEL _cmd, NSString *key) {
     ClassInfo *cls = bridge.classOf(guestSelf);
     const GuestIvar *ivar = bridge.ivarForKey(cls, [key UTF8String]);
     if (!ivar || ivar->type.empty()) {
+        // The first class above whose method is not this one. The object's class can be KVO's own subclass of a guest
+        // class, which is no shadow class and inherits this method (Annotation Transcriber ran out of stack here).
         Class super = object_getClass(self);
-        while (bridge.isShadowClass(super)) super = class_getSuperclass(super);
+        IMP here = class_getMethodImplementation(super, _cmd);
+        while (super && (bridge.isShadowClass(super) || class_getMethodImplementation(super, _cmd) == here)) super = class_getSuperclass(super);
         struct objc_super sup{self, super};
         return reinterpret_cast<id (*)(struct objc_super *, SEL, NSString *)>(objc_msgSendSuper)(&sup, _cmd, key);
     }
