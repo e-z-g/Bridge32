@@ -133,6 +133,10 @@ inline void enterSandbox(NSString *bundlePath) {
                    ")\n  (literal \"/bin/launchctl\")\n  (literal \"/usr/bin/open\")\n  (literal \"/usr/bin/osascript\")"
                    "\n  (literal \"/usr/sbin/installer\"))\n";
     }
+    // B32_SANDBOX_NO_GAME_CENTER=1, for test runs: GameKit finds no Game Center service, so a test's play adds no
+    // achievements or scores to the account signed in on the Mac. Starbase Gunship signed in and read that account's
+    // achievements (26 December 2026).
+    if (getenv("B32_SANDBOX_NO_GAME_CENTER")) profile += "(deny mach-lookup (global-name \"com.apple.gamed\"))\n";
 
     char *error = nullptr;
     if (sandbox_init(profile.c_str(), 0, &error) != 0) {
