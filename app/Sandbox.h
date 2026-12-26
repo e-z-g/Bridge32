@@ -11,7 +11,9 @@
 #pragma once
 
 #import <Foundation/Foundation.h>
+#include <pwd.h>
 #include <sandbox.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <string>
 
@@ -119,6 +121,18 @@ inline void enterSandbox(NSString *bundlePath) {
     // B32_SANDBOX_OFFLINE=1: no connections out over IP, for a test run of a program as it is with no network
     // (CountRun's score server answers with an error page the game draws as its table).
     if (getenv("B32_SANDBOX_OFFLINE")) profile += "(deny network-outbound (remote ip))\n";
+    // B32_SANDBOX_NO_PROGRAMS=1, for test runs: none of the Mac's installed programs is started, nor the tools that
+    // reach other programs or start services. Google's Music Manager entered itself with the Mac's Google updater
+    // (26 December 2026). The home folder is the account's, whatever HOME is for the run.
+    if (getenv("B32_SANDBOX_NO_PROGRAMS")) {
+        const struct passwd *account = getpwuid(getuid());
+        NSString *own = account && account->pw_dir ? @(account->pw_dir) : home;
+        profile += "(deny process-exec\n  (subpath \"/Applications\")\n  (subpath \"/Library/Google\")\n  (subpath " +
+                   sandboxQuote([own stringByAppendingPathComponent:@"Applications"]) + ")\n  (subpath " +
+                   sandboxQuote([own stringByAppendingPathComponent:@"Library"]) +
+                   ")\n  (literal \"/bin/launchctl\")\n  (literal \"/usr/bin/open\")\n  (literal \"/usr/bin/osascript\")"
+                   "\n  (literal \"/usr/sbin/installer\"))\n";
+    }
 
     char *error = nullptr;
     if (sandbox_init(profile.c_str(), 0, &error) != 0) {
