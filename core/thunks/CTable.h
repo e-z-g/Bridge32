@@ -44,6 +44,9 @@ using LibraryLoader = void *(*)();
 // library on first call.
 void registerCFunctions(const CFunction *functions, size_t count, LibraryLoader library, bool fallback = false);
 
+// The thunk of every function so registered.
+ThunkFn cTableThunk();
+
 // Whether a buffer is bound for 'a' (array) or 'e' (element) pointers;
 // installed by the GL module.
 using BufferBoundQuery = bool (*)(char code);

@@ -157,9 +157,21 @@ public:
     virtual bool deliverSignal(int sig) { (void)sig; return false; }
 
 protected:
+    bool inHook_ = false;
     // Serves the call with this stub index, as run() does after a trap (a CPU that serves some from inside its
     // emulator calls it from there).
     void serve(uint32_t index) { handler_(*this, index); }
+    void serveInHook(uint32_t index) {
+        inHook_ = true;
+        handler_(*this, index);
+        inHook_ = false;
+    }
+
+public:
+    // Whether the call being served is inside the emulator, where it must not block, run guest code or move the PC.
+    bool inHook() const { return inHook_; }
+
+protected:
 
     // Executes until a thunk trap; returns its index. The PC is left where
     // the trap's stub continues (its return instruction).

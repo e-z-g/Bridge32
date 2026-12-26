@@ -412,6 +412,12 @@ B32_THUNK(_pthread_mutex_lock) {
     if (traceLocks) log("locked 0x%08x (thread %p)", m, (void *)pthread_self());
     c.ret(0);
 }
+InHook b32::tryMutexLockInHook(Call &c) {
+    GuestAddr m = c.args.ptr();
+    if (traceLocks || !c.mem.isMapped(m) || !mutexAt(c, m).try_lock()) return InHook::Leave;
+    c.ret(0);
+    return InHook::Done;
+}
 B32_THUNK(_pthread_mutex_trylock) { c.ret(mutexAt(c, c.args.ptr()).try_lock() ? 0 : EBUSY); }
 B32_THUNK(_pthread_mutex_unlock) {
     GuestAddr m = c.args.ptr();

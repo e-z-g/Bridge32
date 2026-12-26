@@ -584,6 +584,8 @@ void ensureCurrentContext() {
 // context is current, and they were lost, leaving clear parts of sprites black.
 const int kBeforeGLHook = (b32::setBeforeGLCall(ensureCurrentContext), 0);
 }  // namespace
+// openGLContext can be the program's method, and makeCurrentContext can call its code: not from inside the emulator.
+b32::InHook b32::tryGLInHook(Call &) { return CGLGetCurrentContext() ? InHook::Serve : InHook::Leave; }
 // void glTexImage2D(target, level, internal, width, height, border, format, type, pixels).
 // B32_DUMP_TEXTURES=folder writes each level-0 upload there as it was handed over, widened to 8-bit RGBA, as
 // <n>_<width>x<height>_<format>_<type>.png: whether a texture is wrong before or after the GL.

@@ -59,14 +59,41 @@ struct Prepared {
     std::string args;
     ffi_cif cif;
     std::vector<ffi_type *> types;
+    bool registers = false;  // called through callInRegisters
 };
+
+#if defined(__arm64__)
+// On arm64 a function's integer and pointer arguments go in x0 to x7 and its floats in s0 to s7, each counted by
+// itself, and a function ignores the registers it has no argument for. So one call with six of each serves every
+// signature that fits, without libffi building a frame from its description: most of GL's, many thousand times a frame.
+constexpr size_t kInts = 6, kFloats = 6;
+bool fitsRegisters(char ret, const std::string &args) {
+    static const bool off = getenv("B32_NO_DIRECT_CALLS") != nullptr;
+    if (off || !std::strchr("viuC", ret)) return false;
+    size_t ints = 0, floats = 0;
+    for (char a : args) {
+        if (a == 'f') floats++;
+        else if (std::strchr("iuCpae", a)) ints++;
+        else return false;
+    }
+    return ints <= kInts && floats <= kFloats;
+}
+uint64_t callInRegisters(void *fn, const uint64_t *x, const float *s) {
+    using Fn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, float, float, float, float, float, float);
+    return reinterpret_cast<Fn>(fn)(x[0], x[1], x[2], x[3], x[4], x[5], s[0], s[1], s[2], s[3], s[4], s[5]);
+}
+#endif
 
 std::mutex lock;
 std::unordered_map<const char *, Prepared *> preparedByName;  // keyed by the thunk entry's name pointer
 
 Prepared &prepare(Call &c) {
+    if (void *known = c.cache ? c.cache->load(std::memory_order_acquire) : nullptr) return *static_cast<Prepared *>(known);
     std::lock_guard guard(lock);
-    if (auto it = preparedByName.find(c.name); it != preparedByName.end()) return *it->second;
+    if (auto it = preparedByName.find(c.name); it != preparedByName.end()) {
+        if (c.cache) c.cache->store(it->second, std::memory_order_release);
+        return *it->second;
+    }
     const Description &d = descriptions().at(c.name);
     auto *p = new Prepared;
     p->ret = d.function->sig[0];
@@ -76,7 +103,11 @@ Prepared &prepare(Call &c) {
     for (char a : p->args) p->types.push_back(ffiFor(a));
     if (ffi_prep_cif(&p->cif, FFI_DEFAULT_ABI, unsigned(p->types.size()), ffiFor(p->ret), p->types.data()) != FFI_OK)
         fatal("libffi rejected %s", d.function->name);
+#if defined(__arm64__)
+    p->registers = fitsRegisters(p->ret, p->args);
+#endif
     preparedByName[c.name] = p;
+    if (c.cache) c.cache->store(p, std::memory_order_release);
     return *p;
 }
 
@@ -95,6 +126,31 @@ BeforeGLCall beforeGL = nullptr;
 void cThunk(Call &c) {
     if (beforeGL && c.name[0] == '_' && c.name[1] == 'g' && c.name[2] == 'l') beforeGL();
     Prepared &p = prepare(c);
+#if defined(__arm64__)
+    static const bool debugging = getenv("B32_TRACE_ARGS") || getenv("B32_GL_ERRORS");
+    if (p.registers && !debugging) {
+        uint64_t x[kInts] = {};
+        float s[kFloats] = {};
+        size_t ints = 0, floats = 0;
+        for (char a : p.args) {
+            if (a == 'f') {
+                s[floats++] = c.args.f32();
+                continue;
+            }
+            uint32_t word = c.args.u32();
+            switch (a) {
+            case 'C': x[ints++] = uint8_t(word); break;
+            case 'p': x[ints++] = word ? uint64_t(c.mem.ptr<void>(word)) : 0; break;
+            case 'a': case 'e': x[ints++] = uint64_t(pointerOrOffset(c, word, a)); break;
+            default: x[ints++] = word; break;
+            }
+        }
+        uint64_t result = callInRegisters(p.fn, x, s);
+        if (p.ret == 'C') c.ret(uint8_t(result));
+        else if (p.ret != 'v') c.ret(uint32_t(result));
+        return;
+    }
+#endif
     union Value {
         int32_t i;
         uint32_t u;
@@ -279,6 +335,7 @@ void registerCFunctions(const CFunction *functions, size_t count, LibraryLoader 
     }
 }
 
+ThunkFn cTableThunk() { return cThunk; }
 void setBufferBoundQuery(BufferBoundQuery query) { bufferBound = query; }
 void setBeforeGLCall(BeforeGLCall hook) { beforeGL = hook; }
 

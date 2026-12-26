@@ -635,7 +635,7 @@ void UnicornCpu::findRegisters() {
 void UnicornCpu::onSysenter(uc_struct *, void *self) {
     auto *cpu = static_cast<UnicornCpu *>(self);
     uint32_t eax = cpu->reg(EAX);
-    if ((eax & ~(arch::kHookIndexLimit - 1)) == arch::kHookTag) cpu->serve(eax & (arch::kHookIndexLimit - 1));
+    if ((eax & ~(arch::kHookIndexLimit - 1)) == arch::kHookTag) cpu->serveInHook(eax & (arch::kHookIndexLimit - 1));
 }
 
 uint32_t UnicornCpu::reg(int n) const {

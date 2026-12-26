@@ -482,6 +482,10 @@ uint64_t machTicks(uint64_t micros) {
     return micros * 1000 * base.denom / base.numer;
 }
 }  // namespace
+bool b32::timerSignalDue() {
+    return timerArmed.load(std::memory_order_relaxed) && pthread_equal(pthread_self(), timerThread) &&
+           mach_absolute_time() >= timerNext.load(std::memory_order_relaxed);
+}
 void b32::deliverDueTimerSignal(Cpu &cpu) {
     if (!timerArmed.load(std::memory_order_relaxed) || !pthread_equal(pthread_self(), timerThread)) return;
     uint64_t now = mach_absolute_time(), next = timerNext.load(std::memory_order_relaxed);

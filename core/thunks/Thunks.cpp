@@ -1,4 +1,5 @@
 #include "Thunks.h"
+#include "CTable.h"
 
 #include <dlfcn.h>
 #include <algorithm>
@@ -86,11 +87,44 @@ ThunkTable::ThunkTable(GuestMemory &mem) : mem_(mem) {
     arch::writeSentinel(mem_, layout::kSentinel);
 }
 
+// The GL calls that only set state or pass a vertex: a program makes hundreds for each object it draws (Unity 3 sets
+// every shader value with a call: A Slower Speed of Light made 200,000 GL calls a second, half its calls). Drawing,
+// uploads and queries are not here, since they can wait for the graphics processor. Only calls of the table
+// (CTable.mm) count: one with a thunk written by hand may do more.
+static bool glStateCall(const std::string &symbol) {
+#if defined(B32_GUEST_I386)
+    if (symbol.compare(0, 3, "_gl")) return false;
+    static const std::set<std::string> names = {
+        "ProgramLocalParameter4f", "ProgramLocalParameter4fv", "ProgramLocalParameters4fv", "ProgramEnvParameter4f",
+        "ProgramEnvParameter4fv", "ProgramEnvParameters4fv", "BindProgram", "MatrixMode", "LoadMatrixf", "LoadMatrixd",
+        "MultMatrixf", "MultMatrixd", "LoadIdentity", "PushMatrix", "PopMatrix", "Translatef", "Translated", "Rotatef",
+        "Rotated", "Scalef", "Scaled", "ActiveTexture", "BindBuffer", "BindTexture", "Enable", "Disable", "BlendFunc",
+        "BlendFuncSeparate", "BlendEquation", "DepthMask", "DepthFunc", "AlphaFunc", "ColorMask", "CullFace",
+        "FrontFace", "ShadeModel", "StencilFunc", "StencilOp", "StencilMask", "PolygonOffset", "TexEnvi", "TexEnvf",
+        "TexEnvfv", "TexEnviv", "TexGeni", "TexGenfv", "Materialf", "Materialfv", "Lightf", "Lightfv", "Fogf", "Fogfv",
+        "Fogi", "Color3f", "Color3fv", "Color3ub", "Color4f", "Color4fv", "Color4ub", "Color4ubv", "Normal3f",
+        "Normal3fv", "TexCoord2f", "TexCoord2fv", "TexCoord2i", "MultiTexCoord2f", "MultiTexCoord2fv", "Vertex2f",
+        "Vertex2fv", "Vertex2i", "Vertex2d", "Vertex3f", "Vertex3fv", "Vertex3d", "Begin", "UseProgram",
+        "UseProgramObject", "Uniform1f", "Uniform2f", "Uniform3f", "Uniform4f", "Uniform1i", "Uniform1fv", "Uniform2fv",
+        "Uniform3fv", "Uniform4fv", "Uniform1iv", "UniformMatrix3fv", "UniformMatrix4fv", "VertexPointer",
+        "TexCoordPointer", "ColorPointer", "VertexAttribPointer", "EnableVertexAttribArray", "DisableVertexAttribArray",
+    };
+    std::string name = symbol.substr(3);
+    if (name.size() > 3 && (!name.compare(name.size() - 3, 3, "ARB") || !name.compare(name.size() - 3, 3, "EXT")))
+        name.resize(name.size() - 3);
+    return names.count(name) && ThunkRegistry::find(symbol) == cTableThunk();
+#else
+    (void)symbol;
+    return false;
+#endif
+}
+
 // Calls served from inside the emulator, without leaving it (arch::writeThunkStub's inHook): leaving and entering
 // again cost more than the call itself, and a game makes millions a second (Shank 2's strcmp, memcmp, gettimeofday,
 // memmove, malloc and free were most of its main thread's time). Only short calls that never block (a thread waiting
 // there counts as running guest code, and a suspend would wait for it), never run guest code, never move the PC and
-// never throw. B32_HOOK_CALLS=0 serves every call by leaving the emulator, as before.
+// never throw. A call that does so only at times has a check first (HookTry) and goes to its ordinary stub then.
+// B32_HOOK_CALLS=0 serves every call by leaving the emulator, as before.
 static bool servedInHook(const std::string &symbol) {
     static const bool on = [] {
         const char *v = getenv("B32_HOOK_CALLS");
@@ -103,8 +137,27 @@ static bool servedInHook(const std::string &symbol) {
         // Torque's string table hashes each name through __tolower, a character at a time, and its mutexes ask
         // pthread_self and pthread_equal on each lock: two million calls a second in The Cat and the Coup.
         "___tolower", "___toupper", "_tolower", "_toupper", "_pthread_equal", "_atoi", "_strcat",
+        // Unity's: its reference counts, its locks and its scripts' mathematics.
+        "_OSAtomicAdd32", "_OSAtomicAdd32Barrier", "_OSAtomicIncrement32", "_OSAtomicIncrement32Barrier",
+        "_OSAtomicDecrement32", "_OSAtomicDecrement32Barrier", "_OSAtomicAnd32", "_OSAtomicAnd32Barrier",
+        "_OSAtomicOr32", "_OSAtomicOr32Barrier", "_OSAtomicCompareAndSwap32", "_OSAtomicCompareAndSwap32Barrier",
+        "_OSAtomicCompareAndSwapPtr", "_OSAtomicCompareAndSwapPtrBarrier", "_OSAtomicCompareAndSwapInt",
+        "_OSAtomicCompareAndSwapIntBarrier", "_OSAtomicCompareAndSwapLong", "_OSAtomicCompareAndSwapLongBarrier",
+        "_OSMemoryBarrier", "_OSSpinLockTry", "_OSSpinLockUnlock", "_pthread_mutex_lock", "_pthread_mutex_trylock",
+        "_pthread_mutex_unlock", "_sinf", "_cosf", "_tanf", "_asinf", "_acosf", "_atanf", "_atan2f", "_sqrtf",
+        "_floorf", "_ceilf", "_powf", "_fmodf", "_expf", "_logf", "_sin", "_cos", "_tan", "_asin", "_acos", "_atan",
+        "_atan2", "_sqrt", "_floor", "_ceil", "_pow", "_fmod", "_exp", "_log",
     };
-    return on && names.count(symbol);
+    return on && arch::kServesInHook && (names.count(symbol) || glStateCall(symbol));
+}
+
+// The entry's check before it is served in the hook, for a call that can't always be.
+static HookTry hookTryFor(const std::string &symbol) {
+    if (symbol == "_pthread_mutex_lock") return tryMutexLockInHook;
+#if defined(B32_GUEST_I386)
+    if (glStateCall(symbol)) return tryGLInHook;
+#endif
+    return nullptr;
 }
 
 GuestAddr ThunkTable::stubFor(const std::string &symbol) {
@@ -119,8 +172,22 @@ GuestAddr ThunkTable::stubFor(const std::string &symbol) {
         Entry *e = entry(index);
         e->name = symbol;
         e->fn = ThunkRegistry::find(symbol);
-        count_.store(index + 1, std::memory_order_release);
-        arch::writeThunkStub(mem_, layout::kStubBase + index * arch::kThunkStubSize, index, e->fn && servedInHook(symbol));
+        bool inHook = e->fn && servedInHook(symbol);
+        if (inHook) {
+            // The ordinary stub is another entry, right after, with the same thunk. byName_ has only the first.
+            uint32_t other = index + 1;
+            if ((other + 1) * arch::kThunkStubSize > layout::kStubRegionSize || other / kChunk >= kMaxChunks) fatal("out of thunk stubs");
+            if (!chunks_[other / kChunk].load(std::memory_order_relaxed))
+                chunks_[other / kChunk].store(new Entry[kChunk], std::memory_order_release);
+            Entry *o = entry(other);
+            o->name = symbol;
+            o->fn = e->fn;
+            e->tryInHook = hookTryFor(symbol);
+            e->ordinary = layout::kStubBase + other * arch::kThunkStubSize;
+            arch::writeThunkStub(mem_, e->ordinary, other, false);
+        }
+        count_.store(index + (inHook ? 2 : 1), std::memory_order_release);
+        arch::writeThunkStub(mem_, layout::kStubBase + index * arch::kThunkStubSize, index, inHook);
     }
     return layout::kStubBase + index * arch::kThunkStubSize;
 }
@@ -151,7 +218,22 @@ void ThunkTable::dispatch(Runtime &rt, Cpu &cpu, uint32_t index) {
             log("thunk calls, last %llu:%s", (unsigned long long)countEvery, text.c_str());
         }
     }
-    deliverDueTimerSignal(cpu);
+    if (cpu.inHook()) {
+        // Back to the ordinary stub, in front of the caller's return address: the hook's stub ends with a ret.
+        auto leave = [&] {
+            cpu.setSp(cpu.sp() - 4);
+            mem_.write<uint32_t>(cpu.sp(), e->ordinary);
+        };
+        if (timerSignalDue()) return leave();
+        if (e->tryInHook) {
+            Call call{rt, cpu, rt.mem(), rt.heap(), Args(cpu), e->name.c_str(), &e->cache};
+            InHook how = e->tryInHook(call);
+            if (how == InHook::Leave) return leave();
+            if (how == InHook::Done) return;
+        }
+    } else {
+        deliverDueTimerSignal(cpu);
+    }
     fn = e->fn;
     name = e->name.c_str();
     forward = e->forward.load(std::memory_order_relaxed);
@@ -197,7 +279,7 @@ void ThunkTable::dispatch(Runtime &rt, Cpu &cpu, uint32_t index) {
         for (const std::string &part : traced) hit = hit || strstr(name, part.c_str());
         if (hit) log("%s from 0x%08x", name, cpu.returnAddress());
     }
-    Call call{rt, cpu, rt.mem(), rt.heap(), Args(cpu), name};
+    Call call{rt, cpu, rt.mem(), rt.heap(), Args(cpu), name, &e->cache};
     // B32_WATCH_HOST=address (hex): the guest word there is read before and after each import served here, and a
     // change logged with the import's name and caller: host writes into guest memory, which B32_WATCH_WRITES (the
     // CPU's) doesn't see. Katawa Shoujo's interpreter lock was overwritten this way.

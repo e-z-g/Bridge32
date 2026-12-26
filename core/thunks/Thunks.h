@@ -120,6 +120,7 @@ struct Call {
     GuestHeap &heap;
     Args args;
     const char *name;
+    std::atomic<void *> *cache = nullptr;  // the import's, for what its thunk looks up by name (CTable.mm)
 
     void ret(uint32_t v) { cpu.setResult(v); }
     void ret64(uint64_t v) { cpu.setResult64(v); }
@@ -147,6 +148,15 @@ private:
 };
 
 using ThunkFn = void (*)(Call &);
+
+// What a call about to be served inside the emulator needs: Serve it as usual, nothing more when it is Done, or
+// Leave, for a call that would block or run guest code now. That one goes on to the import's ordinary stub.
+enum class InHook { Serve, Done, Leave };
+using HookTry = InHook (*)(Call &);
+// GL calls: Leave while no context is current, as finding one can run guest code (opengl.mm).
+InHook tryGLInHook(Call &c);
+// pthread_mutex_lock: Done when the mutex was free (pthread.cpp).
+InHook tryMutexLockInHook(Call &c);
 
 // Static registry filled by B32_THUNK definitions across the thunk files.
 struct ThunkRegistry {
@@ -206,6 +216,9 @@ private:
         ThunkFn fn = nullptr;
         std::atomic<GuestAddr> forward{0};  // a guest function found for it after it was bound (see dispatch)
         std::atomic<uint64_t> calls{0};     // with B32_COUNT_THUNKS
+        std::atomic<void *> cache{nullptr};  // Call::cache
+        HookTry tryInHook = nullptr;        // for a call served inside the emulator that can't always be
+        GuestAddr ordinary = 0;             // the import's other stub, which leaves the emulator
     };
     // Every call from the guest reads its entry, from many threads at once, so reading takes no lock: entries are
     // filled in under lock_ and published by count_, in chunks that never move. A mutex taken for each read made
@@ -281,6 +294,7 @@ void noteForkChildWaits();
 // A virtual or profiling interval timer the guest armed (setitimer): its signal goes to the guest's handler at the
 // first library call the arming thread makes after each period ends. ThunkTable::dispatch asks before every call.
 void deliverDueTimerSignal(Cpu &cpu);
+bool timerSignalDue();
 // A shell command for the host's shell: as given, unless its first word names a program for the
 // guest's CPU, which then runs in a copy of the launcher (spawn.cpp, Mac guests).
 std::string hostShellCommand(const std::string &command);
