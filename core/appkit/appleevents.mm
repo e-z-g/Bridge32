@@ -509,10 +509,11 @@ B32_THUNK(_AECreateAppleEvent) {
 
 // OSStatus AEBuildDesc(AEDesc *, AEBuildError *, const char *format, ...) and AEBuildAppleEvent(class, id, address type,
 // address, its length, returnID, transactionID, AppleEvent *, AEBuildError *, const char *format, ...): the host's, with
-// the arguments its '@'s name (AEHelpers.h) made 64-bit. A lone @ is an AEDesc, or with a type before its bracket a
-// number for the number types and otherwise a pointer to a C string or the data; @@ is a length and a pointer.
+// the arguments its '@'s stand for made 64-bit (Apple's TN2045, table 3). A plain @ is an AEDesc *. Within a type's
+// brackets it is a number for bool, shor, long, sing, doub and exte, a C string for TEXT, and for any other type a
+// length and a pointer, or with @@ a handle.
 namespace {
-std::vector<uint64_t> buildArguments(Call &c, const char *format, std::vector<AEDesc> &descs) {
+std::vector<uint64_t> buildArguments(Call &c, const char *format, std::vector<AEDesc> &descs, std::vector<Handle> &handles) {
     std::vector<uint64_t> words;
     descs.reserve(64);
     std::string type;
@@ -536,8 +537,12 @@ std::vector<uint64_t> buildArguments(Call &c, const char *format, std::vector<AE
             }
         } else if (p[1] == '@') {
             p++;
-            words.push_back(uint64_t(int64_t(c.args.i32())));
-            words.push_back(uint64_t(c.mem.ptr<char>(c.args.ptr())));
+            GuestAddr handle = c.args.ptr(), data = handle ? c.mem.read<uint32_t>(handle) : 0;
+            uint32_t size = handle ? uint32_t(c.cpu.call(c.rt.thunks().stubFor("_GetHandleSize"), {handle})) : 0;
+            Handle copy = NewHandle(Size(size));
+            if (copy && data) std::memcpy(*copy, c.mem.ptr<char>(data), size);
+            handles.push_back(copy);
+            words.push_back(uint64_t(copy));
         } else if (!inside) {
             Borrowed desc(c, c.args.ptr());
             AEDesc copy = {typeNull, nullptr};
@@ -545,10 +550,18 @@ std::vector<uint64_t> buildArguments(Call &c, const char *format, std::vector<AE
             if (descs.size() < 64) descs.push_back(copy);
             words.push_back(uint64_t(&descs.back()));
         } else {
-            static const char *const numbers[] = {"long", "shor", "bool", "type", "enum", "magn", "sing", "keyw", "prop", "sign"};
-            bool number = std::any_of(std::begin(numbers), std::end(numbers), [&](const char *n) { return type == n; });
-            if (number) words.push_back(uint64_t(int64_t(c.args.i32())));
-            else words.push_back(uint64_t(c.mem.ptr<char>(c.args.ptr())));
+            if (type == "bool" || type == "shor" || type == "long") {
+                words.push_back(uint64_t(int64_t(c.args.i32())));
+            } else if (type == "sing" || type == "doub" || type == "exte") {
+                double value = c.args.f64();
+                words.push_back(0);
+                std::memcpy(&words.back(), &value, sizeof value);
+            } else if (type == "TEXT") {
+                words.push_back(uint64_t(c.mem.ptr<char>(c.args.ptr())));
+            } else {
+                words.push_back(uint64_t(int64_t(c.args.i32())));
+                words.push_back(uint64_t(c.mem.ptr<char>(c.args.ptr())));
+            }
         }
     }
     words.push_back(0);
@@ -564,11 +577,13 @@ B32_THUNK(_AEBuildDesc) {
     GuestAddr out = c.args.ptr(), errorOut = c.args.ptr(), format = c.args.ptr();
     const char *text = format ? c.mem.ptr<char>(format) : "";
     std::vector<AEDesc> descs;
-    std::vector<uint64_t> words = buildArguments(c, text, descs);
+    std::vector<Handle> handles;
+    std::vector<uint64_t> words = buildArguments(c, text, descs, handles);
     AEDesc made = {typeNull, nullptr};
     AEBuildError error = {};
     OSStatus err = vAEBuildDesc(&made, &error, text, reinterpret_cast<va_list>(words.data()));
     for (AEDesc &desc : descs) AEDisposeDesc(&desc);
+    for (Handle handle : handles) DisposeHandle(handle);
     writeBuildError(c, errorOut, error);
     if (err == noErr) give(c.rt, made, out);
     c.ret(result(OSErr(err)));
@@ -583,12 +598,14 @@ B32_THUNK(_AEBuildAppleEvent) {
     const char *text = format ? c.mem.ptr<char>(format) : "";
     std::vector<uint8_t> target = guestData(c.mem, addressType, address, length);
     std::vector<AEDesc> descs;
-    std::vector<uint64_t> words = buildArguments(c, text, descs);
+    std::vector<Handle> handles;
+    std::vector<uint64_t> words = buildArguments(c, text, descs, handles);
     AppleEvent event = {typeNull, nullptr};
     AEBuildError error = {};
     OSStatus err = vAEBuildAppleEvent(cls, id, addressType, target.data(), Size(target.size()), returnID, transaction, &event, &error, text,
                                       reinterpret_cast<va_list>(words.data()));
     for (AEDesc &desc : descs) AEDisposeDesc(&desc);
+    for (Handle handle : handles) DisposeHandle(handle);
     writeBuildError(c, errorOut, error);
     if (err == noErr) give(c.rt, event, out);
     c.ret(result(OSErr(err)));

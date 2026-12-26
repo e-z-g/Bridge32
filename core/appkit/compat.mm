@@ -19,9 +19,52 @@
 }
 @end
 
-@interface NSMovieView : NSView
+@interface NSMovieView : NSView {
+    id movie_;
+    float rate_, volume_;
+    BOOL muted_, controller_, editable_;
+}
 @end
 @implementation NSMovieView
+- (void)dealloc {
+    [movie_ release];
+    [super dealloc];
+}
+// A movie is held and not shown. MPEG Streamclip's own drawing goes through QuickTime.
+- (void)setMovie:(id)movie {
+    [movie retain];
+    [movie_ release];
+    movie_ = movie;
+}
+- (id)movie { return movie_; }
+- (void *)movieController { return nullptr; }
+- (NSRect)movieRect { return self.bounds; }
+- (void)start:(id)sender {}
+- (void)stop:(id)sender {}
+- (BOOL)isPlaying { return NO; }
+- (void)gotoPosterFrame:(id)sender {}
+- (void)gotoBeginning:(id)sender {}
+- (void)gotoEnd:(id)sender {}
+- (void)stepForward:(id)sender {}
+- (void)stepBack:(id)sender {}
+- (void)setRate:(float)rate { rate_ = rate; }
+- (float)rate { return rate_; }
+- (void)setVolume:(float)volume { volume_ = volume; }
+- (float)volume { return volume_; }
+- (void)setMuted:(BOOL)muted { muted_ = muted; }
+- (BOOL)isMuted { return muted_; }
+- (void)setLoopMode:(NSInteger)mode {}
+- (NSInteger)loopMode { return 0; }
+- (void)setPlaysSelectionOnly:(BOOL)flag {}
+- (BOOL)playsSelectionOnly { return NO; }
+- (void)setPlaysEveryFrame:(BOOL)flag {}
+- (BOOL)playsEveryFrame { return NO; }
+- (void)showController:(BOOL)show adjustingSize:(BOOL)adjust { controller_ = show; }
+- (BOOL)isControllerVisible { return controller_; }
+- (void)resizeWithMagnification:(float)magnification {}
+- (NSSize)sizeForMagnification:(float)magnification { return self.bounds.size; }
+- (void)setEditable:(BOOL)editable { editable_ = editable; }
+- (BOOL)isEditable { return editable_; }
 @end
 
 // AppKit's private controller of the application menu in Mac OS X 10.0-10.2, which early SDLMain.m makes and hands

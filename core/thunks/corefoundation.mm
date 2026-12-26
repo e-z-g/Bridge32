@@ -1781,8 +1781,7 @@ B32_THUNK(_CFPropertyListCreateXMLData) {
     c.args.ptr();
     id list = plistValue(c, bridge(c).toHost(c.args.ptr()));
     CFDataRef data = list ? CFPropertyListCreateData(nullptr, (CFPropertyListRef)list, kCFPropertyListXMLFormat_v1_0, 0, nullptr) : nullptr;
-    c.ret(data ? bridge(c).toGuest((id)data) : 0);
-    if (data) CFRelease(data);
+    c.ret(data ? bridge(c).toGuest((id)data) : 0);  // the program's to release
 }
 
 // CFPropertyListRef CFPropertyListCreateFromXMLData(CFAllocatorRef, CFDataRef,

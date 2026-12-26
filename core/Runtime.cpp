@@ -766,9 +766,16 @@ size_t Runtime::loadGuestLibrary(const std::string &path) {
         base = segments.front().addr;
     } else {
         uint32_t window = (MachOLoader::span(path) + layout::kLibraryAlignment - 1) & ~(layout::kLibraryAlignment - 1);
-        base = nextLibraryBase_;
-        nextLibraryBase_ += std::max(window, layout::kLibraryAlignment);
-        if (nextLibraryBase_ > layout::heapBase()) fatal("guest libraries have used up their address space");
+        window = std::max(window, layout::kLibraryAlignment);
+        if (nextLibraryBase_ + window <= layout::heapBase()) {
+            base = nextLibraryBase_;
+            nextLibraryBase_ += window;
+        } else {
+            // A program with more than 256 MB of libraries (Aiseesoft's players, PixelConduit): the rest go among the
+            // heap's blocks.
+            base = heap_->alloc(window, layout::kLibraryAlignment);
+            if (!base) fatal("guest libraries have used up their address space");
+        }
     }
     Image lib = makeLoader().load(path, base);
     for (const auto &[name, addr] : lib.exports) libraryExports_.emplace(name, addr);

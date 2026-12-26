@@ -363,6 +363,8 @@ HostCall &hostCall(const std::string &types, const char *selName, const std::str
         a.code = isCFRef(a) ? '@' : a.code;
     }
     if (isCFRef(call->sig.ret) || (cfPointer && call->sig.ret.code == '^')) call->sig.ret.code = '@';
+    // A C++ class with no fields the compiler could describe, "{?=}": nothing to hand over (YoWindow Weather).
+    if (call->sig.ret.code == '{' && call->sig.ret.fields.empty()) call->sig.ret = parseSignature("v8@0:4").ret;
     for (const auto &a : call->sig.args) call->argTypes.push_back(ffiType(a));
     if (ffi_prep_cif(&call->cif, FFI_DEFAULT_ABI, unsigned(call->argTypes.size()), ffiType(call->sig.ret),
                      call->argTypes.data()) != FFI_OK)

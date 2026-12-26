@@ -64,7 +64,6 @@ constexpr b32::CFunction kCalls0[] = {
     {"CGDataProviderGetTypeID", "z:"},  // 7 programs
     {"CGDataProviderRetain", "o:o"},  // 16 programs
     {"CGDisplayCopyColorSpace", "o:Z"},  // 14 programs
-    {"CGDisplayCreateImage", "o:Z"},  // 9 programs
     {"CGDisplayModeGetIODisplayModeID", "i:o"},  // 2 programs
     {"CGDisplayModeIsUsableForDesktopGUI", "C:o"},  // 1 programs
     {"CGDisplayRotation", "d:Z"},  // 1 programs
@@ -549,7 +548,6 @@ constexpr b32::CFunction kCalls5[] = {
     {"CFNetServiceBrowserInvalidate", "v:o"},  // 12 programs
     {"CFNetServiceBrowserScheduleWithRunLoop", "v:ooo"},  // 14 programs
     {"CFNetServiceBrowserUnscheduleFromRunLoop", "v:ooo"},  // 14 programs
-    {"CFNetServiceCancel", "v:o"},  // 15 programs
     {"CFNetServiceCreateCopy", "o:oo"},  // 9 programs
     {"CFNetServiceGetAddressing", "o:o"},  // 13 programs
     {"CFNetServiceGetDomain", "o:o"},  // 3 programs
@@ -559,10 +557,8 @@ constexpr b32::CFunction kCalls5[] = {
     {"CFNetServiceGetTargetHost", "o:o"},  // 3 programs
     {"CFNetServiceGetType", "o:o"},  // 5 programs
     {"CFNetServiceGetTypeID", "z:"},  // 1 programs
-    {"CFNetServiceScheduleWithRunLoop", "v:ooo"},  // 15 programs
     {"CFNetServiceSetProtocolSpecificInformation", "v:oo"},  // 1 programs
     {"CFNetServiceSetTXTData", "C:oo"},  // 2 programs
-    {"CFNetServiceUnscheduleFromRunLoop", "v:ooo"},  // 15 programs
     {"CFNetworkCopyProxiesForAutoConfigurationScript", "o:ooO"},  // 22 programs
     {"CFReadStreamCreateWithFTPURL", "o:oo"},  // 20 programs
     {"CFStreamCreatePairWithSocketToCFHost", "v:ooZOO"},  // 2 programs

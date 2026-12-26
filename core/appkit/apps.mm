@@ -162,9 +162,40 @@ B32_THUNK(_CGContextSetCompositeOperation) {
     int operation = c.args.i32();
     if (set) set(context, operation);
 }
-// CGImageRef CGDisplayCreateImageForRect(CGDirectDisplayID, CGRect): none. macOS asks the user before a program may
-// read the screen.
-B32_THUNK(_CGDisplayCreateImageForRect) { c.ret(0); }
+// CGImageRef CGDisplayCreateImage(CGDirectDisplayID) and CGDisplayCreateImageForRect(CGDirectDisplayID, CGRect). macOS
+// asks the user before a program may read the screen, and gives none until then. The program gets a black picture of the
+// size instead, as Qt's screen shots don't expect none (EasyMeasurer, CropAndNote). With B32_NO_SCREEN_CAPTURE=1, for
+// test runs, the host's call is not made and no question comes up.
+namespace {
+CGImageRef blankPicture(CGRect area) {
+    size_t width = size_t(std::clamp(area.size.width, 1.0, 16384.0)), height = size_t(std::clamp(area.size.height, 1.0, 16384.0));
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef context = CGBitmapContextCreate(nullptr, width, height, 8, 0, space, kCGImageAlphaNoneSkipFirst | uint32_t(kCGBitmapByteOrder32Little));
+    CGColorSpaceRelease(space);
+    CGImageRef image = CGBitmapContextCreateImage(context);
+    CGContextRelease(context);
+    return image;
+}
+void screenPicture(Call &c, uint32_t display, const CGRect *part) {
+    using Whole = CGImageRef (*)(CGDirectDisplayID);
+    using Part = CGImageRef (*)(CGDirectDisplayID, CGRect);
+    CGImageRef image = nullptr;
+    if (!getenv("B32_NO_SCREEN_CAPTURE")) {
+        if (part) {
+            if (auto host = reinterpret_cast<Part>(dlsym(RTLD_DEFAULT, "CGDisplayCreateImageForRect"))) image = host(display, *part);
+        } else if (auto host = reinterpret_cast<Whole>(dlsym(RTLD_DEFAULT, "CGDisplayCreateImage"))) {
+            image = host(display);
+        }
+    }
+    c.ret(guest(c, image ? image : blankPicture(part ? *part : CGDisplayBounds(display))));
+}
+}  // namespace
+B32_THUNK(_CGDisplayCreateImage) { screenPicture(c, c.args.u32(), nullptr); }
+B32_THUNK(_CGDisplayCreateImageForRect) {
+    uint32_t display = c.args.u32();
+    CGRect part = rectArg(c);
+    screenPicture(c, display, &part);
+}
 // CFGregorianDate CFAbsoluteTimeGetGregorianDate(CFAbsoluteTime, CFTimeZoneRef): { SInt32 year; SInt8 month, day, hour,
 // minute; double second }, 16 bytes.
 B32_THUNK(_CFAbsoluteTimeGetGregorianDate) {
@@ -731,8 +762,36 @@ B32_THUNK(___CFRangeMake) {
     c.ret64(uint64_t(location) | (uint64_t(length) << 32));
 }
 B32_THUNK(__CFGetTSD) { c.ret(0); }
-// Boolean CFNetServiceSetClient(service, callback, context): registered, and never called back.
-B32_THUNK(_CFNetServiceSetClient) { c.ret(1); }
+// Boolean CFNetServiceSetClient(service, callback, context): a callback of Bridge32's, which does nothing. CFNetwork
+// crashes in CFNetServiceScheduleWithRunLoop for a service with none (XBMC).
+B32_THUNK(_CFNetServiceSetClient) {
+    auto service = ref<CFNetServiceRef>(c);
+    CFNetServiceClientContext context = {};
+    c.ret(service && CFNetServiceSetClient(service, [](CFNetServiceRef, CFStreamError *, void *) {}, &context) ? 1 : 0);
+}
+B32_THUNK(_CFNetServiceScheduleWithRunLoop) {
+    auto service = ref<CFNetServiceRef>(c);
+    auto loop = ref<CFRunLoopRef>(c);
+    auto mode = ref<CFStringRef>(c);
+    if (service && loop && mode) CFNetServiceScheduleWithRunLoop(service, loop, mode);
+}
+B32_THUNK(_CFNetServiceUnscheduleFromRunLoop) {
+    auto service = ref<CFNetServiceRef>(c);
+    auto loop = ref<CFRunLoopRef>(c);
+    auto mode = ref<CFStringRef>(c);
+    if (service && loop && mode) CFNetServiceUnscheduleFromRunLoop(service, loop, mode);
+}
+B32_THUNK(_CFNetServiceCancel) {
+    if (auto service = ref<CFNetServiceRef>(c)) CFNetServiceCancel(service);
+}
+// Boolean CFNetServiceRegisterWithOptions(service, CFOptionFlags, CFStreamError *): the program is not announced on the
+// local network.
+B32_THUNK(_CFNetServiceRegisterWithOptions) {
+    c.args.ptr();
+    c.args.u32();
+    if (GuestAddr error = c.args.ptr()) c.mem.write<uint64_t>(error, 0);
+    c.ret(0);
+}
 
 // CGDataProviderRef CGDataProviderCreateDirectAccess(void *info, size_t size, const callbacks *): the bytes copied at
 // once. The callbacks are { getBytePointer, releaseBytePointer, getBytes(info, buffer, offset, count), releaseProvider }.
