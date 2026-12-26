@@ -661,3 +661,355 @@ B32_THUNK(_pselect) {
     if (wait) limit.tv_sec = c.mem.read<int32_t>(wait), limit.tv_nsec = c.mem.read<int32_t>(wait + 4);
     answer(c, ::pselect(n, sets[0], sets[1], sets[2], wait ? &limit : nullptr, nullptr));
 }
+
+// --- a second round: what the 37 programs still stopped at (26 December 2026) ----------------------
+
+namespace {
+uint32_t other(Call &c, const char *symbol, std::initializer_list<uint32_t> args) {
+    return uint32_t(c.cpu.call(c.rt.thunks().stubFor(symbol), args));
+}
+const CFunction kMoreText[] = {{"CTFontCopyDefaultCascadeListForLanguages", "o:oo"}};
+B32_C_FUNCTIONS(kMoreText, applicationServices);
+}  // namespace
+
+// CGRect CTFontGetBoundingBox(CTFontRef) and CGFloat CTFontGetSlantAngle(CTFontRef).
+B32_THUNK(_CTFontGetBoundingBox) {
+    StructResult out(c, 16);
+    CGRect box = CTFontGetBoundingBox(ref<CTFontRef>(c));
+    writeFloats(c, out, {box.origin.x, box.origin.y, box.size.width, box.size.height});
+}
+B32_THUNK(_CTFontGetSlantAngle) { c.retF32(float(CTFontGetSlantAngle(ref<CTFontRef>(c)))); }
+// void CFAttributedStringReplaceString(CFMutableAttributedStringRef, CFRange, CFStringRef).
+B32_THUNK(_CFAttributedStringReplaceString) {
+    auto string = ref<CFMutableAttributedStringRef>(c);
+    CFIndex location = c.args.i32(), length = c.args.i32();
+    auto text = ref<CFStringRef>(c);
+    if (string && text) CFAttributedStringReplaceString(string, CFRangeMake(location, length), text);
+}
+// CFArrayRef CFStringCreateArrayWithFindResults(allocator, string, find, CFRange, flags): pointers to CFRanges, in one
+// block that is never freed.
+B32_THUNK(_CFStringCreateArrayWithFindResults) {
+    c.args.ptr();
+    auto string = ref<CFStringRef>(c), find = ref<CFStringRef>(c);
+    CFIndex location = c.args.i32(), length = c.args.i32();
+    CFStringCompareFlags flags = c.args.u32();
+    CFArrayRef found = string && find ? CFStringCreateArrayWithFindResults(nullptr, string, find, CFRangeMake(location, length), flags) : nullptr;
+    if (!found) return c.ret(0);
+    CFIndex count = CFArrayGetCount(found);
+    GuestAddr ranges = c.heap.calloc(uint32_t(count), 8), pointers = c.heap.calloc(uint32_t(count), 4);
+    for (CFIndex i = 0; i < count; i++) {
+        const auto *range = static_cast<const CFRange *>(CFArrayGetValueAtIndex(found, i));
+        c.mem.write<int32_t>(ranges + uint32_t(i) * 8, int32_t(range->location));
+        c.mem.write<int32_t>(ranges + uint32_t(i) * 8 + 4, int32_t(range->length));
+        c.mem.write<uint32_t>(pointers + uint32_t(i) * 4, ranges + uint32_t(i) * 8);
+    }
+    CFRelease(found);
+    uint32_t array = other(c, "_CFArrayCreate", {0, pointers, uint32_t(count), 0});
+    c.heap.free(pointers);
+    c.ret(array);
+}
+// CFPropertyListRef CFPropertyListCreateFromStream(allocator, CFReadStreamRef, CFIndex length, CFOptionFlags,
+// CFPropertyListFormat *, CFStringRef *error).
+B32_THUNK(_CFPropertyListCreateFromStream) {
+    c.args.ptr();
+    auto stream = ref<CFReadStreamRef>(c);
+    CFIndex length = c.args.i32();
+    CFOptionFlags options = c.args.u32();
+    GuestAddr formatOut = c.args.ptr(), errorOut = c.args.ptr();
+    CFPropertyListFormat format = kCFPropertyListXMLFormat_v1_0;
+    CFErrorRef error = nullptr;
+    CFPropertyListRef list = stream ? CFPropertyListCreateWithStream(nullptr, stream, length, options, &format, &error) : nullptr;
+    if (formatOut) c.mem.write<uint32_t>(formatOut, uint32_t(format));
+    if (errorOut) c.mem.write<uint32_t>(errorOut, error ? guest(c, CFErrorCopyDescription(error)) : 0);
+    if (error) CFRelease(error);
+    c.ret(guest(c, list));
+}
+// CoreFoundation's private helpers, called by libraries built from its sources: CFRange __CFRangeMake(CFIndex, CFIndex)
+// and void *_CFGetTSD(uint32_t slot), nothing kept.
+B32_THUNK(___CFRangeMake) {
+    uint32_t location = c.args.u32(), length = c.args.u32();
+    c.ret64(uint64_t(location) | (uint64_t(length) << 32));
+}
+B32_THUNK(__CFGetTSD) { c.ret(0); }
+// Boolean CFNetServiceSetClient(service, callback, context): registered, and never called back.
+B32_THUNK(_CFNetServiceSetClient) { c.ret(1); }
+
+// CGDataProviderRef CGDataProviderCreateDirectAccess(void *info, size_t size, const callbacks *): the bytes copied at
+// once. The callbacks are { getBytePointer, releaseBytePointer, getBytes(info, buffer, offset, count), releaseProvider }.
+B32_THUNK(_CGDataProviderCreateDirectAccess) {
+    GuestAddr info = c.args.ptr();
+    uint32_t size = c.args.u32();
+    GuestAddr callbacks = c.args.ptr();
+    if (!callbacks) return c.ret(0);
+    GuestAddr get = c.mem.read<uint32_t>(callbacks), release = c.mem.read<uint32_t>(callbacks + 4),
+              copy = c.mem.read<uint32_t>(callbacks + 8), done = c.mem.read<uint32_t>(callbacks + 12);
+    NSMutableData *data = [NSMutableData dataWithLength:size];
+    if (GuestAddr bytes = get ? GuestAddr(c.cpu.call(get, {info})) : 0) {
+        std::memcpy(data.mutableBytes, c.mem.ptr<char>(bytes), size);
+        if (release) c.cpu.call(release, {info, bytes});
+    } else if (copy) {
+        GuestAddr buffer = c.heap.calloc(1, size);
+        c.cpu.call(copy, {info, buffer, 0, size});
+        std::memcpy(data.mutableBytes, c.mem.ptr<char>(buffer), size);
+        c.heap.free(buffer);
+    }
+    if (done) c.cpu.call(done, {info});
+    c.ret(guest(c, CGDataProviderCreateWithCFData((__bridge CFDataRef)data)));
+}
+// OSStatus CreateCGImageFromPixMaps(PixMapHandle image, PixMapHandle mask, CGImageRef *): 32-bit pixels, opaque.
+B32_THUNK(_CreateCGImageFromPixMaps) {
+    GuestAddr handle = c.args.ptr();
+    c.args.ptr();
+    GuestAddr out = c.args.ptr(), map = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (!map || !out) return c.ret(status(kParamErr));
+    size_t rowBytes = c.mem.read<uint16_t>(map + 4) & 0x3fff;
+    int top = c.mem.read<int16_t>(map + 6), left = c.mem.read<int16_t>(map + 8), bottom = c.mem.read<int16_t>(map + 10),
+        right = c.mem.read<int16_t>(map + 12);
+    GuestAddr pixels = pixelsOf(c.mem, map);
+    if (c.mem.read<uint16_t>(map + 32) != 32 || !pixels || bottom <= top || right <= left) return c.ret(status(kParamErr));
+    NSData *data = [NSData dataWithBytes:c.mem.ptr<char>(pixels) length:rowBytes * size_t(bottom - top)];
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    bool little = c.mem.read<uint32_t>(map + 38) == kPixelFormatBGRA;  // otherwise x, R, G, B
+    CGBitmapInfo info = CGBitmapInfo(kCGImageAlphaNoneSkipFirst) | (little ? kCGBitmapByteOrder32Little : kCGBitmapByteOrder32Big);
+    CGImageRef image = CGImageCreate(size_t(right - left), size_t(bottom - top), 8, 32, rowBytes, space, info, provider, nullptr, false,
+                                     kCGRenderingIntentDefault);
+    CGColorSpaceRelease(space);
+    CGDataProviderRelease(provider);
+    c.mem.write<uint32_t>(out, guest(c, image));
+    c.ret(image ? 0 : status(kParamErr));
+}
+// QDPictRef QDPictCreateWithProvider(CGDataProviderRef): none, the pictures drawn here are the QuickDraw calls'.
+B32_THUNK(_QDPictCreateWithProvider) { c.ret(0); }
+// vImage_Error vImagePermuteChannels_ARGB8888(const vImage_Buffer *src, *dest, const uint8_t map[4], flags): a buffer is
+// { data, height, width, rowBytes }.
+B32_THUNK(_vImagePermuteChannels_ARGB8888) {
+    GuestAddr in = c.args.ptr(), out = c.args.ptr(), map = c.args.ptr();
+    if (!in || !out || !map) return c.ret(status(-21772));  // kvImageNullPointerArgument
+    const auto *from = c.mem.ptr<uint8_t>(c.mem.read<uint32_t>(in));
+    auto *to = c.mem.ptr<uint8_t>(c.mem.read<uint32_t>(out));
+    uint32_t height = std::min(c.mem.read<uint32_t>(in + 4), c.mem.read<uint32_t>(out + 4)),
+             width = std::min(c.mem.read<uint32_t>(in + 8), c.mem.read<uint32_t>(out + 8)), inRow = c.mem.read<uint32_t>(in + 12),
+             outRow = c.mem.read<uint32_t>(out + 12);
+    uint8_t place[4];
+    for (uint32_t i = 0; i < 4; i++) place[i] = c.mem.read<uint8_t>(map + i) & 3;
+    for (uint32_t y = 0; y < height; y++)
+        for (uint32_t x = 0; x < width; x++) {
+            uint8_t pixel[4];
+            std::memcpy(pixel, from + size_t(y) * inRow + x * 4, 4);
+            for (int i = 0; i < 4; i++) to[size_t(y) * outRow + x * 4 + size_t(i)] = pixel[place[i]];
+        }
+    c.ret(0);
+}
+
+// OSStatus PlotIconRefInContext(...): no icons are served (carbon.mm), so there is nothing to draw.
+B32_THUNK(_PlotIconRefInContext) { c.ret(0); }
+B32_THUNK(_GetIconSuite) {
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    c.ret(status(resNotFound));
+}
+// OSErr GetLabel(SInt16 number, RGBColor *, Str255): the Finder's labels as the system named them.
+B32_THUNK(_GetLabel) {
+    static const struct { const char *name; uint16_t color[3]; } labels[8] = {
+        {"None", {0, 0, 0}}, {"Gray", {0x8888, 0x8888, 0x8888}}, {"Green", {0x6666, 0xBBBB, 0x3333}}, {"Purple", {0x9999, 0x6666, 0xCCCC}},
+        {"Blue", {0x3333, 0x7777, 0xDDDD}}, {"Yellow", {0xDDDD, 0xCCCC, 0x3333}}, {"Red", {0xDDDD, 0x3333, 0x3333}}, {"Orange", {0xEEEE, 0x8888, 0x2222}}};
+    const auto &label = labels[c.args.u32() & 7];
+    GuestAddr color = c.args.ptr(), name = c.args.ptr();
+    for (uint32_t i = 0; color && i < 3; i++) c.mem.write<uint16_t>(color + i * 2, label.color[i]);
+    if (name) {
+        c.mem.write<uint8_t>(name, uint8_t(std::strlen(label.name)));
+        c.mem.copyIn(name + 1, label.name, uint32_t(std::strlen(label.name)));
+    }
+    c.ret(0);
+}
+
+// Controls, menus and windows by the calls Bridge32 has under another name.
+B32_THUNK(_HIViewGetEventTarget) { c.ret(other(c, "_GetControlEventTarget", {c.args.u32()})); }
+B32_THUNK(_HIViewSetActivated) {
+    uint32_t view = c.args.u32();
+    c.ret(other(c, c.args.u32() & 0xff ? "_ActivateControl" : "_DeactivateControl", {view}));
+}
+B32_THUNK(_UpdateControls) { drawCarbonControls(c, c.args.ptr()); }
+B32_THUNK(_GetBevelButtonMenuHandle) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(status(kParamErr));
+}
+// short GetControlPopupMenuID(ControlRef), void SetControlPopupMenuHandle(ControlRef, MenuRef): the control's data.
+B32_THUNK(_GetControlPopupMenuID) {
+    uint32_t control = c.args.u32();
+    GuestAddr scratch = c.heap.calloc(1, 4);
+    other(c, "_GetControlData", {control, 0, 'mnid', 2, scratch, 0});
+    int16_t menu = c.mem.read<int16_t>(scratch);
+    c.heap.free(scratch);
+    c.ret(uint32_t(int32_t(menu)));
+}
+B32_THUNK(_SetControlPopupMenuHandle) {
+    uint32_t control = c.args.u32();
+    GuestAddr scratch = c.heap.calloc(1, 4);
+    c.mem.write<uint32_t>(scratch, c.args.u32());
+    other(c, "_SetControlData", {control, 0, 'mhan', 4, scratch});
+    c.heap.free(scratch);
+}
+B32_THUNK(_RegisterMenuDefinition) { c.ret(0); }
+B32_THUNK(_TXNSetSpellCheckAsYouType) { c.ret(0); }
+// OSStatus HIWindowCopyShape(WindowRef, WindowRegionCode, HICoordinateSpace, HIShapeRef *): the region's bounds.
+B32_THUNK(_HIWindowCopyShape) {
+    uint32_t window = c.args.u32(), region = c.args.u32(), space = c.args.u32();
+    GuestAddr out = c.args.ptr(), rect = c.heap.calloc(1, 16);
+    int32_t result = int32_t(other(c, "_HIWindowGetBounds", {window, region, space, rect}));
+    CGRect bounds = CGRectMake(c.mem.read<float>(rect), c.mem.read<float>(rect + 4), c.mem.read<float>(rect + 8), c.mem.read<float>(rect + 12));
+    c.heap.free(rect);
+    if (out) c.mem.write<uint32_t>(out, result ? 0 : guest(c, HIShapeCreateWithRect(&bounds)));
+    c.ret(status(result));
+}
+// void SetPortTextFont(CGrafPtr, short) and SetPortTextSize: TextFont and TextSize in that port.
+namespace {
+void inPort(Call &c, const char *symbol) {
+    GuestAddr port = c.args.ptr(), before = currentPort;
+    uint32_t value = c.args.u32();
+    setCurrentPort(c.rt, port);
+    other(c, symbol, {value});
+    setCurrentPort(c.rt, before);
+}
+}  // namespace
+B32_THUNK(_SetPortTextFont) { inPort(c, "_TextFont"); }
+B32_THUNK(_SetPortTextSize) { inPort(c, "_TextSize"); }
+
+// Memory, resources and files.
+B32_THUNK(_GZSaveHnd) { c.ret(0); }  // the handle a grow-zone function must leave alone: none
+B32_THUNK(_GetAliasSize) { c.ret(other(c, "_GetHandleSize", {c.args.u32()})); }
+B32_THUNK(_FSNewAliasMinimal) {
+    uint32_t target = c.args.u32(), out = c.args.u32();
+    c.ret(other(c, "_FSNewAlias", {0, target, out}));
+}
+B32_THUNK(_HomeResFile) { c.ret(other(c, "_CurResFile", {})); }
+B32_THUNK(_LMGetResLoad) { c.ret(1); }
+// OSErr AEGetObjectAccessor(...): none is installed (AEInstallObjectAccessor above). AEManagerInfo: nothing to report.
+B32_THUNK(_AEGetObjectAccessor) { c.ret(status(errAEAccessorNotFound)); }
+B32_THUNK(_AEManagerInfo) {
+    c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(0);
+}
+B32_THUNK(_GetThreadCurrentTaskRef) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 1);
+    c.ret(0);
+}
+B32_THUNK(_MPTerminateTask) {
+    log("MPTerminateTask: the task goes on to its end");
+    c.ret(0);
+}
+// OSErr GetCodecNameList(CodecNameSpecListPtr *, short): QuickTime's compressors, of which there are none here.
+B32_THUNK(_GetCodecNameList) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, c.heap.calloc(1, 8));
+    c.ret(0);
+}
+B32_THUNK(_DisposeCodecNameList) {
+    if (GuestAddr list = c.args.ptr()) c.heap.free(list);
+    c.ret(0);
+}
+// Sound input: no recording device is offered (siNoSoundInHardware).
+B32_THUNK(_SPBOpenDevice) { c.ret(status(-220)); }
+B32_THUNK(_SPBCloseDevice) { c.ret(status(-220)); }
+B32_THUNK(_SPBRecord) { c.ret(status(-220)); }
+B32_THUNK(_SPBGetDeviceInfo) { c.ret(status(-220)); }
+B32_THUNK(_SPBSetDeviceInfo) { c.ret(status(-220)); }
+
+// The C library and the Objective-C runtime.
+B32_THUNK(_isblank) {
+    uint32_t character = c.args.u32();
+    c.ret(character == ' ' || character == '\t');
+}
+B32_THUNK(_sigblock) { c.ret(0); }
+// int getopt_long(argc, argv, ...): no options, as a program opened from the Finder has none.
+B32_THUNK(_getopt_long) { c.ret(uint32_t(-1)); }
+B32_THUNK(__objc_flush_caches) {}
+B32_THUNK(__objc_resolve_categories_for_class) {}
+// void objc_exception_get_functions(objc_exception_functions_t *) and the setter: { version, then five functions }.
+// Bridge32 raises and catches exceptions itself, so none are handed out and the program's are not used.
+B32_THUNK(_objc_exception_get_functions) {
+    GuestAddr table = c.args.ptr();
+    for (uint32_t i = 0; table && i < 6; i++) c.mem.write<uint32_t>(table + i * 4, 0);
+}
+B32_THUNK(_objc_exception_set_functions) {}
+
+// Printing as it was before sessions (PMApplicationDeprecated.h): formats and settings are tokens, as those of sessions
+// are (carbon_ui.mm), and a dialog comes back canceled.
+namespace {
+void newToken(Call &c) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, c.heap.calloc(1, 16));
+    c.ret(0);
+}
+void flatten(Call &c) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, newHandleOfSize(c, 16));
+    c.ret(0);
+}
+void unflatten(Call &c) {
+    c.args.ptr();
+    newToken(c);
+}
+void unchanged(Call &c) {  // (the token, Boolean *)
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint8_t>(out, 0);
+    c.ret(0);
+}
+void canceled(Call &c) {  // (format, settings, Boolean *), or (format, Boolean *)
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint8_t>(out, 0);
+    c.ret(0);
+}
+}  // namespace
+B32_THUNK(_PMBegin) { c.ret(0); }
+B32_THUNK(_PMEnd) { c.ret(0); }
+B32_THUNK(_PMNewPageFormat) { newToken(c); }
+B32_THUNK(_PMNewPrintSettings) { newToken(c); }
+B32_THUNK(_PMDefaultPageFormat) { c.ret(0); }
+B32_THUNK(_PMDefaultPrintSettings) { c.ret(0); }
+B32_THUNK(_PMDisposePageFormat) { c.ret(0); }
+B32_THUNK(_PMDisposePrintSettings) { c.ret(0); }
+B32_THUNK(_PMFlattenPageFormat) { flatten(c); }
+B32_THUNK(_PMFlattenPrintSettings) { flatten(c); }
+B32_THUNK(_PMUnflattenPageFormat) { unflatten(c); }
+B32_THUNK(_PMUnflattenPrintSettings) { unflatten(c); }
+B32_THUNK(_PMValidatePageFormat) { unchanged(c); }
+B32_THUNK(_PMValidatePrintSettings) { unchanged(c); }
+B32_THUNK(_PMPageSetupDialog) { canceled(c); }
+B32_THUNK(_PMPrintDialog) {
+    c.args.ptr();
+    canceled(c);
+}
+B32_THUNK(_PMSetResolution) { c.ret(0); }
+
+// Menus' and text's older calls (Boris RED, Media 100 Suite, Bryce, Switch).
+B32_THUNK(_GetItemStyle) {
+    c.args.u32(), c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<int16_t>(out, 0);
+}
+B32_THUNK(_GetItemIcon) {
+    c.args.u32(), c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<int16_t>(out, 0);
+}
+B32_THUNK(_SetItemIcon) {}
+B32_THUNK(_TESetAlignment) {}
+B32_THUNK(_RetainWindowGroup) { c.ret(0); }
+B32_THUNK(_GetOutlinePreferred) { c.ret(1); }
+B32_THUNK(_AllowPurgePixels) {}
+// void StringToNum(ConstStr255Param, long *).
+B32_THUNK(_StringToNum) {
+    GuestAddr text = c.args.ptr(), out = c.args.ptr();
+    std::string digits = text ? std::string(c.mem.ptr<char>(text + 1), c.mem.read<uint8_t>(text)) : "";
+    if (out) c.mem.write<int32_t>(out, int32_t(std::strtoll(digits.c_str(), nullptr, 10)));
+}
+// short CompareString(ConstStr255Param, ConstStr255Param, Handle): -1, 0 or 1, letters of either case the same.
+B32_THUNK(_CompareString) {
+    std::string text[2];
+    for (std::string &each : text)
+        if (GuestAddr at = c.args.ptr()) each.assign(c.mem.ptr<char>(at + 1), c.mem.read<uint8_t>(at));
+    int order = strcasecmp(text[0].c_str(), text[1].c_str());
+    c.ret(uint32_t(order < 0 ? -1 : order > 0 ? 1 : 0));
+}
+// Boolean IsControlHilited(ControlRef): the hilite is a pressed part, and none stays pressed between calls.
+B32_THUNK(_IsControlHilited) { c.ret(0); }

@@ -12,6 +12,7 @@
 #include "core/objc/Bridge.h"
 #include "core/objc/Dispatch.h"
 #include "core/thunks/Format.h"
+#include "core/thunks/CTable.h"
 
 #import <AppKit/AppKit.h>
 #include <vector>
@@ -609,7 +610,7 @@ bool assumeKeyWindow(id receiver) {
     return false;
 }
 }  // namespace
-B32_OVERRIDE_WHEN(assumeKeyWindow, "isKeyWindow", "isMainWindow") { o.c.ret(1u); }
+B32_OVERRIDE_WHEN_SUPER(assumeKeyWindow, "isKeyWindow", "isMainWindow") { o.c.ret(1u); }
 // With it, a key event the guest passes to -[NSApplication sendEvent:] goes to the window it was made for: AppKit gives
 // it to the key window, and the application in the background has none (GLFW 2's event loop, Pax Britannica).
 B32_OVERRIDE_WHEN_SUPER(assumeActive, "sendEvent:") {
@@ -706,13 +707,45 @@ B32_OVERRIDE_WHEN(isColor, "getComponents:") {
     [color getComponents:values.data()];
     for (NSInteger i = 0; i < count; i++) o.c.mem.write<float>(out + uint32_t(i) * 4, float(values[size_t(i)]));
 }
+// NSModalSession is a pointer to AppKit's record. The guest has a handle for it (VATulator, Find my Font, RegExRX and Qt's
+// dialogs run their first windows so).
+namespace {
+bool isApplicationObject(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSApplication class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN_SUPER(isApplicationObject, "beginModalSessionForWindow:", "beginModalSessionForWindow:relativeToWindow:") {
+    NSWindow *window = o.bridge.toHost(o.args.ptr());
+    NSModalSession session = window ? [(NSApplication *)o.receiver beginModalSessionForWindow:window] : nullptr;
+    o.c.ret(session ? hostHandle(session) : 0);
+}
+B32_OVERRIDE_WHEN_SUPER(isApplicationObject, "runModalSession:") {
+    auto session = static_cast<NSModalSession>(hostPointer(o.args.u32()));
+    o.c.ret(uint32_t(session ? [(NSApplication *)o.receiver runModalSession:session] : NSModalResponseStop));
+}
+B32_OVERRIDE_WHEN_SUPER(isApplicationObject, "endModalSession:") {
+    if (auto session = static_cast<NSModalSession>(hostPointer(o.args.u32()))) [(NSApplication *)o.receiver endModalSession:session];
+}
+// +[NSString availableStringEncodings]: a list of numbers ending with 0, 32-bit for the guest and made once.
+namespace {
+bool isStringClass(id receiver) { return object_isClass(receiver) && [(Class)receiver isSubclassOfClass:[NSString class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isStringClass, "availableStringEncodings") {
+    static GuestAddr list = 0;
+    if (!list) {
+        const NSStringEncoding *host = [NSString availableStringEncodings];
+        uint32_t count = 0;
+        while (host[count]) count++;
+        list = o.c.heap.calloc(count + 1, 4);
+        for (uint32_t i = 0; i < count; i++) o.c.mem.write<uint32_t>(list + i * 4, uint32_t(host[i]));
+    }
+    o.c.ret(list);
+}
 // -[NSNib initWithContentsOfURL:] (deprecated in 10.8) now throws "Deprecated in 10.8." The nib's data, flat or a
 // nib folder's keyedobjects.nib, goes to -initWithNibData:bundle: with the bundle the nib is in. Adobe AIR's runtime
 // loads its MainMenu.nib this way.
 namespace {
 bool isNibBeingMade(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSNib class]]; }
 }  // namespace
-B32_OVERRIDE_WHEN(isNibBeingMade, "initWithContentsOfURL:") {
+B32_OVERRIDE_WHEN_SUPER(isNibBeingMade, "initWithContentsOfURL:") {
     NSURL *url = o.bridge.toHost(o.args.ptr());
     NSString *path = url.path;
     BOOL folder = NO;

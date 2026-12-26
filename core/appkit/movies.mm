@@ -1442,6 +1442,18 @@ B32_THUNK(_GetMediaLanguage) {
 }
 @end
 @implementation B32Compat_QTMovie
+// An empty movie, to which a program would add tracks. Nothing plays from it.
++ (id)movie { return [[[self alloc] init] autorelease]; }
++ (id)movieNamed:(NSString *)name error:(NSError **)error {
+    NSString *path = nil;
+    for (NSString *type in @[@"", @"mov", @"mp4", @"m4v", @"aif", @"aiff", @"mp3", @"wav"])
+        if ((path = [NSBundle.mainBundle pathForResource:name ofType:type])) break;
+    return [[[self alloc] initWithFile:path error:error] autorelease];
+}
+// Each thread that uses QuickTime says so. There is nothing to set up.
++ (void)enterQTKitOnThread {}
++ (void)enterQTKitOnThreadDisablingThreadSafetyProtection {}
++ (void)exitQTKitOnThread {}
 + (BOOL)canInitWithFile:(NSString *)path { return [[NSFileManager defaultManager] isReadableFileAtPath:path]; }
 + (id)movieWithFile:(NSString *)path error:(NSError **)error { return [[[self alloc] initWithFile:path error:error] autorelease]; }
 + (id)movieWithURL:(NSURL *)url error:(NSError **)error { return [[[self alloc] initWithURL:url error:error] autorelease]; }

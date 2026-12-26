@@ -3447,6 +3447,25 @@ B32_THUNK(_CountCollectionItems) {
     auto it = collections.find(handle);
     c.ret(it == collections.end() ? 0u : uint32_t(it->second.size()));
 }
+// OSErr GetTaggedCollectionItem(Collection, CollectionTag, SInt32 which, SInt32 *itemSize, void *itemData): the items with
+// that tag, counted from 1.
+B32_THUNK(_GetTaggedCollectionItem) {
+    GuestAddr handle = c.args.ptr();
+    uint32_t tag = c.args.u32();
+    int32_t which = c.args.i32();
+    GuestAddr sizeAt = c.args.ptr(), data = c.args.ptr();
+    std::lock_guard guard(collectionsLock);
+    auto it = collections.find(handle);
+    if (it == collections.end()) return c.ret(uint32_t(int32_t(-50)));
+    for (const CollectionItem &item : it->second) {
+        if (item.tag != tag || --which) continue;
+        int32_t wanted = sizeAt ? c.mem.read<int32_t>(sizeAt) : int32_t(item.data.size());
+        if (data && wanted > 0) c.mem.copyIn(data, item.data.data(), uint32_t(std::min<size_t>(size_t(wanted), item.data.size())));
+        if (sizeAt) c.mem.write<int32_t>(sizeAt, int32_t(item.data.size()));
+        return c.ret(0);
+    }
+    c.ret(uint32_t(kCollectionItemNotFoundErr));
+}
 // OSErr GetIndexedCollectionItem(Collection, SInt32 index, SInt32 *itemSize, void *itemData): the index counts from 1.
 B32_THUNK(_GetIndexedCollectionItem) {
     GuestAddr handle = c.args.ptr();

@@ -509,6 +509,12 @@ B32_THUNK(_CTRunDraw) {
 B32_THUNK(_CTTypesetterCreateWithAttributedString) {
     c.ret(guest(c, CTTypesetterCreateWithAttributedString(ref<CFAttributedStringRef>(c))));
 }
+// The same with an options dictionary, whose keys are strings (TunesKit Video Cutter).
+B32_THUNK(_CTTypesetterCreateWithAttributedStringAndOptions) {
+    auto string = ref<CFAttributedStringRef>(c);
+    auto options = ref<CFDictionaryRef>(c);
+    c.ret(guest(c, string ? CTTypesetterCreateWithAttributedStringAndOptions(string, options) : nullptr));
+}
 // CTLineRef CTTypesetterCreateLine(CTTypesetterRef, CFRange) (Scrabble3D, Algodoo)
 B32_THUNK(_CTTypesetterCreateLine) {
     auto typesetter = ref<CTTypesetterRef>(c);

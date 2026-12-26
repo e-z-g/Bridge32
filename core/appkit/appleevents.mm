@@ -507,6 +507,93 @@ B32_THUNK(_AECreateAppleEvent) {
     c.ret(result(err));
 }
 
+// OSStatus AEBuildDesc(AEDesc *, AEBuildError *, const char *format, ...) and AEBuildAppleEvent(class, id, address type,
+// address, its length, returnID, transactionID, AppleEvent *, AEBuildError *, const char *format, ...): the host's, with
+// the arguments its '@'s name (AEHelpers.h) made 64-bit. A lone @ is an AEDesc, or with a type before its bracket a
+// number for the number types and otherwise a pointer to a C string or the data; @@ is a length and a pointer.
+namespace {
+std::vector<uint64_t> buildArguments(Call &c, const char *format, std::vector<AEDesc> &descs) {
+    std::vector<uint64_t> words;
+    descs.reserve(64);
+    std::string type;
+    bool inside = false;
+    for (const char *p = format; p && *p; p++) {
+        if (*p == '\'') {
+            type.clear();
+            for (p++; *p && *p != '\''; p++) type += *p;
+            if (!*p) break;
+        } else if (*p == '(') {
+            inside = true;
+        } else if (*p == ')') {
+            inside = false;
+            type.clear();
+        } else if (*p != '@') {
+            if (std::isalnum(uint8_t(*p))) {
+                if (p == format || !std::isalnum(uint8_t(p[-1]))) type.clear();
+                type += *p;
+            } else if (*p != ' ') {
+                type.clear();
+            }
+        } else if (p[1] == '@') {
+            p++;
+            words.push_back(uint64_t(int64_t(c.args.i32())));
+            words.push_back(uint64_t(c.mem.ptr<char>(c.args.ptr())));
+        } else if (!inside) {
+            Borrowed desc(c, c.args.ptr());
+            AEDesc copy = {typeNull, nullptr};
+            AEDuplicateDesc(&desc, &copy);
+            if (descs.size() < 64) descs.push_back(copy);
+            words.push_back(uint64_t(&descs.back()));
+        } else {
+            static const char *const numbers[] = {"long", "shor", "bool", "type", "enum", "magn", "sing", "keyw", "prop", "sign"};
+            bool number = std::any_of(std::begin(numbers), std::end(numbers), [&](const char *n) { return type == n; });
+            if (number) words.push_back(uint64_t(int64_t(c.args.i32())));
+            else words.push_back(uint64_t(c.mem.ptr<char>(c.args.ptr())));
+        }
+    }
+    words.push_back(0);
+    return words;
+}
+void writeBuildError(Call &c, GuestAddr out, const AEBuildError &error) {
+    if (!out) return;
+    c.mem.write<uint32_t>(out, error.fError);
+    c.mem.write<uint32_t>(out + 4, error.fErrorPos);
+}
+}  // namespace
+B32_THUNK(_AEBuildDesc) {
+    GuestAddr out = c.args.ptr(), errorOut = c.args.ptr(), format = c.args.ptr();
+    const char *text = format ? c.mem.ptr<char>(format) : "";
+    std::vector<AEDesc> descs;
+    std::vector<uint64_t> words = buildArguments(c, text, descs);
+    AEDesc made = {typeNull, nullptr};
+    AEBuildError error = {};
+    OSStatus err = vAEBuildDesc(&made, &error, text, reinterpret_cast<va_list>(words.data()));
+    for (AEDesc &desc : descs) AEDisposeDesc(&desc);
+    writeBuildError(c, errorOut, error);
+    if (err == noErr) give(c.rt, made, out);
+    c.ret(result(OSErr(err)));
+}
+B32_THUNK(_AEBuildAppleEvent) {
+    uint32_t cls = c.args.u32(), id = c.args.u32(), addressType = c.args.u32();
+    GuestAddr address = c.args.ptr();
+    int32_t length = c.args.i32();
+    int16_t returnID = int16_t(c.args.u32());
+    int32_t transaction = c.args.i32();
+    GuestAddr out = c.args.ptr(), errorOut = c.args.ptr(), format = c.args.ptr();
+    const char *text = format ? c.mem.ptr<char>(format) : "";
+    std::vector<uint8_t> target = guestData(c.mem, addressType, address, length);
+    std::vector<AEDesc> descs;
+    std::vector<uint64_t> words = buildArguments(c, text, descs);
+    AppleEvent event = {typeNull, nullptr};
+    AEBuildError error = {};
+    OSStatus err = vAEBuildAppleEvent(cls, id, addressType, target.data(), Size(target.size()), returnID, transaction, &event, &error, text,
+                                      reinterpret_cast<va_list>(words.data()));
+    for (AEDesc &desc : descs) AEDisposeDesc(&desc);
+    writeBuildError(c, errorOut, error);
+    if (err == noErr) give(c.rt, event, out);
+    c.ret(result(OSErr(err)));
+}
+
 namespace {
 using PutPtr = OSErr (*)(AppleEvent *, AEKeyword, DescType, const void *, Size);
 using PutDesc = OSErr (*)(AppleEvent *, AEKeyword, const AEDesc *);

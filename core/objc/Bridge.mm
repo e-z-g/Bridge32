@@ -1655,6 +1655,11 @@ id Bridge::toHost(GuestAddr addr) {
                   rt_.thunks().nameOf(mem.read<uint32_t>(addr) & 0xffffff).c_str(), guestFrames(mem).c_str());
         ClassInfo *isa = mem.isMapped(addr) ? classInfo(mem.read<uint32_t>(addr)) : nullptr;
         if (isa && isa->isGuest && !isa->isMeta && isa->host) return adoptGuestObject(addr, isa);
+        // An autorelease pool drained and then released: nothing is left to do for it (PEMDAS).
+        if (isa && !isa->isGuest && isa->name == "NSAutoreleasePool") {
+            log("a message to a drained NSAutoreleasePool, 0x%08x, does nothing", addr);
+            return nil;
+        }
         if (mem.isMapped(addr))
             fatal("0x%08x is not a live object (from 0x%08x; isa %s; words %08x %08x %08x %08x)", addr,
                   Runtime::currentCpu() ? Runtime::currentCpu()->returnAddress() : 0,

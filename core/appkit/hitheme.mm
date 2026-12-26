@@ -209,6 +209,24 @@ B32_THUNK(_HIThemeDrawBackground) {
     c.ret(uint32_t(HIThemeDrawBackground(&bounds, &b, ctx, orientation)));
 }
 
+// OSStatus HIThemeDrawHeader and HIThemeDrawPlacard(const HIRect *, const info *, CGContextRef, HIThemeOrientation): the
+// info is { version, state, kind }, a placard's without the kind (DiskTracker).
+namespace {
+template <typename Info, typename Draw> void drawPlain(Call &c, Draw draw) {
+    CGRect bounds = guestRect(c, c.args.ptr());
+    GuestAddr info = c.args.ptr();
+    CGContextRef ctx = context(c, c.args.ptr());
+    HIThemeOrientation orientation = c.args.u32();
+    if (!info || !ctx) return c.ret(uint32_t(-50));
+    Info host{};
+    host.state = c.mem.read<uint32_t>(info + 4);
+    if constexpr (requires { host.kind; }) host.kind = decltype(host.kind)(c.mem.read<uint32_t>(info + 8));
+    c.ret(uint32_t(draw(&bounds, &host, ctx, orientation)));
+}
+}  // namespace
+B32_THUNK(_HIThemeDrawHeader) { drawPlain<HIThemeHeaderDrawInfo>(c, HIThemeDrawHeader); }
+B32_THUNK(_HIThemeDrawPlacard) { drawPlain<HIThemePlacardDrawInfo>(c, HIThemeDrawPlacard); }
+
 // OSStatus HIThemeGetButtonContentBounds(const HIRect *, const HIThemeButtonDrawInfo *, HIRect *out) and
 // HIThemeGetButtonBackgroundBounds: the host's, from the same draw info as HIThemeDrawButton (Scrabble3D's Qt 4).
 namespace {

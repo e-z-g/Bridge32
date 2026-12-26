@@ -672,6 +672,10 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
                         uint32_t stored = mem_.read<uint32_t>(where);
                         if (slide && !haveDyldInfo && (stored & ~1u) == sym.n_value)
                             mem_.write<uint32_t>(where, stored + slide);
+                        // A lazy pointer can still lead to the stub that binds it, with the symbol's address nowhere
+                        // but in the symbol table (Audacity's wxWidgets, stripped of its private symbols' names).
+                        else if (type == S_LAZY_SYMBOL_POINTERS && sym.n_value && (stored & ~1u) != sym.n_value + slide)
+                            mem_.write<uint32_t>(where, (sym.n_value + slide) | (sym.n_desc & N_ARM_THUMB_DEF ? 1u : 0u));
                         continue;
                     }
                     bind(sect.addr + slide + k * 4, symbolName(indirect), 0);

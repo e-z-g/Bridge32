@@ -678,6 +678,12 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
         found = ms.methodReturnType;
         for (NSUInteger i = 0; i < ms.numberOfArguments; i++) found += [ms getArgumentTypeAtIndex:i];
         plan = nullptr;  // answered by the object, not its class
+    } else if (!recv) {
+        // A receiver that is a class of neither side is nil here, and a message to nil does nothing (Opera).
+        log("%s sent to 0x%08x, which stands for nothing (from 0x%08x)", name, receiver, c.cpu.returnAddress());
+        if (stret) c.cpu.popStructPointer();
+        c.ret(0);
+        return;
     } else {
         std::string chain;
         for (ClassInfo *k = classOf(receiver); k; k = k->super) chain += " " + k->name + (k->isGuest ? "" : " (host)");

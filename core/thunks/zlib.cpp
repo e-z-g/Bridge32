@@ -215,6 +215,13 @@ B32_THUNK(_gzgets) {
     char *got = file && buf && len > 0 ? ::gzgets(file, c.mem.ptr<char>(buf), len) : nullptr;
     c.ret(got ? buf : 0);
 }
+// z_off_t gzseek(gzFile, z_off_t offset, int whence): the offsets are 64-bit (JEDict).
+B32_THUNK(_gzseek) {
+    auto file = (gzFile)b32::hostPointer(c.args.u32());
+    auto offset = int64_t(c.args.u64());
+    int whence = c.args.i32();
+    c.ret64(uint64_t(file ? int64_t(::gzseek(file, z_off_t(offset), whence)) : -1));
+}
 // gzip files: a gzFile is a host handle; paths and buffers are guest memory, which is the host's.
 namespace {
 void *zlibLibrary() { return RTLD_DEFAULT; }

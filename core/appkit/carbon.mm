@@ -192,7 +192,13 @@ B32_THUNK(_FSPathMakeRef) {
 B32_THUNK(_CFURLGetFSRef) {
     NSURL *url = object(c);
     if ([url isKindOfClass:[NSURL class]] && url.baseURL) url = url.absoluteURL;
-    Boolean ok = CFURLGetFSRef((CFURLRef)url, fsRef(c, c.args.ptr()));
+    GuestAddr out = c.args.ptr();
+    Boolean ok = CFURLGetFSRef((CFURLRef)url, fsRef(c, out));
+    // A URL made from a path with its slashes escaped has no scheme, or the escaped path within the current folder
+    // (NCH's programs, Copper and Switch): the path is what the escapes stand for.
+    if (!ok && [url isKindOfClass:[NSURL class]] && [url.relativeString hasPrefix:@"%2F"])
+        if (NSString *path = url.relativeString.stringByRemovingPercentEncoding)
+            ok = FSPathMakeRef((const UInt8 *)path.fileSystemRepresentation, fsRef(c, out), nullptr) == noErr;
     if (!ok || getenv("B32_TRACE_FSREF")) log("CFURLGetFSRef(%s) %s", [url description].UTF8String, ok ? "found" : "failed");
     c.ret(ok);
 }
@@ -1705,6 +1711,15 @@ B32_THUNK(_ConvertFromTextToUnicode) {
     else for (ByteCount i = 0; i < written / 2; i++) c.mem.write<uint16_t>(a.output + uint32_t(i) * 2, out[i]);
     finishConvert(c, a, read, written, outCount);
     c.ret(uint32_t(err));
+}
+// OSStatus ConvertFromPStringToUnicode(TextToUnicodeInfo, ConstStr255Param, ByteCount size, ByteCount *, UniChar[]).
+B32_THUNK(_ConvertFromPStringToUnicode) {
+    GuestAddr info = c.args.ptr(), source = c.args.ptr();
+    uint32_t size = c.args.u32();
+    GuestAddr length = c.args.ptr(), out = c.args.ptr();
+    if (!source) return c.ret(uint32_t(int32_t(-50)));
+    std::vector<uint32_t> args = {info, c.mem.read<uint8_t>(source), source + 1, 0, 0, 0, 0, 0, size, 0, length, out};
+    c.ret(uint32_t(c.cpu.call(c.rt.thunks().stubFor("_ConvertFromTextToUnicode"), args)));
 }
 // OSStatus ConvertFromUnicodeToText(UnicodeToTextInfo, ByteCount, const UniChar[], OptionBits, ItemCount,
 // const ByteOffset[], ItemCount *, ByteOffset[], ByteCount, ByteCount *, ByteCount *, LogicalAddress).

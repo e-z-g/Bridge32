@@ -749,10 +749,30 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
         NSBox *line = [[NSBox alloc] initWithFrame:frame];
         line.boxType = NSBoxSeparator;
         view = line;
-    } else if ([cls isEqualToString:@"IBCarbonRelevanceBar"]) {
+    } else if ([cls isEqualToString:@"IBCarbonDBListView"]) {  // the Data Browser's list (databrowser.mm)
+        control->kind = Kind::Pane;
+        b32::appkit::BrowserAbout about;
+        about.selectionFlags = uint32_t([childText(e, @"selectionFlags") intValue]);
+        about.rowHeight = uint16_t([childText(e, @"rowHeight") intValue]);
+        for (NSXMLElement *raw in child(e, @"listViewColumns").children) {
+            if (![raw isKindOfClass:[NSXMLElement class]]) continue;
+            NSXMLElement *entry = resolve(doc, raw);
+            b32::appkit::BrowserColumn column;
+            column.property = childText(entry, @"propertyID") ? fourCC(childText(entry, @"propertyID")) : 0;
+            if (childText(entry, @"propertyType")) column.type = fourCC(childText(entry, @"propertyType"));
+            column.flags = uint32_t([childText(entry, @"propertyFlags") intValue]);
+            column.minimum = [childText(entry, @"minWidth") intValue];
+            column.maximum = [childText(entry, @"maxWidth") intValue];
+            column.order = [childText(entry, @"sortOrder") intValue];
+            column.alignment = [childText(entry, @"textAlignment") intValue];
+            column.title = childText(entry, @"titleString");
+            about.columns.push_back(column);
+        }
+        view = b32::appkit::makeBrowserView(frame, about);
+    } else if ([cls isEqualToString:@"IBCarbonRelevanceBar"] || [cls isEqualToString:@"IBCarbonProgressBar"]) {
         control->kind = Kind::Bar;
         NSProgressIndicator *bar = [[NSProgressIndicator alloc] initWithFrame:frame];
-        bar.indeterminate = NO;
+        bar.indeterminate = [cls isEqualToString:@"IBCarbonProgressBar"] && [[childText(e, @"indeterminate") uppercaseString] isEqualToString:@"TRUE"];
         bar.minValue = control->minimum;
         bar.maxValue = control->maximum;
         bar.doubleValue = control->value;
@@ -5495,6 +5515,16 @@ B32_THUNK(_GetControlDataSize) {
     if (out) c.mem.write<uint32_t>(out, size);
     c.ret(text && size ? 0 : uint32_t(-30581));  // errDataNotSupported
 }
+// For the Data Browser (databrowser.mm).
+NSView *b32::appkit::carbonControlView(GuestAddr control) {
+    CControl *found = controlOf(control);
+    return found ? found->view : nil;
+}
+NSMenu *b32::appkit::carbonMenu(GuestAddr menu) {
+    CMenu *found = menuOf(menu);
+    return found ? found->menu : nil;
+}
+void b32::appkit::carbonOnMainThread(void (^work)(void)) { runOnMainThread(work); }
 // OSStatus CreateScrollingTextBoxControl(window, bounds, contentID, autoScroll, delayBeforeScroll,
 // delayBetween, ticksPerPixel, ControlRef *out)
 B32_THUNK(_CreateScrollingTextBoxControl) {
@@ -7322,7 +7352,7 @@ B32_THUNK(_CopyEvent) {
     events[copy]->params = it->second->params;
     c.ret(copy);
 }
-// -[NSEvent _eventRef], AppKit's private way to the Carbon event behind an NSEvent: a program built when AppKit ran on
+// -[NSEvent eventRef] (10.5; Qt 4 and VATulator) and _eventRef, AppKit's private way to the Carbon event behind an NSEvent: a program built when AppKit ran on
 // Carbon events (MDM Zinc's projector, which hands the Flash plugin an EventRecord made from it) gets a guest Carbon
 // event made from the NSEvent, which lives as long as the NSEvent. Events with no Carbon form give NULL.
 namespace {
@@ -7341,7 +7371,7 @@ char kGuestEventRefKey;
     [super dealloc];
 }
 @end
-B32_OVERRIDE_WHEN(isEvent, "_eventRef") {
+B32_OVERRIDE_WHEN(isEvent, "_eventRef", "eventRef") {
     NSEvent *event = o.receiver;
     if (B32GuestEventRef *held = objc_getAssociatedObject(event, &kGuestEventRefKey)) return o.c.ret(held->handle);
     GuestAddr carbon = 0;
@@ -9928,8 +9958,7 @@ B32_THUNK(_HIToolbarCopyItems) {
     for (CToolbarItem *item : toolbar->items) pointers.push_back((const void *)uintptr_t(item->handle));
     CFArrayRef array = CFArrayCreate(nullptr, pointers.data(), CFIndex(pointers.size()), nullptr);
     b32::objc::markRawCollection((__bridge id)array, 1);
-    if (out) c.mem.write<uint32_t>(out, c.rt.bridge().toGuest((__bridge id)array));
-    CFRelease(array);
+    if (out) c.mem.write<uint32_t>(out, c.rt.bridge().toGuest((__bridge id)array));  // the program's to release
     c.ret(0);
 }
 // OSStatus HIToolbarCreateItemWithIdentifier(HIToolbarRef, CFStringRef, CFTypeRef configData, HIToolbarItemRef *)
@@ -10702,6 +10731,66 @@ B32_THUNK(_HIScrollViewCreate) {
     if (out) c.mem.write<uint32_t>(out, control->handle);
     c.ret(0);
 }
+// OSStatus HIComboBoxCreate(const HIRect *, CFStringRef text, const ControlFontStyleRec *, CFArrayRef list, OptionBits,
+// HIViewRef *) and the calls for its list (HIComboBox.h): an NSComboBox (Switch).
+namespace {
+NSComboBox *comboOf(GuestAddr view) {
+    CControl *control = controlOf(view);
+    return control && [(id)control->view isKindOfClass:[NSComboBox class]] ? (NSComboBox *)control->view : nil;
+}
+}  // namespace
+B32_THUNK(_HIComboBoxCreate) {
+    NSRect bounds = readHIRect(c, c.args.ptr());
+    NSString *text = bridge(c).toHost(c.args.ptr());
+    c.args.ptr();
+    NSArray *list = bridge(c).toHost(c.args.ptr());
+    uint32_t attributes = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    CControl *control = newLooseControl(c, ^NSView * {
+        NSComboBox *box = [[NSComboBox alloc] initWithFrame:bounds];
+        if ([list isKindOfClass:[NSArray class]]) [box addItemsWithObjectValues:list];
+        if ([text isKindOfClass:[NSString class]]) box.stringValue = text;
+        box.completes = attributes & 1;
+        return box;
+    });
+    control->kind = Kind::EditText;
+    if (out) c.mem.write<uint32_t>(out, control->handle);
+    c.ret(0);
+}
+B32_THUNK(_HIComboBoxChangeAttributes) { c.ret(0); }
+B32_THUNK(_HIComboBoxGetItemCount) { c.ret(uint32_t(comboOf(c.args.ptr()).numberOfItems)); }
+B32_THUNK(_HIComboBoxAppendTextItem) {
+    NSComboBox *box = comboOf(c.args.ptr());
+    NSString *text = bridge(c).toHost(c.args.ptr());
+    GuestAddr index = c.args.ptr();
+    if (!box || !text) return c.ret(uint32_t(-50));
+    runOnMainThread(^{ [box addItemWithObjectValue:text]; });
+    if (index) c.mem.write<uint32_t>(index, uint32_t(box.numberOfItems - 1));
+    c.ret(0);
+}
+B32_THUNK(_HIComboBoxInsertTextItemAtIndex) {
+    NSComboBox *box = comboOf(c.args.ptr());
+    NSInteger index = c.args.i32();
+    NSString *text = bridge(c).toHost(c.args.ptr());
+    if (!box || !text || index < 0) return c.ret(uint32_t(-50));
+    runOnMainThread(^{ [box insertItemWithObjectValue:text atIndex:std::min(index, box.numberOfItems)]; });
+    c.ret(0);
+}
+B32_THUNK(_HIComboBoxRemoveItemAtIndex) {
+    NSComboBox *box = comboOf(c.args.ptr());
+    NSInteger index = c.args.i32();
+    if (!box || index < 0 || index >= box.numberOfItems) return c.ret(uint32_t(-50));
+    runOnMainThread(^{ [box removeItemAtIndex:index]; });
+    c.ret(0);
+}
+B32_THUNK(_HIComboBoxCopyTextItemAtIndex) {
+    NSComboBox *box = comboOf(c.args.ptr());
+    NSInteger index = c.args.i32();
+    GuestAddr out = c.args.ptr();
+    if (!box || !out || index < 0 || index >= box.numberOfItems) return c.ret(uint32_t(-50));
+    c.mem.write<uint32_t>(out, bridge(c).toGuest([[[box itemObjectValueAtIndex:index] description] copy]));
+    c.ret(0);
+}
 // OSStatus HIScrollViewSetScrollBarAutoHide(HIViewRef, Boolean)
 B32_THUNK(_HIScrollViewSetScrollBarAutoHide) { c.ret(0); }
 // OSStatus CreateBevelButtonControl(WindowRef, const Rect *, CFStringRef title, ControlBevelThickness,
@@ -10860,6 +10949,10 @@ NSString *titleArg(Call &c) {
     return [title isKindOfClass:[NSString class]] ? title : @"";
 }
 }  // namespace
+GuestAddr b32::appkit::makeCarbonControl(Call &c, GuestAddr window, NSView *(^make)(void)) {
+    CWindow *w = windowOf(window);
+    return w ? madeControl(c, w, Kind::Pane, make)->handle : 0;
+}
 // A 'CNTL' resource's control (GetNewControl, NewControl) in a window made by CreateNewWindow or a nib: the AppKit view
 // the matching Create...Control call makes, by procID (ControlDefinitions.h, HIButtonViews.h, HITextViews.h and their
 // neighbours): push buttons (0, 368), check boxes (1, 369), radio buttons (2, 370), edit text (272, 274 a password;

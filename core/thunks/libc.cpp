@@ -537,7 +537,8 @@ B32_THUNK(__dyld_lookup_and_bind) {
 }
 
 B32_THUNK(__dyld_lazy_symbol_binding_entry_point) {
-    fatal("lazy binding requested, but every symbol pointer is bound at load time");
+    fatal("lazy binding requested, but every symbol pointer is bound at load time (from 0x%08x; stack %08x %08x %08x %08x)",
+          c.cpu.returnAddress(), c.args.u32(), c.args.u32(), c.args.u32(), c.args.u32());
 }
 
 // --- dlfcn: system libraries resolve into the thunk table --------------------

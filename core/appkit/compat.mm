@@ -82,6 +82,21 @@
 - (void)setEditable:(BOOL)editable {}
 - (void)setFillColor:(NSColor *)color {}
 - (void)setShowsResizeIndicator:(BOOL)shows {}
+// The controller bar's buttons, with no bar here.
+- (void)setBackButtonVisible:(BOOL)visible {}
+- (void)setCustomButtonVisible:(BOOL)visible {}
+- (void)setHotSpotButtonVisible:(BOOL)visible {}
+- (void)setStepButtonsVisible:(BOOL)visible {}
+- (void)setTranslateButtonVisible:(BOOL)visible {}
+- (void)setVolumeButtonVisible:(BOOL)visible {}
+- (void)setZoomButtonsVisible:(BOOL)visible {}
+- (BOOL)isBackButtonVisible { return NO; }
+- (BOOL)isCustomButtonVisible { return NO; }
+- (BOOL)isHotSpotButtonVisible { return NO; }
+- (BOOL)areStepButtonsVisible { return NO; }
+- (BOOL)isTranslateButtonVisible { return NO; }
+- (BOOL)isVolumeButtonVisible { return NO; }
+- (BOOL)areZoomButtonsVisible { return NO; }
 @end
 
 @interface QTMovie : NSObject

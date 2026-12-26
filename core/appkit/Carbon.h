@@ -7,6 +7,8 @@
 
 #include <CoreGraphics/CoreGraphics.h>
 
+@class NSMenu;
+@class NSString;
 @class NSView;
 @class NSWindow;
 @class NSOpenGLContext;
@@ -205,6 +207,26 @@ std::vector<uint8_t> quickTimeMusicAsMIDI(const std::string &path);
 // An overlay window's pixels (premultiplied BGRA, the content's size, transparent at first): false for any other port.
 bool overlayPixels(GuestAddr port, void *&pixels, size_t &width, size_t &height);
 bool windowIsCompositing(GuestAddr window);  // made with kWindowCompositingAttribute, or changed to it
+
+#ifdef __OBJC__
+// The Data Browser (databrowser.mm): its view, from CreateDataBrowserControl's style or a nib's list view.
+struct BrowserColumn {
+    uint32_t property = 0, type = 0x74657874, flags = 0;     // 'text'
+    int minimum = 0, maximum = 0, order = 1, alignment = 0;  // alignment: -1 right, 1 centered
+    NSString *title = nil;
+};
+struct BrowserAbout {
+    uint32_t style = 0, selectionFlags = 0;
+    uint16_t rowHeight = 0;
+    std::vector<BrowserColumn> columns;
+};
+NSView *makeBrowserView(CGRect frame, const BrowserAbout &about);
+// A control in a Carbon window whose view `make` gives, on the main thread (carbon_ui.mm). 0 for no such window.
+GuestAddr makeCarbonControl(Call &c, GuestAddr window, NSView *(^make)(void));
+NSView *carbonControlView(GuestAddr control);  // nil for a classic control, which has none
+NSMenu *carbonMenu(GuestAddr menu);
+void carbonOnMainThread(void (^work)(void));
+#endif
 
 }  // namespace b32::appkit
 

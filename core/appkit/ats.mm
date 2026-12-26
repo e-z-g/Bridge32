@@ -397,6 +397,24 @@ B32_THUNK(_FMDisposeFontIterator) {
     c.args.ptr();
     c.ret(0);
 }
+// The same walk over the families: FMCreateFontFamilyIterator(const FMFilter *, void *refCon, OptionBits,
+// FMFontFamilyIterator *), FMGetNextFontFamily and FMDisposeFontFamilyIterator (Mnemosyne).
+B32_THUNK(_FMCreateFontFamilyIterator) { thunk__FMCreateFontIterator(c); }
+B32_THUNK(_FMGetNextFontFamily) {
+    GuestAddr iterator = c.args.ptr(), out = c.args.ptr();
+    if (!iterator) return c.ret(uint32_t(kParamErr));
+    std::lock_guard guard(fontsLock);
+    uint32_t position = c.mem.read<uint32_t>(iterator);
+    if (position >= families.size()) return c.ret(uint32_t(kATSIterationCompleted));
+    if (out) c.mem.write<uint32_t>(out, kFirstFamily + position);
+    c.mem.write<uint32_t>(iterator, position + 1);
+    c.ret(0);
+}
+B32_THUNK(_FMDisposeFontFamilyIterator) { c.ret(0); }
+// OSStatus FMGetFontTable(FMFont, tag, offset, length, void *, ByteCount *): ATSFontGetTable's work, the fonts having the
+// same numbers.
+static void thunk__ATSFontGetTable(Call &c);
+B32_THUNK(_FMGetFontTable) { thunk__ATSFontGetTable(c); }
 // OSStatus FMCreateFontFamilyInstanceIterator(FMFontFamily, FMFontFamilyInstanceIterator *),
 // FMResetFontFamilyInstanceIterator (the same arguments), FMGetNextFontFamilyInstance(FMFontFamilyInstanceIterator *,
 // FMFont *, FMFontStyle *, FMFontSize *) and FMDisposeFontFamilyInstanceIterator(FMFontFamilyInstanceIterator *)
