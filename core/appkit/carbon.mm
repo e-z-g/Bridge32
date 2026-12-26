@@ -3180,6 +3180,21 @@ B32_THUNK(_GetIconRefFromFile) {
     if (label) c.mem.write<int16_t>(label, 0);
     c.ret(uint32_t(int32_t(-2582)));
 }
+// OSStatus GetIconRefFromFileInfo(const FSRef *, UniCharCount, const UniChar *name, FSCatalogInfoBitmap, const
+// FSCatalogInfo *, IconServicesUsageFlags, IconRef *, SInt16 *label): the same.
+B32_THUNK(_GetIconRefFromFileInfo) {
+    for (int i = 0; i < 6; i++) c.args.u32();
+    GuestAddr out = c.args.ptr(), label = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    if (label) c.mem.write<int16_t>(label, 0);
+    c.ret(uint32_t(int32_t(-2582)));
+}
+// OSErr GetIconRefFromTypeInfo(OSType, OSType, CFStringRef, CFStringRef, IconServicesUsageFlags, IconRef *): the same.
+B32_THUNK(_GetIconRefFromTypeInfo) {
+    for (int i = 0; i < 5; i++) c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(int32_t(-2582)));
+}
 // OSErr SetIconFamilyData(IconFamilyHandle, OSType, Handle), RegisterIconRefFromIconFamily(OSType creator, OSType type,
 // IconFamilyHandle, IconRef *) and AcquireIconRef(IconRef): icons aren't served (above), so an icon family is taken
 // and nothing kept, and the IconRef handed back is NULL, which the calls that take one accept here (Qt 4 makes its

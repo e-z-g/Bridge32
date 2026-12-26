@@ -59,6 +59,15 @@ void noteHidKey(unsigned short code, bool down);
 std::string specFilePath(b32::Call &c, GuestAddr spec);
 // Writes the FSSpec of a file or folder by its host path (carbon_files.mm's writeSpec).
 void writeFileSpec(b32::Call &c, GuestAddr spec, const std::string &path);
+// Apple events (appleevents.mm). A new event of this class and ID addressed to the program, as a guest AEDesc, which
+// freeAppleEvent frees with its contents. The event whose handler runs, for AEGetTheCurrentEvent: the last one set.
+GuestAddr newAppleEvent(Runtime &rt, uint32_t cls, uint32_t id);
+void freeAppleEvent(Runtime &rt, GuestAddr desc);
+GuestAddr setCurrentAppleEvent(GuestAddr event);
+// Calls the program's handler for an event, or gives errAEEventNotHandled (carbon_ui.mm).
+int32_t dispatchAppleEvent(b32::Call &c, uint32_t cls, uint32_t id, GuestAddr event, GuestAddr reply);
+// The files of a Navigation Services selection (carbon_files.mm); false for any other descriptor.
+bool navSelectionPaths(b32::Call &c, GuestAddr desc, std::vector<std::string> &paths);
 // The same pointer in the frontmost window's content, from its top left, as B32_CLICKS gives it.
 bool scriptedContentPoint(double &x, double &y);
 // The program moved the pointer (CGWarpMouseCursorPosition): the next scripted event first takes a program that

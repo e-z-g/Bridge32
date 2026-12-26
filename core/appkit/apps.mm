@@ -1,0 +1,663 @@
+// Calls that applications make as they start and games seldom do: fonts by attribute, icons, text encodings, file
+// notifications, system settings. 112 applications of the ADDL6TB table and the App Store downloads stopped at one of
+// them (26 December 2026). Where the host still has the call it goes there. Where it has nothing to answer with, the
+// comment says what the program is told.
+
+#include "core/Log.h"
+#include "core/Runtime.h"
+#include "core/appkit/Carbon.h"
+#include "core/appkit/QuickDraw.h"
+#include "core/objc/Bridge.h"
+#include "core/thunks/CTable.h"
+#include "core/thunks/Thunks.h"
+
+#import <AppKit/AppKit.h>
+#include <ApplicationServices/ApplicationServices.h>
+#include <CoreServices/CoreServices.h>
+#include <CoreText/CoreText.h>
+
+#include <dlfcn.h>
+#include <sys/select.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <wctype.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#pragma clang diagnostic ignored "-Wfour-char-constants"
+
+using namespace b32;
+using namespace b32::appkit;
+
+namespace {
+
+template <typename T> T ref(Call &c) { return (T)c.rt.bridge().toHost(c.args.ptr()); }
+GuestAddr guest(Call &c, CFTypeRef object) { return object ? c.rt.bridge().toGuest((id)object) : 0; }
+uint32_t status(int32_t value) { return uint32_t(value); }
+constexpr int32_t kParamErr = -50;
+
+std::string refPath(Call &c, GuestAddr fsRef) {
+    char path[PATH_MAX];
+    if (!fsRef || FSRefMakePath(c.mem.ptr<char>(fsRef) ? reinterpret_cast<const FSRef *>(c.mem.ptr<char>(fsRef)) : nullptr,
+                                reinterpret_cast<uint8_t *>(path), sizeof path) != noErr)
+        return "";
+    return path;
+}
+// A guest handle with a copy of a host one's bytes. The host's is disposed of.
+GuestAddr takeHandle(Call &c, Handle handle) {
+    if (!handle) return 0;
+    uint32_t size = uint32_t(GetHandleSize(handle));
+    GuestAddr copy = newHandleOfSize(c, size);
+    if (size) c.mem.copyIn(c.mem.read<uint32_t>(copy), *handle, size);
+    DisposeHandle(handle);
+    return copy;
+}
+void writeFloats(Call &c, GuestAddr out, std::initializer_list<double> values) {
+    for (double v : values) {
+        if (out) c.mem.write<float>(out, float(v));
+        out += out ? 4 : 0;
+    }
+}
+CGRect rectArg(Call &c) {
+    double x = c.args.f32(), y = c.args.f32(), w = c.args.f32(), h = c.args.f32();
+    return CGRectMake(x, y, w, h);
+}
+
+void *applicationServices() {
+    static void *handle = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_NOW);
+    return handle;
+}
+void *foundation() {
+    static void *handle = dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_NOW);
+    return handle;
+}
+void *coreFoundation() {
+    static void *handle = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_NOW);
+    return handle;
+}
+void *security() {
+    static void *handle = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW);
+    return handle;
+}
+void *systemConfiguration() {
+    static void *handle = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_NOW);
+    return handle;
+}
+void *carbon() {
+    static void *handle = dlopen("/System/Library/Frameworks/Carbon.framework/Carbon", RTLD_NOW);
+    return handle;
+}
+
+const CFunction kText[] = {
+    {"CTFontGetUnitsPerEm", "u:o"},
+    {"CTFontCopyAttribute", "o:oo"},
+    {"CTFontCopyName", "o:oo"},
+    {"CTFontCopyDisplayName", "o:o"},
+    {"CTFontCopyGraphicsFont", "o:oO"},
+    {"CTFontDescriptorCreateWithAttributes", "o:o"},
+    {"CTFontDescriptorCopyLocalizedAttribute", "o:ooO"},
+    {"CTFontDescriptorCreateMatchingFontDescriptors", "o:oo"},
+    {"LSCopyApplicationURLsForURL", "o:ou"},
+    {"LSCopyItemAttribute", "i:puoO"},
+};
+B32_C_FUNCTIONS(kText, applicationServices);
+const CFunction kFoundation[] = {{"NSHomeDirectoryForUser", "o:o"}};
+B32_C_FUNCTIONS(kFoundation, foundation);
+const CFunction kCoreFoundation[] = {{"CFURLCopyResourcePropertyForKey", "B:ooOO"}};
+B32_C_FUNCTIONS(kCoreFoundation, coreFoundation);
+const CFunction kSecurity[] = {
+    {"SecRequirementCreateWithData", "i:ouO"},
+    {"SecCodeCopyDesignatedRequirement", "i:ouO"},
+    {"SecPolicyCreateWithOID", "o:o"},
+    {"SecTrustCopyAnchorCertificates", "i:O"},
+};
+B32_C_FUNCTIONS(kSecurity, security);
+const CFunction kSystemConfiguration[] = {
+    {"SCDynamicStoreCopyComputerName", "o:op"},
+    {"SCDynamicStoreCopyKeyList", "o:oo"},
+    {"SCDynamicStoreCopyConsoleUser", "o:opp"},
+};
+B32_C_FUNCTIONS(kSystemConfiguration, systemConfiguration);
+const CFunction kCarbon[] = {{"TISCreateInputSourceList", "o:oC"}};
+B32_C_FUNCTIONS(kCarbon, carbon);
+
+}  // namespace
+
+// --- Core Text, Core Graphics, CoreFoundation ---------------------------------------------------
+
+// CGAffineTransform CTRunGetTextMatrix(CTRunRef).
+B32_THUNK(_CTRunGetTextMatrix) {
+    StructResult out(c, 24);
+    CGAffineTransform t = CTRunGetTextMatrix(ref<CTRunRef>(c));
+    writeFloats(c, out, {t.a, t.b, t.c, t.d, t.tx, t.ty});
+}
+B32_THUNK(_CGContextGetUserSpaceToDeviceSpaceTransform) {
+    StructResult out(c, 24);
+    CGAffineTransform t = CGContextGetUserSpaceToDeviceSpaceTransform(ref<CGContextRef>(c));
+    writeFloats(c, out, {t.a, t.b, t.c, t.d, t.tx, t.ty});
+}
+B32_THUNK(_CGContextGetPathCurrentPoint) {
+    StructResult out(c, 8);
+    CGPoint p = CGContextGetPathCurrentPoint(ref<CGContextRef>(c));
+    writeFloats(c, out, {p.x, p.y});
+}
+// void CGContextSetShadow(CGContextRef, CGSize offset, float blur).
+B32_THUNK(_CGContextSetShadow) {
+    auto context = ref<CGContextRef>(c);
+    double width = c.args.f32(), height = c.args.f32();
+    CGContextSetShadow(context, CGSizeMake(width, height), c.args.f32());
+}
+// void CGContextSetCompositeOperation(CGContextRef, int operation), private: AppKit's operations by number.
+B32_THUNK(_CGContextSetCompositeOperation) {
+    static auto set = reinterpret_cast<void (*)(CGContextRef, int)>(dlsym(RTLD_DEFAULT, "CGContextSetCompositeOperation"));
+    auto context = ref<CGContextRef>(c);
+    int operation = c.args.i32();
+    if (set) set(context, operation);
+}
+// CGImageRef CGDisplayCreateImageForRect(CGDirectDisplayID, CGRect): none. macOS asks the user before a program may
+// read the screen.
+B32_THUNK(_CGDisplayCreateImageForRect) { c.ret(0); }
+// CFGregorianDate CFAbsoluteTimeGetGregorianDate(CFAbsoluteTime, CFTimeZoneRef): { SInt32 year; SInt8 month, day, hour,
+// minute; double second }, 16 bytes.
+B32_THUNK(_CFAbsoluteTimeGetGregorianDate) {
+    StructResult out(c, 16);
+    CFAbsoluteTime at = c.args.f64();
+    CFGregorianDate date = CFAbsoluteTimeGetGregorianDate(at, ref<CFTimeZoneRef>(c));
+    GuestAddr p = out;
+    c.mem.write<int32_t>(p, date.year);
+    c.mem.write<int8_t>(p + 4, date.month);
+    c.mem.write<int8_t>(p + 5, date.day);
+    c.mem.write<int8_t>(p + 6, date.hour);
+    c.mem.write<int8_t>(p + 7, date.minute);
+    c.mem.write<double>(p + 8, date.second);
+}
+
+// --- AppKit's functions -------------------------------------------------------------------------
+
+B32_THUNK(_NSUpdateDynamicServices) {}
+B32_THUNK(_NSAccessibilityPostNotification) {}
+// void NSDrawThreePartImage(NSRect, NSImage *start, NSImage *center, NSImage *end, BOOL vertical,
+// NSCompositingOperation, CGFloat alpha, BOOL flipped) and NSDrawNinePartImage(NSRect, nine images by rows, the same).
+B32_THUNK(_NSDrawThreePartImage) {
+    NSRect frame = rectArg(c);
+    NSImage *start = ref<NSImage *>(c), *center = ref<NSImage *>(c), *end = ref<NSImage *>(c);
+    bool vertical = c.args.u32() & 0xff;
+    uint32_t operation = c.args.u32();
+    double alpha = c.args.f32();
+    NSDrawThreePartImage(frame, start, center, end, vertical, NSCompositingOperation(operation), alpha, c.args.u32() & 0xff);
+}
+B32_THUNK(_NSDrawNinePartImage) {
+    NSRect frame = rectArg(c);
+    NSImage *part[9];
+    for (NSImage *&image : part) image = ref<NSImage *>(c);
+    uint32_t operation = c.args.u32();
+    double alpha = c.args.f32();
+    NSDrawNinePartImage(frame, part[0], part[1], part[2], part[3], part[4], part[5], part[6], part[7], part[8],
+                        NSCompositingOperation(operation), alpha, c.args.u32() & 0xff);
+}
+// AppleScript Studio's start (AppleScriptKit, gone from macOS). Its programs' scripts do not run here.
+B32_THUNK(_ASKInitialize) { c.ret(0); }
+
+// --- files, icons and Launch Services -----------------------------------------------------------
+
+// OSStatus LSCopyDisplayNameForRef(const FSRef *, CFStringRef *) and LSCopyDisplayNameForURL(CFURLRef, CFStringRef *).
+B32_THUNK(_LSCopyDisplayNameForRef) {
+    std::string path = refPath(c, c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    NSString *name = path.empty() ? nil : [NSFileManager.defaultManager displayNameAtPath:@(path.c_str())];
+    if (out) c.mem.write<uint32_t>(out, name ? guest(c, [name copy]) : 0);
+    c.ret(name ? 0 : status(fnfErr));
+}
+B32_THUNK(_LSCopyDisplayNameForURL) {
+    NSURL *url = ref<NSURL *>(c);
+    GuestAddr out = c.args.ptr();
+    NSString *name = url.path ? [NSFileManager.defaultManager displayNameAtPath:url.path] : nil;
+    if (out) c.mem.write<uint32_t>(out, name ? guest(c, [name copy]) : 0);
+    c.ret(name ? 0 : status(fnfErr));
+}
+// OSStatus LSSetDefaultRoleHandlerForContentType(CFStringRef type, LSRolesMask, CFStringRef bundleID): noErr, and the
+// Mac's setting stays as it was.
+B32_THUNK(_LSSetDefaultRoleHandlerForContentType) { c.ret(0); }
+// OSStatus FNSubscribe(const FSRef *, FNSubscriptionUPP, void *refcon, OptionBits, FNSubscriptionRef *),
+// FNSubscribeByPath(const UInt8 *, the same), FNUnsubscribe(FNSubscriptionRef), FNNotify(const FSRef *, FNMessage,
+// OptionBits), FNNotifyByPath and FNNotifyAll: a subscription that is never notified.
+namespace {
+void subscribe(Call &c) {
+    c.args.ptr(), c.args.ptr(), c.args.ptr(), c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, c.heap.calloc(1, 4));
+    c.ret(0);
+}
+}  // namespace
+B32_THUNK(_FNSubscribe) { subscribe(c); }
+B32_THUNK(_FNSubscribeByPath) { subscribe(c); }
+B32_THUNK(_FNUnsubscribe) { c.ret(0); }
+B32_THUNK(_FNNotify) { c.ret(0); }
+B32_THUNK(_FNNotifyByPath) { c.ret(0); }
+B32_THUNK(_FNNotifyAll) { c.ret(0); }
+// OSStatus ReadIconFromFSRef(const FSRef *, IconFamilyHandle *): an .icns file's bytes.
+B32_THUNK(_ReadIconFromFSRef) {
+    GuestAddr file = c.args.ptr(), out = c.args.ptr();
+    IconFamilyHandle family = nullptr;
+    OSStatus err = file ? ReadIconFromFSRef(reinterpret_cast<const FSRef *>(c.mem.ptr<char>(file)), &family) : kParamErr;
+    if (out) c.mem.write<uint32_t>(out, err == noErr ? takeHandle(c, reinterpret_cast<Handle>(family)) : 0);
+    c.ret(status(err));
+}
+// OSErr IconRefToIconFamily(IconRef, IconSelectorValue, IconFamilyHandle *): noIconDataAvailableErr (-2582).
+B32_THUNK(_IconRefToIconFamily) {
+    c.args.ptr(), c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(status(-2582));
+}
+// OSErr RegisterIconRefFromIconFile(OSType, OSType, const FSSpec *, IconRef *): noSuchIconErr (-2580).
+B32_THUNK(_RegisterIconRefFromIconFile) {
+    c.args.u32(), c.args.u32(), c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(status(-2580));
+}
+// OSStatus FSNewAliasFromPath(const char *from, const char *target, OptionBits, AliasHandle *, Boolean *isDirectory).
+B32_THUNK(_FSNewAliasFromPath) {
+    GuestAddr from = c.args.ptr(), target = c.args.ptr();
+    uint32_t flags = c.args.u32();
+    GuestAddr out = c.args.ptr(), directory = c.args.ptr();
+    AliasHandle alias = nullptr;
+    Boolean isDirectory = false;
+    OSStatus err = target ? FSNewAliasFromPath(from ? c.mem.cstr(from) : nullptr, c.mem.cstr(target), flags, &alias, &isDirectory) : kParamErr;
+    if (out) c.mem.write<uint32_t>(out, err == noErr ? takeHandle(c, reinterpret_cast<Handle>(alias)) : 0);
+    if (directory) c.mem.write<uint8_t>(directory, isDirectory);
+    c.ret(status(err));
+}
+// OSErr PBGetCatalogInfoSync(FSRefParam *): FSGetCatalogInfo with its arguments in the block { ioResult 16, ref 28,
+// whichInfo 32, catInfo 36, spec 52, parentRef 56, outName 68 } (Files.h, mac68k alignment).
+B32_THUNK(_PBGetCatalogInfoSync) {
+    GuestAddr block = c.args.ptr();
+    if (!block) return c.ret(status(kParamErr));
+    auto field = [&](uint32_t at) { return c.mem.read<uint32_t>(block + at); };
+    uint32_t err = uint32_t(c.cpu.call(c.rt.thunks().stubFor("_FSGetCatalogInfo"),
+                                       {field(28), field(32), field(36), field(68), field(52), field(56)}));
+    c.mem.write<int16_t>(block + 16, int16_t(err));
+    c.ret(err);
+}
+
+// --- memory and tasks ---------------------------------------------------------------------------
+
+// Handle NewEmptyHandle(void): a handle whose master pointer is 0 until ReallocateHandle or SetHandleSize.
+B32_THUNK(_NewEmptyHandle) {
+    GuestAddr handle = newHandleOfSize(c, 0);
+    c.mem.write<uint32_t>(handle, 0);
+    c.ret(handle);
+}
+namespace {
+// A handle given a block of `size` zeroed bytes in place of what it had, or of nothing.
+void giveBlock(Call &c, GuestAddr handle, uint32_t size) {
+    if (c.mem.read<uint32_t>(handle)) return setHandleSize(c, handle, size);
+    c.mem.write<uint32_t>(handle, c.mem.read<uint32_t>(newHandleOfSize(c, size)));
+}
+}  // namespace
+// void ReallocateHandle(Handle, Size): for an empty handle.
+B32_THUNK(_ReallocateHandle) {
+    GuestAddr handle = c.args.ptr();
+    if (handle) giveBlock(c, handle, c.args.u32());
+}
+// OSErr PtrToXHand(const void *source, Handle destination, long size): the handle's contents replaced.
+B32_THUNK(_PtrToXHand) {
+    GuestAddr source = c.args.ptr(), handle = c.args.ptr();
+    int32_t size = c.args.i32();
+    if (!handle || size < 0) return c.ret(status(kParamErr));
+    std::vector<char> bytes(source ? size_t(size) : 0);
+    if (!bytes.empty()) std::memcpy(bytes.data(), c.mem.ptr<char>(source), bytes.size());
+    giveBlock(c, handle, uint32_t(size));
+    if (!bytes.empty()) c.mem.copyIn(c.mem.read<uint32_t>(handle), bytes.data(), bytes.size());
+    c.ret(0);
+}
+// GrowZoneUPP GetGrowZone(void): none is installed.
+B32_THUNK(_GetGrowZone) { c.ret(0); }
+// long TempFreeMem(void): 256 MB, as a program of the time would hear on a large Mac.
+B32_THUNK(_TempFreeMem) { c.ret(256u << 20); }
+B32_THUNK(_MPProcessorsScheduled) { c.ret(uint32_t(c.cpu.call(c.rt.thunks().stubFor("_MPProcessors"), {}))); }
+// UInt8 BitAndAtomic8(UInt32 mask, UInt8 *value) and BitOrAtomic8, BitXorAtomic8 (DriverSynchronization.h): the value before.
+B32_THUNK(_BitAndAtomic8) {
+    uint8_t mask = uint8_t(c.args.u32());
+    c.ret(__atomic_fetch_and(c.mem.ptr<uint8_t>(c.args.ptr()), mask, __ATOMIC_SEQ_CST));
+}
+B32_THUNK(_BitOrAtomic8) {
+    uint8_t mask = uint8_t(c.args.u32());
+    c.ret(__atomic_fetch_or(c.mem.ptr<uint8_t>(c.args.ptr()), mask, __ATOMIC_SEQ_CST));
+}
+B32_THUNK(_BitXorAtomic8) {
+    uint8_t mask = uint8_t(c.args.u32());
+    c.ret(__atomic_fetch_xor(c.mem.ptr<uint8_t>(c.args.ptr()), mask, __ATOMIC_SEQ_CST));
+}
+B32_THUNK(_malloc_default_purgeable_zone) { c.ret(uint32_t(c.cpu.call(c.rt.thunks().stubFor("_malloc_default_zone"), {}))); }
+
+// --- text encodings and text breaks -------------------------------------------------------------
+
+// TextEncodingFormat GetTextEncodingFormat(TextEncoding): bits 26 to 29 of the packed value (TextCommon.h).
+B32_THUNK(_GetTextEncodingFormat) { c.ret(c.args.u32() >> 26 & 0xF); }
+// OSStatus RevertTextEncodingToScriptInfo(TextEncoding, ScriptCode *, LangCode *, Str255 font): the Mac encodings below
+// 0x20 have their script's number. kTextUnsupportedEncodingErr (-8738) for others.
+B32_THUNK(_RevertTextEncodingToScriptInfo) {
+    uint32_t base = c.args.u32() & 0xffff;
+    GuestAddr script = c.args.ptr(), language = c.args.ptr(), font = c.args.ptr();
+    if (base > 0x20) return c.ret(status(-8738));
+    if (script) c.mem.write<int16_t>(script, int16_t(base));
+    if (language) c.mem.write<int16_t>(language, 0);
+    if (font) c.mem.write<uint8_t>(font, 0);
+    c.ret(0);
+}
+B32_THUNK(_TECCountAvailableTextEncodings) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(0);
+}
+// OSStatus UCCreateTextBreakLocator(LocaleRef, LocaleOperationVariant, UCTextBreakType, TextBreakLocatorRef *),
+// UCDisposeTextBreakLocator(TextBreakLocatorRef *) and UCFindTextBreak(TextBreakLocatorRef, UCTextBreakType,
+// UCTextBreakOptions, const UniChar *text, UniCharCount, UniCharArrayOffset start, UniCharArrayOffset *out): the next
+// break after `start` (kUCTextBreakGoBackwardsMask, 2: the last one before it), of characters (1), clusters (4), words
+// (0x10) or lines (0x40).
+B32_THUNK(_UCCreateTextBreakLocator) {
+    c.args.ptr(), c.args.u32(), c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, c.heap.calloc(1, 4));
+    c.ret(0);
+}
+B32_THUNK(_UCDisposeTextBreakLocator) {
+    if (GuestAddr slot = c.args.ptr()) c.mem.write<uint32_t>(slot, 0);
+    c.ret(0);
+}
+B32_THUNK(_UCFindTextBreak) {
+    c.args.ptr();
+    uint32_t type = c.args.u32(), options = c.args.u32();
+    GuestAddr text = c.args.ptr();
+    uint32_t length = c.args.u32(), start = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (!text || start > length) return c.ret(status(kParamErr));
+    std::vector<uint16_t> units = c.mem.readArray<uint16_t>(text, length);
+    NSString *string = [NSString stringWithCharacters:units.data() length:length];
+    bool back = options & 2;
+    uint32_t at = back ? 0 : length;
+    if (type & 0x50) {
+        CFStringTokenizerRef tokens = CFStringTokenizerCreate(nullptr, (CFStringRef)string, CFRangeMake(0, length),
+                                                              type & 0x40 ? kCFStringTokenizerUnitLineBreak : kCFStringTokenizerUnitWordBoundary, nullptr);
+        while (CFStringTokenizerAdvanceToNextToken(tokens) != kCFStringTokenizerTokenNone) {
+            CFRange r = CFStringTokenizerGetCurrentTokenRange(tokens);
+            for (uint32_t edge : {uint32_t(r.location), uint32_t(r.location + r.length)}) {
+                if (back && edge < start) at = std::max(at, edge);
+                if (!back && edge > start) at = std::min(at, edge);
+            }
+        }
+        CFRelease(tokens);
+    } else if (back ? start > 0 : start < length) {
+        NSRange r = [string rangeOfComposedCharacterSequenceAtIndex:back ? start - 1 : start];
+        at = uint32_t(back ? r.location : NSMaxRange(r));
+    }
+    if (out) c.mem.write<uint32_t>(out, at);
+    c.ret(0);
+}
+
+// --- the look of controls and windows -----------------------------------------------------------
+
+B32_THUNK(_GetThemeMenuBarHeight) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<int16_t>(out, 22);
+    c.ret(0);
+}
+// The text of the theme calls: a CFString in the theme's font of a HIThemeTextInfo { version 0, state 4, fontID (a
+// UInt16) 8, horizontal flush 10, vertical flush 11, options 12, truncation 13, most lines 14 (a UInt32 at 16) }.
+namespace {
+NSAttributedString *themeText(Call &c, id text, GuestAddr info) {
+    static const double sizes[] = {13, 11, 11, 13, 13, 11, 11, 11, 9, 13, 13, 13};  // by ThemeFontID, as themeFontSize
+    uint16_t font = info ? c.mem.read<uint16_t>(info + 8) : 0;
+    double size = font < std::size(sizes) ? sizes[font] : 13;
+    bool bold = font == 2 || font == 4;
+    NSString *string = [text isKindOfClass:NSString.class] ? (NSString *)text : @"";
+    NSMutableParagraphStyle *style = [[[NSMutableParagraphStyle alloc] init] autorelease];
+    uint8_t flush = info ? c.mem.read<uint8_t>(info + 10) : 0;
+    style.alignment = flush == 1 ? NSTextAlignmentCenter : flush == 2 ? NSTextAlignmentRight : NSTextAlignmentLeft;
+    return [[[NSAttributedString alloc] initWithString:string attributes:@{
+        NSFontAttributeName : bold ? [NSFont boldSystemFontOfSize:size] : [NSFont systemFontOfSize:size],
+        NSForegroundColorAttributeName : NSColor.blackColor, NSParagraphStyleAttributeName : style
+    }] autorelease];
+}
+}  // namespace
+// OSStatus HIThemeGetTextDimensions(CFTypeRef, CGFloat width, HIThemeTextInfo *, CGFloat *width, *height, *baseline):
+// with a width of 0 the text is on one line.
+B32_THUNK(_HIThemeGetTextDimensions) {
+    id text = ref<id>(c);
+    double limit = c.args.f32();
+    NSAttributedString *string = themeText(c, text, c.args.ptr());
+    GuestAddr width = c.args.ptr(), height = c.args.ptr(), baseline = c.args.ptr();
+    NSRect box = [string boundingRectWithSize:NSMakeSize(limit > 0 ? limit : 1e6, 1e6)
+                                      options:NSStringDrawingUsesLineFragmentOrigin];
+    NSFont *font = string.length ? [string attribute:NSFontAttributeName atIndex:0 effectiveRange:nil] : nil;
+    writeFloats(c, width, {std::ceil(box.size.width)});
+    writeFloats(c, height, {std::ceil(box.size.height)});
+    writeFloats(c, baseline, {std::ceil(-font.descender)});
+    c.ret(0);
+}
+// OSStatus HIThemeDrawTextBox(CFTypeRef, const HIRect *, HIThemeTextInfo *, CGContextRef, HIThemeOrientation): with the
+// normal orientation (0) the context's y runs down.
+B32_THUNK(_HIThemeDrawTextBox) {
+    id text = ref<id>(c);
+    GuestAddr rect = c.args.ptr(), info = c.args.ptr();
+    auto context = ref<CGContextRef>(c);
+    bool flipped = c.args.u32() == 0;
+    if (!rect || !context) return c.ret(status(kParamErr));
+    NSAttributedString *string = themeText(c, text, info);
+    std::vector<float> r = c.mem.readArray<float>(rect, 4);
+    NSRect box = NSMakeRect(r[0], r[1], r[2], r[3]);
+    double height = [string boundingRectWithSize:NSMakeSize(r[2], 1e6) options:NSStringDrawingUsesLineFragmentOrigin].size.height;
+    uint8_t vertical = info ? c.mem.read<uint8_t>(info + 11) : 0;  // top 0, center 1, bottom 2
+    double spare = std::max(0.0, box.size.height - height), above = vertical == 1 ? spare / 2 : vertical == 2 ? spare : 0;
+    if (flipped) box.origin.y += above;
+    else box.size.height -= above;
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:context flipped:flipped];
+    [string drawWithRect:box options:NSStringDrawingUsesLineFragmentOrigin];
+    [NSGraphicsContext restoreGraphicsState];
+    c.ret(0);
+}
+// Lines and arrows of the theme that are not drawn here.
+B32_THUNK(_HIThemeDrawPaneSplitter) { c.ret(0); }
+B32_THUNK(_HIThemeDrawSeparator) { c.ret(0); }
+B32_THUNK(_HIThemeDrawPopupArrow) { c.ret(0); }
+// OSStatus HICreateTransformedCGImage(CGImageRef, OptionBits, CGImageRef *): the image as it is, for a disabled or
+// selected look.
+B32_THUNK(_HICreateTransformedCGImage) {
+    auto image = ref<CGImageRef>(c);
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, image ? guest(c, CGImageRetain(image)) : 0);
+    c.ret(image ? 0 : status(kParamErr));
+}
+
+// --- QuickDraw and color matching ---------------------------------------------------------------
+
+// CQDProcsPtr GetPortGrafProcs(CGrafPtr) and void SetPortGrafProcs(CGrafPtr, CQDProcsPtr): the standard drawing (0).
+B32_THUNK(_GetPortGrafProcs) { c.ret(0); }
+B32_THUNK(_SetPortGrafProcs) {}
+B32_THUNK(_QDAddRectToDirtyRegion) { c.ret(0); }
+B32_THUNK(_QDUnregisterNamedPixMapCursor) { c.ret(0); }
+#if defined(B32_GUEST_I386)
+// OSErr QTNewGWorld(GWorldPtr *, OSType pixelFormat, const Rect *, CTabHandle, GDHandle, GWorldFlags): NewGWorld with a
+// pixel format where NewGWorld has a depth, 32 for the formats of four letters.
+B32_THUNK(_QTNewGWorld) {
+    GuestAddr out = c.args.ptr();
+    uint32_t format = c.args.u32();
+    GuestAddr bounds = c.args.ptr(), colors = c.args.ptr(), device = c.args.ptr();
+    uint32_t flags = c.args.u32();
+    uint32_t depth = format <= 40 ? (format > 32 ? format - 32 : format) : 32;
+    c.ret(uint32_t(c.cpu.call(c.rt.thunks().stubFor("_NewGWorld"), {out, depth, bounds, colors, device, flags})));
+}
+#endif
+// CMError NCWNewColorWorld(CMWorldRef *, CMProfileRef, CMProfileRef): cmProfileError (-170), so the program draws its
+// colors unmatched. CWMatchBitmap leaves the picture as it is.
+B32_THUNK(_NCWNewColorWorld) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(status(-170));
+}
+B32_THUNK(_CWMatchBitmap) { c.ret(0); }
+// CMError CMGetProfileHeader(CMProfileRef, CMAppleProfileHeader *): cmProfileError, the 128 bytes 0.
+B32_THUNK(_CMGetProfileHeader) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr())
+        for (uint32_t i = 0; i < 128; i += 4) c.mem.write<uint32_t>(out + i, 0);
+    c.ret(status(-170));
+}
+
+// --- QuickTime ----------------------------------------------------------------------------------
+
+B32_THUNK(_UpdateMovie) { c.ret(0); }
+B32_THUNK(_MCSetClip) { c.ret(0); }
+B32_THUNK(_MCIsPlayerEvent) { c.ret(0); }
+B32_THUNK(_MCGetVisible) { c.ret(1); }
+B32_THUNK(_MCSetVisible) { c.ret(0); }
+B32_THUNK(_MCActivate) { c.ret(0); }
+B32_THUNK(_QTVRGetQTVRTrack) { c.ret(0); }
+B32_THUNK(_SGDisposeChannel) { c.ret(0); }
+// long CountComponents(ComponentDescription *): none.
+B32_THUNK(_CountComponents) { c.ret(0); }
+// void GetMovieSelection(Movie, TimeValue *start, TimeValue *duration): nothing is selected.
+B32_THUNK(_GetMovieSelection) {
+    c.args.ptr();
+    for (int i = 0; i < 2; i++)
+        if (GuestAddr out = c.args.ptr()) c.mem.write<int32_t>(out, 0);
+}
+// long GetMovieTrackCount(Movie): the one track GetMovieIndTrack gives, or none.
+B32_THUNK(_GetMovieTrackCount) {
+    GuestAddr movie = c.args.ptr();
+    c.ret(c.cpu.call(c.rt.thunks().stubFor("_GetMovieIndTrack"), {movie, 1}) ? 1 : 0);
+}
+// TimeValue MCGetCurrentTime(MovieController, TimeScale *).
+B32_THUNK(_MCGetCurrentTime) {
+    GuestAddr controller = c.args.ptr(), scale = c.args.ptr();
+    GuestAddr movie = GuestAddr(c.cpu.call(c.rt.thunks().stubFor("_MCGetIndMovie"), {controller, 0}));
+    if (scale) c.mem.write<uint32_t>(scale, movie ? uint32_t(c.cpu.call(c.rt.thunks().stubFor("_GetMovieTimeScale"), {movie})) : 600);
+    c.ret(movie ? uint32_t(c.cpu.call(c.rt.thunks().stubFor("_GetMovieTime"), {movie, 0})) : 0);
+}
+// OSErr GetQuickTimePreference(OSType, QTAtomContainer *): none is set (paramErr).
+B32_THUNK(_GetQuickTimePreference) {
+    c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(status(kParamErr));
+}
+B32_THUNK(_QTFindChildByID) { c.ret(0); }
+B32_THUNK(_QTDisposeAtomContainer) { c.ret(0); }
+
+// --- scripting ----------------------------------------------------------------------------------
+
+// OSErr AESetObjectCallbacks(seven procedures) and AEInstallObjectAccessor(...): noErr. No script reaches the program.
+B32_THUNK(_AESetObjectCallbacks) { c.ret(0); }
+B32_THUNK(_AEInstallObjectAccessor) { c.ret(0); }
+
+// --- system services ----------------------------------------------------------------------------
+
+// OSStatus SecKeychainGetUserInteractionAllowed(Boolean *) and SecKeychainSetUserInteractionAllowed(Boolean): the
+// Mac's setting is read as on, and stays as it was.
+B32_THUNK(_SecKeychainGetUserInteractionAllowed) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint8_t>(out, 1);
+    c.ret(0);
+}
+B32_THUNK(_SecKeychainSetUserInteractionAllowed) { c.ret(0); }
+// CFRunLoopSourceRef IOPSNotificationCreateRunLoopSource(callback, void *): a source that never fires.
+B32_THUNK(_IOPSNotificationCreateRunLoopSource) {
+    CFRunLoopSourceContext context = {};
+    context.perform = [](void *) {};
+    c.ret(guest(c, CFRunLoopSourceCreate(nullptr, 0, &context)));
+}
+// kern_return_t IOFramebufferOpen(...): kIOReturnError, so gamma tables and screens are left alone.
+B32_THUNK(_IOFramebufferOpen) { c.ret(0xE00002BCu); }
+B32_THUNK(_IOPMSleepEnabled) { c.ret(1); }
+// CFMessagePortRef CFMessagePortCreateLocal(CFAllocatorRef, CFStringRef name, callback, context, Boolean *): NULL, which
+// a program also gets when the name is in use. Another program reaches this one through it.
+B32_THUNK(_CFMessagePortCreateLocal) { c.ret(0); }
+// int DNSServiceRefSockFD(DNSServiceRef): no Bonjour here (DNSServiceBrowse).
+B32_THUNK(_DNSServiceRefSockFD) { c.ret(status(-1)); }
+// OSStatus PMPrinterCopyDescriptionURL(PMPrinter, CFStringRef, CFURLRef *): kPMInvalidPrinter (-30870).
+B32_THUNK(_PMPrinterCopyDescriptionURL) {
+    c.args.ptr(), c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(status(-30870));
+}
+
+// --- libc ---------------------------------------------------------------------------------------
+
+// int sigaddset(sigset_t *, int), sigdelset and sigismember: a sigset_t is a word, bit n - 1 for signal n.
+B32_THUNK(_sigaddset) {
+    GuestAddr set = c.args.ptr();
+    c.mem.write<uint32_t>(set, c.mem.read<uint32_t>(set) | 1u << ((c.args.u32() - 1) & 31));
+    c.ret(0);
+}
+B32_THUNK(_sigdelset) {
+    GuestAddr set = c.args.ptr();
+    c.mem.write<uint32_t>(set, c.mem.read<uint32_t>(set) & ~(1u << ((c.args.u32() - 1) & 31)));
+    c.ret(0);
+}
+B32_THUNK(_towlower_l) { c.ret(uint32_t(towlower(wint_t(c.args.u32())))); }
+B32_THUNK(_towupper_l) { c.ret(uint32_t(towupper(wint_t(c.args.u32())))); }
+B32_THUNK(____mb_cur_max) { c.ret(1); }
+B32_THUNK(_getlogin_r) {
+    GuestAddr out = c.args.ptr();
+    uint32_t size = c.args.u32();
+    std::string name = NSUserName().UTF8String ?: "";
+    if (!out || size <= name.size()) return c.ret(ERANGE);
+    c.mem.copyIn(out, name.c_str(), name.size() + 1);
+    c.ret(0);
+}
+// The group file is not read: getgrent ends at once.
+B32_THUNK(_getgrent) { c.ret(0); }
+B32_THUNK(_setgrent) { c.ret(1); }
+B32_THUNK(_endgrent) {}
+// long fpathconf(int, int) and pathconf(const char *, int); int chown(const char *, uid_t, gid_t); int chflags(const
+// char *, u_int); char *tempnam(const char *folder, const char *prefix); char *strndup(const char *, size_t).
+namespace {
+void answer(Call &c, long value) {
+    if (value < 0) setGuestErrno(c, errno);
+    c.ret(uint32_t(value));
+}
+GuestAddr newString(Call &c, const std::string &text) {
+    GuestAddr copy = c.heap.calloc(1, uint32_t(text.size()) + 1);
+    c.mem.copyIn(copy, text.data(), text.size());
+    return copy;
+}
+}  // namespace
+B32_THUNK(_fpathconf) {
+    int fd = c.args.i32();
+    answer(c, ::fpathconf(fd, c.args.i32()));
+}
+B32_THUNK(_chown) {
+    const char *path = c.mem.cstr(c.args.ptr());
+    uint32_t user = c.args.u32();
+    answer(c, ::chown(path, user, c.args.u32()));
+}
+B32_THUNK(_chflags) {
+    const char *path = c.mem.cstr(c.args.ptr());
+    answer(c, ::chflags(path, c.args.u32()));
+}
+B32_THUNK(_tempnam) {
+    GuestAddr folder = c.args.ptr(), prefix = c.args.ptr();
+    char *name = ::tempnam(folder ? c.mem.cstr(folder) : nullptr, prefix ? c.mem.cstr(prefix) : nullptr);
+    c.ret(name ? newString(c, name) : 0);
+    std::free(name);
+}
+B32_THUNK(_strndup) {
+    const char *text = c.mem.cstr(c.args.ptr());
+    c.ret(newString(c, std::string(text, strnlen(text, c.args.u32()))));
+}
+// int pselect(int, fd_set *, fd_set *, fd_set *, const struct timespec *, const sigset_t *): the mask is not used.
+B32_THUNK(_pselect) {
+    int n = c.args.i32();
+    fd_set *sets[3];
+    for (fd_set *&set : sets) {
+        GuestAddr at = c.args.ptr();
+        set = at ? reinterpret_cast<fd_set *>(c.mem.ptr<char>(at)) : nullptr;
+    }
+    GuestAddr wait = c.args.ptr();
+    struct timespec limit = {};
+    if (wait) limit.tv_sec = c.mem.read<int32_t>(wait), limit.tv_nsec = c.mem.read<int32_t>(wait + 4);
+    answer(c, ::pselect(n, sets[0], sets[1], sets[2], wait ? &limit : nullptr, nullptr));
+}

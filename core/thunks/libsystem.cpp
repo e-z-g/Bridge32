@@ -552,6 +552,21 @@ B32_THUNK(_vsnprintf) {
     }
     c.ret(uint32_t(s.size()));
 }
+// int vsnprintf_l(char *, size_t, locale_t, const char *, va_list): the locale is not used.
+B32_THUNK(_vsnprintf_l) {
+    GuestAddr buf = c.args.ptr();
+    uint32_t size = c.args.u32();
+    c.args.ptr();
+    const char *format = c.mem.cstr(c.args.ptr());
+    Args va = Args::fromVaList(c.cpu, c.args.ptr());
+    std::string s = formatGuest(c, format, va);
+    if (size) {
+        size_t n = std::min<size_t>(s.size(), size - 1);
+        c.mem.copyIn(buf, s.data(), n);
+        c.mem.write<char>(buf + uint32_t(n), '\0');
+    }
+    c.ret(uint32_t(s.size()));
+}
 B32_THUNK(_vsprintf) {
     GuestAddr buf = c.args.ptr();
     const char *format = c.mem.cstr(c.args.ptr());

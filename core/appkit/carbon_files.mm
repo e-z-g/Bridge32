@@ -265,6 +265,15 @@ GuestAddr navListData(Call &c, GuestAddr desc) {
     return handle ? c.mem.read<uint32_t>(handle) : 0;
 }
 }  // namespace
+// The files of a NavReplyRecord's selection, for the Apple event calls that read it (appleevents.mm).
+bool b32::appkit::navSelectionPaths(Call &c, GuestAddr desc, std::vector<std::string> &paths) {
+    GuestAddr data = navListData(c, desc);
+    std::lock_guard guard(navListsLock);
+    auto it = data ? navListPaths.find(data) : navListPaths.end();
+    if (it == navListPaths.end()) return false;
+    paths = it->second;
+    return true;
+}
 // OSErr NavGetDefaultDialogOptions(NavDialogOptions *): version 0, kNavDefaultNavDlogOptions (0xE4), location (-1, -1).
 B32_THUNK(_NavGetDefaultDialogOptions) {
     GuestAddr out = c.args.ptr();
@@ -555,50 +564,6 @@ B32_THUNK(_NavCustomControl) {
 B32_THUNK(_NavLibraryVersion) { c.ret(0x03008000u); }
 // Boolean NavServicesAvailable(void)
 B32_THUNK(_NavServicesAvailable) { c.ret(1); }
-// OSErr AECountItems(const AEDescList *, long *count): a NavReplyRecord's selection made above; errAEWrongDataType
-// (-1703) for any other descriptor.
-B32_THUNK(_AECountItems) {
-    GuestAddr desc = c.args.ptr(), count = c.args.ptr();
-    GuestAddr data = navListData(c, desc);
-    if (!data) return c.ret(uint32_t(int32_t(-1703)));
-    if (count) c.mem.write<int32_t>(count, c.mem.read<int32_t>(data));
-    c.ret(0);
-}
-// OSErr AEGetNthPtr(const AEDescList *, long index, DescType desired, AEKeyword *, DescType *typeCode, void *data,
-// Size maximum, Size *actual): item index (from 1) of such a selection as an FSSpec ('fss ', or '****' for any);
-// errAEDescNotFound (-1701) past the end, errAECoercionFail (-1700) for another type.
-B32_THUNK(_AEGetNthPtr) {
-    GuestAddr desc = c.args.ptr();
-    int32_t index = c.args.i32();
-    uint32_t desired = c.args.u32();
-    GuestAddr keyword = c.args.ptr(), typeCode = c.args.ptr(), out = c.args.ptr();
-    int32_t maximum = c.args.i32();
-    GuestAddr actual = c.args.ptr();
-    GuestAddr data = navListData(c, desc);
-    if (!data) return c.ret(uint32_t(int32_t(-1703)));
-    if (index < 1 || index > c.mem.read<int32_t>(data)) return c.ret(uint32_t(int32_t(-1701)));
-    if (desired == 'fsrf') {  // typeFSRef: made from the item's path
-        std::string path;
-        {
-            std::lock_guard guard(navListsLock);
-            if (auto it = navListPaths.find(data); it != navListPaths.end() && size_t(index) <= it->second.size()) path = it->second[index - 1];
-        }
-        if (path.empty()) return c.ret(uint32_t(int32_t(-1700)));
-        if (out && maximum >= 80) FSPathMakeRef(reinterpret_cast<const UInt8 *>(path.c_str()), fsRef(c, out), nullptr);
-        if (keyword) c.mem.write<uint32_t>(keyword, '****');
-        if (typeCode) c.mem.write<uint32_t>(typeCode, 'fsrf');
-        if (actual) c.mem.write<int32_t>(actual, 80);
-        return c.ret(0);
-    }
-    if (desired != 'fss ' && desired != '****') return c.ret(uint32_t(int32_t(-1700)));
-    GuestAddr spec = data + 4 + uint32_t(index - 1) * kSpecSize;
-    if (out && maximum > 0)
-        for (uint32_t i = 0; i < std::min<uint32_t>(kSpecSize, uint32_t(maximum)); i++) c.mem.write<uint8_t>(out + i, c.mem.read<uint8_t>(spec + i));
-    if (keyword) c.mem.write<uint32_t>(keyword, '****');
-    if (typeCode) c.mem.write<uint32_t>(typeCode, 'fss ');
-    if (actual) c.mem.write<int32_t>(actual, int32_t(kSpecSize));
-    c.ret(0);
-}
 #if defined(B32_GUEST_PPC)
 void b32::pefFileSpec(Runtime &rt, Cpu &cpu, GuestAddr spec, const std::string &path) {
     Call c{rt, cpu, rt.mem(), rt.heap(), Args(cpu), "CFragInitBlock"};

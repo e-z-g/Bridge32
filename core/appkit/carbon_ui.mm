@@ -3339,24 +3339,6 @@ B32_THUNK(_SendBehind) {
 }
 // void SetItemMark(MenuRef, short item, CharParameter mark): the menus are AppKit's; the mark isn't shown.
 B32_THUNK(_SetItemMark) {}
-// OSErr AECreateDesc(DescType, const void *data, Size, AEDesc *out): { type, a handle of a copy of the data }.
-B32_THUNK(_AECreateDesc) {
-    uint32_t type = c.args.u32();
-    GuestAddr data = c.args.ptr();
-    int32_t size = c.args.i32();
-    GuestAddr out = c.args.ptr();
-    if (!out) return c.ret(uint32_t(int32_t(-50)));
-    GuestAddr block = c.heap.calloc(1, size > 0 ? uint32_t(size) : 1), handle = c.heap.calloc(1, 4);
-    if (data && size > 0) c.mem.copyIn(block, c.mem.ptr<char>(data), size_t(size));
-    c.mem.write<uint32_t>(handle, block);
-    c.mem.write<uint32_t>(out, type);
-    c.mem.write<uint32_t>(out + 4, handle);
-    c.ret(0);
-}
-B32_THUNK(_AEDisposeDesc) {
-    if (GuestAddr desc = c.args.ptr()) c.mem.write<uint32_t>(desc + 4, 0), c.mem.write<uint32_t>(desc, 'null');
-    c.ret(0);
-}
 namespace {
 void setWindowBoundsNow(Call &c, CWindow *w, NSRect rect);
 // kEventWindowBoundsChanged (27) to the window's handlers after the program changed its bounds, as Carbon sent it from
@@ -3917,19 +3899,34 @@ B32_THUNK(_SetEventMask) {}  // which classic events are posted: all are
 // systemless notes, upstream-report-oapp-handler.md). Removing one forgets it.
 std::map<std::pair<uint32_t, uint32_t>, std::pair<GuestAddr, uint32_t>> appleEventHandlers;  // (class, id): handler, refcon
 bool launchEventDelivered = false;
-// An Apple event's handler called, as handler(const AppleEvent *, AppleEvent *reply, refcon). The AppleEvent is an
-// AEDesc { descriptorType 'aevt', dataHandle } whose handle holds the class and ID, which AEGetAttributePtr reads back.
-uint32_t callAppleEventHandler(Call &c, uint32_t cls, uint32_t id, GuestAddr handler, uint32_t refcon) {
-    GuestAddr data = c.heap.calloc(1, 8), dataHandle = c.heap.calloc(1, 4), event = c.heap.calloc(1, 8), reply = c.heap.calloc(1, 8);
-    c.mem.write<uint32_t>(data, cls);
-    c.mem.write<uint32_t>(data + 4, id);
-    c.mem.write<uint32_t>(dataHandle, data);
-    c.mem.write<uint32_t>(event, 'aevt');
-    c.mem.write<uint32_t>(event + 4, dataHandle);
-    c.mem.write<uint32_t>(reply, 'null');
+namespace {
+// An Apple event's handler called, as handler(const AppleEvent *, AppleEvent *reply, refcon).
+uint32_t callAppleEventHandler(Cpu &cpu, uint32_t cls, uint32_t id, GuestAddr event, GuestAddr reply, GuestAddr handler,
+                               uint32_t refcon) {
     log("Apple event '%c%c%c%c' '%c%c%c%c' to its handler", char(cls >> 24), char(cls >> 16), char(cls >> 8), char(cls),
         char(id >> 24), char(id >> 16), char(id >> 8), char(id));
-    return uint32_t(c.cpu.call(handler, {event, reply, refcon}));
+    GuestAddr outer = b32::appkit::setCurrentAppleEvent(event);
+    uint32_t status = uint32_t(cpu.call(handler, {event, reply, refcon}));
+    b32::appkit::setCurrentAppleEvent(outer);
+    return status;
+}
+// The same for an event made here, with a reply for the handler to fill in (appleevents.mm).
+uint32_t callAppleEventHandler(Runtime &rt, Cpu &cpu, uint32_t cls, uint32_t id, GuestAddr handler, uint32_t refcon) {
+    GuestAddr event = b32::appkit::newAppleEvent(rt, cls, id), reply = b32::appkit::newAppleEvent(rt, 'aevt', 'ansr');
+    uint32_t status = callAppleEventHandler(cpu, cls, id, event, reply, handler, refcon);
+    b32::appkit::freeAppleEvent(rt, event);
+    b32::appkit::freeAppleEvent(rt, reply);
+    return status;
+}
+}  // namespace
+// An event given to the program's handler for it: that of its class and ID, of its class, or of every event.
+// errAEEventNotHandled (-1708) without one.
+int32_t b32::appkit::dispatchAppleEvent(Call &c, uint32_t cls, uint32_t id, GuestAddr event, GuestAddr reply) {
+    auto it = appleEventHandlers.find({cls, id});
+    if (it == appleEventHandlers.end()) it = appleEventHandlers.find({cls, '****'});
+    if (it == appleEventHandlers.end()) it = appleEventHandlers.find({'****', '****'});
+    if (it == appleEventHandlers.end()) return -1708;
+    return int32_t(callAppleEventHandler(c.cpu, cls, id, event, reply, it->second.first, it->second.second));
 }
 // What the standard application handler does with a Quit command no handler took: it sends the program a Quit
 // Application Apple event, whose handler is the program's when it installed one, else the default, which ends
@@ -3938,17 +3935,8 @@ namespace {
 void standardQuit(Runtime &rt) {
     auto it = appleEventHandlers.find({'aevt', 'quit'});
     if (it != appleEventHandlers.end()) {
-        GuestHeap &heap = rt.heap();
-        GuestMemory &mem = rt.mem();
-        GuestAddr data = heap.calloc(1, 8), dataHandle = heap.calloc(1, 4), event = heap.calloc(1, 8), reply = heap.calloc(1, 8);
-        mem.write<uint32_t>(data, 'aevt');
-        mem.write<uint32_t>(data + 4, 'quit');
-        mem.write<uint32_t>(dataHandle, data);
-        mem.write<uint32_t>(event, 'aevt');
-        mem.write<uint32_t>(event + 4, dataHandle);
-        mem.write<uint32_t>(reply, 'null');
         log("Quit: the program's Quit Application handler");
-        Runtime::threadCpu().call(it->second.first, {event, reply, it->second.second});
+        callAppleEventHandler(rt, Runtime::threadCpu(), 'aevt', 'quit', it->second.first, it->second.second);
         return;
     }
     log("Quit: the event loop ended, as the standard handler ends it");
@@ -7275,7 +7263,7 @@ B32_THUNK(_SendEventToEventTarget) {
         auto h = appleEventHandlers.find({cls, id});
         if (h == appleEventHandlers.end()) h = appleEventHandlers.find({cls, '****'});
         if (h == appleEventHandlers.end()) h = appleEventHandlers.find({'****', '****'});
-        if (h != appleEventHandlers.end()) result = int32_t(callAppleEventHandler(c, cls, id, h->second.first, h->second.second));
+        if (h != appleEventHandlers.end()) result = int32_t(callAppleEventHandler(c.rt, c.cpu, cls, id, h->second.first, h->second.second));
     }
     if (toFocus && it->second->cls == kClassKeyboard && getenv("B32_TRACE_EVENTS"))
         log("dispatched key event %u to target 0x%08x: %d", it->second->kind, target, result);
@@ -8066,29 +8054,8 @@ B32_THUNK(_AEProcessAppleEvent) {
     if (it == appleEventHandlers.end()) it = appleEventHandlers.find({cls, '****'});
     if (it == appleEventHandlers.end()) it = appleEventHandlers.find({'****', '****'});
     if (it == appleEventHandlers.end()) return c.ret(uint32_t(int32_t(-1708)));
-    c.ret(callAppleEventHandler(c, cls, id, it->second.first, it->second.second));
+    c.ret(callAppleEventHandler(c.rt, c.cpu, cls, id, it->second.first, it->second.second));
 }
-// OSErr AEGetAttributePtr(const AppleEvent *, AEKeyword, DescType desired, DescType *typeCode, void *data, Size max,
-// Size *actual): the event's class ('evcl') and ID ('evid'); errAEDescNotFound for any other, which is what a handler
-// checking for missed required parameters ('miss') wants to hear.
-B32_THUNK(_AEGetAttributePtr) {
-    GuestAddr event = c.args.ptr();
-    uint32_t key = c.args.u32();
-    c.args.u32();
-    GuestAddr typeOut = c.args.ptr(), data = c.args.ptr();
-    int32_t max = c.args.i32();
-    GuestAddr actual = c.args.ptr();
-    GuestAddr dataHandle = event ? c.mem.read<uint32_t>(event + 4) : 0;
-    GuestAddr bytes = dataHandle ? c.mem.read<uint32_t>(dataHandle) : 0;
-    if (!bytes || (key != 'evcl' && key != 'evid')) return c.ret(uint32_t(int32_t(-1701)));
-    if (typeOut) c.mem.write<uint32_t>(typeOut, 'type');
-    if (data && max >= 4) c.mem.write<uint32_t>(data, c.mem.read<uint32_t>(bytes + (key == 'evid' ? 4 : 0)));
-    if (actual) c.mem.write<uint32_t>(actual, 4);
-    c.ret(0);
-}
-// OSErr AEGetParamPtr(...), AEGetParamDesc(...): the launch's event has no parameters (errAEDescNotFound).
-B32_THUNK(_AEGetParamPtr) { c.ret(uint32_t(int32_t(-1701))); }
-B32_THUNK(_AEGetParamDesc) { c.ret(uint32_t(int32_t(-1701))); }
 B32_THUNK(_SetWindowResizeLimits) { c.ret(0); }
 B32_THUNK(_CollapseWindow) { c.ret(0); }
 B32_THUNK(_IsWindowInStandardState) { c.ret(0); }
@@ -11400,3 +11367,190 @@ void followOpenedApplication(pid_t pid) {
     });
 }
 }  // namespace b32::appkit
+
+// --- calls applications make to menus, controls and windows ------------------------------------
+
+namespace {
+// The menu bar as one menu, whose items' submenus are the menus: SetRootMenu's, or else one made of the bar as it is.
+GuestAddr rootMenuHandle(Call &c) {
+    if (menuOf(rootMenu)) return rootMenu;
+    auto *root = new CMenu;
+    root->menu = [[NSMenu alloc] initWithTitle:@""];
+    root->menu.autoenablesItems = NO;
+    root->handle = newHandle(c);
+    menus[root->handle] = root;
+    for (GuestAddr handle : menuBar)
+        if (CMenu *menu = menuOf(handle)) {
+            NSMenuItem *item = [[[NSMenuItem alloc] initWithTitle:menu->menu.title ?: @"" action:nil keyEquivalent:@""] autorelease];
+            [root->menu addItem:item];
+            setHierarchical(item, menu);
+        }
+    return rootMenu = root->handle;
+}
+}  // namespace
+// MenuRef AcquireRootMenu(void).
+B32_THUNK(_AcquireRootMenu) {
+    ensureCarbonApplication();
+    c.ret(rootMenuHandle(c));
+}
+// OSStatus CreateMenuBarFromNib(IBNibRef, CFStringRef name, Handle *): a bar as GetNewMBar's, a count and the menus.
+B32_THUNK(_CreateMenuBarFromNib) {
+    ensureCarbonApplication();
+    NSXMLDocument *doc = nibs[c.args.ptr()];
+    NSString *name = object(c);
+    GuestAddr out = c.args.ptr();
+    NSXMLElement *e = namedObject(doc, name);
+    if (out) c.mem.write<uint32_t>(out, 0);
+    if (!e) return c.ret(uint32_t(kBadNib));
+    appTarget(c);
+    CMenu *bar = buildMenu(c, doc, e);
+    std::vector<GuestAddr> list;
+    for (NSMenuItem *item in bar->menu.itemArray)
+        if (GuestAddr handle = hierarchicalOf(item)) list.push_back(handle);
+    GuestAddr block = c.heap.calloc(1, 4 + uint32_t(list.size()) * 4), handle = newHandle(c);
+    c.mem.write<uint32_t>(block, uint32_t(list.size()));
+    for (size_t i = 0; i < list.size(); i++) c.mem.write<uint32_t>(block + 4 + uint32_t(i) * 4, list[i]);
+    c.mem.write<uint32_t>(handle, block);
+    if (out) c.mem.write<uint32_t>(out, handle);
+    c.ret(0);
+}
+B32_THUNK(_IsValidMenu) { c.ret(menuOf(c.args.ptr()) ? 1 : 0); }
+// OSStatus CopyMenuTitleAsCFString(MenuRef, CFStringRef *).
+B32_THUNK(_CopyMenuTitleAsCFString) {
+    CMenu *menu = menuOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, menu ? bridge(c).toGuest([(menu->menu.title ?: @"") copy]) : 0);
+    c.ret(menu ? 0 : uint32_t(-5623));  // menuInvalidErr
+}
+B32_THUNK(_SetMenuTitleIcon) { c.ret(0); }
+B32_THUNK(_CancelMenuTracking) { c.ret(0); }
+// OSErr GetMenuItemHierarchicalID(MenuRef, MenuItemIndex, MenuID *): 0 for an item with no submenu.
+B32_THUNK(_GetMenuItemHierarchicalID) {
+    NSMenuItem *item = itemArg(c);
+    GuestAddr out = c.args.ptr(), sub = hierarchicalOf(item);
+    int16_t id = 0;
+    for (auto &[known, handle] : menusById)
+        if (sub && handle == sub) id = int16_t(known);
+    if (out) c.mem.write<int16_t>(out, id);
+    c.ret(item ? 0 : uint32_t(-5604));
+}
+// OSStatus GetMenuItemCommandKey(MenuRef, MenuItemIndex, Boolean virtualKey, UInt16 *): the key's character, a capital.
+B32_THUNK(_GetMenuItemCommandKey) {
+    NSMenuItem *item = itemArg(c);
+    bool virtualKey = c.args.u32() & 0xff;
+    GuestAddr out = c.args.ptr();
+    NSString *key = item.keyEquivalent.uppercaseString;
+    if (out) c.mem.write<uint16_t>(out, !virtualKey && key.length && [key characterAtIndex:0] < 0x80 ? [key characterAtIndex:0] : 0);
+    c.ret(item ? 0 : uint32_t(-5604));
+}
+B32_THUNK(_GetMenuItemKeyGlyph) {
+    NSMenuItem *item = itemArg(c);
+    if (GuestAddr out = c.args.ptr()) c.mem.write<int16_t>(out, 0);
+    c.ret(item ? 0 : uint32_t(-5604));
+}
+
+// OSErr GetSuperControl(ControlRef, ControlRef *): the controls of a window are one flat list here, so no control has
+// one above it, errNoRootControl (-30586).
+B32_THUNK(_GetSuperControl) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(-30586));
+}
+// OSStatus GetControlKind(ControlRef, ControlKind *): { signature 'appl', kind }, the kinds of ControlDefinitions.h
+// and HIView.h.
+B32_THUNK(_GetControlKind) {
+    CControl *control = controlOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    uint32_t kind = 0;
+    if (control) switch (control->kind) {
+        case Kind::Button: kind = 'push'; break;
+        case Kind::CheckBox: kind = 'cbox'; break;
+        case Kind::StaticText: kind = 'stxt'; break;
+        case Kind::EditText: kind = 'eutx'; break;
+        case Kind::Popup: kind = 'popb'; break;
+        case Kind::Box: kind = 'tgrp'; break;
+        case Kind::Separator: kind = 'sepa'; break;
+        case Kind::Bar: kind = 'prgb'; break;
+        case Kind::Arrows: kind = 'larr'; break;
+        case Kind::Pane: kind = 'upan'; break;
+        case Kind::Image: kind = 'imag'; break;
+        case Kind::RadioGroup: kind = 'rgrp'; break;
+        case Kind::Slider: kind = 'sldr'; break;
+        case Kind::Tabs: kind = 'tabs'; break;
+        }
+    if (out) c.mem.write<uint32_t>(out, control ? 'appl' : 0), c.mem.write<uint32_t>(out + 4, kind);
+    c.ret(control ? 0 : uint32_t(kControlNotFound));
+}
+B32_THUNK(_SetControlColorProc) { c.ret(0); }
+B32_THUNK(_SetUpControlBackground) { c.ret(0); }
+// OSStatus HIViewSetID(HIViewRef, HIViewID), the ID by value, and HIViewGetID(HIViewRef, HIViewID *).
+B32_THUNK(_HIViewSetID) {
+    CControl *control = controlOf(c.args.ptr());
+    uint32_t signature = c.args.u32();
+    int32_t identifier = c.args.i32();
+    if (control) control->signature = signature, control->identifier = identifier;
+    c.ret(control ? 0 : uint32_t(kControlNotFound));
+}
+B32_THUNK(_HIViewGetID) {
+    CControl *control = controlOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (control && out) c.mem.write<uint32_t>(out, control->signature), c.mem.write<int32_t>(out + 4, control->identifier);
+    c.ret(control ? 0 : uint32_t(kControlNotFound));
+}
+// OSStatus HIViewSetEnabled(HIViewRef, Boolean) and Boolean HIViewIsEnabled(HIViewRef, void *reserved).
+B32_THUNK(_HIViewSetEnabled) {
+    GuestAddr handle = c.args.ptr();
+    bool enabled = c.args.u32() & 0xff;
+    c.ret(uint32_t(c.cpu.call(c.rt.thunks().stubFor(enabled ? "_ActivateControl" : "_DeactivateControl"), {handle})));
+}
+B32_THUNK(_HIViewIsEnabled) { thunk__IsControlActive(c); }
+// OSStatus HIViewPlaceInSuperviewAt(HIViewRef, float x, float y): the origin from the superview's top left.
+B32_THUNK(_HIViewPlaceInSuperviewAt) {
+    CControl *control = controlOf(c.args.ptr());
+    double x = c.args.f32(), y = c.args.f32();
+    if (control) runOnMainThread(^{
+        NSView *view = (NSView *)control->view, *above = view.superview;
+        double top = !above || above.flipped ? y : above.bounds.size.height - y - view.frame.size.height;
+        view.frameOrigin = NSMakePoint(x, top);
+    });
+    c.ret(control ? 0 : uint32_t(kControlNotFound));
+}
+// CFIndex HIViewCountSubviews(HIViewRef): the window's controls for its content view, else 0.
+B32_THUNK(_HIViewCountSubviews) {
+    CControl *control = controlOf(c.args.ptr());
+    c.ret(control && control->window && control->view == control->window->content ? uint32_t(control->window->controls.size()) : 0);
+}
+// OSStatus HIViewGetOptimalBounds(HIViewRef, HIRect *, float *baseline): the size the view has.
+B32_THUNK(_HIViewGetOptimalBounds) {
+    CControl *control = controlOf(c.args.ptr());
+    GuestAddr out = c.args.ptr(), baseline = c.args.ptr();
+    if (control && out) {
+        NSSize size = ((NSView *)control->view).frame.size;
+        const float values[] = {0, 0, float(size.width), float(size.height)};
+        c.mem.writeArray<float>(out, values, 4);
+    }
+    if (baseline) c.mem.write<float>(baseline, 0);
+    c.ret(control ? 0 : uint32_t(kControlNotFound));
+}
+B32_THUNK(_HIObjectSetAuxiliaryAccessibilityAttribute) { c.ret(0); }
+
+B32_THUNK(_SetWindowClass) { thunk__HIWindowChangeClass(c); }
+B32_THUNK(_ChangeWindowGroupAttributes) { c.ret(0); }
+// OSStatus GetWindowGroupLevelOfType(WindowGroupRef, UInt32 type, CGWindowLevel *): the normal level (0).
+B32_THUNK(_GetWindowGroupLevelOfType) {
+    c.args.ptr(), c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<int32_t>(out, 0);
+    c.ret(0);
+}
+// Boolean IsWindowCollapsable(WindowRef): whether it has a minimize button.
+B32_THUNK(_IsWindowCollapsable) {
+    CWindow *w = windowOf(c.args.ptr());
+    c.ret(w && (w->window.styleMask & NSWindowStyleMaskMiniaturizable) ? 1 : 0);
+}
+// Drawers: OSStatus SetDrawerParent(WindowRef, WindowRef), SetDrawerPreferredEdge(WindowRef, OptionBits) and
+// SetDrawerOffsets(WindowRef, float, float). A drawer is a window of its own here.
+B32_THUNK(_SetDrawerParent) { c.ret(0); }
+B32_THUNK(_SetDrawerPreferredEdge) { c.ret(0); }
+B32_THUNK(_SetDrawerOffsets) { c.ret(0); }
+// OSStatus FlushSpecificEventsFromQueue(EventQueueRef, EventComparatorUPP, void *): no event waits in a queue here.
+B32_THUNK(_FlushSpecificEventsFromQueue) { c.ret(0); }

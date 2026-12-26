@@ -603,6 +603,12 @@ B32_THUNK(_CFArrayGetFirstIndexOfValue) {
     c.ret(uint32_t(CFArrayGetFirstIndexOfValue((CFArrayRef)array, r, hostValue(c, rawFlags(array) & kRawValues, c.args.ptr()))));
 }
 
+// Boolean CFArrayContainsValue(CFArrayRef, CFRange, const void *value)
+B32_THUNK(_CFArrayContainsValue) {
+    id array = bridge(c).toHost(c.args.ptr());
+    CFRange r = range(c);
+    c.ret(CFArrayContainsValue((CFArrayRef)array, r, hostValue(c, rawFlags(array) & kRawValues, c.args.ptr())) ? 1 : 0);
+}
 // CFIndex CFArrayGetCountOfValue(CFArrayRef, CFRange, const void *value)
 // const uint8_t *CFUniCharGetBitmapPtrForPlane(uint32_t charset, uint32_t plane): the host's 8 KB bitmap of a
 // set's characters in a plane, copied into the guest's heap the first time it's asked for.

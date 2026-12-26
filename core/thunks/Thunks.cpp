@@ -59,7 +59,15 @@ ThunkFn ThunkRegistry::find(const std::string &symbol) {
     auto &generated = fallback();
     it = generated.find(symbol);
     if (it == generated.end()) it = generated.find(baseSymbol(symbol));
-    return it == generated.end() ? nullptr : it->second;
+    if (it != generated.end()) return it->second;
+    // A universal procedure pointer is the procedure itself outside CFM: New...UPP(procedure) gives it back, and
+    // Dispose...UPP frees nothing.
+    size_t n = symbol.size();
+    if (n > 7 && !symbol.compare(n - 3, 3, "UPP")) {
+        if (!symbol.compare(0, 4, "_New")) return [](Call &c) { c.ret(c.args.ptr()); };
+        if (!symbol.compare(0, 8, "_Dispose")) return [](Call &) {};
+    }
+    return nullptr;
 }
 
 std::unordered_map<std::string, ThunkFn> &ThunkRegistry::fallback() {
