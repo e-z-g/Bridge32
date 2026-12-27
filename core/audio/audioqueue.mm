@@ -851,6 +851,42 @@ B32_THUNK(_AudioConverterGetProperty) {
     c.ret(uint32_t(status));
 }
 
+// OSStatus AudioConverterFillBuffer(AudioConverterRef, AudioConverterInputDataProc, void *inUserData, UInt32
+// *ioOutputDataSize, void *outOutputData), the call before AudioConverterFillComplexBuffer, for data without packet
+// descriptions. The procedure is OSStatus (*)(AudioConverterRef, UInt32 *ioDataSize, void **outData, void *inUserData).
+namespace {
+OSStatus plainInput(AudioConverterRef, UInt32 *size, void **data, void *user) {
+    auto *conv = static_cast<Converter *>(user);
+    GuestMemory &mem = guestMemory();
+    if (conv->scratchSize < 8) {
+        if (conv->scratch) guestHeap().free(conv->scratch);
+        conv->scratchSize = 8;
+        conv->scratch = guestHeap().calloc(1, 8);
+    }
+    GuestAddr sizeOut = conv->scratch, dataOut = conv->scratch + 4;
+    mem.write<uint32_t>(sizeOut, *size);
+    mem.write<uint32_t>(dataOut, 0);
+    auto status = OSStatus(Runtime::threadCpu().call(conv->proc, {conv->handle, sizeOut, dataOut, conv->userData}));
+    GuestAddr bytes = mem.read<uint32_t>(dataOut);
+    *size = mem.read<uint32_t>(sizeOut);
+    *data = bytes ? mem.ptr<void>(bytes) : nullptr;
+    return status;
+}
+}  // namespace
+B32_THUNK(_AudioConverterFillBuffer) {
+    Converter *conv = converterFor(c.args.u32());
+    conv->proc = c.args.ptr();
+    conv->userData = c.args.ptr();
+    GuestAddr size = c.args.ptr(), out = c.args.ptr();
+    UInt32 hostSize = c.mem.read<uint32_t>(size);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    OSStatus status = AudioConverterFillBuffer(conv->host, plainInput, conv, &hostSize, c.mem.ptr<void>(out));
+#pragma clang diagnostic pop
+    c.mem.write<uint32_t>(size, hostSize);
+    c.ret(uint32_t(status));
+}
+
 // OSStatus AudioConverterFillComplexBuffer(AudioConverterRef, AudioConverterComplexInputDataProc,
 //     void *inUserData, UInt32 *ioOutputDataPacketSize, AudioBufferList *outOutputData,
 //     AudioStreamPacketDescription *outPacketDescription)

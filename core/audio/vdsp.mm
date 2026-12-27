@@ -1,0 +1,124 @@
+// The vDSP transforms, for sound libraries that decode with them: BASS 2.4 makes an FFTSetup when it opens an MP3 stream
+// (Royal Envoy's music) and transforms in place with fft_zip. Declared in the 10.4u SDK's vDSP.h, each under its old name
+// and its vDSP_ one. A guest DSPSplitComplex is { float *realp, float *imagp }, and lengths and strides are 32 bits.
+// The guest's values are read into the host's arrays and written back, so either byte order works.
+#include "core/thunks/CTable.h"
+#include "core/thunks/Thunks.h"
+
+#include <Accelerate/Accelerate.h>
+
+#include <vector>
+
+using namespace b32;
+
+namespace {
+struct Split {
+    GuestAddr real, imag;
+    int32_t stride;
+    std::vector<float> r, i;
+    Split(Call &c, GuestAddr record, int32_t step, size_t n)
+        : real(c.mem.read<uint32_t>(record)), imag(c.mem.read<uint32_t>(record + 4)), stride(step), r(n), i(n) {}
+    GuestAddr at(GuestAddr base, size_t k) const { return base + uint32_t(int32_t(k) * stride * 4); }
+    void load(Call &c) {
+        for (size_t k = 0; k < r.size(); k++) r[k] = c.mem.read<float>(at(real, k)), i[k] = c.mem.read<float>(at(imag, k));
+    }
+    void store(Call &c) {
+        for (size_t k = 0; k < r.size(); k++) c.mem.write<float>(at(real, k), r[k]), c.mem.write<float>(at(imag, k), i[k]);
+    }
+    DSPSplitComplex host() { return {r.data(), i.data()}; }
+};
+FFTSetup setupOf(uint32_t handle) { return static_cast<FFTSetup>(hostPointer(handle)); }
+
+// FFTSetup create_fftsetup(vDSP_Length log2n, FFTRadix)
+void create(Call &c) {
+    vDSP_Length log2n = c.args.u32();
+    FFTSetup setup = vDSP_create_fftsetup(log2n, FFTRadix(c.args.i32()));
+    c.ret(setup ? hostHandle(setup) : 0);
+}
+// void destroy_fftsetup(FFTSetup)
+void destroy(Call &c) {
+    FFTSetup setup = setupOf(c.args.u32());
+    if (!setup) return;
+    forgetHostHandle(setup);
+    vDSP_destroy_fftsetup(setup);
+}
+// void fft_zip(FFTSetup, DSPSplitComplex *, vDSP_Stride, vDSP_Length log2n, FFTDirection): in place. fft_zrip has the
+// same arguments, for a real signal of 2^log2n values packed into half as many complex ones.
+void inPlace(Call &c, bool real) {
+    FFTSetup setup = setupOf(c.args.u32());
+    GuestAddr record = c.args.ptr();
+    int32_t stride = c.args.i32();
+    vDSP_Length log2n = c.args.u32();
+    FFTDirection direction = FFTDirection(c.args.i32());
+    if (!setup || log2n > 24) return;
+    Split z(c, record, stride, (size_t(1) << log2n) / (real ? 2 : 1));
+    z.load(c);
+    DSPSplitComplex host = z.host();
+    if (real) vDSP_fft_zrip(setup, &host, 1, log2n, direction);
+    else vDSP_fft_zip(setup, &host, 1, log2n, direction);
+    z.store(c);
+}
+// void fft_zop(FFTSetup, DSPSplitComplex *signal, vDSP_Stride, DSPSplitComplex *result, vDSP_Stride, vDSP_Length log2n,
+// FFTDirection), and fft_zrop.
+void outOfPlace(Call &c, bool real) {
+    FFTSetup setup = setupOf(c.args.u32());
+    GuestAddr signal = c.args.ptr();
+    int32_t signalStride = c.args.i32();
+    GuestAddr result = c.args.ptr();
+    int32_t resultStride = c.args.i32();
+    vDSP_Length log2n = c.args.u32();
+    FFTDirection direction = FFTDirection(c.args.i32());
+    if (!setup || log2n > 24) return;
+    size_t n = (size_t(1) << log2n) / (real ? 2 : 1);
+    Split from(c, signal, signalStride, n), to(c, result, resultStride, n);
+    from.load(c);
+    DSPSplitComplex in = from.host(), out = to.host();
+    if (real) vDSP_fft_zrop(setup, &in, 1, &out, 1, log2n, direction);
+    else vDSP_fft_zop(setup, &in, 1, &out, 1, log2n, direction);
+    to.store(c);
+}
+// void ctoz(const DSPComplex C[], vDSP_Stride strideC, DSPSplitComplex *Z, vDSP_Stride strideZ, vDSP_Length size): pairs
+// split in two. The stride of the pairs is counted in floats.
+void pairsToSplit(Call &c) {
+    GuestAddr pairs = c.args.ptr();
+    int32_t step = c.args.i32();
+    GuestAddr record = c.args.ptr();
+    int32_t stride = c.args.i32();
+    Split z(c, record, stride, c.args.u32());
+    for (size_t k = 0; k < z.r.size(); k++) {
+        GuestAddr at = pairs + uint32_t(int32_t(k) * step * 4);
+        z.r[k] = c.mem.read<float>(at), z.i[k] = c.mem.read<float>(at + 4);
+    }
+    z.store(c);
+}
+// void ztoc(const DSPSplitComplex *Z, vDSP_Stride strideZ, DSPComplex C[], vDSP_Stride strideC, vDSP_Length size)
+void splitToPairs(Call &c) {
+    GuestAddr record = c.args.ptr();
+    int32_t stride = c.args.i32();
+    GuestAddr pairs = c.args.ptr();
+    int32_t step = c.args.i32();
+    Split z(c, record, stride, c.args.u32());
+    z.load(c);
+    for (size_t k = 0; k < z.r.size(); k++) {
+        GuestAddr at = pairs + uint32_t(int32_t(k) * step * 4);
+        c.mem.write<float>(at, z.r[k]), c.mem.write<float>(at + 4, z.i[k]);
+    }
+}
+}  // namespace
+
+B32_THUNK(_create_fftsetup) { create(c); }
+B32_THUNK(_vDSP_create_fftsetup) { create(c); }
+B32_THUNK(_destroy_fftsetup) { destroy(c); }
+B32_THUNK(_vDSP_destroy_fftsetup) { destroy(c); }
+B32_THUNK(_fft_zip) { inPlace(c, false); }
+B32_THUNK(_vDSP_fft_zip) { inPlace(c, false); }
+B32_THUNK(_fft_zrip) { inPlace(c, true); }
+B32_THUNK(_vDSP_fft_zrip) { inPlace(c, true); }
+B32_THUNK(_fft_zop) { outOfPlace(c, false); }
+B32_THUNK(_vDSP_fft_zop) { outOfPlace(c, false); }
+B32_THUNK(_fft_zrop) { outOfPlace(c, true); }
+B32_THUNK(_vDSP_fft_zrop) { outOfPlace(c, true); }
+B32_THUNK(_ctoz) { pairsToSplit(c); }
+B32_THUNK(_vDSP_ctoz) { pairsToSplit(c); }
+B32_THUNK(_ztoc) { splitToPairs(c); }
+B32_THUNK(_vDSP_ztoc) { splitToPairs(c); }
