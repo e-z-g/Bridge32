@@ -2485,6 +2485,17 @@ B32_THUNK(_FSOpenResFile) {
     SInt8 permission = SInt8(c.args.u32());
     c.ret(uint32_t(int32_t(openResFile(ref, permission))));
 }
+// Boolean FSResourceFileAlreadyOpen(const FSRef *, Boolean *inChain, SInt16 *refNum) (Paint it!)
+B32_THUNK(_FSResourceFileAlreadyOpen) {
+    const FSRef *ref = fsRef(c, c.args.ptr());
+    GuestAddr inChain = c.args.ptr(), number = c.args.ptr();
+    Boolean chained = false;
+    ResFileRefNum file = -1;
+    Boolean open = ref && FSResourceFileAlreadyOpen(ref, &chained, &file);
+    if (inChain) c.mem.write<uint8_t>(inChain, chained);
+    if (number) c.mem.write<uint16_t>(number, uint16_t(file));
+    c.ret(open);
+}
 // OSErr FSOpenResourceFile(const FSRef *, UniCharCount forkNameLength, const UniChar *forkName, SInt8 permissions,
 // ResFileRefNum *refNum): resources in the named fork, the data fork (a .rsrc file) or the resource fork (as
 // FSOpenResFile). The fork's name is read in the guest's byte order (Rocky The Monkey, BlitzMax).

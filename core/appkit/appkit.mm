@@ -15,6 +15,7 @@
 #include "core/thunks/CTable.h"
 
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
 #include <vector>
 #include <objc/message.h>
@@ -2557,6 +2558,28 @@ B32_OVERRIDE_WHEN(isWindowInstance, "removeChildWindow:") {
     [(NSWindow *)o.receiver removeChildWindow:child];
     if (child) objc_setAssociatedObject(child, &removedChildKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
+// +[NSImage imageNamed:]: one reference more is kept on the image for each time it is found. An image released once too often while it had
+// a name left the name table quietly on the systems of the time, and today's AppKit throws "Over-release of NSImage"
+// (Incremental, which autoreleases its pictures each time it finds them).
+namespace {
+bool isImageClass(id receiver) { return object_isClass(receiver) && [(Class)receiver isSubclassOfClass:[NSImage class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isImageClass, "imageNamed:") {
+    NSString *name = o.bridge.toHost(o.args.ptr());
+    NSImage *image = name ? [(Class)o.receiver imageNamed:name] : nil;
+    [image retain];
+    o.c.ret(o.bridge.toGuest(image));
+}
+// -[CATextLayer setFont:] and -font: a CFTypeRef, declared const void *, which the general path would pass as an address in guest
+// memory. A CTFont, CGFont, NSFont or the font's name (Soundboard).
+namespace {
+bool isTextLayer(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[CATextLayer class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isTextLayer, "setFont:") {
+    id font = o.bridge.toHost(o.args.ptr());
+    ((CATextLayer *)o.receiver).font = (CFTypeRef)font;
+}
+B32_OVERRIDE_WHEN(isTextLayer, "font") { o.c.ret(o.bridge.toGuest((id)((CATextLayer *)o.receiver).font)); }
 namespace {
 bool isFadedVisibleWindow(id receiver) {
     if (object_isClass(receiver) || ![receiver isKindOfClass:[NSWindow class]]) return false;

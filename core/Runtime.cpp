@@ -226,13 +226,17 @@ Runtime::Runtime(CpuFactory makeCpu)
 
 std::unique_ptr<Cpu> Runtime::newCpu() {
     auto cpu = makeCpu_(*mem_, [this](Cpu &c, uint32_t imm) { thunks_->dispatch(*this, c, imm); });
-    if (cpu) cpu->setTsd(heap_->calloc(Cpu::kTsdSlots, 4));  // b32-inspect has no CPU
+    if (cpu) cpu->setTsd(heap_->calloc(1, Cpu::kThreadRecord) + Cpu::kTsdInThread);  // b32-inspect has no CPU
     return cpu;
 }
 
-uint32_t Runtime::runThread(uint32_t slot, GuestAddr fn, GuestAddr arg, GuestAddr stackTop) {
+uint32_t Runtime::runThread(uint32_t slot, GuestAddr fn, GuestAddr arg, GuestAddr stackTop, GuestAddr record) {
     if (slot == 0 || slot >= layout::kMaxThreads) fatal("bad guest thread slot %u", slot);
     std::unique_ptr<Cpu> cpu = newCpu();
+    if (record) {  // the pthread_t its creator has already
+        heap_->free(cpu->tsd() - Cpu::kTsdInThread);
+        cpu->setTsd(record + Cpu::kTsdInThread);
+    }
     GuestAddr stackBottom = layout::kStackBase + slot * layout::kStackSize;
     if (!mem_->isMapped(stackBottom)) mem_->map(stackBottom, layout::kStackSize);
     cpu->setSp(stackTop ? ((stackTop & ~15u) - 16) : stackBottom + layout::kStackSize - 16);
@@ -254,7 +258,7 @@ uint32_t Runtime::runThread(uint32_t slot, GuestAddr fn, GuestAddr arg, GuestAdd
     }
     objc_autoreleasePoolPop(pool);
     cpu->unbindThread();
-    heap_->free(cpu->tsd());
+    if (!record) heap_->free(cpu->tsd() - Cpu::kTsdInThread);
     currentCpuForThread = nullptr;
     return result;
 }

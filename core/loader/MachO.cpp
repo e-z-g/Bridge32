@@ -492,6 +492,41 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
         defined.emplace(name, addr);
         if (sym.n_desc & N_WEAK_DEF) weak.insert(name);
     }
+    // The export trie, which dyld reads (10.6 on): a library stripped of its symbol table has its definitions only here
+    // (DAZ Studio 4's libdzcore). Symbols re-exported from another library are left to that library.
+    if (haveDyldInfo && dyldInfo.export_size) {
+        const uint8_t *trie = slice + dyldInfo.export_off, *trieEnd = trie + dyldInfo.export_size;
+        GuestAddr base = 0;
+        for (const auto &seg : segments)
+            if (fixedName(seg.segname, 16) == "__TEXT") base = GuestAddr(seg.vmaddr);
+        std::vector<std::pair<uint32_t, std::string>> nodes{{0, ""}};
+        std::unordered_set<uint32_t> visited;
+        while (!nodes.empty()) {
+            auto [offset, prefix] = std::move(nodes.back());
+            nodes.pop_back();
+            if (offset >= dyldInfo.export_size || !visited.insert(offset).second) continue;
+            const uint8_t *p = trie + offset;
+            uint64_t size = readUleb(p, trieEnd);
+            const uint8_t *children = p + size;
+            if (size) {
+                uint64_t flags = readUleb(p, trieEnd);
+                if (!(flags & EXPORT_SYMBOL_FLAGS_REEXPORT)) {
+                    bool absolute = (flags & EXPORT_SYMBOL_FLAGS_KIND_MASK) == EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE;
+                    GuestAddr addr = GuestAddr(readUleb(p, trieEnd)) + (absolute ? 0 : base);
+                    if (defined.emplace(prefix, addr).second && (flags & EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION)) weak.insert(prefix);
+                }
+            }
+            if (children >= trieEnd) continue;
+            p = children;
+            for (uint32_t count = *p++; count && p < trieEnd; count--) {
+                const void *stop = memchr(p, 0, size_t(trieEnd - p));
+                if (!stop) break;
+                std::string label = prefix + reinterpret_cast<const char *>(p);
+                p = static_cast<const uint8_t *>(stop) + 1;
+                nodes.emplace_back(uint32_t(readUleb(p, trieEnd)), std::move(label));
+            }
+        }
+    }
     // dyld coalesces weak definitions in load order, the main program first, so its copies are registered before its
     // libraries load and bind. A library's strong definition still wins (Runtime::makeLoader).
     if (header.filetype == MH_EXECUTE && onWeakDefinition)

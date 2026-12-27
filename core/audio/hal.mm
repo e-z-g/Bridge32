@@ -397,6 +397,17 @@ B32_THUNK(_AudioObjectHasProperty) {
     c.ret(address && objectProperty(c, object, address, value));
 }
 
+// OSStatus AudioObjectIsPropertySettable(AudioObjectID, const AudioObjectPropertyAddress *, Boolean *): no, for a property
+// it has (Soundboard).
+B32_THUNK(_AudioObjectIsPropertySettable) {
+    uint32_t object = c.args.u32();
+    GuestAddr address = c.args.ptr(), out = c.args.ptr();
+    std::vector<uint8_t> value;
+    std::lock_guard guard(device.lock);
+    if (out) c.mem.write<uint8_t>(out, 0);
+    c.ret(address && objectProperty(c, object, address, value) ? 0 : uint32_t(kAudioHardwareUnknownPropertyError));
+}
+
 // One device that never changes, so there's nothing to tell a listener.
 B32_THUNK(_AudioHardwareAddPropertyListener) { c.ret(0); }
 B32_THUNK(_AudioHardwareRemovePropertyListener) { c.ret(0); }

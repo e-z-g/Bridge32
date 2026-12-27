@@ -2606,10 +2606,12 @@ B32_THUNK(_ShowHide) {
         invalidate(c, w, int(g.origin.y), int(g.origin.x), int(NSMaxY(g)), int(NSMaxX(g)));
     }
 }
+// void SelectWindow(WindowRef): front of the others and active. A hidden window stays hidden until ShowWindow, which then
+// erases it and has it updated (Praat selects its windows first, and they stayed black).
 B32_THUNK(_SelectWindow) {
     CWindow *w = windowOf(c.args.ptr());
     if (w) placeInOrder(w, true);
-    if (w) runOnMainThread(^{ [w->window makeKeyAndOrderFront:nil]; });
+    if (w) runOnMainThread(^{ if (w->window.visible) [w->window makeKeyAndOrderFront:nil]; });
 }
 // void BringToFront(WindowRef): front of the others; a hidden window stays hidden (AppKit's ordering would show it).
 B32_THUNK(_BringToFront) {
@@ -6680,6 +6682,7 @@ B32_THUNK(_GetMenuTitle) {
 B32_THUNK(_SetMenuTitle) {
     CMenu *menu = menuOf(c.args.ptr());
     GuestAddr text = c.args.ptr();
+    c.ret(menu && text ? 0 : uint32_t(-50));
     if (!menu || !text) return;
     NSString *title = [[[NSString alloc] initWithBytes:c.mem.ptr<char>(text + 1) length:c.mem.read<uint8_t>(text)
                                               encoding:NSMacOSRomanStringEncoding] autorelease];

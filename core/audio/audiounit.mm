@@ -152,6 +152,28 @@ B32_THUNK(_AudioComponentFindNext) {
     c.ret(found ? hostHandle(found) : 0);
 }
 
+// OSStatus AudioComponentGetDescription(AudioComponent, AudioComponentDescription *): five UInt32s. OSStatus
+// AudioComponentCopyName(AudioComponent, CFStringRef *) (Soundboard).
+B32_THUNK(_AudioComponentGetDescription) {
+    auto component = static_cast<AudioComponent>(hostPointer(c.args.u32()));
+    GuestAddr out = c.args.ptr();
+    AudioComponentDescription desc = {};
+    OSStatus status = AudioComponentGetDescription(component, &desc);
+    const uint32_t words[5] = {desc.componentType, desc.componentSubType, desc.componentManufacturer, desc.componentFlags,
+                               desc.componentFlagsMask};
+    if (out && status == noErr)
+        for (uint32_t i = 0; i < 5; i++) c.mem.write<uint32_t>(out + i * 4, words[i]);
+    c.ret(uint32_t(status));
+}
+B32_THUNK(_AudioComponentCopyName) {
+    auto component = static_cast<AudioComponent>(hostPointer(c.args.u32()));
+    GuestAddr out = c.args.ptr();
+    CFStringRef name = nullptr;
+    OSStatus status = AudioComponentCopyName(component, &name);
+    if (out) c.mem.write<uint32_t>(out, name ? c.rt.bridge().toGuest((id)name) : 0);
+    c.ret(uint32_t(status));
+}
+
 // OSStatus AudioComponentInstanceNew(AudioComponent, AudioComponentInstance *out)
 B32_THUNK(_AudioComponentInstanceNew) {
     auto component = static_cast<AudioComponent>(hostPointer(c.args.u32()));

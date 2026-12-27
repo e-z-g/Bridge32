@@ -2312,8 +2312,8 @@ B32_THUNK(_SetThreadSwitcher) {
     c.ret(0);
 }
 // void ThreadBeginCritical(void), ThreadEndCritical(void): only one thread has the turn anyway.
-B32_THUNK(_ThreadBeginCritical) {}
-B32_THUNK(_ThreadEndCritical) {}
+B32_THUNK(_ThreadBeginCritical) { c.ret(0); }
+B32_THUNK(_ThreadEndCritical) { c.ret(0); }
 
 // --- the Time Manager ------------------------------------------------------------------------------------------
 // A TMTask { qLink 0, qType 4, tmAddr 6 (its TimerUPP), tmCount 10, tmWakeUp 14, tmReserved 18 }: PrimeTime runs

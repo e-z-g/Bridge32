@@ -87,6 +87,10 @@ public:
     // register (TPIDRURO on arm, the %gs base on i386), and engines (Mono,
     // Unity) read it there instead of calling pthread_getspecific.
     static constexpr uint32_t kTsdSlots = 768;
+    // The slots lie in the thread's pthread_t record, this far from its start, as in Mac OS X's i386 libpthread: Mono
+    // looks for a key it has set at pthread_self() + 0x48 or + 0xb0, and gives up when it is at neither (Switch).
+    static constexpr uint32_t kTsdInThread = 0x48;
+    static constexpr uint32_t kThreadRecord = kTsdInThread + kTsdSlots * 4;
     GuestAddr tsd() const { return tsd_; }
     void setTsd(GuestAddr addr) {
         tsd_ = addr;

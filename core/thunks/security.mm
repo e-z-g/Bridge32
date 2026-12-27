@@ -483,6 +483,20 @@ B32_THUNK(_SecRequirementCreateWithString) {
     c.ret(uint32_t(status));
 }
 
+// OSStatus SecRequirementCreateWithStringAndErrors(CFStringRef text, SecCSFlags, CFErrorRef *errors, SecRequirementRef *)
+// (Soundboard)
+B32_THUNK(_SecRequirementCreateWithStringAndErrors) {
+    CFStringRef text = (CFStringRef)c.rt.bridge().toHost(c.args.ptr());
+    SecCSFlags flags = c.args.u32();
+    GuestAddr errors = c.args.ptr(), out = c.args.ptr();
+    SecRequirementRef requirement = nullptr;
+    CFErrorRef error = nullptr;
+    OSStatus status = text ? SecRequirementCreateWithStringAndErrors(text, flags, &error, &requirement) : errSecCSInvalidObjectRef;
+    if (errors) c.mem.write<uint32_t>(errors, error ? c.rt.bridge().toGuest((id)error) : 0);
+    if (out) c.mem.write<uint32_t>(out, requirement ? c.rt.bridge().toGuest((id)requirement) : 0);
+    c.ret(uint32_t(status));
+}
+
 B32_THUNK(_SecKeychainAddCallback) { c.ret(errSecSuccess); }
 B32_THUNK(_SecKeychainRemoveCallback) { c.ret(errSecSuccess); }
 

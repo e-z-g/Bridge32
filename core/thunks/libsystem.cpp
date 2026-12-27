@@ -252,7 +252,8 @@ B32_THUNK(_sysctl) {
     int32_t top = length > 0 ? c.mem.read<int32_t>(mib) : 0, second = length > 1 ? c.mem.read<int32_t>(mib + 4) : 0;
     static const std::unordered_map<int64_t, const char *> names = {
         {int64_t(CTL_HW) << 32 | HW_MACHINE, "hw.machine"}, {int64_t(CTL_HW) << 32 | HW_MODEL, "hw.model"},
-        {int64_t(CTL_HW) << 32 | HW_NCPU, "hw.ncpu"}, {int64_t(CTL_HW) << 32 | HW_BYTEORDER, "hw.byteorder"}, {int64_t(CTL_HW) << 32 | HW_PHYSMEM, "hw.physmem"},
+        {int64_t(CTL_HW) << 32 | HW_NCPU, "hw.ncpu"}, {int64_t(CTL_HW) << 32 | HW_AVAILCPU, "hw.ncpu"},
+        {int64_t(CTL_HW) << 32 | HW_BYTEORDER, "hw.byteorder"}, {int64_t(CTL_HW) << 32 | HW_PHYSMEM, "hw.physmem"},
         {int64_t(CTL_HW) << 32 | HW_USERMEM, "hw.usermem"}, {int64_t(CTL_HW) << 32 | HW_MEMSIZE, "hw.memsize"},
         {int64_t(CTL_HW) << 32 | HW_PAGESIZE, "hw.pagesize"}, {int64_t(CTL_HW) << 32 | HW_CPU_FREQ, "hw.cpufrequency"},
         {int64_t(CTL_KERN) << 32 | KERN_BOOTTIME, "kern.boottime"},
@@ -291,6 +292,19 @@ B32_THUNK(_sysctl) {
         if (out && lenp) std::memset(c.mem.ptr<void>(out), 0, c.mem.read<uint32_t>(lenp));
         c.ret(0);
         return;
+    }
+    if (top == CTL_VM && second == VM_SWAPUSAGE && out && lenp && c.mem.read<uint32_t>(lenp) >= 32) {
+        // xsw_usage: total, avail and used (64 bits each), the page size and whether the swap is encrypted (XBMC).
+        struct xsw_usage usage{};
+        size_t size = sizeof usage;
+        sysctlbyname("vm.swapusage", &usage, &size, nullptr, 0);
+        c.mem.write<uint64_t>(out, usage.xsu_total);
+        c.mem.write<uint64_t>(out + 8, usage.xsu_avail);
+        c.mem.write<uint64_t>(out + 16, usage.xsu_used);
+        c.mem.write<uint32_t>(out + 24, usage.xsu_pagesize);
+        c.mem.write<uint32_t>(out + 28, usage.xsu_encrypted);
+        c.mem.write<uint32_t>(lenp, 32);
+        return c.ret(0);
     }
     log("sysctl {%d, %d} not supported", top, second);
     setGuestErrno(c, ENOENT);

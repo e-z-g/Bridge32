@@ -1128,3 +1128,11 @@ B32_THUNK(_CSSM_GenerateRandom) {
 B32_THUNK(_CSSM_DeleteContext) { c.ret(0); }
 // OSErr AEObjectInit(): the forwarded calls have it for Intel programs only (Windows Media Player 9 is PowerPC).
 B32_THUNK(_AEObjectInit) { c.ret(status(AEObjectInit())); }
+// OSType UTGetOSTypeFromString(CFStringRef): the four characters' code, 0 for a string of another length (iShowU HD).
+B32_THUNK(_UTGetOSTypeFromString) {
+    id string = c.rt.bridge().toHost(c.args.ptr());
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    c.ret([string isKindOfClass:[NSString class]] ? UTGetOSTypeFromString((CFStringRef)string) : 0);
+#pragma clang diagnostic pop
+}

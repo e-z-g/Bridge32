@@ -90,7 +90,7 @@ public:
     // its own CPU and a guest stack in `slot` (1..kMaxThreads-1); returns
     // fn's result. exit() from the thread ends the process.
     // stackTop: the top of a stack the guest gave the thread (pthread_attr_setstack), or 0 for the slot's own.
-    uint32_t runThread(uint32_t slot, GuestAddr fn, GuestAddr arg, GuestAddr stackTop = 0);
+    uint32_t runThread(uint32_t slot, GuestAddr fn, GuestAddr arg, GuestAddr stackTop = 0, GuestAddr record = 0);
 
     // Thrown by pthread_exit; runThread catches it and returns `value`.
     struct ThreadExit {

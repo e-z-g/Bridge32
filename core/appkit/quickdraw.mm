@@ -2708,6 +2708,7 @@ B32_THUNK(_GetQDGlobalsScreenBits) {
     b32::appkit::screenFramebuffer(c.rt);
     GuestAddr map = c.mem.read<uint32_t>(b32::appkit::screenPixMap(c.rt));
     for (uint32_t i = 0; i < 14; i++) c.mem.write<uint8_t>(out + i, c.mem.read<uint8_t>(map + i));
+    c.ret(out);  // the BitMap it was given, which Praat reads from
 }
 // CGrafPtr CreateNewPortForCGDisplayID(UInt32 display): a port over the screen's pixels, the PixMap
 // GetQDGlobalsScreenBits gives, its rect the screen's (RezLib makes one for the screen it switches).

@@ -1472,7 +1472,12 @@ bool Bridge::isConstantString(GuestAddr object) const {
 - (NSUInteger)hash { return contents.hash; }
 - (BOOL)isEqual:(id)other { return self == other || [contents isEqual:other]; }
 - (BOOL)isEqualToString:(NSString *)other { return self == other || [contents isEqualToString:other]; }
-- (id)copyWithZone:(NSZone *)zone { return [self retain]; }
+- (id)copyWithZone:(NSZone *)zone { return self; }
+// A constant is never freed, however often it is released (Belle Nuit Subtitler releases its menus' titles).
+- (id)retain { return self; }
+- (oneway void)release {}
+- (id)autorelease { return self; }
+- (NSUInteger)retainCount { return NSUIntegerMax; }
 @end
 
 id Bridge::cfstringToHost(GuestAddr addr) {

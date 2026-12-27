@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <chrono>
+#include <deque>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -48,13 +49,25 @@ thread_local GuestAddr selfHandle = 0;
 // share one: Unity's unregistered the main thread when a worker detached.
 struct HostThreadHandle {
     GuestAddr handle = 0;
+    uint32_t port = 0;
     ~HostThreadHandle() {
         if (!handle) return;
         std::lock_guard guard(threadsLock);
-        ports.erase(handle);
+        // The record goes with the CPU to the next host thread, which may have entered its port already.
+        if (auto it = ports.find(handle); it != ports.end() && it->second == port) ports.erase(it);
     }
 };
 thread_local HostThreadHandle hostThreadHandle;
+
+// Records of threads that have ended and been joined or detached, freed once 64 more have, so that a pthread_t a guest
+// still compares isn't a new thread's at once. Under threadsLock.
+void retireRecord(GuestHeap &heap, GuestAddr record) {
+    static std::deque<GuestAddr> retired;
+    retired.push_back(record);
+    if (retired.size() <= 64) return;
+    heap.free(retired.front());
+    retired.pop_front();
+}
 
 uint32_t takeSlot() {
     std::lock_guard guard(threadsLock);
@@ -188,8 +201,8 @@ void createThread(Call &c, bool suspended) {
     GuestAddr start = c.args.ptr();
     GuestAddr arg = c.args.ptr();
 
-    // The guest's pthread_t is an opaque pointer; give it a small block.
-    GuestAddr handle = c.heap.calloc(1, 16);
+    // The guest's pthread_t is an opaque pointer to a record, which has the thread's pthread_getspecific slots.
+    GuestAddr handle = c.heap.calloc(1, Cpu::kThreadRecord);
     auto *thread = new Thread{takeSlot(), {}, 0, false};
     static const bool trace = getenv("B32_TRACE_THREADS") != nullptr;
     if (trace) {
@@ -218,12 +231,13 @@ void createThread(Call &c, bool suspended) {
             std::unique_lock wait(gate->lock);
             gate->opened.wait(wait, [&] { return gate->open; });
         }
-        thread->result = rt.runThread(thread->slot, start, arg, stackTop);
+        thread->result = rt.runThread(thread->slot, start, arg, stackTop, handle);
         if (trace) log("pthread_create: slot %u finished", thread->slot);
         std::lock_guard guard(threadsLock);
         slotsUsed[thread->slot] = false;
         ports.erase(handle);
         thread->finished = true;
+        if (thread->detached) retireRecord(rt.heap(), handle);
     });
     // Recorded before the creator can ask for it with pthread_mach_thread_np.
     uint32_t port = pthread_mach_thread_np(thread->host.native_handle());
@@ -260,17 +274,18 @@ namespace b32 {
 GuestAddr startedGuestThread() { return selfHandle; }
 GuestAddr startGuestThread(Runtime &rt, GuestAddr fn, GuestAddr arg, std::function<void(uint32_t result)> finished,
                            std::function<void()> started) {
-    GuestAddr handle = rt.heap().calloc(1, 16);
+    GuestAddr handle = rt.heap().calloc(1, Cpu::kThreadRecord);
     uint32_t slot = takeSlot();
     std::lock_guard guard(threadsLock);
     std::thread host([&rt, handle, slot, fn, arg, finished = std::move(finished), started = std::move(started)] {
         selfHandle = handle;
         if (started) started();
-        uint32_t result = rt.runThread(slot, fn, arg);
+        uint32_t result = rt.runThread(slot, fn, arg, 0, handle);
         if (finished) finished(result);
         std::lock_guard guard(threadsLock);
         slotsUsed[slot] = false;
         ports.erase(handle);
+        retireRecord(rt.heap(), handle);
     });
     ports[handle] = pthread_mach_thread_np(host.native_handle());
     host.detach();
@@ -303,6 +318,10 @@ B32_THUNK(_pthread_join) {
     thread->host.join();
     if (value) c.mem.write<uint32_t>(value, thread->result);
     delete thread;
+    {
+        std::lock_guard guard(threadsLock);
+        retireRecord(c.heap, handle);
+    }
     c.ret(0);
 }
 
@@ -311,6 +330,8 @@ B32_THUNK(_pthread_detach) {
     std::lock_guard guard(threadsLock);
     if (auto it = threads.find(handle); it != threads.end()) {
         it->second->host.detach();
+        it->second->detached = true;
+        if (it->second->finished) retireRecord(c.heap, handle);
         threads.erase(it);
     }
     c.ret(0);
@@ -325,9 +346,10 @@ B32_THUNK(_pthread_cancel) {
 
 B32_THUNK(_pthread_self) {
     if (!selfHandle) {
-        selfHandle = hostThreadHandle.handle = c.heap.calloc(1, 16);
+        selfHandle = hostThreadHandle.handle = c.cpu.tsd() - Cpu::kTsdInThread;
+        hostThreadHandle.port = pthread_mach_thread_np(pthread_self());
         std::lock_guard guard(threadsLock);
-        ports[selfHandle] = pthread_mach_thread_np(pthread_self());
+        ports[selfHandle] = hostThreadHandle.port;
     }
     c.ret(selfHandle);
 }

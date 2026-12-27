@@ -49,6 +49,7 @@ constexpr uint8_t kOnlyOne = 0x80;
 struct Extra {
     bool draw = true;      // LSetDrawingMode
     bool ownDef = false;   // made with an LDEF of the program's own: drawn by the procedure in the refCon
+    GuestAddr proc = 0;     // or by this one (CreateCustomList, RegisterListDefinition)
 };
 std::mutex listsLock;
 std::unordered_map<GuestAddr, Extra> extras;  // by list handle
@@ -169,7 +170,7 @@ void drawCell(ListView &l, int row, int col, int message) {
     GuestAddr saved = b32::appkit::currentQuickDrawPort();
     if (port) b32::appkit::currentPort = port;
     if (extra.ownDef) {
-        GuestAddr proc = c.mem.read<uint32_t>(l.rec() + kRefCon);
+        GuestAddr proc = extra.proc ? extra.proc : c.mem.read<uint32_t>(l.rec() + kRefCon);
         if (proc) {
             GuestAddr rect = c.heap.calloc(1, 8);
             const int16_t rr[4] = {int16_t(r[0]), int16_t(r[1]), int16_t(r[2]), int16_t(r[3])};
@@ -204,21 +205,68 @@ void drawAll(ListView &l) {
         for (int col = l.f16(kVisible + 2); col < l.f16(kVisible + 6); col++) drawCell(l, row, col, kDrawMsg);
 }
 
+// The procedures of RegisterListDefinition, by the LDEF's resource ID (under listsLock).
+std::unordered_map<int16_t, GuestAddr> registeredDefs;
+
+// A list definition's lInitMsg (0) or lCloseMsg (3), which come with no cell.
+void tellDefinition(Call &c, GuestAddr proc, int message, GuestAddr handle) {
+    GuestAddr rect = c.heap.calloc(1, 8);
+    c.cpu.call(proc, {uint32_t(message), 0, rect, 0, 0, 0, handle});
+    c.heap.free(rect);
+}
+
+GuestAddr newList(Call &c, GuestAddr rView, GuestAddr bounds, uint32_t cellSize, int16_t theProc, GuestAddr proc, GuestAddr window,
+                  bool drawIt);
 }  // namespace
 
 // ListHandle LNew(const Rect *rView, const ListBounds *dataBounds, Point cSize, short theProc, WindowRef,
 // Boolean drawIt, Boolean hasGrow, Boolean scrollHoriz, Boolean scrollVert)
 B32_THUNK(_LNew) {
     GuestAddr rView = c.args.ptr(), bounds = c.args.ptr();
+    uint32_t cellSize = c.args.u32();
+    int16_t theProc = int16_t(c.args.u32());
+    GuestAddr window = c.args.ptr(), proc = 0;
+    bool drawIt = c.args.u32() & 0xFF;
+    {
+        std::lock_guard guard(listsLock);
+        if (auto it = registeredDefs.find(theProc); it != registeredDefs.end()) proc = it->second;
+    }
+    c.ret(newList(c, rView, bounds, cellSize, theProc, proc, window, drawIt));
+}
+// OSStatus CreateCustomList(const Rect *rView, const ListBounds *dataBounds, Point cellSize, const ListDefSpec *,
+// WindowRef, Boolean drawIt, Boolean hasGrow, Boolean scrollHoriz, Boolean scrollVert, ListHandle *outList): the
+// ListDefSpec is { UInt32 defType, ListDefUPP userProc }, type 0 the program's procedure and 1 the standard text
+// (Lists.h). The standard icon list (2) is drawn as text here. Praat's lists are of the first kind.
+B32_THUNK(_CreateCustomList) {
+    GuestAddr rView = c.args.ptr(), bounds = c.args.ptr();
+    uint32_t cellSize = c.args.u32();
+    GuestAddr spec = c.args.ptr(), window = c.args.ptr();
+    bool drawIt = c.args.u32() & 0xFF;
+    c.args.u32(), c.args.u32(), c.args.u32();
+    GuestAddr out = c.args.ptr();
+    GuestAddr proc = spec && !c.mem.read<uint32_t>(spec) ? c.mem.read<uint32_t>(spec + 4) : 0;
+    GuestAddr handle = newList(c, rView, bounds, cellSize, 0, proc, window, drawIt);
+    if (out) c.mem.write<uint32_t>(out, handle);
+    c.ret(0);
+}
+// OSStatus RegisterListDefinition(SInt16 resID, ListDefSpec *): LNew's lists of that LDEF, drawn by the procedure.
+B32_THUNK(_RegisterListDefinition) {
+    int16_t id = int16_t(c.args.u32());
+    GuestAddr spec = c.args.ptr();
+    std::lock_guard guard(listsLock);
+    if (spec && !c.mem.read<uint32_t>(spec)) registeredDefs[id] = c.mem.read<uint32_t>(spec + 4);
+    else registeredDefs.erase(id);
+    c.ret(0);
+}
+namespace {
+GuestAddr newList(Call &c, GuestAddr rView, GuestAddr bounds, uint32_t cellSize, int16_t theProc, GuestAddr proc, GuestAddr window,
+                  bool drawIt) {
     int cellV, cellH;
     {
         int16_t v, h;
-        b32::appkit::splitPoint(c.args.u32(), v, h);
+        b32::appkit::splitPoint(cellSize, v, h);
         cellV = v, cellH = h;
     }
-    int16_t theProc = int16_t(c.args.u32());
-    GuestAddr window = c.args.ptr();
-    bool drawIt = c.args.u32() & 0xFF;
     GuestAddr handle = c.heap.calloc(1, 4), rec = c.heap.calloc(1, kCellArray + 64);
     c.mem.write<uint32_t>(handle, rec);
     for (uint32_t i = 0; i < 8; i++) {
@@ -242,7 +290,7 @@ B32_THUNK(_LNew) {
     l.s16(kVisible, l.f16(kDataBounds));
     l.s16(kVisible + 2, l.f16(kDataBounds + 2));
     c.mem.write<uint8_t>(rec + kLActive, 1);
-    c.mem.write<uint32_t>(rec + kListDefProc, theProc ? b32::appkit::guestResource(c, 'LDEF', theProc) : 0);
+    c.mem.write<uint32_t>(rec + kListDefProc, theProc && !proc ? b32::appkit::guestResource(c, 'LDEF', theProc) : 0);
     updateVisible(l);
     Cells cells;
     cells.data.assign(size_t(l.count()), std::string());
@@ -250,13 +298,20 @@ B32_THUNK(_LNew) {
     writeCells(l, cells);
     {
         std::lock_guard guard(listsLock);
-        extras[handle] = {drawIt, theProc != 0};
+        extras[handle] = {drawIt, theProc != 0 || proc, proc};
     }
-    c.ret(handle);
+    if (proc) tellDefinition(c, proc, 0, handle);
+    return handle;
 }
+}  // namespace
 // void LDispose(ListHandle)
 B32_THUNK(_LDispose) {
-    GuestAddr handle = c.args.ptr();
+    GuestAddr handle = c.args.ptr(), proc = 0;
+    {
+        std::lock_guard guard(listsLock);
+        if (auto it = extras.find(handle); it != extras.end()) proc = it->second.proc;
+    }
+    if (proc) tellDefinition(c, proc, 3, handle);
     std::lock_guard guard(listsLock);
     extras.erase(handle);
 }
@@ -525,3 +580,62 @@ B32_THUNK(_LActivate) {
     ListView l{c, c.args.ptr()};
     if (l.rec()) c.mem.write<uint8_t>(l.rec() + kLActive, on ? 1 : 0);
 }
+
+// Carbon's accessors of the record (Lists.h). Those of a Rect, ListBounds, Point or Cell copy it to the caller's and
+// return that address: Rect *GetListViewBounds(ListHandle, Rect *) and so on.
+namespace {
+void getField(Call &c, uint32_t at, uint32_t size) {
+    GuestAddr list = c.args.ptr(), out = c.args.ptr(), rec = c.mem.read<uint32_t>(list);
+    for (uint32_t i = 0; i < size; i += 2) c.mem.write<int16_t>(out + i, c.mem.read<int16_t>(rec + at + i));
+    c.ret(out);
+}
+void setField(Call &c, uint32_t at, uint32_t size) {
+    GuestAddr list = c.args.ptr(), from = c.args.ptr(), rec = c.mem.read<uint32_t>(list);
+    for (uint32_t i = 0; i < size; i += 2) c.mem.write<int16_t>(rec + at + i, c.mem.read<int16_t>(from + i));
+}
+void getWord(Call &c, uint32_t at) { c.ret(c.mem.read<uint32_t>(c.mem.read<uint32_t>(c.args.ptr()) + at)); }
+void setWord(Call &c, uint32_t at) {
+    GuestAddr rec = c.mem.read<uint32_t>(c.args.ptr());
+    c.mem.write<uint32_t>(rec + at, c.args.u32());
+}
+void getByte(Call &c, uint32_t at) { c.ret(c.mem.read<uint8_t>(c.mem.read<uint32_t>(c.args.ptr()) + at)); }
+void setByte(Call &c, uint32_t at) {
+    GuestAddr rec = c.mem.read<uint32_t>(c.args.ptr());
+    c.mem.write<uint8_t>(rec + at, uint8_t(c.args.u32()));
+}
+}  // namespace
+B32_THUNK(_GetListViewBounds) { getField(c, 0, 8); }
+B32_THUNK(_GetListCellIndent) { getField(c, 12, 4); }
+B32_THUNK(_GetListCellSize) { getField(c, 16, 4); }
+B32_THUNK(_GetListVisibleCells) { getField(c, 20, 8); }
+B32_THUNK(_GetListClickLocation) { getField(c, 44, 4); }
+B32_THUNK(_GetListMouseLocation) { getField(c, 48, 4); }
+B32_THUNK(_GetListDataBounds) { getField(c, 72, 8); }
+B32_THUNK(_SetListCellIndent) { setField(c, 12, 4); }
+B32_THUNK(_SetListLastClick) { setField(c, 56, 4); }
+// void SetListViewBounds(ListHandle, const Rect *): the visible cells counted again.
+B32_THUNK(_SetListViewBounds) {
+    GuestAddr list = c.args.ptr(), from = c.args.ptr(), rec = c.mem.read<uint32_t>(list);
+    for (uint32_t i = 0; i < 8; i += 2) c.mem.write<int16_t>(rec + i, c.mem.read<int16_t>(from + i));
+    ListView l{c, list};
+    updateVisible(l);
+}
+B32_THUNK(_GetListPort) { getWord(c, 8); }
+B32_THUNK(_GetListVerticalScrollBar) { getWord(c, 28); }
+B32_THUNK(_GetListHorizontalScrollBar) { getWord(c, 32); }
+B32_THUNK(_GetListClickTime) { getWord(c, 40); }
+B32_THUNK(_GetListClickLoop) { getWord(c, 52); }
+B32_THUNK(_GetListRefCon) { getWord(c, 60); }
+B32_THUNK(_GetListDefinition) { getWord(c, 64); }
+B32_THUNK(_GetListUserHandle) { getWord(c, 68); }
+B32_THUNK(_GetListDataHandle) { getWord(c, 80); }
+B32_THUNK(_SetListPort) { setWord(c, 8); }
+B32_THUNK(_SetListClickTime) { setWord(c, 40); }
+B32_THUNK(_SetListClickLoop) { setWord(c, 52); }
+B32_THUNK(_SetListRefCon) { setWord(c, 60); }
+B32_THUNK(_SetListUserHandle) { setWord(c, 68); }
+B32_THUNK(_GetListActive) { getByte(c, 37); }
+B32_THUNK(_GetListFlags) { getByte(c, 39); }
+B32_THUNK(_GetListSelectionFlags) { getByte(c, 36); }
+B32_THUNK(_SetListFlags) { setByte(c, 39); }
+B32_THUNK(_SetListSelectionFlags) { setByte(c, 36); }
