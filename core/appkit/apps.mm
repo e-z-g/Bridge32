@@ -257,6 +257,40 @@ B32_THUNK(_LSCopyDisplayNameForURL) {
 // OSStatus LSSetDefaultRoleHandlerForContentType(CFStringRef type, LSRolesMask, CFStringRef bundleID): noErr, and the
 // Mac's setting stays as it was.
 B32_THUNK(_LSSetDefaultRoleHandlerForContentType) { c.ret(0); }
+// CFStringRef LSCopyDefaultRoleHandlerForContentType(CFStringRef type, LSRolesMask) and
+// CFStringRef LSCopyDefaultHandlerForURLScheme(CFStringRef scheme): the host's (Opera looks whether it is the browser).
+B32_THUNK(_LSCopyDefaultRoleHandlerForContentType) {
+    id type = c.rt.bridge().toHost(c.args.ptr());
+    uint32_t role = c.args.u32();
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    c.ret(guest(c, [type isKindOfClass:[NSString class]] ? LSCopyDefaultRoleHandlerForContentType((CFStringRef)type, role) : nullptr));
+#pragma clang diagnostic pop
+}
+B32_THUNK(_LSCopyDefaultHandlerForURLScheme) {
+    id scheme = c.rt.bridge().toHost(c.args.ptr());
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    c.ret(guest(c, [scheme isKindOfClass:[NSString class]] ? LSCopyDefaultHandlerForURLScheme((CFStringRef)scheme) : nullptr));
+#pragma clang diagnostic pop
+}
+// OSStatus LSGetApplicationForURL(CFURLRef, LSRolesMask, FSRef *, CFURLRef *): none found (kLSApplicationNotFoundErr).
+B32_THUNK(_LSGetApplicationForURL) {
+    c.args.ptr(), c.args.u32(), c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(status(-10814));
+}
+// OSStatus LSCopyKindStringForMIMEType(CFStringRef, CFStringRef *kind): no kind known, as for a type with no program.
+B32_THUNK(_LSCopyKindStringForMIMEType) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(status(-10814));
+}
+// Boolean CFPropertyListIsValid(CFPropertyListRef, CFPropertyListFormat)
+B32_THUNK(_CFPropertyListIsValid) {
+    id list = c.rt.bridge().toHost(c.args.ptr());
+    c.ret(list && CFPropertyListIsValid((CFPropertyListRef)list, CFPropertyListFormat(c.args.u32())));
+}
 // OSStatus FNSubscribe(const FSRef *, FNSubscriptionUPP, void *refcon, OptionBits, FNSubscriptionRef *),
 // FNSubscribeByPath(const UInt8 *, the same), FNUnsubscribe(FNSubscriptionRef), FNNotify(const FSRef *, FNMessage,
 // OptionBits), FNNotifyByPath and FNNotifyAll: a subscription that is never notified.
@@ -817,6 +851,29 @@ B32_THUNK(_CGDataProviderCreateDirectAccess) {
     } else if (copy) {
         GuestAddr buffer = c.heap.calloc(1, size);
         c.cpu.call(copy, {info, buffer, 0, size});
+        std::memcpy(data.mutableBytes, c.mem.ptr<char>(buffer), size);
+        c.heap.free(buffer);
+    }
+    if (done) c.cpu.call(done, {info});
+    c.ret(guest(c, CGDataProviderCreateWithCFData((__bridge CFDataRef)data)));
+}
+// CGDataProviderRef CGDataProviderCreateDirect(void *info, off_t size, const CGDataProviderDirectCallbacks *) (10.5): the
+// callbacks { version, getBytePointer, releaseBytePointer, getBytesAtPosition, releaseInfo }, the position an off_t (two
+// words). Read whole at once, as CGDataProviderCreateDirectAccess is above (Opera).
+B32_THUNK(_CGDataProviderCreateDirect) {
+    GuestAddr info = c.args.ptr();
+    uint32_t size = uint32_t(c.args.u64());
+    GuestAddr callbacks = c.args.ptr();
+    if (!callbacks) return c.ret(0);
+    GuestAddr get = c.mem.read<uint32_t>(callbacks + 4), release = c.mem.read<uint32_t>(callbacks + 8),
+              copy = c.mem.read<uint32_t>(callbacks + 12), done = c.mem.read<uint32_t>(callbacks + 16);
+    NSMutableData *data = [NSMutableData dataWithLength:size];
+    if (GuestAddr bytes = get ? GuestAddr(c.cpu.call(get, {info})) : 0) {
+        std::memcpy(data.mutableBytes, c.mem.ptr<char>(bytes), size);
+        if (release) c.cpu.call(release, {info, bytes});
+    } else if (copy) {
+        GuestAddr buffer = c.heap.calloc(1, size);
+        c.cpu.call(copy, {info, buffer, 0, 0, size});
         std::memcpy(data.mutableBytes, c.mem.ptr<char>(buffer), size);
         c.heap.free(buffer);
     }

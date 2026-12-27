@@ -112,6 +112,7 @@ B32_THUNK(_CTFontDescriptorCopyAttribute) {
     auto attribute = ref<CFStringRef>(c);
     c.ret(guest(c, descriptor && attribute ? CTFontDescriptorCopyAttribute(descriptor, attribute) : nullptr));
 }
+B32_THUNK(_CTFontCopyPostScriptName) { c.ret(guest(c, CTFontCopyPostScriptName(ref<CTFontRef>(c)))); }
 B32_THUNK(_CTFontCopyFullName) { c.ret(guest(c, CTFontCopyFullName(ref<CTFontRef>(c)))); }
 // CFStringRef CTFontCopyFamilyName(CTFontRef) (10.5; Scrabble3D)
 B32_THUNK(_CTFontCopyFamilyName) { c.ret(guest(c, CTFontCopyFamilyName(ref<CTFontRef>(c)))); }
@@ -464,6 +465,20 @@ B32_THUNK(_CTRunGetPositions) {
     std::vector<CGPoint> points(static_cast<size_t>(count));
     CTRunGetPositions(run, CFRangeMake(r.location, count), points.data());
     writePoints(c, out, points.data(), points.size());
+}
+// void CTRunGetAdvances(CTRunRef, CFRange, CGSize buffer[]) (Opera)
+B32_THUNK(_CTRunGetAdvances) {
+    auto run = ref<CTRunRef>(c);
+    CFRange r = range(c);
+    GuestAddr out = c.args.ptr();
+    CFIndex count = r.length ? r.length : CTRunGetGlyphCount(run) - r.location;
+    if (count <= 0) return;
+    std::vector<CGSize> sizes(static_cast<size_t>(count));
+    CTRunGetAdvances(run, CFRangeMake(r.location, count), sizes.data());
+    for (size_t i = 0; i < sizes.size(); i++) {
+        c.mem.write<float>(out + uint32_t(i) * 8, float(sizes[i].width));
+        c.mem.write<float>(out + uint32_t(i) * 8 + 4, float(sizes[i].height));
+    }
 }
 B32_THUNK(_CTRunGetStringRange) {
     StructResult out(c, 8);

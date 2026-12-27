@@ -685,6 +685,25 @@ B32_THUNK(_CTFontGetPlatformFont) {
     if (descriptor) CFRelease(descriptor);
     c.ret(number);
 }
+// CTFontRef CTFontCreateWithPlatformFont(ATSFontRef, CGFloat size, const CGAffineTransform *, CTFontDescriptorRef): 12
+// points for a size of 0 (CTFont.h, 10.5). The extra attributes are not applied (Opera).
+B32_THUNK(_CTFontCreateWithPlatformFont) {
+    uint32_t number = c.args.u32();
+    double size = c.args.f32();
+    GuestAddr matrix = c.args.ptr();
+    std::lock_guard guard(fontsLock);
+    if (!fontOf(number)) return c.ret(0);
+    CTFontRef face = copyFace(number, size > 0 ? size : 12, false);
+    if (matrix) {
+        float m[6];
+        for (uint32_t i = 0; i < 6; i++) m[i] = c.mem.read<float>(matrix + i * 4);
+        CGAffineTransform t = CGAffineTransformMake(m[0], m[1], m[2], m[3], m[4], m[5]);
+        CTFontRef turned = CTFontCreateCopyWithAttributes(face, 0, &t, nullptr);
+        CFRelease(face);
+        face = turned;
+    }
+    c.ret(c.rt.bridge().toGuest((id)face));
+}
 // OSStatus ATSUIdle(ATSUTextLayout): nothing waits for idle time here (Super GHOST).
 B32_THUNK(_ATSUIdle) {
     c.args.ptr();

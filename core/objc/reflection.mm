@@ -128,6 +128,13 @@ void Bridge::callHostImp(Call &c, IMP imp, SEL sel) {
     Type ret = parseType(p);
     bool stret = guestReturnClass(ret) == ReturnClass::Memory;
     GuestAddr receiver = c.cpu.arg(stret ? 1 : 0);
+    // A class method's implementation called with no receiver, which it runs without on a Mac: Opera calls that of
+    // +[NSRunLoop mainRunLoop] so, and used the NULL it got as the run loop. The class it came from stands in.
+    if (!receiver) {
+        std::lock_guard guard(lock_);
+        if (auto it = methodOwners_.find(method); it != methodOwners_.end() && it->second.cls->isMeta && it->second.cls->instance)
+            receiver = it->second.cls->instance->addr;
+    }
     hostDispatch(c, receiver, guestSel(sel), nullptr, stret, imp);
 }
 
