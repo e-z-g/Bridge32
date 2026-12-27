@@ -1095,3 +1095,36 @@ B32_THUNK(_TXNGetDataEncoded) {
     uint32_t object = c.args.u32(), start = c.args.u32(), end = c.args.u32(), out = c.args.u32();
     c.ret(other(c, "_TXNGetData", {object, start, end, out}));
 }
+// CDSA's random numbers, from Flash Player 11 in Snowball. OSStatus SecKeychainGetCSPHandle(SecKeychainRef,
+// CSSM_CSP_HANDLE *), CSSM_RETURN CSSM_CSP_CreateRandomGenContext(CSSM_CSP_HANDLE, CSSM_ALGORITHMS, const
+// CSSM_CRYPTO_DATA *seed, uint32 length, CSSM_CC_HANDLE *), CSSM_GenerateRandom(CSSM_CC_HANDLE, CSSM_DATA *) and
+// CSSM_DeleteContext(CSSM_CC_HANDLE), a CSSM_CC_HANDLE being a uint64 (10.4u's cssmapi.h and cssmtype.h). The handles
+// are names with nothing behind them, and the bytes are the host's random ones.
+B32_THUNK(_SecKeychainGetCSPHandle) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 1);
+    c.ret(0);
+}
+B32_THUNK(_CSSM_CSP_CreateRandomGenContext) {
+    c.args.u32(), c.args.u32(), c.args.ptr();
+    uint64_t length = c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint64_t>(out, length + 1);  // the length, for CSSM_GenerateRandom
+    c.ret(0);
+}
+B32_THUNK(_CSSM_GenerateRandom) {
+    uint64_t context = c.args.u64();
+    GuestAddr data = c.args.ptr();  // { uint32 Length, uint8 *Data }
+    uint32_t length = c.mem.read<uint32_t>(data);
+    GuestAddr bytes = c.mem.read<uint32_t>(data + 4);
+    if (!length || !bytes) {  // the caller leaves the buffer to CSSM
+        length = uint32_t(context - 1);
+        bytes = c.heap.calloc(1, std::max(length, 1u));
+        c.mem.write<uint32_t>(data, length);
+        c.mem.write<uint32_t>(data + 4, bytes);
+    }
+    arc4random_buf(c.mem.ptr<void>(bytes), length);
+    c.ret(0);
+}
+B32_THUNK(_CSSM_DeleteContext) { c.ret(0); }
+// OSErr AEObjectInit(): the forwarded calls have it for Intel programs only (Windows Media Player 9 is PowerPC).
+B32_THUNK(_AEObjectInit) { c.ret(status(AEObjectInit())); }

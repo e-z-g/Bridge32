@@ -2957,6 +2957,8 @@ B32_THUNK(_CharacterType) {
     }
     c.ret(uint32_t(int32_t(int16_t(type))));
 }
+// short CharacterByteType(Ptr text, short offset, ScriptCode): smSingleByte (0), as in a one-byte script.
+B32_THUNK(_CharacterByteType) { c.ret(0); }
 // Boolean FillParseTable(CharByteTable table, ScriptCode): every byte a character by itself (0), as in a one-byte
 // script.
 B32_THUNK(_FillParseTable) {

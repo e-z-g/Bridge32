@@ -14,9 +14,11 @@
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
+#include "core/objc/Dispatch.h"
 #include "core/thunks/Thunks.h"
 
 #import <AVFoundation/AVFoundation.h>
+#import <CoreImage/CoreImage.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 
@@ -708,6 +710,27 @@ B32_THUNK(_GetMoviesError) { c.ret(0); }
 // TimeValue, long flags): the player has the sound already.
 B32_THUNK(_GetTrackMedia) { c.ret(c.args.ptr()); }
 B32_THUNK(_LoadMediaIntoRam) { c.ret(0); }
+// void GetMediaHandlerDescription(Media, OSType *mediaType, Str255 creatorName, OSType *creatorManufacturer): 'vide' for
+// a movie's picture and 'soun' for its sound, by Apple (Jack of All Tribes, looking through its movies' tracks).
+B32_THUNK(_GetMediaHandlerDescription) {
+    GuestAddr media = c.args.ptr(), type = c.args.ptr(), name = c.args.ptr(), maker = c.args.ptr();
+    bool picture = media > 8 && pictureOf(media - 8);
+    if (type) c.mem.write<uint32_t>(type, picture ? 'vide' : 'soun');
+    if (name) c.mem.write<uint8_t>(name, 0);
+    if (maker) c.mem.write<uint32_t>(maker, 'appl');
+}
+// void SetTrackEnabled(Track, Boolean) and Boolean GetTrackEnabled(Track): a sound switched off is silent. The picture's
+// track stays on, as the only one.
+B32_THUNK(_SetTrackEnabled) {
+    GuestAddr track = c.args.ptr();
+    bool enabled = c.args.u32() & 0xFF;
+    if (AVAudioPlayer *player = track > 8 ? playerOf(track - 8) : nil) player.volume = enabled ? 1.0f : 0.0f;
+}
+B32_THUNK(_GetTrackEnabled) {
+    GuestAddr track = c.args.ptr();
+    AVAudioPlayer *player = track > 8 ? playerOf(track - 8) : nil;
+    c.ret(!player || player.volume > 0);
+}
 
 // OSErr PutMovieIntoTypedHandle(Movie, Track, OSType handleType, Handle, TimeValue start, TimeValue duration, long
 // flags, ComponentInstance): only 'snd ', for a movie of sound. The file is decoded whole to 16-bit samples at its own
@@ -1040,6 +1063,17 @@ B32_THUNK(_CVOpenGLTextureRelease) {
     if (t->name && t->uploaded) withContext(t->uploaded, [&] { glDeleteTextures(1, &t->name); });
     t->name = 0;
     [t release];
+}
+// +[CIImage imageWithCVImageBuffer:] of an OpenGL texture context's image: Core Image is given the frame behind the
+// texture (Jack of All Tribes draws its story's movies with a CIContext and never reads the texture's name).
+namespace {
+bool isCIImageClass(id receiver) { return object_isClass(receiver) && [(Class)receiver isSubclassOfClass:[CIImage class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isCIImageClass, "imageWithCVImageBuffer:", "imageWithCVImageBuffer:options:") {
+    id buffer = o.bridge.toHost(o.args.ptr());
+    NSDictionary *options = strstr(o.name, "options:") ? o.bridge.toHost(o.args.ptr()) : nil;
+    CVImageBufferRef image = [buffer isKindOfClass:[B32GLTexture class]] ? ((B32GLTexture *)buffer)->frame : (CVImageBufferRef)buffer;
+    o.c.ret(o.bridge.toGuest(image ? [(Class)o.receiver imageWithCVImageBuffer:image options:options] : nil));
 }
 // void QTVisualContextTask(QTVisualContextRef)
 B32_THUNK(_QTVisualContextTask) { taskContext(c, c.args.ptr()); }

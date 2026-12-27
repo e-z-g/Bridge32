@@ -126,7 +126,9 @@ NSOpenGLContext *contextOf(uint32_t handle) {
     return (NSOpenGLContext *)hostPointer(handle);
 }
 
-uint32_t currentHandle = 0;
+// The current context is each thread's. Royal Envoy 2 loads its pictures on a second thread with a shared context and
+// clears it there, and its main thread swaps what aglGetCurrentContext answers.
+thread_local uint32_t currentHandle = 0;
 
 // A CGL attribute list, copied out of the guest's byte order: attributes
 // ending at a zero, most of them followed by a value (which may be zero too),
@@ -350,6 +352,13 @@ B32_THUNK(_aglSetDrawable) {
     uint32_t handle = c.args.u32();
     NSOpenGLContext *context = contextOf(handle);
     GuestAddr port = c.args.ptr();
+    static const bool trace = getenv("B32_TRACE_AGL") != nullptr;
+    if (trace) {
+        NSView *view = port ? b32::appkit::carbonViewForPort(port) : nil;
+        log("aglSetDrawable(%u, 0x%x): context %p view %p, port's view %p window %p (visible %d, number %ld), on the main "
+            "thread %d", handle, port, context, context.view, view, view.window, int(view.window.visible),
+            long(view.window.windowNumber), int(NSThread.isMainThread));
+    }
     if (!port) {
         b32::appkit::markOpenGLView(context.view, false);
         b32::appkit::onMainThread(^{ followFrame(handle, context, nil); });
@@ -478,6 +487,7 @@ B32_THUNK(_aglSetInteger) {
     NSOpenGLContext *context = contextOf(handle);
     int32_t name = c.args.i32();
     GuestAddr params = c.args.ptr();
+    if (getenv("B32_TRACE_AGL")) log("aglSetInteger(%u, %d, %d)", handle, name, params ? c.mem.read<int32_t>(params) : 0);
     if (name == kSwapInterval && params) {
         GLint interval = c.mem.read<int32_t>(params);
         [context setValues:&interval forParameter:NSOpenGLContextParameterSwapInterval];
