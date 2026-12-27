@@ -15,6 +15,7 @@
 #include "core/thunks/CTable.h"
 
 #import <AppKit/AppKit.h>
+#include <dlfcn.h>
 #include <vector>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -293,12 +294,54 @@ void postKey(NSEventType type, uint16_t code) {
 void after(double seconds, void (^block)()) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), block);
 }
+void scheduleInput(NSString *spec);
+// B32_CLICKS_LIVE=FILE, with B32_CLICKS: lines added to the file while the program runs are input of the same form, their
+// times counted from when they are read, so a test can look at a page before it presses anything there.
+void followLiveInput(const char *path) {
+    static NSUInteger read = 0;
+    NSString *file = [@(path) retain];
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 5, NSEC_PER_SEC / 20);
+    dispatch_source_set_event_handler(timer, ^{
+        NSData *data = [NSData dataWithContentsOfFile:file];
+        if (data.length <= read) return;
+        NSData *fresh = [data subdataWithRange:NSMakeRange(read, data.length - read)];
+        const char *bytes = static_cast<const char *>(fresh.bytes);
+        NSUInteger whole = fresh.length;
+        while (whole && bytes[whole - 1] != '\n') whole--;  // a line being written waits for its end
+        if (!whole) return;
+        read += whole;
+        scheduleInput([[[NSString alloc] initWithBytes:bytes length:whole encoding:NSUTF8StringEncoding] autorelease]);
+    });
+    dispatch_resume(timer);
+}
 void scheduleScriptedInput() {
     static bool done = false;
     const char *spec = getenv("B32_CLICKS");
     if (done || !spec) return;
     done = true;
-    for (NSString *entry in [@(spec) componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet]) {
+    // B32_TRACE_EVENTS=1: each press and release as the application is about to send it on.
+    if (getenv("B32_TRACE_EVENTS"))
+        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp
+                                              handler:^NSEvent *(NSEvent *e) {
+                                                  log("event %s for '%s' at %.0f,%.0f, taken from the queue",
+                                                      e.type == NSEventTypeLeftMouseDown ? "press" : "release", e.window.title.UTF8String ?: "",
+                                                      e.locationInWindow.x, e.locationInWindow.y);
+                                                  // Who is asked in turn, and whose method answers.
+                                                  SEL sel = e.type == NSEventTypeLeftMouseDown ? @selector(mouseDown:) : @selector(mouseUp:);
+                                                  NSResponder *r = [e.window.contentView.superview hitTest:e.locationInWindow];
+                                                  for (int i = 0; r && i < 8; i++, r = r.nextResponder) {
+                                                      Dl_info info = {};
+                                                      dladdr(reinterpret_cast<void *>(class_getMethodImplementation(object_getClass(r), sel)), &info);
+                                                      log("    %s: %s", object_getClassName(r), info.dli_sname ?: "(the program's)");
+                                                  }
+                                                  return e;
+                                              }];
+    scheduleInput(@(spec));
+    if (const char *live = getenv("B32_CLICKS_LIVE")) followLiveInput(live);
+}
+void scheduleInput(NSString *spec) {
+    for (NSString *entry in [spec componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]) {
         NSArray<NSString *> *parts = [entry componentsSeparatedByString:@":"];
         if (parts.count != 2) continue;
         double when = parts[0].doubleValue;
@@ -611,6 +654,35 @@ bool assumeKeyWindow(id receiver) {
 }
 }  // namespace
 B32_OVERRIDE_WHEN_SUPER(assumeKeyWindow, "isKeyWindow", "isMainWindow") { o.c.ret(1u); }
+// A release in the content of a window with a title bar goes on to the window, as the press did. Today's
+// -[NSTitledFrame mouseUp:] can keep it (the frame is in the responder chain between the views and the window), and a
+// program whose window class handles the mouse then has its button held for good: no button of G5's games could be
+// pressed in a window (KDMainWindow: Stand O'Food 3, Supermarket Management).
+namespace {
+void (*hostFrameMouseUp)(id, SEL, NSEvent *);
+void frameMouseUp(id self, SEL _cmd, NSEvent *event) {
+    NSWindow *window = ((NSView *)self).window;
+    bool guest = false;
+    for (Class k = object_getClass(window); k && k != [NSWindow class] && !guest; k = class_getSuperclass(k))
+        guest = Bridge::shared() && Bridge::shared()->isShadowClass(k);
+    if (guest && window.contentView && NSPointInRect(event.locationInWindow, window.contentView.frame)) return [window mouseUp:event];
+    hostFrameMouseUp(self, _cmd, event);
+}
+[[maybe_unused]] const bool releasesReachWindows = [] {
+    Class frame = objc_getClass("NSTitledFrame");
+    Method m = frame ? class_getInstanceMethod(frame, @selector(mouseUp:)) : nullptr;
+    if (!m) return false;
+    hostFrameMouseUp = reinterpret_cast<void (*)(id, SEL, NSEvent *)>(method_getImplementation(m));
+    class_replaceMethod(frame, @selector(mouseUp:), reinterpret_cast<IMP>(frameMouseUp), "v@:@");
+    return true;
+}();
+}  // namespace
+// +[NSEvent pressedMouseButtons] in a scripted run is the scripted button: the host's is the real mouse's, up all the
+// while, and G5's engine reads it at each movement and drops the press (Stand O'Food 3, Supermarket Management).
+namespace {
+bool isEventClassInScript(id receiver) { return scripted && object_isClass(receiver) && [(Class)receiver isSubclassOfClass:[NSEvent class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isEventClassInScript, "pressedMouseButtons") { o.c.ret(scriptedDown ? 1u : 0u); }
 // With it, a key event the guest passes to -[NSApplication sendEvent:] goes to the window it was made for: AppKit gives
 // it to the key window, and the application in the background has none (GLFW 2's event loop, Pax Britannica).
 B32_OVERRIDE_WHEN_SUPER(assumeActive, "sendEvent:") {
