@@ -771,7 +771,15 @@ B32_THUNK(_fclose) {
 B32_THUNK(_fread) {
     GuestAddr buf = c.args.ptr();
     uint32_t size = c.args.u32(), count = c.args.u32();
-    c.ret(uint32_t(std::fread(c.mem.ptr<void>(buf), size, count, hostFile(c, c.args.ptr()))));
+    FILE *f = hostFile(c, c.args.ptr());
+    const bool failedBefore = std::ferror(f);
+    errno = 0;
+    size_t got = std::fread(c.mem.ptr<void>(buf), size, count, f);
+    if (got < count && !failedBefore && std::ferror(f)) {
+        static int said = 0;
+        if (said++ < 10) log("fread of %u x %u to 0x%08x failed after %zu: %s", size, count, buf, got, std::strerror(errno));
+    }
+    c.ret(uint32_t(got));
 }
 
 B32_THUNK(_fwrite) {

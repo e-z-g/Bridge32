@@ -170,6 +170,49 @@ void webViewTakesFirstClick() {
     if (Method m = class_getInstanceMethod(view, @selector(acceptsFirstMouse:)))
         method_setImplementation(m, imp_implementationWithBlock(^BOOL(NSView *, NSEvent *) { return YES; }));
 }
+// On a window that toggleFullScreen: grew to the screen's size in a B32_WINDOWED run, its frame before that.
+char frameBeforeFullScreen;
+// Whether one of the program's classes is behind an object. A class made at run time comes from no image on disk.
+bool isProgramsObject(id object) {
+    for (Class c = object_getClass(object); c; c = class_getSuperclass(c))
+        if (!class_getImageName(c) && strncmp(class_getName(c), "NSKVONotifying_", 15)) return true;
+    return false;
+}
+// The window server's pointer fills a view's tracking areas, and a scripted one is not the window server's. Zen Stones HD
+// follows the pointer by such an area alone, and its pointer stayed in the corner. The program's own areas get
+// -mouseEntered:, -mouseExited: and -mouseMoved: here. One whose window gives its first responder the movements already
+// gets them from the queue.
+void fillTrackingAreas(NSWindow *w, NSPoint at, NSEvent *moved) {
+    static NSHashTable<NSTrackingArea *> *inside = [[NSHashTable weakObjectsHashTable] retain];
+    NSMutableArray<NSView *> *views = [NSMutableArray arrayWithObject:w.contentView.superview ?: w.contentView];
+    while (views.count) {
+        NSView *v = views.lastObject;
+        [views removeLastObject];
+        if (v.isHiddenOrHasHiddenAncestor) continue;
+        [views addObjectsFromArray:v.subviews];
+        for (NSTrackingArea *area in [[v.trackingAreas copy] autorelease]) {
+            id owner = area.owner;
+            if (!owner || !isProgramsObject(owner)) continue;
+            NSRect rect = (area.options & NSTrackingInVisibleRect) ? v.visibleRect : NSIntersectionRect(area.rect, v.visibleRect);
+            const bool within = NSMouseInRect([v convertPoint:at fromView:nil], rect, v.isFlipped);
+            const bool was = [inside containsObject:area];
+            if (within != was) {
+                if (within) [inside addObject:area];
+                else [inside removeObject:area];
+                const SEL call = within ? @selector(mouseEntered:) : @selector(mouseExited:);
+                if ((area.options & NSTrackingMouseEnteredAndExited) && [owner respondsToSelector:call]) {
+                    NSEvent *crossed = [NSEvent enterExitEventWithType:within ? NSEventTypeMouseEntered : NSEventTypeMouseExited location:at
+                                                         modifierFlags:0 timestamp:moved.timestamp windowNumber:w.windowNumber context:nil
+                                                           eventNumber:0 trackingNumber:NSInteger(area) userData:nil];
+                    [owner performSelector:call withObject:crossed];
+                }
+            }
+            if (within && (area.options & NSTrackingMouseMoved) && !(w.acceptsMouseMovedEvents && w.firstResponder == owner) &&
+                [owner respondsToSelector:@selector(mouseMoved:)])
+                [owner performSelector:@selector(mouseMoved:) withObject:moved];
+        }
+    }
+}
 void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta = nullptr);
 void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta) {
     NSWindow *w = mouseInputWindow();
@@ -208,6 +251,8 @@ void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta) {
     scripted = true;
     scriptedContent = scriptedAsked = NSMakePoint(topLeft.x, topLeft.y);
     contentCorner = NSMakePoint(content.origin.x, NSScreen.screens.firstObject.frame.size.height - NSMaxY(content));
+    // A window grown in place of full screen has its content under a title bar, and the program places it at the screen's corner.
+    if (objc_getAssociatedObject(w, &frameBeforeFullScreen)) contentCorner = NSZeroPoint;
     scriptedAt = NSMakePoint(contentCorner.x + topLeft.x, contentCorner.y + topLeft.y);
     // B32_TRACE_EVENTS=1: each scripted mouse event, and each place the program puts the pointer.
     if (getenv("B32_TRACE_EVENTS")) log("scripted mouse event %d at %.0f,%.0f, moved %.0f,%.0f", int(type), topLeft.x, topLeft.y, delta.x, delta.y);
@@ -263,6 +308,7 @@ void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta) {
         }
     }
     [NSApp postEvent:e atStart:NO];
+    if (type == NSEventTypeMouseMoved) fillTrackingAreas(w, at, e);
     if (type == NSEventTypeLeftMouseDown || type == NSEventTypeLeftMouseUp)
         postButtons(w.windowNumber, at, type == NSEventTypeLeftMouseDown ? (buttonsPosted | 1) : (buttonsPosted & ~NSInteger(1)));
 }
@@ -310,7 +356,14 @@ void postKey(NSEventType type, uint16_t code) {
             NSButton *button = (NSButton *)v;
             if (button.enabled && !button.hidden && [button.keyEquivalent isEqualToString:chars] && !button.keyEquivalentModifierMask) {
                 log("scripted key %u clicks '%s' in '%s'", code, button.title.UTF8String, w.title.UTF8String);
-                [button performClick:nil];
+                // From the run loop and not in this block of the main queue: a button may run the whole program (Marble
+                // Arena 2's Play), and the queue gives out no other block, and no other input, until this one is over.
+                [button retain];
+                CFRunLoopPerformBlock(CFRunLoopGetMain(), (__bridge CFArrayRef)@[(__bridge NSString *)kCFRunLoopCommonModes, NSModalPanelRunLoopMode], ^{
+                    [button performClick:nil];
+                    [button release];
+                });
+                CFRunLoopWakeUp(CFRunLoopGetMain());
                 return;
             }
         }
@@ -1580,7 +1633,41 @@ B32_OVERRIDE_WHEN_SUPER(isWindow, "setLevel:") {
         window.level = level;
 }
 // A guest subclass's [super toggleFullScreen:] too (Boxer's window: Earthworm Jim 2).
-B32_OVERRIDE_WHEN_SUPER(isWindowWhenWindowed, "toggleFullScreen:") { log("B32_WINDOWED: -toggleFullScreen: left out"); }
+// The window grows to the screen's size in its place, and a second message brings the first size back. The Novelist (a Unity
+// 4 player) goes on to draw 1440 x 900 whatever the window's size is, and in the window left at 800 x 600 its menu and the
+// places it read from the pointer did not match. The player looks for the full-screen bit in -styleMask and sends the
+// message again without it.
+namespace {
+bool isGrownWindow(id receiver) { return isWindowWhenWindowed(receiver) && objc_getAssociatedObject(receiver, &frameBeforeFullScreen); }
+void sendFullScreenNote(NSWindow *window, NSNotificationName name) {
+    [NSNotificationCenter.defaultCenter postNotificationName:name object:window];
+}
+}  // namespace
+B32_OVERRIDE_WHEN_SUPER(isWindowWhenWindowed, "toggleFullScreen:") {
+    NSWindow *window = o.receiver;
+    NSValue *old = objc_getAssociatedObject(window, &frameBeforeFullScreen);
+    NSRect frame = old ? old.rectValue : [window frameRectForContentRect:window.screen ? window.screen.frame : NSScreen.screens.firstObject.frame];
+    log("B32_WINDOWED: -toggleFullScreen: left out, the window's frame %s", NSStringFromRect(frame).UTF8String);
+    sendFullScreenNote(window, old ? NSWindowWillExitFullScreenNotification : NSWindowWillEnterFullScreenNotification);
+    objc_setAssociatedObject(window, &frameBeforeFullScreen, old ? nil : [NSValue valueWithRect:window.frame], OBJC_ASSOCIATION_RETAIN);
+    // AppKit shortens a titled window to the screen's room, and the program draws for the whole screen.
+    static NSRect (*constrain)(id, SEL, NSRect, NSScreen *) = nullptr;
+    if (!constrain) {
+        Method m = class_getInstanceMethod(NSWindow.class, @selector(constrainFrameRect:toScreen:));
+        constrain = (NSRect(*)(id, SEL, NSRect, NSScreen *))method_getImplementation(m);
+        method_setImplementation(m, imp_implementationWithBlock(^NSRect(NSWindow *w, NSRect asked, NSScreen *screen) {
+            return objc_getAssociatedObject(w, &frameBeforeFullScreen) ? asked : constrain(w, @selector(constrainFrameRect:toScreen:), asked, screen);
+        }));
+    }
+    [window setFrame:frame display:YES];
+    const bool entered = !old;
+    [window retain];
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+        sendFullScreenNote(window, entered ? NSWindowDidEnterFullScreenNotification : NSWindowDidExitFullScreenNotification);
+        [window release];
+    });
+}
+B32_OVERRIDE_WHEN(isGrownWindow, "styleMask") { o.c.ret(uint32_t(((NSWindow *)o.receiver).styleMask | NSWindowStyleMaskFullScreen)); }
 B32_OVERRIDE_WHEN(isViewWhenWindowed, "enterFullScreenMode:withOptions:") {
     log("B32_WINDOWED: -enterFullScreenMode:withOptions: answered NO");
     o.c.ret(0);
