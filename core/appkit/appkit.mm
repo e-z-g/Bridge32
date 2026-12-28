@@ -77,6 +77,14 @@ B32_DATA(_NSFontIdentityMatrix, 4) {
     rt.mem().write<uint32_t>(addr, matrix);
 }
 
+// The window of a view that asked for full screen in B32_WINDOWED (-enterFullScreenMode:withOptions:). A borderless window
+// has no keyboard unless its class says so.
+@interface B32FullViewWindow : NSWindow
+@end
+@implementation B32FullViewWindow
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+@end
 // B32_CLICKS="seconds:x,y seconds:x,y-x2,y2 seconds:@x,y seconds:kCODE seconds:mN,I ...": input for a test run with no one at the
 // screen, posted into the application's own event queue (nothing outside it is moved or pressed). A point is
 // in the frontmost window's content, from its top left, in points (a negative y is above it, in a toolbar): a click there, or a drag between two
@@ -567,7 +575,8 @@ void scheduleInput(NSString *spec) {
             CGPoint to = CGPointMake(xy[0].doubleValue, xy[1].doubleValue);
             after(when, ^{
                 log("scripted move to %.0f,%.0f", to.x, to.y);
-                postMouse(NSEventTypeMouseMoved, to);
+                // With the button held by a press before it, a move is a drag, so a press and moves draw any path.
+                postMouse(scriptedDown ? NSEventTypeLeftMouseDragged : NSEventTypeMouseMoved, to);
             });
             continue;
         }
@@ -1723,9 +1732,50 @@ B32_OVERRIDE_WHEN_SUPER(isWindowWhenWindowed, "toggleFullScreen:") {
     });
 }
 B32_OVERRIDE_WHEN(isGrownWindow, "styleMask") { o.c.ret(uint32_t(((NSWindow *)o.receiver).styleMask | NSWindowStyleMaskFullScreen)); }
+namespace {
+const char windowForFullView = 0, superviewBeforeFull = 0, frameBeforeFull = 0;
+bool isViewShownFull(id receiver) {
+    return !object_isClass(receiver) && [receiver isKindOfClass:[NSView class]] && objc_getAssociatedObject(receiver, &windowForFullView);
+}
+}  // namespace
 B32_OVERRIDE_WHEN(isViewWhenWindowed, "enterFullScreenMode:withOptions:") {
-    log("B32_WINDOWED: -enterFullScreenMode:withOptions: answered NO");
-    o.c.ret(0);
+    NSView *view = o.receiver;
+    if (view.window.visible) {
+        log("B32_WINDOWED: -enterFullScreenMode:withOptions: answered NO");
+        o.c.ret(0);
+        return;
+    }
+    // A view in no window, or in a hidden one, would never show (Realms). It fills a window, as it would the screen.
+    NSRect screen = NSScreen.screens.firstObject.frame;
+    NSWindow *window = [[B32FullViewWindow alloc] initWithContentRect:screen styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.releasedWhenClosed = NO;
+    window.backgroundColor = NSColor.blackColor;
+    window.acceptsMouseMovedEvents = YES;
+    objc_setAssociatedObject(view, &windowForFullView, window, OBJC_ASSOCIATION_RETAIN);
+    objc_setAssociatedObject(view, &superviewBeforeFull, view.superview, OBJC_ASSOCIATION_RETAIN);
+    objc_setAssociatedObject(view, &frameBeforeFull, [NSValue valueWithRect:view.frame], OBJC_ASSOCIATION_RETAIN);
+    [window release];
+    [view removeFromSuperview];
+    view.frame = NSMakeRect(0, 0, screen.size.width, screen.size.height);
+    [window.contentView addSubview:view];
+    [window makeKeyAndOrderFront:nil];
+    [window makeFirstResponder:view];
+    log("B32_WINDOWED: -enterFullScreenMode:withOptions: of a view in no visible window: shown in a window of %gx%g", screen.size.width, screen.size.height);
+    o.c.ret(1u);
+}
+B32_OVERRIDE_WHEN(isViewShownFull, "isInFullScreenMode") { o.c.ret(1u); }
+B32_OVERRIDE_WHEN(isViewShownFull, "exitFullScreenModeWithOptions:") {
+    NSView *view = o.receiver;
+    NSWindow *window = [[objc_getAssociatedObject(view, &windowForFullView) retain] autorelease];
+    NSView *before = objc_getAssociatedObject(view, &superviewBeforeFull);
+    const NSRect frame = [objc_getAssociatedObject(view, &frameBeforeFull) rectValue];
+    [view retain];
+    [view removeFromSuperview];
+    view.frame = frame;
+    [before addSubview:view];
+    [view release];
+    for (const char *key : {&windowForFullView, &superviewBeforeFull, &frameBeforeFull}) objc_setAssociatedObject(view, key, nil, OBJC_ASSOCIATION_RETAIN);
+    [window orderOut:nil];
 }
 B32_OVERRIDE_WHEN(isWindow, "windowRef") { o.c.ret(b32::appkit::windowRefForCocoaWindow(o.c.rt, (NSWindow *)o.receiver)); }
 // -[NSScreen setFrame:]: SDL 1.2's own category, which stores a full-screen mode's size straight into NSScreen's
