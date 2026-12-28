@@ -1459,7 +1459,8 @@ NSDictionary *keyboardProperties() {
 }
 // A mouse of Bridge32's own: three buttons (button page 9), X, Y and a wheel (generic desktop 0x30, 0x31, 0x38).
 // Allegro 4.2's Mac mouse driver counts a HID mouse's buttons and won't install without one (Zelda Classic); the
-// pointer itself comes from the window's events. Offered only to a search that names a mouse (below).
+// pointer itself comes from the window's events. Babylon 5: I've Found Her opens every HID device and reads its pointer
+// from this one alone. Its values come from the program's mouse events (startHidMouse).
 constexpr uint32_t kMouseCookieBase = 0x3000;
 uint32_t virtualMouse() {
     static uint32_t handle = mintFake("IOHIDDevice", "", mintFake("IOUSBInterface", "", usbDevice()));
@@ -1495,6 +1496,8 @@ bool matchesMouse(CFDictionaryRef matching) {
     if (NSArray *pairs = d[@"DeviceUsagePairs"]; [pairs isKindOfClass:[NSArray class]])
         for (NSDictionary *pair in pairs)
             if ([pair isKindOfClass:[NSDictionary class]] && names(pair[@"DeviceUsagePage"], pair[@"DeviceUsage"])) return true;
+    if (!d[@"DeviceUsagePairs"] && !d[@"PrimaryUsagePage"] && !d[@"PrimaryUsage"] && !d[@"DeviceUsagePage"] && !d[@"DeviceUsage"])
+        return true;  // a search for every HID device
     return names(d[@"PrimaryUsagePage"], d[@"PrimaryUsage"]) || names(d[@"DeviceUsagePage"], d[@"DeviceUsage"]);
 }
 // Whether a matching dictionary for IOHIDDevice would match the keyboard: it names no usage, or a keyboard's
@@ -1605,6 +1608,88 @@ void noteHidKey(unsigned short code, bool down) {
     }
 }
 }  // namespace b32::appkit
+// The mouse: its movement, wheel and buttons go to the started queues as they come, and are added up for getElementValue,
+// which gives what came since it was last read.
+namespace {
+double hidMouseTotal[3];     // X, Y and wheel, not yet read (under hidQueueLock)
+double hidMouseFraction[3];  // what is left of each after the whole units queued
+uint32_t hidMouseButtons = 0;
+void queueHidValue(uint32_t cookie, int32_t value, uint64_t now) {  // under hidQueueLock
+    for (auto &[self, q] : hidQueues) {
+        if (!q.started || !q.cookies.count(cookie)) continue;
+        if (q.depth && q.events.size() >= q.depth) q.events.pop_front();
+        q.events.push_back({cookie, value, now});
+    }
+}
+void noteHidMouse(NSEvent *event) {
+    uint64_t now = b32::guestNow();
+    std::lock_guard guard(hidQueueLock);
+    auto move = [&](int axis, double by) {
+        if (by == 0) return;
+        hidMouseTotal[axis] += by;
+        hidMouseFraction[axis] += by;
+        int32_t whole = int32_t(hidMouseFraction[axis]);
+        if (!whole) return;
+        hidMouseFraction[axis] -= whole;
+        queueHidValue(kMouseCookieBase + 0x10 + uint32_t(axis), whole, now);
+    };
+    auto press = [&](NSInteger number, bool down) {
+        // NSEvent numbers the left, right and other buttons 0, 1 and 2, as HID's 1, 2 and 3.
+        if (number < 0 || number > 2) return;
+        if (down) hidMouseButtons |= 1u << number;
+        else hidMouseButtons &= ~(1u << number);
+        queueHidValue(kMouseCookieBase + 1 + uint32_t(number), down ? 1 : 0, now);
+    };
+    switch (event.type) {
+    case NSEventTypeMouseMoved:
+    case NSEventTypeLeftMouseDragged:
+    case NSEventTypeRightMouseDragged:
+    case NSEventTypeOtherMouseDragged: {
+        double x, y;
+        if (!b32::appkit::scriptedContentPoint(x, y)) {
+            move(0, event.deltaX), move(1, event.deltaY);
+            break;
+        }
+        // A scripted run (B32_CLICKS): to the corner once, then by the change since the last movement. The events' own
+        // movement has the corner's jump in it after each warp, and a program that adds up a frame's movements stays there.
+        static bool pinned = false;
+        static double lastX = 0, lastY = 0;
+        if (!pinned) {
+            pinned = true;
+            move(0, -20000), move(1, -20000);
+            break;
+        }
+        move(0, x - lastX), move(1, y - lastY);
+        lastX = x, lastY = y;
+        break;
+    }
+    case NSEventTypeScrollWheel: move(2, event.deltaY); break;
+    case NSEventTypeLeftMouseDown: press(0, true); break;
+    case NSEventTypeLeftMouseUp: press(0, false); break;
+    case NSEventTypeRightMouseDown: press(1, true); break;
+    case NSEventTypeRightMouseUp: press(1, false); break;
+    case NSEventTypeOtherMouseDown: press(event.buttonNumber, true); break;
+    case NSEventTypeOtherMouseUp: press(event.buttonNumber, false); break;
+    default: break;
+    }
+}
+// Called when a program opens the mouse. Its windows are told to send movements, which a window does only when asked to.
+void startHidMouse() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            b32::appkit::observeDequeuedEvents(^(NSEvent *event) { noteHidMouse(event); });
+            for (NSWindow *window in NSApp.windows) window.acceptsMouseMovedEvents = YES;
+            [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidBecomeKeyNotification
+                                                            object:nil
+                                                             queue:nil
+                                                        usingBlock:^(NSNotification *note) {
+                                                            ((NSWindow *)note.object).acceptsMouseMovedEvents = YES;
+                                                        }];
+        });
+    });
+}
+}  // namespace
 // IOHIDQueueInterface **allocQueue(void *self)
 B32_THUNK(_b32hid_allocQueue) {
     static const char *const kQueue[] = {
@@ -1689,7 +1774,8 @@ B32_THUNK(_b32hidq_getNextEvent) {
         e = q->events.front();
         q->events.pop_front();
     }
-    c.mem.write<uint32_t>(event, 2);  // kIOHIDElementTypeInput_Button
+    // kIOHIDElementTypeInput_Misc for the mouse's axes and kIOHIDElementTypeInput_Button for the rest
+    c.mem.write<uint32_t>(event, e.cookie >= kMouseCookieBase + 0x10 ? 1 : 2);
     c.mem.write<uint32_t>(event + 4, e.cookie);
     c.mem.write<int32_t>(event + 8, e.value);
     c.mem.write<uint32_t>(event + 12, uint32_t(e.when));
@@ -1704,6 +1790,25 @@ B32_THUNK(_b32hid_getElementValue) {
     c.args.ptr();
     uint32_t cookie = c.args.u32();
     GuestAddr event = c.args.ptr();
+    if (uint32_t element = cookie - kMouseCookieBase; event && cookie > kMouseCookieBase && element <= 0x12) {
+        int32_t value = 0;
+        bool axis = element >= 0x10;
+        if (!axis && element > 3) return c.ret(uint32_t(kUnsupported));
+        {
+            std::lock_guard guard(hidQueueLock);
+            if (axis) {
+                double &total = hidMouseTotal[element - 0x10];
+                value = int32_t(total);
+                total -= value;
+            } else {
+                value = hidMouseButtons >> (element - 1) & 1;
+            }
+        }
+        uint64_t when = b32::guestNow();
+        const uint32_t words[7] = {axis ? 1u : 2u, cookie, uint32_t(value), uint32_t(when), uint32_t(when >> 32), 0, 0};
+        for (uint32_t i = 0; i < 7; i++) c.mem.write<uint32_t>(event + i * 4, words[i]);
+        return c.ret(0);
+    }
     uint32_t usage = cookie - kCookieBase;
     if (!event || cookie < kCookieBase || usage >= sizeof kHidToMacKey || kHidToMacKey[usage] == 0xff) {
         c.ret(uint32_t(kUnsupported));
@@ -2146,7 +2251,8 @@ B32_THUNK(_IOCreatePlugInInterfaceForService) {
     uint32_t service = c.args.u32();
     c.args.u32(), c.args.u32();
     GuestAddr out = c.args.ptr(), score = c.args.ptr();
-    if (service && service == virtualKeyboard()) {
+    if (service && (service == virtualKeyboard() || service == virtualMouse())) {
+        if (service == virtualMouse()) startHidMouse();  // the same interface serves both, by the elements' cookies
         if (out) c.mem.write<uint32_t>(out, keyboardPlugIn(c));
         if (score) c.mem.write<int32_t>(score, 0);
         c.ret(kIOReturnSuccess);

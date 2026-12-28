@@ -8326,27 +8326,21 @@ B32_THUNK(_HIAboutBox) {
 
 // void GetKeys(KeyMap): 128 bits, a byte for every 8 key codes.
 // A program on Cocoa's own event loop (a Unity player) never has its events pulled here, so the keys it sees
-// through GetKeys are noted as the application handles them, by a monitor set up on the first call.
+// through GetKeys are noted as the queue gives them out, from the first call on.
 void watchKeysForGetKeys() {
     static bool watching = false;
     if (watching) return;
     watching = true;
-    void (^install)() = ^{
-        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged
-                                              handler:^NSEvent *(NSEvent *event) {
-                                                  if (event.type == NSEventTypeFlagsChanged) {
-                                                      static const struct { unsigned short key; NSEventModifierFlags flag; } kModifiers[] = {
-                                                          {55, NSEventModifierFlagCommand}, {56, NSEventModifierFlagShift}, {57, NSEventModifierFlagCapsLock},
-                                                          {58, NSEventModifierFlagOption}, {59, NSEventModifierFlagControl}};
-                                                      for (auto m : kModifiers) noteKey(m.key, event.modifierFlags & m.flag);
-                                                  } else {
-                                                      noteKey(event.keyCode, event.type == NSEventTypeKeyDown);
-                                                  }
-                                                  return event;
-                                              }];
-    };
-    if (NSThread.isMainThread) install();
-    else dispatch_async(dispatch_get_main_queue(), install);
+    b32::appkit::observeDequeuedEvents(^(NSEvent *event) {
+        if (event.type == NSEventTypeFlagsChanged) {
+            static const struct { unsigned short key; NSEventModifierFlags flag; } kModifiers[] = {
+                {55, NSEventModifierFlagCommand}, {56, NSEventModifierFlagShift}, {57, NSEventModifierFlagCapsLock},
+                {58, NSEventModifierFlagOption}, {59, NSEventModifierFlagControl}};
+            for (auto m : kModifiers) noteKey(m.key, event.modifierFlags & m.flag);
+        } else if (event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp) {
+            noteKey(event.keyCode, event.type == NSEventTypeKeyDown);
+        }
+    });
 }
 B32_THUNK(_GetKeys) {
     watchKeysForGetKeys();

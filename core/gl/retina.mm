@@ -32,6 +32,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <vector>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -165,7 +166,12 @@ void reapplyBoxes() {
     }
 }
 
+void recordDefaultBoxes(bool popped = false);
 void dropToOne(const char *why) {
+    // A viewport or scissor box the program never set is the surface's size at the scale it had: recorded in points, so that
+    // it is put again below. Babylon 5: I've Found Her sets no viewport and reads the screen's depth, and a quarter of its
+    // picture filled the window from then on.
+    if (!droppedToOne.load()) recordDefaultBoxes(true);
     if (droppedToOne.exchange(true)) return;
     log("Retina: %s; this program's OpenGL is drawn at scale 1 from here on", why);
     CGLContextObj cgl = CGLGetCurrentContext();
@@ -286,7 +292,7 @@ bool isDepthOrStencil(GLenum format) {
 // The viewport and scissor box start as the surface's size, at the screen's scale, and one the program never sets would
 // stay doubled on a framebuffer of its own: before the first is bound, they are recorded in points as if it had set
 // them. epacse sets no viewport and draws its 200 x 150 scene in a texture, and a quarter of it filled the window.
-void recordDefaultBoxes() {
+void recordDefaultBoxes(bool popped) {
     int scale = contextScale();
     CGLContextObj cgl = CGLGetCurrentContext();
     if (scale == 1 || !cgl || !drawingOnScreen()) return;
@@ -295,7 +301,7 @@ void recordDefaultBoxes() {
     glGetIntegerv(GL_SCISSOR_BOX, scissor);
     std::lock_guard<std::mutex> guard(boxesLock);
     Boxes &boxes = boxesByContext[cgl];
-    if (boxes.popped) return;
+    if (boxes.popped && !popped) return;
     if (!boxes.viewportSet && viewport[2] > 0 && viewport[3] > 0) {
         for (int i = 0; i < 4; i++) boxes.viewport[i] = viewport[i] / scale;
         boxes.viewportSet = true, boxes.appliedScale = scale;
@@ -518,15 +524,65 @@ RETINA_THUNK(_glGetError) {
 }
 RETINA_THUNK(_glLineWidth) { glLineWidth(c.args.f32() * float(drawScale())); }
 RETINA_THUNK(_glPointSize) { glPointSize(c.args.f32() * float(drawScale())); }
-// glPopAttrib may put back a viewport or scissor box set at another scale: the host's box answers again, measured
-// at the scale of what is drawn on (retinaBox).
+// glPushAttrib and glPopAttrib: what the program had set goes with the attributes, and a viewport or scissor box that comes
+// back at another scale than what is drawn on now (pushed before the drop to scale 1, or with a framebuffer bound) is put
+// again. A pop with no push seen leaves the host's box to answer, measured at the scale of what is drawn on (retinaBox).
+namespace {
+struct PushedBoxes {
+    GLbitfield mask;
+    int scale;
+    Boxes boxes;
+};
+std::unordered_map<CGLContextObj, std::vector<PushedBoxes>> pushedBoxes;  // under boxesLock
+bool onlyCompiling() { return binding(GL_LIST_INDEX) && binding(GL_LIST_MODE) == GL_COMPILE; }
+}  // namespace
+RETINA_THUNK(_glPushAttrib) {
+    GLbitfield mask = c.args.u32();
+    glPushAttrib(mask);
+    CGLContextObj cgl = CGLGetCurrentContext();
+    if (!cgl || onlyCompiling()) return;
+    int scale = drawScale();
+    std::lock_guard<std::mutex> guard(boxesLock);
+    std::vector<PushedBoxes> &stack = pushedBoxes[cgl];
+    if (stack.size() < 64) stack.push_back({mask, scale, boxesByContext[cgl]});
+}
 RETINA_THUNK(_glPopAttrib) {
     glPopAttrib();
-    if (CGLContextObj cgl = CGLGetCurrentContext()) {
+    CGLContextObj cgl = CGLGetCurrentContext();
+    if (!cgl || onlyCompiling()) return;
+    int scale = drawScale();
+    PushedBoxes pushed;
+    {
         std::lock_guard<std::mutex> guard(boxesLock);
         Boxes &boxes = boxesByContext[cgl];
-        boxes = Boxes();
-        boxes.popped = true;
+        std::vector<PushedBoxes> &stack = pushedBoxes[cgl];
+        if (stack.empty()) {
+            boxes = Boxes();
+            boxes.popped = true;
+            return;
+        }
+        pushed = stack.back();
+        stack.pop_back();
+        if (pushed.mask & GL_VIEWPORT_BIT) {
+            std::memcpy(boxes.viewport, pushed.boxes.viewport, sizeof boxes.viewport);
+            boxes.viewportSet = pushed.boxes.viewportSet;
+        }
+        if (pushed.mask & GL_SCISSOR_BIT) {
+            std::memcpy(boxes.scissor, pushed.boxes.scissor, sizeof boxes.scissor);
+            boxes.scissorSet = pushed.boxes.scissorSet;
+        }
+    }
+    if (pushed.scale == scale) return;
+    GLint box[4];
+    if (pushed.mask & GL_VIEWPORT_BIT) {
+        glGetIntegerv(GL_VIEWPORT, box);
+        for (GLint &value : box) value /= pushed.scale;
+        applyViewport(box, scale);
+    }
+    if (pushed.mask & GL_SCISSOR_BIT) {
+        glGetIntegerv(GL_SCISSOR_BOX, box);
+        for (GLint &value : box) value /= pushed.scale;
+        applyScissor(box, scale);
     }
 }
 RETINA_THUNK(_glNewList) {

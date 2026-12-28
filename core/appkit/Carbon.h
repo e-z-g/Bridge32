@@ -16,6 +16,10 @@ typedef struct _CGLContextObject *CGLContextObj;
 
 #include <vector>
 
+#ifdef __OBJC__
+@class NSEvent;
+#endif
+
 namespace b32 {
 
 class Runtime;
@@ -55,6 +59,10 @@ bool scriptedPointer(double &x, double &y, bool &down);
 bool takeLatchedPress();
 // Whether a key (a Mac virtual key code) is down now, as GetKeys reports it (the HID keyboard in macsys.mm).
 bool keyIsDown(unsigned short code);
+#ifdef __OBJC__
+// Calls `see` with each event as the application's queue gives it out, on the main thread, before the program has it.
+void observeDequeuedEvents(void (^see)(NSEvent *event));
+#endif
 // A key's change of state (a Cocoa key code), for the HID keyboard's event queues (core/appkit/macsys.mm).
 void noteHidKey(unsigned short code, bool down);
 // The path of a guest FSSpec, as the File Manager calls here resolve it (carbon_files.mm).

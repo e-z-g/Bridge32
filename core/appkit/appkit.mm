@@ -655,6 +655,37 @@ bool assumeKeyWindow(id receiver) {
 }
 }  // namespace
 B32_OVERRIDE_WHEN_SUPER(assumeKeyWindow, "isKeyWindow", "isMainWindow") { o.c.ret(1u); }
+// The events the queue gives out, for the record of keys (GetKeys, the HID keyboard) and the HID mouse. A local monitor sees
+// an event only in -[NSApplication sendEvent:], and Unity 1.x's application class keeps a key press in play from its super's
+// (Phoenix Final's menu did not answer Return).
+namespace {
+NSMutableArray *dequeueObservers = nil;
+NSEvent *(*hostNextEvent)(id, SEL, NSEventMask, NSDate *, NSRunLoopMode, BOOL);
+NSEvent *observedNextEvent(id self, SEL _cmd, NSEventMask mask, NSDate *until, NSRunLoopMode mode, BOOL dequeue) {
+    NSEvent *event = hostNextEvent(self, _cmd, mask, until, mode, dequeue);
+    if (event && dequeue)
+        for (void (^see)(NSEvent *) in dequeueObservers) see(event);
+    return event;
+}
+}  // namespace
+void b32::appkit::observeDequeuedEvents(void (^see)(NSEvent *event)) {
+    void (^kept)(NSEvent *) = [see copy];
+    void (^install)() = ^{
+        if (!dequeueObservers) {
+            dequeueObservers = [[NSMutableArray alloc] init];
+            Method m = class_getInstanceMethod([NSApplication class], @selector(nextEventMatchingMask:untilDate:inMode:dequeue:));
+            hostNextEvent = reinterpret_cast<decltype(hostNextEvent)>(method_getImplementation(m));
+            method_setImplementation(m, reinterpret_cast<IMP>(observedNextEvent));
+        }
+        // A new array, as an observer may be added while the last event is being shown.
+        NSMutableArray *next = [dequeueObservers mutableCopy];
+        [next addObject:kept];
+        dequeueObservers = next;
+        [kept release];
+    };
+    if (NSThread.isMainThread) install();
+    else dispatch_async(dispatch_get_main_queue(), install);
+}
 // A release in the content of a window with a title bar goes on to the window, as the press did. Today's
 // -[NSTitledFrame mouseUp:] can keep it (the frame is in the responder chain between the views and the window), and a
 // program whose window class handles the mouse then has its button held for good: no button of G5's games could be
