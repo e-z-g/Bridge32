@@ -92,6 +92,20 @@ B32_THUNK(_uname) {
     c.ret(0);
 }
 
+uint64_t b32::reportedMemory() {
+#if defined(B32_GUEST_MAC)
+    static const uint64_t bytes = [] {
+        uint64_t mem = 0;
+        size_t size = sizeof mem;
+        ::sysctlbyname("hw.memsize", &mem, &size, nullptr, 0);
+        return std::min<uint64_t>(mem ? mem : uint64_t(3) << 30, uint64_t(3) << 30);
+    }();
+    return bytes;
+#else
+    return uint64_t(512) << 20;
+#endif
+}
+
 namespace {
 // The device profile's answers, by sysctl name; false when there's none.
 bool sysctlAnswer(Call &c, const std::string &name, GuestAddr out, GuestAddr lenp) {
@@ -117,9 +131,9 @@ bool sysctlAnswer(Call &c, const std::string &name, GuestAddr out, GuestAddr len
     } else if (name == "hw.ncpu" || name == "hw.physicalcpu" || name == "hw.activecpu" || name == "hw.logicalcpu") {
         replyInt(2);
     } else if (name == "hw.physmem" || name == "hw.usermem") {
-        replyInt(512 << 20);
+        replyInt(int32_t(std::min<uint64_t>(reportedMemory(), 0x7FFFF000)));
     } else if (name == "hw.memsize") {
-        replyInt64(int64_t(512) << 20);
+        replyInt64(int64_t(reportedMemory()));
     } else if (name == "hw.cputype" || name == "hw.cpusubtype") {
 #if defined(B32_GUEST_PPC)
         replyInt(name == "hw.cputype" ? 18 /* CPU_TYPE_POWERPC */ : 10 /* CPU_SUBTYPE_POWERPC_7400 */);

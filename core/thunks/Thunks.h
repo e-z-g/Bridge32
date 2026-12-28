@@ -238,6 +238,9 @@ void setGuestErrno(Call &c, int value);
 // %XX (as HFS+ stores such a name; APFS refuses it with EILSEQ). Game Maker 7's Mac runner names its temporary files
 // after a game's sounds in Latin-1 ("hög" as 0xF6), and quit when the first couldn't be made.
 std::string hfsName(const char *path);
+// The memory a guest is given to read, in bytes: 512 MB for an iPhone program. A Mac program has the Mac's, at most 3 GB
+// (more than any 32-bit program asks for, and a number that 32 bits still have room for).
+uint64_t reportedMemory();
 // Returns a libc call's result to the guest, with the guest's errno set from the host's when it is
 // negative (a failure).
 void retErrno(Call &c, long result);

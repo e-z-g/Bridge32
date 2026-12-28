@@ -331,6 +331,8 @@ if(B32_HAVE_ENGINE AND B32_GUEST_ARCH STREQUAL "i386")
     set_tests_properties(run-stdio PROPERTIES PASS_REGULAR_EXPRESSION "stdio passed")
     add_test(NAME run-smc COMMAND b32-run "${B32_GUEST_DIR}/smc")
     set_tests_properties(run-smc PROPERTIES PASS_REGULAR_EXPRESSION "smc passed")
+    add_test(NAME run-hostinfo COMMAND b32-run "${B32_GUEST_DIR}/hostinfo")
+    set_tests_properties(run-hostinfo PROPERTIES PASS_REGULAR_EXPRESSION "hostinfo passed")
     add_test(NAME run-order COMMAND b32-run "${B32_GUEST_DIR}/order")
     set_tests_properties(run-order PROPERTIES PASS_REGULAR_EXPRESSION "order passed" FAIL_REGULAR_EXPRESSION "stale")
     # The same hash with SSE arithmetic inline on the host FPU and all through softfloat.

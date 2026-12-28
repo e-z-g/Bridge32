@@ -2560,14 +2560,9 @@ B32_THUNK(_Gestalt) {
     case 'ram ':   // physical RAM, bytes, as capped at 2 GB in the era
     case 'lram':   // logical RAM, bytes
     case 'ramm': {  // physical RAM, megabytes: a game with too little refuses to start
-        static uint64_t bytes = [] {
-            uint64_t mem = 0;
-            size_t size = sizeof mem;
-            sysctlbyname("hw.memsize", &mem, &size, nullptr, 0);
-            return mem ? mem : uint64_t(4) << 30;
-        }();
+        const uint64_t bytes = reportedMemory();
         if (selector == 'ramm') value = int32_t(bytes >> 20);
-        else value = int32_t(selector == 'ram ' ? std::min<uint64_t>(bytes, uint64_t(2) << 30) : bytes);
+        else value = int32_t(std::min<uint64_t>(bytes, 0x7FFFFFFF));
         break;
     }
     default: {

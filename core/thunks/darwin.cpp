@@ -763,7 +763,7 @@ B32_THUNK(_thread_info) {
 }
 
 // kern_return_t host_statistics(host_t, host_flavor_t, host_info_t, mach_msg_type_number_t *count):
-// HOST_VM_INFO only, as a 512 MB iPhone (the hw.memsize the guest is told)
+// HOST_VM_INFO only, for the memory the guest is told of (reportedMemory),
 // with about half its 4 KiB pages free, so games' free-memory checks pass.
 // vm_statistics_data_t is 15 natural_t words on both sides.
 B32_THUNK(_host_statistics) {
@@ -774,7 +774,7 @@ B32_THUNK(_host_statistics) {
         c.ret(KERN_FAILURE);
         return;
     }
-    constexpr uint32_t pages = (512u << 20) / 4096;
+    const uint32_t pages = uint32_t(reportedMemory() / 4096);
     vm_statistics_data_t stats = {};
     stats.free_count = pages / 2;
     stats.active_count = pages / 4;
@@ -1774,7 +1774,47 @@ B32_THUNK(_getxattr) {
 }
 B32_THUNK(_removexattr) { c.ret(0); }
 
-B32_THUNK(_host_info) { c.ret(KERN_FAILURE); }
+// kern_return_t host_info(host_t, host_flavor_t flavor, host_info_t out, mach_msg_type_number_t *count)
+// HOST_BASIC_INFO: the Mac's processors and memory, with the guest's processor type. Alawar's engine reads the number of
+// processors here without a look at the result, and starts that many threads for its films. With the failure there was
+// before, Alex Hunter: Lord of the Mind started none and waited for its first film without end. Callers from before
+// 10.5 have room for five words only (HOST_BASIC_INFO_OLD_COUNT).
+B32_THUNK(_host_info) {
+    c.args.u32();
+    int flavor = c.args.i32();
+    GuestAddr out = c.args.ptr();
+    GuestAddr count = c.args.ptr();
+    uint32_t room = count ? c.mem.read<uint32_t>(count) : 0;
+    if (flavor == HOST_SCHED_INFO && room >= 2) {
+        c.mem.write<uint32_t>(out, 10);
+        c.mem.write<uint32_t>(out + 4, 10);
+        c.mem.write<uint32_t>(count, 2);
+        return c.ret(KERN_SUCCESS);
+    }
+    struct host_basic_info host {};
+    mach_msg_type_number_t size = HOST_BASIC_INFO_COUNT;
+    if (flavor != HOST_BASIC_INFO || room < 5 ||
+        ::host_info(mach_host_self(), HOST_BASIC_INFO, reinterpret_cast<host_info_t>(&host), &size) != KERN_SUCCESS)
+        return c.ret(KERN_FAILURE);
+#if defined(B32_GUEST_I386)
+    const uint32_t type = CPU_TYPE_I386, subtype = CPU_SUBTYPE_486;
+#else
+    const uint32_t type = CPU_TYPE_POWERPC, subtype = CPU_SUBTYPE_POWERPC_7450;
+#endif
+    // Four at most, as MPProcessors.
+    host.max_cpus = std::min(host.max_cpus, 4), host.avail_cpus = std::min(host.avail_cpus, 4);
+    host.physical_cpu = std::min(host.physical_cpu, 4), host.physical_cpu_max = std::min(host.physical_cpu_max, 4);
+    host.logical_cpu = std::min(host.logical_cpu, 4), host.logical_cpu_max = std::min(host.logical_cpu_max, 4);
+    const uint32_t words[] = {uint32_t(host.max_cpus), uint32_t(host.avail_cpus),
+                              uint32_t(std::min<uint64_t>(reportedMemory(), 0x80000000)), type, subtype, 0,
+                              uint32_t(host.physical_cpu), uint32_t(host.physical_cpu_max), uint32_t(host.logical_cpu),
+                              uint32_t(host.logical_cpu_max)};
+    uint32_t given = room >= 12 ? 10 : 5;
+    for (uint32_t i = 0; i < given; i++) c.mem.write<uint32_t>(out + i * 4, words[i]);
+    if (given == 10) c.mem.write<uint64_t>(out + 40, reportedMemory());
+    c.mem.write<uint32_t>(count, given == 10 ? 12 : 5);
+    c.ret(KERN_SUCCESS);
+}
 B32_THUNK(_atoll) { c.ret64(uint64_t(std::atoll(c.mem.cstr(c.args.ptr())))); }
 
 // Unsigned 64-bit integers to floating point.

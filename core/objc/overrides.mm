@@ -1040,11 +1040,11 @@ B32_OVERRIDE_WHEN(isObjectArray, "pointerAtIndex:") {
 }
 
 // --- NSProcessInfo ------------------------------------------------------------------------------
-// - (unsigned long long)physicalMemory: the 512 MB the guest is told
+// - (unsigned long long)physicalMemory: what the guest is told
 // everywhere else (hw.memsize, host_statistics), not the Mac's (AIDA64
 // showed it as 256 GB).
 B32_OVERRIDE_WHEN([](id receiver) { return [receiver isKindOfClass:[NSProcessInfo class]]; }, "physicalMemory") {
-    o.c.ret64(uint64_t(512) << 20);
+    o.c.ret64(b32::reportedMemory());
 }
 
 // B32_TRACE_FILES=1 also logs -[NSFileManager fileExistsAtPath:] and its answer, which file thunks don't see.
