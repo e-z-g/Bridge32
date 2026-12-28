@@ -511,7 +511,18 @@ void scheduleInput(NSString *spec) {
     }
 }
 }  // namespace
-void b32::appkit::scriptedPointerWarped() { warpPending = true; }
+// A Unity player with its cursor locked puts the pointer in the middle once, disconnects it from the mouse and turns the
+// view by the movement. It has no pointer to find again, and the jump to the corner turned the view of Jason vs. Zombies
+// upside down.
+void b32::appkit::scriptedPointerWarped() {
+    static const bool unity = [] {
+        NSString *contents = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents"];
+        for (NSString *data in @[ @"Data/mainData", @"Resources/Data/mainData" ])
+            if ([NSFileManager.defaultManager fileExistsAtPath:[contents stringByAppendingPathComponent:data]]) return true;
+        return false;
+    }();
+    warpPending = !unity;
+}
 bool b32::appkit::scriptedContentPoint(double &x, double &y) {
     if (!scripted) return false;
     x = scriptedContent.x;
