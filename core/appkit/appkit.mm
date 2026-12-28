@@ -586,6 +586,8 @@ bool b32::appkit::scriptedPointerWarped(double x, double y) {
     static const bool scriptedRun = getenv("B32_CLICKS") != nullptr;
     if (!scriptedRun) return false;
     static const bool unity = [] {
+        // B32_CLICKS_NO_CORNER=1: no jump for other programs that turn a view by the movement (Destination: Treasure Island).
+        if (getenv("B32_CLICKS_NO_CORNER")) return true;
         NSString *contents = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents"];
         for (NSString *data in @[ @"Data/mainData", @"Resources/Data/mainData" ])
             if ([NSFileManager.defaultManager fileExistsAtPath:[contents stringByAppendingPathComponent:data]]) return true;

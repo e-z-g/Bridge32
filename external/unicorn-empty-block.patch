@@ -1,0 +1,14 @@
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -845,6 +845,11 @@
+     target_ulong page, last = (start1 + length - 1) & TARGET_PAGE_MASK;
+     int mmu_idx, i;
+ 
++    /* B32_EMPTY_BLOCK: Unicorn makes a block with no instructions where it is to stop. At the start of a page its last
++     * page came out before its first, and the loop below never ended (Destination: Treasure Island's new game). */
++    if (!length) {
++        return;
++    }
+     b32_pages_have_code(env, start1, length);
+     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+         /* The table is indexed by the page: one entry a page to look at, not the whole table. */

@@ -747,7 +747,10 @@ OSStatus converterInput(AudioConverterRef, UInt32 *packets, AudioBufferList *ioD
         conv->scratch = guestHeap().calloc(1, needed);
     }
     GuestAddr guestPackets = conv->scratch, guestDescriptions = conv->scratch + 4, list = conv->scratch + 8;
-    mem.write<uint32_t>(guestPackets, *packets);
+    // One packet a call for sound whose packets have descriptions, as the AAC decoder of the time did. Today's requests
+    // many, and Destination: Treasure Island reads as many as requested into a record with room for one description,
+    // on its stack. The converter calls again for the rest.
+    mem.write<uint32_t>(guestPackets, descriptions ? std::min<UInt32>(*packets, 1) : *packets);
     mem.write<uint32_t>(guestDescriptions, 0);
     mem.write<uint32_t>(list, count);
     for (uint32_t i = 0; i < count; i++) {

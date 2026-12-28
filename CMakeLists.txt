@@ -59,7 +59,8 @@ else()
         # the guest's base plus the address, after a look at one byte for the page, where the TLB
         # lookup took eleven instructions and four loads. unicorn-stack-order leaves out the
         # barrier that keeps x86's order between threads for i386 accesses to the thread's own
-        # stack. unicorn-code-pages shows Bridge32 which pages have translated code. The last
+        # stack. unicorn-code-pages shows Bridge32 which pages have translated code.
+        # unicorn-empty-block stops an endless loop over the pages of a block without instructions. The last
         # is the PowerPC target's: a running time base, the AltiVec registers, XER's
         # carry, and a per-target helper name.
         set(B32_UNICORN_PATCHES unicorn-parallel:B32_CF_PARALLEL:qemu/include/exec/exec-all.h
@@ -77,7 +78,8 @@ else()
                                 unicorn-fop-zero:B32_FOP_ZERO:qemu/target/i386/translate.c
                                 unicorn-direct-memory:B32_DIRECT_MEMORY:qemu/accel/tcg/cputlb.c
                                 unicorn-stack-order:B32_STACK_ORDER:qemu/tcg/tcg-op.c
-                                unicorn-code-pages:B32_CODE_PAGES:uc.c)
+                                unicorn-code-pages:B32_CODE_PAGES:uc.c
+                                unicorn-empty-block:B32_EMPTY_BLOCK:qemu/accel/tcg/cputlb.c)
         if(B32_GUEST_ARCH STREQUAL "ppc")
             list(APPEND B32_UNICORN_PATCHES unicorn-ppc:B32_PPC:qemu/target/ppc/timebase_helper.c)
         endif()

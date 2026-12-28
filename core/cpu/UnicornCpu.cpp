@@ -19,7 +19,9 @@
 #include <vector>
 #include <string>
 
+#include <execinfo.h>
 #include <signal.h>
+#include <unistd.h>
 
 // unicorn-env.patch
 extern "C" void *uc_b32_env(uc_engine *uc);
@@ -107,7 +109,17 @@ void onWatchedWrite(uc_engine *uc, uc_mem_type, uint64_t address, int size, int6
 std::mutex enginesLock;
 std::set<UnicornCpu *> engines;
 std::atomic<bool> dumpRequested{false};
+pthread_t mainThreadForDump;  // the thread that made the first engine
 void onDumpSignal(int) {
+    // The host's stack of the main thread first. A program that stands still inside one of Bridge32's calls runs no guest
+    // code that could stop for the dump.
+    if (pthread_main_np()) {
+        void *frames[48];
+        backtrace_symbols_fd(frames, backtrace(frames, 48), STDERR_FILENO);
+    } else {
+        if (mainThreadForDump) pthread_kill(mainThreadForDump, SIGUSR1);
+        return;
+    }
     dumpRequested = true;
     for (UnicornCpu *cpu : engines) cpu->haltForDump();
 }
@@ -526,7 +538,10 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
     writeGdt();
     if (getenv("B32_DUMP_ON_SIGUSR1")) {
         static std::once_flag installed;
-        std::call_once(installed, [] { signal(SIGUSR1, onDumpSignal); });
+        std::call_once(installed, [] {
+            if (pthread_main_np()) mainThreadForDump = pthread_self();
+            signal(SIGUSR1, onDumpSignal);
+        });
         std::lock_guard guard(enginesLock);
         engines.insert(this);
     }
