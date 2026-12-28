@@ -32,6 +32,10 @@ void retinaSetBackingSize(CGLContextObj cgl, GLint size[2]);
 void retinaGetBackingSize(CGLContextObj cgl, GLint size[2]);
 }
 
+namespace b32::appkit {
+// carbon_ui.mm: a view for a part of a Carbon window, from which AppKit never drags the window; retained.
+NSView *carbonPane(NSRect frame);
+}  // namespace b32::appkit
 namespace {
 // AGL attribute numbers.
 constexpr int32_t kNone = 0, kAllRenderers = 1, kRGBA = 4, kDouble = 5, kStereo = 6, kPixelSize = 2, kColorSize = 2 /* AGL_BUFFER_SIZE */,
@@ -326,7 +330,7 @@ void placeContext(uint32_t handle) {
     NSView *existing = b.view;
     b32::appkit::onMainThread(^{
         if (own) {
-            NSView *view = existing ?: [[NSView alloc] initWithFrame:NSZeroRect];
+            NSView *view = existing ?: b32::appkit::carbonPane(NSZeroRect);
             CGFloat height = content.bounds.size.height;
             CGFloat y = content.isFlipped ? height - r.origin.y - r.size.height : r.origin.y;
             view.frame = NSMakeRect(r.origin.x, y, r.size.width, r.size.height);

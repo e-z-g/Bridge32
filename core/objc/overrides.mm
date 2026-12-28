@@ -271,6 +271,31 @@ GuestAddr guestCopyOfBytes(OverrideCall &o) {
 B32_OVERRIDE_WHEN(isData, "bytes") { o.c.ret(guestCopyOfBytes(o)); }
 B32_OVERRIDE_WHEN(isData, "mutableBytes") { o.c.ret(o.bridge.mutableBytes(o.receiver)); }
 
+// - (const uint8_t *)decodeBytesForKey:(NSString *)key returnedLength:(NSUInteger *)length, and
+// - (void *)decodeBytesWithReturnedLength:(NSUInteger *)length: a copy in guest memory, freed with the coder. The type of
+// the first is written as a C string's ('*'), and a copy of one stops at the first zero byte: The Incident's fonts begin
+// with zeros, and the game had no text.
+namespace {
+bool isHostCoder(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSCoder class]]; }
+void returnDecoded(OverrideCall &o, const void *bytes, NSUInteger length, GuestAddr out) {
+    if (out) o.c.mem.write<uint32_t>(out, uint32_t(length));
+    o.c.ret(bytes && length ? o.bridge.guestBytes(bytes, uint32_t(length), o.receiver) : 0);
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isHostCoder, "decodeBytesForKey:returnedLength:") {
+    NSString *key = o.bridge.toHost(o.args.ptr());
+    GuestAddr out = o.args.ptr();
+    NSUInteger length = 0;
+    const uint8_t *bytes = key ? [(NSCoder *)o.receiver decodeBytesForKey:key returnedLength:&length] : nullptr;
+    returnDecoded(o, bytes, length, out);
+}
+B32_OVERRIDE_WHEN(isHostCoder, "decodeBytesWithReturnedLength:") {
+    GuestAddr out = o.args.ptr();
+    NSUInteger length = 0;
+    const void *bytes = [(NSCoder *)o.receiver decodeBytesWithReturnedLength:&length];
+    returnDecoded(o, bytes, length, out);
+}
+
 // - (void)enumerateByteRangesUsingBlock:(void (^)(const void *bytes, NSRange, BOOL *stop))
 // Host data (dispatch_data from NSURLSession) may be in several pieces, but
 // the guest's copy is contiguous: one range, the whole of it.

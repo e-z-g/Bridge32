@@ -521,7 +521,33 @@ static bool hasField(NSView *view) {
 
 @interface B32CarbonContent : NSView
 @end
+// A view of a Carbon window with no drawing or clicks of its own. Its clicks go to the window's content view, which gives the
+// program its mouse events. The next responder of a plain NSView is the view around it, and in Gridlock (wxWidgets) that is a
+// text field for its box, where AppKit began to edit the text and kept every event until the release.
+@interface B32CarbonPane : NSView
+@end
+@implementation B32CarbonPane
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (NSResponder *)clickTaker {
+    NSView *content = self.window.contentView;
+    return [content isKindOfClass:[B32CarbonContent class]] && content != self ? content : self.nextResponder;
+}
+- (void)mouseDown:(NSEvent *)event { [self.clickTaker mouseDown:event]; }
+- (void)mouseUp:(NSEvent *)event { [self.clickTaker mouseUp:event]; }
+- (void)mouseDragged:(NSEvent *)event { [self.clickTaker mouseDragged:event]; }
+- (void)rightMouseDown:(NSEvent *)event { [self.clickTaker rightMouseDown:event]; }
+- (void)rightMouseUp:(NSEvent *)event { [self.clickTaker rightMouseUp:event]; }
+- (void)rightMouseDragged:(NSEvent *)event { [self.clickTaker rightMouseDragged:event]; }
+- (void)otherMouseDown:(NSEvent *)event { [self.clickTaker otherMouseDown:event]; }
+- (void)otherMouseUp:(NSEvent *)event { [self.clickTaker otherMouseUp:event]; }
+- (void)otherMouseDragged:(NSEvent *)event { [self.clickTaker otherMouseDragged:event]; }
+@end
+namespace b32::appkit {
+NSView *carbonPane(NSRect frame) { return [[B32CarbonPane alloc] initWithFrame:frame]; }
+}  // namespace b32::appkit
 @implementation B32CarbonContent
+- (BOOL)mouseDownCanMoveWindow { return NO; }
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 // A click in a window that isn't key (the full-screen picture's, under a guest window drawn clear) is a click.
@@ -731,7 +757,7 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
         CGFloat gapY = [childText(e, @"intercellHeight") doubleValue], gapX = [childText(e, @"intercellWidth") doubleValue];
         CGFloat cellH = rows ? (frame.size.height - gapY * (rows - 1)) / rows : frame.size.height;
         CGFloat cellW = (frame.size.width - gapX * (columns - 1)) / columns;
-        NSView *group = [[NSView alloc] initWithFrame:frame];
+        NSView *group = [[B32CarbonPane alloc] initWithFrame:frame];
         for (NSUInteger i = 0; i < titles.count; i++) {
             // A flat list fills the columns one after another; a nested one is in rows.
             NSInteger row = nested ? NSInteger(i) / columns : NSInteger(i) % rows;
@@ -815,7 +841,7 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
         view = image;
     } else {
         control->kind = [cls isEqualToString:@"IBCarbonIcon"] ? Kind::Image : Kind::Pane;
-        view = [[NSView alloc] initWithFrame:frame];
+        view = [[B32CarbonPane alloc] initWithFrame:frame];
     }
     control->view = view;
     [window->content addSubview:view];
@@ -1452,6 +1478,16 @@ void setPoint(GuestAddr event, uint32_t name, double x, double y) {
     for (uint32_t &word : words) word = GuestMemory::inGuestOrder(word);
     setParamBytes(event, name, words, sizeof words);
 }
+// The buttons down after a mouse event, one bit each (kEventParamMouseChord): the state from the event itself for its button, as the
+// Mac's own state is a later one by the time the program reads the event, and a scripted press never changes it.
+uint32_t buttonsAt(NSEvent *event, uint32_t kind) {
+    double x, y;
+    bool down = false;
+    uint32_t held = b32::appkit::scriptedPointer(x, y, down) ? (down ? 1u : 0u) : uint32_t(NSEvent.pressedMouseButtons);
+    if (kind == kMouseDown || kind == kMouseDragged) held |= 1u << event.buttonNumber;
+    else if (kind == kMouseUp) held &= ~(1u << event.buttonNumber);
+    return held;
+}
 void deliverMouse(NSView *view, NSEvent *event, uint32_t kind) {
     GuestAddr target = targetOf(view);
     if (getenv("B32_TRACE_EVENTS"))
@@ -1485,7 +1521,7 @@ void clickContent(NSView *view, NSEvent *event, GuestAddr target) {
         setParam<uint32_t>(click, kModifiersParam, carbonModifiers(event.modifierFlags));
         setParam<uint16_t>(click, kMouseButtonParam, uint16_t(event.buttonNumber + 1));
         setParam<uint32_t>(click, kClickCountParam, uint32_t(event.clickCount));
-        setParam<uint32_t>(click, kMouseChordParam, uint32_t(NSEvent.pressedMouseButtons));
+        setParam<uint32_t>(click, kMouseChordParam, buttonsAt(event, kMouseDown));
         // Left alone, it is followed by kEventWindowHandleContentClick (85) with the same parameters, for the click a
         // window's content has itself (CarbonEvents.h). Apeiron X's menu answers that one alone.
         if (dispatchTo(click, target) == kEventNotHandled) {
@@ -1516,7 +1552,7 @@ GuestAddr mouseEvent(NSView *view, NSEvent *event, uint32_t kind) {
     for (auto &[handle, window] : windows)
         if (window->window == view.window) setParam<uint32_t>(carbon, kWindowRefParam, handle);
     setParam<uint32_t>(carbon, kModifiersParam, carbonModifiers(event.modifierFlags));
-    setParam<uint32_t>(carbon, kMouseChordParam, uint32_t(NSEvent.pressedMouseButtons));
+    setParam<uint32_t>(carbon, kMouseChordParam, buttonsAt(event, kind));
     if (kind == kMouseWheelMoved) {
         bool vertical = event.scrollingDeltaY != 0 || event.scrollingDeltaX == 0;
         double delta = vertical ? event.scrollingDeltaY : event.scrollingDeltaX;
@@ -2710,16 +2746,8 @@ B32_THUNK(_GetWindowPortBounds) {
     c.ret(out);
     if (!b32::appkit::syncWindowPort(c.rt, port) || !out) return;
     for (uint32_t i = 0; i < 8; i++) c.mem.write<uint8_t>(out + i, c.mem.read<uint8_t>(port + b32::appkit::kPortRect + i));
-    // A compositing window's port is the whole window, its title bar too, as HIViewConvertPoint's window coordinates
-    // count it: wxWidgets 2.8 takes its GL canvas's AGL buffer rectangle as this height less the canvas's bottom in
-    // those coordinates, and the canvas sat a title bar too low (Gridlock).
-    CWindow *w = windowOf(port);
-    if (w && w->compositing) {
-        NSWindow *ns = w->window;
-        __block CGFloat bar = 0;
-        runOnMainThread(^{ bar = ns.frame.size.height - [ns contentRectForFrameRect:ns.frame].size.height; });
-        c.mem.write<int16_t>(out + 4, int16_t(c.mem.read<int16_t>(out + 4) + int(bar)));
-    }
+    // The content's size in a compositing window too: wxWidgets 2.8 makes its GL canvas's AGL buffer rectangle from this height and
+    // the canvas's place in the content view (Gridlock).
 }
 // short GetWindowKind(WindowRef) / void SetWindowKind(WindowRef, short)
 B32_THUNK(_GetWindowKind) {
@@ -4711,9 +4739,19 @@ B32_THUNK(_HIViewGetFrame) {
     writeHIRect(c, out, ((NSView *)control->view).frame);
     c.ret(0);
 }
+namespace {
+NSView *deepestControlView(NSView *v, NSPoint p) {  // p in v's coordinates
+    for (NSView *sub in v.subviews.reverseObjectEnumerator) {
+        if (sub.hidden || !NSPointInRect(p, sub.frame)) continue;
+        if (NSView *found = deepestControlView(sub, [v convertPoint:p toView:sub])) return found;
+    }
+    return controlByView.count((void *)v) ? v : nil;
+}
+}  // namespace
 // OSStatus HIViewGetSubviewHit(HIViewRef, const HIPoint *, Boolean deep, HIViewRef *out): the control under the point
-// (in the view's coordinates), one of its own subviews or, deep, the deepest, by AppKit's hit test; 0 if none
-// (AlterAeon).
+// (in the view's coordinates), one of its own subviews or, deep, the deepest; 0 if none (AlterAeon). A view that is no
+// control is passed over: the surface of an AGL buffer rectangle lies over the canvas it belongs to, and wxWidgets gave
+// the clicks on Gridlock's board to the window for finding nothing there.
 B32_THUNK(_HIViewGetSubviewHit) {
     CControl *control = controlOf(c.args.ptr());
     GuestAddr point = c.args.ptr();
@@ -4725,32 +4763,42 @@ B32_THUNK(_HIViewGetSubviewHit) {
     NSView *view = (NSView *)control->view;
     __block NSView *hit = nil;
     runOnMainThread(^{
+        // The root view of a compositing window starts at the top of its title bar (HIViewConvertPoint), and here it is the
+        // content view.
+        const NSWindow *ns = view.window;
+        const bool root = view == ns.contentView && control->window && control->window->compositing;
+        const CGFloat bar = root ? ns.frame.size.height - [ns contentRectForFrameRect:ns.frame].size.height : 0;
+        const NSPoint at = view.isFlipped ? NSMakePoint(p.x, p.y - bar) : NSMakePoint(p.x, view.bounds.size.height - p.y);
         for (NSView *sub in view.subviews.reverseObjectEnumerator) {
-            NSPoint inSuper = [view convertPoint:p toView:sub.superview];
-            if (sub.hidden || !NSPointInRect(inSuper, sub.frame)) continue;
-            hit = sub;
-            if (deep)
-                for (NSView *deeper = [sub hitTest:inSuper]; deeper && deeper != sub; deeper = deeper.superview)
-                    if (controlByView.count(deeper)) { hit = deeper; break; }
-            break;
+            if (sub.hidden || !NSPointInRect(at, sub.frame)) continue;
+            if (deep) hit = deepestControlView(sub, [view convertPoint:at toView:sub]);
+            else if (controlByView.count((void *)sub)) hit = sub;
+            if (hit) break;
         }
     });
     auto it = hit ? controlByView.find(hit) : controlByView.end();
     if (out && it != controlByView.end()) c.mem.write<uint32_t>(out, it->second->handle);
     c.ret(0);
 }
+// OSStatus HIViewGetPartHit(HIViewRef, const HIPoint *, HIViewPartCode *out): the part of a view at a point in its coordinates: a
+// button's (10), a check box's or radio button's (11), else 1; 0 outside it. wxWidgets reads it for the control it found
+// under the mouse (Gridlock).
+B32_THUNK(_HIViewGetPartHit) {
+    CControl *control = controlOf(c.args.ptr());
+    GuestAddr point = c.args.ptr(), out = c.args.ptr();
+    if (!control || !control->view || !point) return c.ret(control ? uint32_t(-50) : uint32_t(kControlNotFound));
+    const NSPoint p = NSMakePoint(c.mem.read<float>(point), c.mem.read<float>(point + 4));
+    NSView *view = (NSView *)control->view;
+    __block NSSize size = NSZeroSize;
+    runOnMainThread(^{ size = view.bounds.size; });
+    const bool inside = p.x >= 0 && p.y >= 0 && p.x < size.width && p.y < size.height;
+    const int part = !inside ? 0 : control->kind == Kind::Button ? 10 : control->kind == Kind::CheckBox ? 11 : 1;
+    if (out) c.mem.write<int16_t>(out, int16_t(part));
+    c.ret(0);
+}
 // OSStatus HIViewGetViewForMouseEvent(HIViewRef, EventRef, HIViewRef *out): the deepest shown view in the given one
 // under the event's mouse location (kEventParamMouseLocation, global; the mouse's place now when the event has
 // none), or the given view itself. Qt 4 asks it for each click (Kakuro Nichiyou's cells).
-namespace {
-NSView *deepestControlView(NSView *v, NSPoint p) {  // p in v's coordinates
-    for (NSView *sub in v.subviews.reverseObjectEnumerator) {
-        if (sub.hidden || !NSPointInRect(p, sub.frame)) continue;
-        if (NSView *found = deepestControlView(sub, [v convertPoint:p toView:sub])) return found;
-    }
-    return controlByView.count((void *)v) ? v : nil;
-}
-}  // namespace
 B32_THUNK(_HIViewGetViewForMouseEvent) {
     CControl *control = controlOf(c.args.ptr());
     GuestAddr eventRef = c.args.ptr(), out = c.args.ptr();
@@ -5610,7 +5658,7 @@ B32_THUNK(_CreateScrollingTextBoxControl) {
         control->target = makeTarget(c, w->target);
         control->window = w;
         control->kind = Kind::Pane;
-        control->view = [[NSView alloc] initWithFrame:bounds];
+        control->view = [[B32CarbonPane alloc] initWithFrame:bounds];
         [w->content addSubview:control->view];
         controlByView[control->view] = control;
         controls[control->handle] = control;
@@ -5636,7 +5684,7 @@ B32_THUNK(_CreateUserPaneControl) {
     control->kind = Kind::Pane;
     __block NSView *view = nil;
     runOnMainThread(^{
-        view = [[NSView alloc] initWithFrame:bounds];
+        view = [[B32CarbonPane alloc] initWithFrame:bounds];
         [w->content addSubview:view];
     });
     control->view = view;
@@ -9999,7 +10047,7 @@ void refreshToolbarItem(Call &c, CToolbarItem *item) {
     }
     if (item->customView && (!item->customView.superview || !flag)) {  // a view shows in one place: the first window's
         if (flag) view.view = item->customView;
-        else view.view = [[[NSView alloc] initWithFrame:item->customView.frame] autorelease];
+        else view.view = [[[B32CarbonPane alloc] initWithFrame:item->customView.frame] autorelease];
     }
     if (flag) [item->shown addObject:view];
     return view;
@@ -11240,7 +11288,7 @@ uint32_t b32::appkit::carbonControlFromResource(Call &c, GuestAddr window, int t
             [image addRepresentation:rep];
         }
         control = madeControl(c, w, Kind::Image, ^NSView *{
-            if (!image) return [[[NSView alloc] initWithFrame:frame] autorelease];
+            if (!image) return [[[B32CarbonPane alloc] initWithFrame:frame] autorelease];
             NSImageView *view = [NSImageView imageViewWithImage:image];
             view.imageScaling = NSImageScaleAxesIndependently;
             view.frame = frame;
@@ -11249,7 +11297,7 @@ uint32_t b32::appkit::carbonControlFromResource(Call &c, GuestAddr window, int t
         break;
     }
     default:
-        control = madeControl(c, w, Kind::Pane, ^NSView *{ return [[[NSView alloc] initWithFrame:frame] autorelease]; });
+        control = madeControl(c, w, Kind::Pane, ^NSView *{ return [[[B32CarbonPane alloc] initWithFrame:frame] autorelease]; });
         break;
     }
     if (procID != 1 && procID != 369 && procID != 2 && procID != 370) {
@@ -11494,7 +11542,7 @@ void createImage(Call &c) {
     c.args.ptr();
     c.args.u32();
     GuestAddr out = c.args.ptr();
-    giveControl(c, out, madeControl(c, w, Kind::Image, ^NSView *{ return [[[NSView alloc] initWithFrame:frame] autorelease]; }));
+    giveControl(c, out, madeControl(c, w, Kind::Image, ^NSView *{ return [[[B32CarbonPane alloc] initWithFrame:frame] autorelease]; }));
 }
 }  // namespace
 B32_THUNK(_CreatePictureControl) { createImage(c); }

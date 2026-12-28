@@ -1164,6 +1164,37 @@ B32_THUNK(_CGRectMakeWithDictionaryRepresentation) {
     }
     c.ret(ok ? 1 : 0);
 }
+// bool CGPointMakeWithDictionaryRepresentation(CFDictionaryRef, CGPoint *) and CGSizeMakeWithDictionaryRepresentation, as the
+// rect's above. CFDictionaryRef CGPointCreateDictionaryRepresentation(CGPoint), and the size's and rect's: the struct by value.
+// The Incident places its objects with them.
+B32_THUNK(_CGPointMakeWithDictionaryRepresentation) {
+    auto dict = (CFDictionaryRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    CGPoint p = CGPointZero;
+    const bool ok = dict && CGPointMakeWithDictionaryRepresentation(dict, &p);
+    if (ok && out) c.mem.write<float>(out, float(p.x)), c.mem.write<float>(out + 4, float(p.y));
+    c.ret(ok ? 1 : 0);
+}
+B32_THUNK(_CGSizeMakeWithDictionaryRepresentation) {
+    auto dict = (CFDictionaryRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    CGSize size = CGSizeZero;
+    const bool ok = dict && CGSizeMakeWithDictionaryRepresentation(dict, &size);
+    if (ok && out) c.mem.write<float>(out, float(size.width)), c.mem.write<float>(out + 4, float(size.height));
+    c.ret(ok ? 1 : 0);
+}
+B32_THUNK(_CGPointCreateDictionaryRepresentation) {
+    const float x = c.args.structFloat(), y = c.args.structFloat();
+    c.ret(c.rt.bridge().toGuest((id)CGPointCreateDictionaryRepresentation(CGPointMake(x, y))));
+}
+B32_THUNK(_CGSizeCreateDictionaryRepresentation) {
+    const float w = c.args.structFloat(), h = c.args.structFloat();
+    c.ret(c.rt.bridge().toGuest((id)CGSizeCreateDictionaryRepresentation(CGSizeMake(w, h))));
+}
+B32_THUNK(_CGRectCreateDictionaryRepresentation) {
+    const float x = c.args.structFloat(), y = c.args.structFloat(), w = c.args.structFloat(), h = c.args.structFloat();
+    c.ret(c.rt.bridge().toGuest((id)CGRectCreateDictionaryRepresentation(CGRectMake(x, y, w, h))));
+}
 // CGError CGGetDisplaysWithPoint(CGPoint, uint32_t max, CGDirectDisplayID *displays, uint32_t *count): the point
 // by value, two floats in the argument words (on PowerPC too: a struct's members never travel in the float registers).
 B32_THUNK(_CGGetDisplaysWithPoint) {
