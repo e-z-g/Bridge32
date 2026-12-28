@@ -106,6 +106,9 @@ NSWindow *inputWindow() {
     // A modal alert or panel takes the input while it is up. Its window may be AppKit's own class (left out above),
     // and the windows behind it take no events (Rocky The Monkey's "Play Fullscreen?").
     if (NSWindow *modal = NSApp.modalWindow; modal.isVisible) return modal;
+    // A panel is not in -orderedWindows, so visibleWindows has it last. While it is the key window it is the one in front
+    // (HexAddict's Preferences, whose button starts a game).
+    if (NSWindow *key = NSApp.keyWindow; [key isKindOfClass:[NSPanel class]] && key.isVisible && !isAppKitsOwn(key)) return key;
     return visibleWindows().firstObject ?: NSApp.windows.firstObject;
 }
 // The window a scripted click goes to: the input window, past any that lets clicks through (a guest window drawn clear

@@ -2341,10 +2341,9 @@ B32_THUNK(_GetStandardAlertDefaultParams) {
 namespace {
 const char kAlertItems = 0;  // the key of the NSAlert's list of dialog items, one for each button
 }
-B32_THUNK(_CreateStandardAlert) {
-    c.args.u32();
-    NSString *title = object(c), *text = object(c);
-    GuestAddr params = c.args.ptr(), out = c.args.ptr();
+namespace b32::appkit {
+// The alert of CreateStandardAlert and CreateStandardSheet, retained.
+NSAlert *makeStandardAlert(Call &c, NSString *title, NSString *text, GuestAddr params) {
     NSMutableArray<NSString *> *names = [NSMutableArray array];
     NSMutableArray<NSNumber *> *items = [NSMutableArray array];
     NSString *const standard[3] = {@"OK", @"Cancel", @"Don't Save"};
@@ -2381,7 +2380,20 @@ B32_THUNK(_CreateStandardAlert) {
         frames += text;
     }
     log("Carbon alert: %s / %s; frames%s", alert.messageText.UTF8String, alert.informativeText.UTF8String, frames.c_str());
-    c.mem.write<uint32_t>(out, bridge(c).toGuest(alert));
+    return alert;
+}
+// The dialog item (1 OK, 2 Cancel, 3 Other) of the button an alert ended with.
+int standardAlertItem(NSAlert *alert, NSInteger response) {
+    NSArray<NSNumber *> *items = alert ? objc_getAssociatedObject(alert, &kAlertItems) : nil;
+    const NSInteger pressed = response - NSAlertFirstButtonReturn;
+    return pressed >= 0 && pressed < NSInteger(items.count) ? items[NSUInteger(pressed)].intValue : 1;
+}
+}  // namespace b32::appkit
+B32_THUNK(_CreateStandardAlert) {
+    c.args.u32();
+    NSString *title = object(c), *text = object(c);
+    GuestAddr params = c.args.ptr(), out = c.args.ptr();
+    c.mem.write<uint32_t>(out, bridge(c).toGuest(b32::appkit::makeStandardAlert(c, title, text, params)));
     c.ret(0);
 }
 // OSStatus RunStandardAlert(DialogRef, filter, DialogItemIndex *hit): the item of the button pressed.
@@ -2391,9 +2403,7 @@ B32_THUNK(_RunStandardAlert) {
     GuestAddr hit = c.args.ptr();
     __block NSModalResponse response = NSAlertFirstButtonReturn;
     b32::appkit::onMainThread(^{ response = [alert runModal]; });
-    NSArray<NSNumber *> *items = alert ? objc_getAssociatedObject(alert, &kAlertItems) : nil;
-    NSInteger pressed = response - NSAlertFirstButtonReturn;
-    if (hit) c.mem.write<uint16_t>(hit, pressed >= 0 && pressed < NSInteger(items.count) ? items[NSUInteger(pressed)].unsignedShortValue : 1);
+    if (hit) c.mem.write<uint16_t>(hit, uint16_t(b32::appkit::standardAlertItem(alert, response)));
     c.ret(0);
 }
 

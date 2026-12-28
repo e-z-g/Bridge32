@@ -16,6 +16,7 @@
 #include "core/thunks/CTable.h"
 
 #import <AppKit/AppKit.h>
+#include <dlfcn.h>
 #include <objc/runtime.h>
 
 #include <atomic>
@@ -305,6 +306,8 @@ void sendCommand(Runtime &rt, uint32_t command, GuestAddr target, GuestAddr menu
     uint8_t hc[16] = {};
     const uint32_t commandGuest = GuestMemory::inGuestOrder(command), menuGuest = GuestMemory::inGuestOrder(menu);
     const uint16_t itemGuest = GuestMemory::inGuestOrder(item);
+    const uint32_t attributesGuest = GuestMemory::inGuestOrder(menu ? 1u : 0u);  // kHICommandFromMenu
+    std::memcpy(hc, &attributesGuest, 4);
     std::memcpy(hc + 4, &commandGuest, 4);
     std::memcpy(hc + 8, &menuGuest, 4);
     std::memcpy(hc + 12, &itemGuest, 2);
@@ -388,7 +391,11 @@ static void userRaised(NSWindow *ns);
     [self fire:sender.superview];
 }
 - (void)menuFired:(NSMenuItem *)item {
-    sendCommand(runtime(), uint32_t(item.tag), applicationTarget);
+    // With the menu and the item's number in it: Angband's New, Open and Import have one command, and it goes by the number.
+    GuestAddr from = 0;
+    for (auto &[handle, menu] : menus)
+        if (menu->menu == item.menu) from = handle;
+    sendCommand(runtime(), uint32_t(item.tag), applicationTarget, from, from ? uint16_t([item.menu indexOfItem:item] + 1) : 0);
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     for (auto &[handle, window] : windows)
@@ -1962,8 +1969,9 @@ void createNibReference(b32::Call &c, NSString *name, GuestAddr out, NSBundle *b
     NSString *nib = [bundle pathForResource:name ofType:@"nib"];
     NSString *path = [nib stringByAppendingPathComponent:@"objects.xib"];
     NSData *data = path ? [NSData dataWithContentsOfFile:path] : nil;
-    // These files are Mac Roman, without saying so.
-    NSString *text = data ? [[NSString alloc] initWithData:data encoding:NSMacOSRomanStringEncoding] : nil;
+    // These files are Mac Roman, without saying so, and those of later versions of Interface Builder UTF-8 (Angband's "Open...").
+    NSString *text = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+    if (data && !text) text = [[NSString alloc] initWithData:data encoding:NSMacOSRomanStringEncoding];
     // They also hold raw control characters (key equivalents), which XML forbids.
     static NSRegularExpression *control = [[NSRegularExpression regularExpressionWithPattern:@"[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F]" options:0 error:nil] retain];
     if (text) text = [control stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0, text.length) withTemplate:@""];
@@ -2641,8 +2649,52 @@ B32_THUNK(_HideWindow) { hideWindowNow(c, windowOf(c.args.ptr())); }
 namespace {
 std::map<GuestAddr, GuestAddr> sheetParents;
 }  // namespace
+namespace b32::appkit {
+NSAlert *makeStandardAlert(Call &c, NSString *title, NSString *text, GuestAddr params);
+int standardAlertItem(NSAlert *alert, NSInteger response);
+}  // namespace b32::appkit
+namespace {
+// CreateStandardSheet's alerts, by the DialogRef given for each (its window too: GetDialogWindow), and the event target to tell.
+struct StandardSheet {
+    NSAlert *alert;
+    GuestAddr notify;
+};
+std::map<GuestAddr, StandardSheet> standardSheets;
+// Shown on its parent's window. The button pressed ends it, and then the target has a command event (kEventCommandProcess) with
+// kHICommandOK, kHICommandCancel or kHICommandOther (Dialogs.h, CreateStandardSheet).
+void showStandardSheet(GuestAddr sheet, CWindow *parent) {
+    const StandardSheet s = standardSheets[sheet];
+    runOnMainThread(^{
+        [s.alert beginSheetModalForWindow:parent->window completionHandler:^(NSModalResponse response) {
+            const int item = b32::appkit::standardAlertItem(s.alert, response);
+            standardSheets.erase(sheet);
+            if (s.notify) sendCommand(runtime(), item == 2 ? uint32_t('not!') : item == 3 ? uint32_t('othr') : uint32_t('ok  '), s.notify);
+            [s.alert release];
+        }];
+    });
+}
+}  // namespace
+// OSStatus CreateStandardSheet(AlertType, CFStringRef error, CFStringRef explanation, const AlertStdCFStringAlertParamRec *,
+// EventTargetRef notify, DialogRef *out): as CreateStandardAlert, for ShowSheetWindow (Freeverse's registration window).
+B32_THUNK(_CreateStandardSheet) {
+    c.args.u32();
+    NSString *title = (NSString *)bridge(c).toHost(c.args.ptr()), *text = (NSString *)bridge(c).toHost(c.args.ptr());
+    GuestAddr params = c.args.ptr(), notify = c.args.ptr(), out = c.args.ptr();
+    NSAlert *alert = b32::appkit::makeStandardAlert(c, title, text, params);
+    GuestAddr handle = newHandle(c);
+    standardSheets[handle] = {alert, notify};
+    if (out) c.mem.write<uint32_t>(out, handle);
+    c.ret(0);
+}
 B32_THUNK(_ShowSheetWindow) {
     GuestAddr sheet = c.args.ptr(), parent = c.args.ptr();
+    if (standardSheets.count(sheet)) {
+        if (CWindow *over = windowOf(parent)) {
+            showStandardSheet(sheet, over);
+            return c.ret(0);
+        }
+        return c.ret(uint32_t(-5600));  // errInvalidWindowRef
+    }
     CWindow *w = windowOf(sheet), *p = windowOf(parent);
     if (!w) return c.ret(uint32_t(-5600));  // errInvalidWindowRef
     sheetParents[sheet] = parent;
@@ -9538,7 +9590,7 @@ B32_THUNK(_DisposeDialog) {
 // with no Carbon window behind it.
 B32_THUNK(_GetDialogWindow) {
     GuestAddr dialog = c.args.ptr();
-    c.ret(dialogOf(dialog) ? dialog : 0);
+    c.ret(dialogOf(dialog) || standardSheets.count(dialog) ? dialog : 0);
 }
 B32_THUNK(_GetDialogFromWindow) {
     GuestAddr window = c.args.ptr();
@@ -11601,6 +11653,25 @@ B32_THUNK(_HIImageViewCreate) {
     });
     setImage(imageViewOf(control), image);
     giveControl(c, out, control);
+}
+// OSStatus HIWebViewCreate(HIViewRef *) and WebView *HIWebViewGetWebView(HIViewRef) (WebKit's HIWebView.h): a WebView as a view of
+// a Carbon window, which the program puts in its window and loads through the WebView itself (Freeverse's registration window
+// in Sim Stapler Arena).
+B32_THUNK(_HIWebViewCreate) {
+    GuestAddr out = c.args.ptr();
+    dlopen("/System/Library/Frameworks/WebKit.framework/WebKit", RTLD_LAZY);
+    Class cls = objc_getClass("WebView");
+    if (!cls) {
+        if (out) c.mem.write<uint32_t>(out, 0);
+        return c.ret(uint32_t(-50));
+    }
+    giveControl(c, out, madeControl(c, nullptr, Kind::Pane, ^NSView *{ return [(NSView *)[cls alloc] initWithFrame:NSMakeRect(0, 0, 100, 100)]; }));
+}
+B32_THUNK(_HIWebViewGetWebView) {
+    CControl *control = controlOf(c.args.ptr());
+    Class cls = objc_getClass("WebView");
+    NSView *view = control ? (NSView *)control->view : nil;
+    c.ret(cls && [view isKindOfClass:cls] ? bridge(c).toGuest(view) : 0);
 }
 B32_THUNK(_HIImageViewSetImage) {
     NSImageView *view = imageViewOf(controlOf(c.args.ptr()));
