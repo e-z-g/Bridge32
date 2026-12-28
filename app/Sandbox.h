@@ -120,7 +120,11 @@ inline void enterSandbox(NSString *bundlePath) {
     profile += ")\n";
     // B32_SANDBOX_OFFLINE=1: no connections out over IP, for a test run of a program as it is with no network
     // (CountRun's score server answers with an error page the game draws as its table).
-    if (getenv("B32_SANDBOX_OFFLINE")) profile += "(deny network-outbound (remote ip))\n";
+    // The Mac itself stays in reach. Without this, a program that looks for others on the local network makes macOS show
+    // "Allow Bridge32 to find devices on local networks?", once for each copy the tests make.
+    if (getenv("B32_SANDBOX_OFFLINE"))
+        profile += "(deny network-outbound (remote ip))\n(allow network-outbound (remote ip \"localhost:*\"))\n"
+                   "(deny network-outbound (literal \"/private/var/run/mDNSResponder\"))\n";
     // B32_SANDBOX_NO_PROGRAMS=1, for test runs: none of the Mac's installed programs is started, nor the tools that
     // reach other programs or start services. Google's Music Manager entered itself with the Mac's Google updater
     // (26 December 2026). The home folder is the account's, whatever HOME is for the run.

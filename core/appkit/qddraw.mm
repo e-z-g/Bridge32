@@ -1851,7 +1851,12 @@ B32_THUNK(_SetOrigin) {
     GuestAddr port = b32::appkit::currentQuickDrawPort();
     if (!port) return;
     if (b32::appkit::syncWindowPort(c.rt, port)) {
-        b32::appkit::editPortState(port, [&](PortState &p) { p.originH = int16_t(h), p.originV = int16_t(v); });
+        // The visible region moves with the coordinates, and with it the update region an update draws in. The clip region
+        // stays as it is. FLTK sets the origin for each view in a window, and the window behind the views was not redrawn.
+        b32::appkit::editPortState(port, [&](PortState &p) {
+            if (!p.updateClip.empty()) p.updateClip = b32::appkit::offsetRegionRecord(p.updateClip, h - p.originH, v - p.originV);
+            p.originH = int16_t(h), p.originV = int16_t(v);
+        });
         b32::appkit::syncWindowPort(c.rt, port);
         return;
     }
@@ -2262,6 +2267,59 @@ void copyBits(Call &c, Surface &src, Surface &dst, Rect16 s, Rect16 d, int mode,
     RegionWalker clipWalk(clipped ? dst.clip : none);
     const Region *maskRgnGiven = maskRgn;
     if (clipped && !maskRgn) maskRgn = &none;  // so the paths below that honour a mask honour the clip
+    // One pixel through the transfer mode.
+    auto drawPixel = [&](int x, int y, int sx, int sy) {
+            uint32_t sv = getRaw(src, sx, sy);
+            if (src.depth == 1) {
+                bool on = sv != 0;
+                switch (mode) {
+                case kSrcCopy: putRaw(dst, x, y, on ? foreValue : backValue); break;
+                case kNotSrcCopy: putRaw(dst, x, y, on ? backValue : foreValue); break;
+                case kSrcOr: case kTransparent: if (on) putRaw(dst, x, y, foreValue); break;
+                case kNotSrcOr: if (!on) putRaw(dst, x, y, foreValue); break;
+                case kSrcBic: if (on) putRaw(dst, x, y, backValue); break;
+                case kNotSrcBic: if (!on) putRaw(dst, x, y, backValue); break;
+                case kSrcXor: if (on) putRaw(dst, x, y, inverted(dst, getRaw(dst, x, y))); break;
+                case kNotSrcXor: if (!on) putRaw(dst, x, y, inverted(dst, getRaw(dst, x, y))); break;
+                default: putRaw(dst, x, y, on ? foreValue : backValue); break;
+                }
+                return;
+            }
+            uint32_t value = map.empty() ? (src.depth == dst.depth && direct ? sv : valueOf(dst, rgbOfValue(src, sv))) : map[sv];
+            switch (mode) {
+            case 256: {
+                const uint8_t *q = rowAt(src, sy) + uint32_t(sx - src.left) * 4;
+                const int a = src.bgra ? q[3] : q[0];
+                if (a == 0) return;
+                if (a < 255) {
+                    const uint32_t under = rgbOfValue(dst, getRaw(dst, x, y));
+                    uint32_t mixed = 0;
+                    for (int shift = 16; shift >= 0; shift -= 8) {
+                        const int over = int(sv >> shift & 0xFF), below = int(under >> shift & 0xFF), back = int(matte >> shift & 0xFF);
+                        const int v = matted ? over + (below - back) * (255 - a) / 255 : (over * a + below * (255 - a)) / 255;
+                        mixed |= uint32_t(std::clamp(v, 0, 255)) << shift;
+                    }
+                    value = valueOf(dst, mixed);
+                }
+                putRaw(dst, x, y, value);
+                break;
+            }
+            case kTransparent:
+                if (rgbOfValue(src, sv) == backRgb) return;
+                putRaw(dst, x, y, value);
+                break;
+            case kSrcOr:  // a colour source: what isn't white
+                if (rgbOfValue(src, sv) == 0xFFFFFF) return;
+                putRaw(dst, x, y, value);
+                break;
+            case kSrcXor: putRaw(dst, x, y, getRaw(dst, x, y) ^ value); break;
+            case kSrcBic:
+                if (rgbOfValue(src, sv) != 0xFFFFFF) putRaw(dst, x, y, backValue);
+                break;
+            case kNotSrcCopy: putRaw(dst, x, y, inverted(dst, value)); break;
+            default: putRaw(dst, x, y, value); break;
+            }
+    };
     for (int y = d.top; y < d.bottom; y++) {
         if (y < dst.clipTop || y >= dst.clipBottom) continue;
         int sy = s.top + (same ? y - d.top : (y - d.top) * sh / dh);
@@ -2354,58 +2412,26 @@ void copyBits(Call &c, Surface &src, Surface &dst, Rect16 s, Rect16 d, int mode,
                 int mx = m.left + (x - d.left) * (m.right - m.left) / dw, my = m.top + (y - d.top) * (m.bottom - m.top) / dh;
                 if (mx < mask->left || mx >= mask->right || my < mask->top || my >= mask->bottom) continue;
                 uint32_t mv = getRaw(*mask, mx, my);
-                if (mask->depth == 1 ? mv == 0 : rgbOfValue(*mask, mv) == 0xFFFFFF) continue;
-            }
-            uint32_t sv = getRaw(src, sx, sy);
-            if (src.depth == 1) {
-                bool on = sv != 0;
-                switch (mode) {
-                case kSrcCopy: putRaw(dst, x, y, on ? foreValue : backValue); break;
-                case kNotSrcCopy: putRaw(dst, x, y, on ? backValue : foreValue); break;
-                case kSrcOr: case kTransparent: if (on) putRaw(dst, x, y, foreValue); break;
-                case kNotSrcOr: if (!on) putRaw(dst, x, y, foreValue); break;
-                case kSrcBic: if (on) putRaw(dst, x, y, backValue); break;
-                case kNotSrcBic: if (!on) putRaw(dst, x, y, backValue); break;
-                case kSrcXor: if (on) putRaw(dst, x, y, inverted(dst, getRaw(dst, x, y))); break;
-                case kNotSrcXor: if (!on) putRaw(dst, x, y, inverted(dst, getRaw(dst, x, y))); break;
-                default: putRaw(dst, x, y, on ? foreValue : backValue); break;
-                }
-                continue;
-            }
-            uint32_t value = map.empty() ? (src.depth == dst.depth && direct ? sv : valueOf(dst, rgbOfValue(src, sv))) : map[sv];
-            switch (mode) {
-            case 256: {
-                const uint8_t *q = rowAt(src, sy) + uint32_t(sx - src.left) * 4;
-                const int a = src.bgra ? q[3] : q[0];
-                if (a == 0) continue;
-                if (a < 255) {
+                const uint32_t share = mask->depth == 1 ? (mv ? 0 : 0xFFFFFF) : rgbOfValue(*mask, mv);
+                if (share == 0xFFFFFF) continue;
+                // A mask deeper than a bit gives each component's share of the destination, (1 - mask) x source + mask x
+                // destination (QuickDraw Reference, CopyDeepMask). Motor Pants! has JPEG masks whose white is mostly 254,
+                // and one of its clouds had a white box around it.
+                if (share != 0) {
                     const uint32_t under = rgbOfValue(dst, getRaw(dst, x, y));
+                    drawPixel(x, y, sx, sy);
+                    const uint32_t over = rgbOfValue(dst, getRaw(dst, x, y));
+                    if (over == under) continue;
                     uint32_t mixed = 0;
                     for (int shift = 16; shift >= 0; shift -= 8) {
-                        const int over = int(sv >> shift & 0xFF), below = int(under >> shift & 0xFF), back = int(matte >> shift & 0xFF);
-                        const int v = matted ? over + (below - back) * (255 - a) / 255 : (over * a + below * (255 - a)) / 255;
-                        mixed |= uint32_t(std::clamp(v, 0, 255)) << shift;
+                        const uint32_t m8 = share >> shift & 0xFF;
+                        mixed |= (((over >> shift & 0xFF) * (255 - m8) + (under >> shift & 0xFF) * m8 + 127) / 255) << shift;
                     }
-                    value = valueOf(dst, mixed);
+                    putRaw(dst, x, y, valueOf(dst, mixed));
+                    continue;
                 }
-                putRaw(dst, x, y, value);
-                break;
             }
-            case kTransparent:
-                if (rgbOfValue(src, sv) == backRgb) continue;
-                putRaw(dst, x, y, value);
-                break;
-            case kSrcOr:  // a colour source: what isn't white
-                if (rgbOfValue(src, sv) == 0xFFFFFF) continue;
-                putRaw(dst, x, y, value);
-                break;
-            case kSrcXor: putRaw(dst, x, y, getRaw(dst, x, y) ^ value); break;
-            case kSrcBic:
-                if (rgbOfValue(src, sv) != 0xFFFFFF) putRaw(dst, x, y, backValue);
-                break;
-            case kNotSrcCopy: putRaw(dst, x, y, inverted(dst, value)); break;
-            default: putRaw(dst, x, y, value); break;
-            }
+            drawPixel(x, y, sx, sy);
         }
     }
 }
@@ -2895,7 +2921,19 @@ void drawWindowText(Runtime &rt, GuestAddr port) {
 }
 }  // namespace b32::appkit
 namespace {
-uint32_t makePortContext(Call &c, GuestAddr port, GuestAddr out, const char *caller) {
+// The parts of a window's port that windows in front cover, in the coordinates of the context QDBeginCGContext made over it:
+// left alone, as QuickDraw's own calls leave them. The windows share the screen's pixels. The Toy Cars vehicle editor
+// (FLTK) drew its second window's graph over the first. Only for QDBeginCGContext, whose context lasts for one drawing.
+std::map<CGContextRef, std::vector<CGRect>> contextCovered;  // under portContextsLock
+void clipCovered(CGContextRef ctx, const std::vector<CGRect> &covered) {
+    for (const CGRect &r : covered) {
+        CGContextBeginPath(ctx);
+        CGContextAddRect(ctx, CGRectInfinite);
+        CGContextAddRect(ctx, r);
+        CGContextEOClip(ctx);
+    }
+}
+uint32_t makePortContext(Call &c, GuestAddr port, GuestAddr out, const char *caller, bool brief = false) {
     if (out) c.mem.write<uint32_t>(out, 0);
     void *over;
     size_t overWidth, overHeight;
@@ -2929,9 +2967,18 @@ uint32_t makePortContext(Call &c, GuestAddr port, GuestAddr out, const char *cal
     if (!ctx) return uint32_t(kParamErr);
     // The clip box, from the port's top-left coordinates to Quartz's bottom-left ones.
     CGContextClipToRect(ctx, CGRectMake(ps.clipLeft - pl, pb - ps.clipBottom, ps.clipRight - ps.clipLeft, ps.clipBottom - ps.clipTop));
+    std::vector<CGRect> covered;
+    if (brief)
+        for (const auto &q : ps.covered) {
+            CGRect one = CGRectIntersection(CGRectMake(q[1] - pl, pb - q[2], q[3] - q[1], q[2] - q[0]), CGRectMake(0, 0, pr - pl, pb - pt));
+            if (!CGRectIsEmpty(one)) covered.push_back(one);
+        }
+    clipCovered(ctx, covered);
     {
         std::lock_guard guard(portContextsLock);
         portContexts[ctx] = port;
+        if (covered.empty()) contextCovered.erase(ctx);
+        else contextCovered[ctx] = covered;
     }
     if (getenv("B32_TRACE_BITMAPS")) log("%s(0x%08x): %dx%d -> %p", caller, port, pr - pl, pb - pt, ctx);
     c.mem.write<uint32_t>(out, c.rt.bridge().toGuest((id)ctx));
@@ -2948,7 +2995,7 @@ B32_THUNK(_CreateCGContextForPort) {
 // draws with QuickDraw.
 B32_THUNK(_QDBeginCGContext) {
     GuestAddr port = c.args.ptr();
-    c.ret(makePortContext(c, port, c.args.ptr(), "QDBeginCGContext"));
+    c.ret(makePortContext(c, port, c.args.ptr(), "QDBeginCGContext", true));
 }
 B32_THUNK(_QDEndCGContext) {
     c.args.ptr();
@@ -3160,14 +3207,17 @@ B32_THUNK(_ClipCGContextToRegion) {
     for (auto &q : b32::appkit::regionRects(c.mem, rgn))
         rects.push_back(CGRectMake(q[1] - left, bottom - q[2], q[3] - q[1], q[2] - q[0]));
     CGAffineTransform moved = CGAffineTransformIdentity;
+    std::vector<CGRect> covered;
     {
         std::lock_guard guard(portContextsLock);
         if (syncedContexts.count(ctx) && onlyMoved(CGContextGetCTM(ctx))) moved = CGContextGetCTM(ctx);
+        if (auto it = contextCovered.find(ctx); it != contextCovered.end()) covered = it->second;
     }
     CGContextResetClip(ctx);
     CGContextTranslateCTM(ctx, -moved.tx, -moved.ty);
     if (rects.empty()) CGContextClipToRect(ctx, CGRectZero);
     else CGContextClipToRects(ctx, rects.data(), rects.size());
+    clipCovered(ctx, covered);
     CGContextTranslateCTM(ctx, moved.tx, moved.ty);
     c.ret(0);
 }

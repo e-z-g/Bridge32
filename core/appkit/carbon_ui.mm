@@ -129,6 +129,9 @@ struct CWindow {
     // The content's colour (SetWindowContentColor), 0x00RRGGBB, which the window's place is erased to as it shows.
     uint32_t contentColor = 0xFFFFFF;
     bool themeBackground = false;  // SetThemeWindowBackground gave it a brush: an update erases to it (drawUpdate)
+    // The screen's pixels where it came up, and that place (saveUnder).
+    std::vector<uint32_t> under;
+    NSRect underAt = NSZeroRect;
 };
 // The program's desk in a window (B32_WINDOWED): below, before makeNSWindow.
 NSPoint guestToCocoa(double h, double v);
@@ -2095,14 +2098,52 @@ void invalidate(Call &c, CWindow *w, int top, int left, int bottom, int right) {
 // A window going away (disposed or hidden): its place added to the update region of each shown window it covered, as
 // the Window Manager did, so that the program redraws what was under it. Blades of Avernum's dialogs are drawn into the
 // screen's pixels over its main window, and stayed there after DisposeDialog until this.
+// A Mac window had a buffer that nothing drew over, and QDIsPortBuffered says so. A program that then leaves out the drawing of
+// an exposed part (FLTK, for one) has the picture that was under a menu or window put back when it goes: saved as the window
+// comes up over others, and put back if it went from the same place. The update region is added to as well.
+void swapUnder(Call &c, CWindow *w, bool save) {
+    if (w->overlay || w->dialog || w->panesOnly) return;
+    const NSRect g = globalBounds(w);
+    if (!save && (w->under.empty() || !NSEqualRects(g, w->underAt))) return w->under.clear();
+    GuestAddr map = c.mem.read<uint32_t>(b32::appkit::screenPixMap(c.rt)), base = map ? c.mem.read<uint32_t>(map) : 0;
+    if (!base) return;
+    const uint32_t rowBytes = c.mem.read<uint16_t>(map + 4) & 0x3FFF;
+    const int top = c.mem.read<int16_t>(map + 6), left = c.mem.read<int16_t>(map + 8);
+    const int bottom = c.mem.read<int16_t>(map + 10), right = c.mem.read<int16_t>(map + 12);
+    const int width = int(g.size.width), height = int(g.size.height);
+    if (width <= 0 || height <= 0 || rowBytes < uint32_t(right - left) * 4) return;
+    std::vector<std::array<int, 4>> above;
+    if (save) {
+        bool over = false;
+        for (auto &[handle, other] : windows)
+            over = over || (other != w && other->window.visible && NSIntersectsRect(g, globalBounds(other)));
+        w->under.assign(over ? size_t(width) * size_t(height) : 0, 0);
+        if (!over) return;
+        w->underAt = g;
+    } else {
+        b32::appkit::windowsAbove(w->handle, above);
+    }
+    for (int y = std::max(int(g.origin.y), top); y < std::min(int(NSMaxY(g)), bottom); y++)
+        for (int x = std::max(int(g.origin.x), left); x < std::min(int(NSMaxX(g)), right); x++) {
+            uint32_t &kept = w->under[size_t(y - int(g.origin.y)) * size_t(width) + size_t(x - int(g.origin.x))];
+            auto *pixel = c.mem.ptr<uint8_t>(base + uint32_t(y - top) * rowBytes + uint32_t(x - left) * 4);
+            if (save) { std::memcpy(&kept, pixel, 4); continue; }
+            bool covered = false;
+            for (const auto &a : above) covered = covered || (y >= a[0] && y < a[2] && x >= a[1] && x < a[3]);
+            if (!covered) std::memcpy(pixel, &kept, 4);
+        }
+    if (!save) w->under.clear();
+}
 void exposeUnder(Call &c, CWindow *gone) {
     if (!gone) return;
+    swapUnder(c, gone, false);
     NSRect r = globalBounds(gone);
     for (auto &[handle, w] : windows) {
         if (w == gone || !w->window.visible) continue;
         NSRect both = NSIntersectionRect(r, globalBounds(w));
         if (NSIsEmptyRect(both)) continue;
         invalidate(c, w, int(NSMinY(both)), int(NSMinX(both)), int(NSMaxY(both)), int(NSMaxX(both)));
+        if (!w->dialog && !w->panesOnly && !w->overlay) b32::appkit::showCarbonWindowPort(c.rt, handle);
     }
 }
 // A window about to come to the front: the parts that shown windows in front of it covered are added to its update region, as the
@@ -2628,6 +2669,7 @@ void showWindowNow(Call &c, CWindow *w) {
         });
     linkWindows(c);
     if (w && !wasVisible && !w->dialog && !w->panesOnly) {
+        swapUnder(c, w, true);
         eraseWindowPixels(w);
         NSRect g = globalBounds(w);
         invalidate(c, w, int(g.origin.y), int(g.origin.x), int(NSMaxY(g)), int(NSMaxX(g)));
@@ -2754,6 +2796,7 @@ B32_THUNK(_ShowHide) {
     }
     linkWindows(c);
     if (w && show && !wasVisible && !w->dialog && !w->panesOnly) {
+        swapUnder(c, w, true);
         eraseWindowPixels(w);
         NSRect g = globalBounds(w);
         invalidate(c, w, int(g.origin.y), int(g.origin.x), int(NSMaxY(g)), int(NSMaxX(g)));

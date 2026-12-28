@@ -80,7 +80,7 @@ B32_DATA(_NSFontIdentityMatrix, 4) {
 // B32_CLICKS="seconds:x,y seconds:x,y-x2,y2 seconds:@x,y seconds:kCODE seconds:mN,I ...": input for a test run with no one at the
 // screen, posted into the application's own event queue (nothing outside it is moved or pressed). A point is
 // in the frontmost window's content, from its top left, in points (a negative y is above it, in a toolbar): a click there, or a drag between two
-// points over a quarter second (x,y*SECONDS holds the button that long); @x,y is a click at a point of the screen, in whichever window is there; ~x,y only moves the pointer to a point of the content, with no press; kCODE presses and lets go of the key with that virtual key code (36 Return,
+// points over a quarter second (x,y*SECONDS holds the button that long); @x,y is a click at a point of the screen, in whichever window is there, and @x,y-x2,y2 a drag; ~x,y only moves the pointer to a point of the content, with no press; kCODE presses and lets go of the key with that virtual key code (36 Return,
 // kCODE*SECONDS holds it that long;
 // 49 Space, 53 Escape, 123-126 the arrows). Times count from the application's start.
 namespace {
@@ -215,7 +215,11 @@ void fillTrackingAreas(NSWindow *w, NSPoint at, NSEvent *moved) {
 }
 void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta = nullptr);
 void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta) {
-    NSWindow *w = mouseInputWindow();
+    // From a press to its release the events stay with the window pressed, as the window server's do. FLTK's menus are windows
+    // that come up in front at the press, and a release at 20,9 in the menu chose its first item.
+    static NSWindow *pressed = nil;
+    NSWindow *w = scriptedDown && [NSApp.windows containsObject:pressed] && pressed.isVisible ? pressed : mouseInputWindow();
+    if (type == NSEventTypeLeftMouseDown) pressed = w;
     if (!w) return;
     if (warpPending) {
         warpPending = false;
@@ -476,9 +480,14 @@ void scheduleInput(NSString *spec) {
         // of the application there, whichever is in front of the others: a program with several windows, which
         // move about (Cythera's menu over its backdrop).
         if ([what hasPrefix:@"@"]) {
-            NSArray<NSString *> *xy = [[what substringFromIndex:1] componentsSeparatedByString:@","];
-            if (xy.count != 2) continue;
+            // @x,y-x2,y2 is a drag between two points of the screen, in the window at the first (Motor Pants! has four).
+            NSArray<NSString *> *points = [[what substringFromIndex:1] componentsSeparatedByString:@"-"];
+            NSArray<NSString *> *xy = [points[0] componentsSeparatedByString:@","];
+            NSArray<NSString *> *xy2 = [points.lastObject componentsSeparatedByString:@","];
+            if (xy.count != 2 || xy2.count != 2) continue;
             CGPoint screenPoint = CGPointMake(xy[0].doubleValue, xy[1].doubleValue);
+            CGPoint across = CGPointMake(xy2[0].doubleValue - screenPoint.x, xy2[1].doubleValue - screenPoint.y);
+            const bool drag = points.count == 2;
             after(when, ^{
                 CGFloat height = NSScreen.screens.firstObject.frame.size.height;
                 NSPoint cocoa = NSMakePoint(screenPoint.x, height - screenPoint.y);
@@ -527,7 +536,12 @@ void scheduleInput(NSString *spec) {
                 postMouse(NSEventTypeMouseMoved, local);
                 after(0.15, ^{ screenClickWindow = target; postMouse(NSEventTypeMouseMoved, local); });
                 after(0.3, ^{ screenClickWindow = target; postMouse(NSEventTypeLeftMouseDown, local); });
-                after(0.6, ^{ screenClickWindow = target; postMouse(NSEventTypeLeftMouseUp, local); screenClickWindow = nil; });
+                CGPoint end = drag ? CGPointMake(local.x + across.x, local.y + across.y) : local;
+                for (int i = 1; drag && i <= 10; i++) {
+                    CGPoint p = CGPointMake(local.x + across.x * i / 10, local.y + across.y * i / 10);
+                    after(0.3 + 0.025 * i, ^{ screenClickWindow = target; postMouse(NSEventTypeLeftMouseDragged, p); });
+                }
+                after(0.6, ^{ screenClickWindow = target; postMouse(NSEventTypeLeftMouseUp, end); screenClickWindow = nil; });
             });
             continue;
         }
