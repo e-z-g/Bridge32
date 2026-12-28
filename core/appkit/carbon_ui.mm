@@ -8567,16 +8567,35 @@ B32_THUNK(_InstallStandardEventHandler) {
 }
 B32_THUNK(_IsEventInQueue) { c.ret(0); }
 B32_THUNK(_RemoveEventFromQueue) { c.ret(0); }
+namespace {
+void processAppleEvent(Call &c, uint32_t cls, uint32_t id) {
+    auto it = appleEventHandlers.find({cls, id});
+    if (it == appleEventHandlers.end()) it = appleEventHandlers.find({cls, '****'});
+    if (it == appleEventHandlers.end()) it = appleEventHandlers.find({'****', '****'});
+    if (it == appleEventHandlers.end()) return c.ret(uint32_t(int32_t(-1708)));  // errAEEventNotHandled
+    c.ret(callAppleEventHandler(c.rt, c.cpu, cls, id, it->second.first, it->second.second));
+}
+}  // namespace
 // OSErr AEProcessAppleEvent(const EventRecord *): a high-level event's handler called (callAppleEventHandler).
 B32_THUNK(_AEProcessAppleEvent) {
     GuestAddr record = c.args.ptr();
     if (!record || c.mem.read<int16_t>(record) != 23) return c.ret(uint32_t(int32_t(-1708)));  // errAEEventNotHandled
-    uint32_t cls = c.mem.read<uint32_t>(record + 2), id = c.mem.read<uint32_t>(record + 10);
-    auto it = appleEventHandlers.find({cls, id});
-    if (it == appleEventHandlers.end()) it = appleEventHandlers.find({cls, '****'});
-    if (it == appleEventHandlers.end()) it = appleEventHandlers.find({'****', '****'});
-    if (it == appleEventHandlers.end()) return c.ret(uint32_t(int32_t(-1708)));
-    c.ret(callAppleEventHandler(c.rt, c.cpu, cls, id, it->second.first, it->second.second));
+    processAppleEvent(c, c.mem.read<uint32_t>(record + 2), c.mem.read<uint32_t>(record + 10));
+}
+// OSStatus AEProcessEvent(EventRef): the same for the Carbon event (kEventClassAppleEvent, kEventAppleEvent), else paramErr
+// (AEInteraction.h, 10.5). The start code of some py2app versions waits for the launch's event with it. With the call
+// missing Dinos in Space ended in "has encountered a fatal error". The other py2app programs tested don't use it.
+B32_THUNK(_AEProcessEvent) {
+    auto it = events.find(c.args.ptr());
+    if (it == events.end() || it->second->cls != kClassAppleEvent || it->second->kind != 1) return c.ret(uint32_t(int32_t(-50)));
+    auto code = [&](uint32_t name) -> uint32_t {
+        auto p = it->second->params.find(name);
+        if (p == it->second->params.end() || p->second.size() != 4) return 0;
+        uint32_t value;
+        std::memcpy(&value, p->second.data(), 4);
+        return GuestMemory::inGuestOrder(value);
+    };
+    processAppleEvent(c, code(fourCC("evcl")), code(fourCC("evid")));
 }
 B32_THUNK(_SetWindowResizeLimits) { c.ret(0); }
 B32_THUNK(_CollapseWindow) { c.ret(0); }
