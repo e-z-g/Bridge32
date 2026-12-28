@@ -80,7 +80,7 @@ B32_DATA(_NSFontIdentityMatrix, 4) {
 // B32_CLICKS="seconds:x,y seconds:x,y-x2,y2 seconds:@x,y seconds:kCODE seconds:mN,I ...": input for a test run with no one at the
 // screen, posted into the application's own event queue (nothing outside it is moved or pressed). A point is
 // in the frontmost window's content, from its top left, in points (a negative y is above it, in a toolbar): a click there, or a drag between two
-// points over a quarter second (x,y*SECONDS holds the button that long); @x,y is a click at a point of the screen, in whichever window is there, and @x,y-x2,y2 a drag; ~x,y only moves the pointer to a point of the content, with no press; kCODE presses and lets go of the key with that virtual key code (36 Return,
+// points over a quarter second (x,y*SECONDS holds the button that long); @x,y is a click at a point of the screen, in whichever window is there, and @x,y-x2,y2 a drag; rx,y (and rx,y*SECONDS) is a press of the right button; w+N or w-N turns the wheel by N lines at the pointer; ~x,y only moves the pointer to a point of the content, with no press; kCODE presses and lets go of the key with that virtual key code (36 Return,
 // kCODE*SECONDS holds it that long;
 // 49 Space, 53 Escape, 123-126 the arrows). Times count from the application's start.
 namespace {
@@ -271,6 +271,9 @@ void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta) {
     if (CGEventRef cg = e.CGEvent ? CGEventCreateCopy(e.CGEvent) : nullptr) {
         CGEventSetIntegerValueField(cg, kCGMouseEventDeltaX, int64_t(delta.x));
         CGEventSetIntegerValueField(cg, kCGMouseEventDeltaY, int64_t(delta.y));
+        // SDL 1.2 reads the button from -buttonNumber, which is 0 for a right press made by +mouseEventWithType:.
+        if (type == NSEventTypeRightMouseDown || type == NSEventTypeRightMouseUp || type == NSEventTypeRightMouseDragged)
+            CGEventSetIntegerValueField(cg, kCGMouseEventButtonNumber, kCGMouseButtonRight);
         if (NSEvent *withDelta = [NSEvent eventWithCGEvent:cg]) {
             static bool once = false;
             if (!once && (once = true))
@@ -315,6 +318,8 @@ void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta) {
     if (type == NSEventTypeMouseMoved) fillTrackingAreas(w, at, e);
     if (type == NSEventTypeLeftMouseDown || type == NSEventTypeLeftMouseUp)
         postButtons(w.windowNumber, at, type == NSEventTypeLeftMouseDown ? (buttonsPosted | 1) : (buttonsPosted & ~NSInteger(1)));
+    if (type == NSEventTypeRightMouseDown || type == NSEventTypeRightMouseUp)
+        postButtons(w.windowNumber, at, type == NSEventTypeRightMouseDown ? (buttonsPosted | 2) : (buttonsPosted & ~NSInteger(2)));
 }
 void postKey(NSEventType type, uint16_t code) {
     NSWindow *w = inputWindow();
@@ -566,6 +571,30 @@ void scheduleInput(NSString *spec) {
             });
             continue;
         }
+        // wN: the wheel turned by N lines, up when positive, at the pointer.
+        if ([what hasPrefix:@"w"]) {
+            const int lines = [what substringFromIndex:1].intValue;
+            after(when, ^{
+                NSWindow *w = mouseInputWindow();
+                NSRect content = [w contentRectForFrameRect:w.frame];
+                CGEventRef turn = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitLine, 1, lines);
+                if (!turn) return;
+                CGEventSetLocation(turn, CGPointMake(content.origin.x + scriptedContent.x,
+                                                     NSScreen.screens.firstObject.frame.size.height - NSMaxY(content) + scriptedContent.y));
+                CGEventSetIntegerValueField(turn, kCGMouseEventWindowUnderMousePointer, w.windowNumber);
+                CGEventSetIntegerValueField(turn, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, w.windowNumber);
+                log("scripted wheel %d", lines);
+                [NSApp postEvent:[NSEvent eventWithCGEvent:turn] atStart:NO];
+                CFRelease(turn);
+            });
+            continue;
+        }
+        // rx,y: the right button.
+        const bool right = [what hasPrefix:@"r"];
+        if (right) what = [what substringFromIndex:1];
+        const NSEventType down = right ? NSEventTypeRightMouseDown : NSEventTypeLeftMouseDown,
+                          up = right ? NSEventTypeRightMouseUp : NSEventTypeLeftMouseUp,
+                          dragged = right ? NSEventTypeRightMouseDragged : NSEventTypeLeftMouseDragged;
         // x,y*SECONDS: the button is held that long before it is let go (a slow program reads the button's state some
         // frames after the press: Adobe AIR).
         double held = 0.3;
@@ -586,18 +615,18 @@ void scheduleInput(NSString *spec) {
         if (xy.count != 2 || xy2.count != 2) continue;
         CGPoint from = CGPointMake(xy[0].doubleValue, xy[1].doubleValue), to = CGPointMake(xy2[0].doubleValue, xy2[1].doubleValue);
         after(when, ^{
-            log("scripted %s at %.0f,%.0f", ends.count > 1 ? "drag" : "click", from.x, from.y);
+            log("scripted %s%s at %.0f,%.0f", right ? "right " : "", ends.count > 1 ? "drag" : "click", from.x, from.y);
             // The pointer rests on the spot for a moment first: UIs that pick their control from the pointer's
             // place each frame (Unity's) see it there before the press.
             postMouse(NSEventTypeMouseMoved, from);
             after(0.15, ^{ postMouse(NSEventTypeMouseMoved, from); });
-            after(0.3, ^{ postMouse(NSEventTypeLeftMouseDown, from); });
+            after(0.3, ^{ postMouse(down, from); });
             const int steps = 10;
             for (int i = 1; i <= steps; i++) {
                 CGPoint p = CGPointMake(from.x + (to.x - from.x) * i / steps, from.y + (to.y - from.y) * i / steps);
-                after(0.3 + 0.025 * i, ^{ postMouse(ends.count > 1 ? NSEventTypeLeftMouseDragged : NSEventTypeMouseMoved, p); });
+                after(0.3 + 0.025 * i, ^{ postMouse(ends.count > 1 ? dragged : NSEventTypeMouseMoved, p); });
             }
-            after(0.3 + held, ^{ postMouse(NSEventTypeLeftMouseUp, to); });
+            after(0.3 + held, ^{ postMouse(up, to); });
         });
     }
 }
