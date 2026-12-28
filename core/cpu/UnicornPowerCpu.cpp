@@ -6,6 +6,8 @@
 
 #include <unicorn/unicorn.h>
 
+#include <execinfo.h>
+#include <pthread.h>
 #include <signal.h>
 
 #include <algorithm>
@@ -50,7 +52,16 @@ int ucReg(int n) {
 std::mutex enginesLock;
 std::set<UnicornPowerCpu *> engines;
 std::atomic<bool> dumpRequested{false};
+pthread_t mainThreadForDump;  // the thread that made the first engine
 void onDumpSignal(int) {
+    // The host's stack of the main thread first (as UnicornCpu.cpp's).
+    if (pthread_main_np()) {
+        void *frames[48];
+        backtrace_symbols_fd(frames, backtrace(frames, 48), STDERR_FILENO);
+    } else {
+        if (mainThreadForDump) pthread_kill(mainThreadForDump, SIGUSR1);
+        return;
+    }
     dumpRequested = true;
     for (UnicornPowerCpu *cpu : engines) cpu->haltForDump();
 }
@@ -174,7 +185,10 @@ UnicornPowerCpu::UnicornPowerCpu(GuestMemory &mem, SvcHandler handler)
     }
     if (getenv("B32_DUMP_ON_SIGUSR1")) {
         static std::once_flag installed;
-        std::call_once(installed, [] { signal(SIGUSR1, onDumpSignal); });
+        std::call_once(installed, [] {
+            if (pthread_main_np()) mainThreadForDump = pthread_self();
+            signal(SIGUSR1, onDumpSignal);
+        });
         std::lock_guard guard(enginesLock);
         engines.insert(this);
     }

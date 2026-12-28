@@ -539,6 +539,24 @@ RETINA_THUNK(_glGetError) {
     if (error == 0x0506 && CGLGetCurrentContext() && binding(kDrawFramebufferBinding) == 0) error = glGetError();
     c.ret(error);
 }
+// GL_CLAMP blends a texture's outermost half pixel with its border color, black unless set. A picture cut into tiles drawn at
+// its size never samples there, but drawn at the screen's scale it does, and thin dark lines showed between the tiles
+// (Laser Dolphin's title). At a larger scale the edge pixel is used instead.
+static GLint wrapAtScale(GLenum name, GLint value) {
+    const bool wrap = name == GL_TEXTURE_WRAP_S || name == GL_TEXTURE_WRAP_T;
+    return wrap && value == GL_CLAMP && active() ? GL_CLAMP_TO_EDGE : value;
+}
+RETINA_THUNK(_glTexParameteri) {
+    GLenum target = c.args.u32(), name = c.args.u32();
+    glTexParameteri(target, name, wrapAtScale(name, c.args.i32()));
+}
+RETINA_THUNK(_glTexParameterf) {
+    GLenum target = c.args.u32(), name = c.args.u32();
+    const GLfloat value = c.args.f32();
+    const GLint kept = wrapAtScale(name, GLint(value));
+    if (kept == GLint(value)) glTexParameterf(target, name, value);
+    else glTexParameteri(target, name, kept);
+}
 RETINA_THUNK(_glLineWidth) { glLineWidth(c.args.f32() * float(drawScale())); }
 RETINA_THUNK(_glPointSize) { glPointSize(c.args.f32() * float(drawScale())); }
 // glPushAttrib and glPopAttrib: what the program had set goes with the attributes, and a viewport or scissor box that comes

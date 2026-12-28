@@ -8353,6 +8353,54 @@ B32_THUNK(_QuitAppModalLoopForWindow) {
     c.ret(0);
 }
 
+// OSErr NMInstall(NMRecPtr): a request for the user's attention, logged and not shown. The record (mac68k-aligned NMRec,
+// Notification.h) has nmStr at 24 and nmResp at 28, a routine called once the notification was shown, with the record.
+// Programs also post an empty one to have the routine run at the next event time, so it runs from the event loop
+// (Director 8.5's runtime: Sveerz). NMRemove cancels it.
+namespace {
+std::mutex noticeLock;
+std::map<GuestAddr, uint64_t> notices;
+uint64_t noticeCount = 0;
+}  // namespace
+B32_THUNK(_NMInstall) {
+    GuestAddr record = c.args.ptr(), response = 0;
+    if (!record) return c.ret(-50);
+    std::string text;
+    if (GuestAddr str = c.mem.read<uint32_t>(record + 24)) text.assign(c.mem.ptr<char>(str + 1), c.mem.read<uint8_t>(str));
+    response = c.mem.read<uint32_t>(record + 28);
+    static std::atomic<int> logged{0};
+    if (logged++ < 20) log("NMInstall: a notification, not shown (text \"%s\", response routine 0x%08x)", text.c_str(), response);
+    c.ret(0);
+    if (!response || response == 0xFFFFFFFF) return;
+    uint64_t number;
+    {
+        std::lock_guard guard(noticeLock);
+        number = notices[record] = ++noticeCount;
+    }
+    __block void (^answer)(void) = nil;
+    answer = [^{
+        if (b32::appkit::presentPumping) {  // as an event loop timer's (InstallEventLoopTimer)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_MSEC), dispatch_get_main_queue(), answer);
+            return;
+        }
+        {
+            std::lock_guard guard(noticeLock);
+            auto it = notices.find(record);
+            if (it == notices.end() || it->second != number) return;
+            notices.erase(it);
+        }
+        Runtime::threadCpu().call(response, {record});
+    } copy];
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, answer);
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+// OSErr NMRemove(NMRecPtr)
+B32_THUNK(_NMRemove) {
+    GuestAddr record = c.args.ptr();
+    std::lock_guard guard(noticeLock);
+    notices.erase(record);
+    c.ret(0);
+}
 // OSStatus InstallEventLoopTimer(loop, delay, interval, upp, user, EventLoopTimerRef *out); doubles.
 B32_THUNK(_InstallEventLoopTimer) {
     c.args.u32();

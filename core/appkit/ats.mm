@@ -93,9 +93,30 @@ uint32_t addFont(CTFontDescriptorRef descriptor) {
     return id;
 }
 
+// Whether a face or family of this name is among the fonts here. CoreText asked for one that Apple offers as a download
+// waits for it to come, and with no network it waited for good (Super Sleuth).
+bool isHere(NSString *name, bool family) {
+    if ([name hasPrefix:@"."]) return true;  // the system's own, which the lists leave out
+    NSArray *names = [(NSArray *)(family ? CTFontManagerCopyAvailableFontFamilyNames() : CTFontManagerCopyAvailablePostScriptNames()) autorelease];
+    for (NSString *one in names)
+        if ([one caseInsensitiveCompare:name] == NSOrderedSame) return true;
+    if (family) return false;
+    static NSMutableSet *fullNames = nil;
+    if (!fullNames) {
+        fullNames = [NSMutableSet new];
+        CTFontCollectionRef all = CTFontCollectionCreateFromAvailableFonts(nullptr);
+        for (id descriptor in [(NSArray *)CTFontCollectionCreateMatchingFontDescriptors(all) autorelease])
+            if (NSString *full = [(NSString *)CTFontDescriptorCopyAttribute((CTFontDescriptorRef)descriptor, kCTFontDisplayNameAttribute) autorelease])
+                [fullNames addObject:full.lowercaseString];
+        CFRelease(all);
+    }
+    return [fullNames containsObject:name.lowercaseString];
+}
+
 // The system's faces whose name (PostScript, full or family) is this one; CoreText would otherwise answer
 // with whatever it thinks closest, which a program asking for a font by name doesn't want.
 void addSystemFaces(NSString *name, bool family) {
+    if (!isHere(name, family)) return;
     NSDictionary *attributes = @{(family ? (id)kCTFontFamilyNameAttribute : (id)kCTFontNameAttribute) : name};
     CTFontDescriptorRef wanted = CTFontDescriptorCreateWithAttributes((CFDictionaryRef)attributes);
     NSSet *mandatory = [NSSet setWithObject:(family ? (id)kCTFontFamilyNameAttribute : (id)kCTFontNameAttribute)];

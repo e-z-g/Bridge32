@@ -76,7 +76,9 @@ struct Channel {
         int16_t param1;
         uint32_t param2;
     };
+    uint32_t stops = 0;                    // quietCmds and flushCmds alone
     std::deque<Pending> callbacks;
+    std::deque<Pending> *taken = nullptr;  // where takeGuestQueue's callBackCmds go, on the thread `takingQueue` is set
     bool firing = false;  // a callback is running or about to, on `calls`: the next is chosen after it returns
     float volume = 1, pan = 0, rate = 1;
     dispatch_queue_t calls = dispatch_queue_create("b32.soundmanager", DISPATCH_QUEUE_SERIAL);
@@ -128,36 +130,44 @@ void bufferDone(void *data, AudioQueueRef queue, AudioQueueBufferRef buffer) {
 }
 
 OSErr doCommand(Channel *ch, GuestAddr command, bool immediate);
+thread_local Channel *takingQueue = nullptr;  // the channel whose guest queue this thread carries out
 
 // Carries out the commands the guest put into the channel's own queue (in order, from qHead to qTail) and empties it.
 // They come before the callbacks still pending, which wait for the buffers they queue.
-void takeGuestQueue(Channel *ch) {
+// With `stops` no longer the channel's, a quietCmd or flushCmd came since the callback began and drops them.
+void takeGuestQueue(Channel *ch, uint32_t stops) {
     GuestMemory &mem = memory();
     int16_t head = mem.read<int16_t>(ch->guest + kQHeadOffset), tail = mem.read<int16_t>(ch->guest + kQTailOffset);
     int16_t length = mem.read<int16_t>(ch->guest + kQLengthOffset);
     if (head < 0 || length <= 0 || head >= length || head == tail) return;
-    std::deque<Channel::Pending> waiting;
-    {
+    // The callbacks from this queue go in front of all others, those another thread queues meanwhile too: a marker that the
+    // program put after its sound ran in the middle of it otherwise (Sveerz).
+    std::deque<Channel::Pending> first;
+    auto stopped = [&] {
         std::lock_guard guard(ch->lock);
-        waiting.swap(ch->callbacks);
-    }
-    for (int16_t i = head, n = 0; i != tail && n < length; i = int16_t((i + 1) % length), n++)
+        return ch->stops != stops;
+    };
+    takingQueue = ch;
+    ch->taken = &first;
+    for (int16_t i = head, n = 0; i != tail && n < length && !stopped(); i = int16_t((i + 1) % length), n++)
         doCommand(ch, ch->guest + kQueueOffset + 8 * uint32_t(i), false);
+    takingQueue = nullptr;
+    ch->taken = nullptr;
     mem.write<int16_t>(ch->guest + kQHeadOffset, -1);
     mem.write<int16_t>(ch->guest + kQTailOffset, kQueueMiddle);
     std::lock_guard guard(ch->lock);
-    for (Channel::Pending w : waiting) {
-        w.after = std::max(w.after, ch->enqueued);
-        ch->callbacks.push_back(w);
-    }
+    for (Channel::Pending &w : ch->callbacks) w.after = std::max(w.after, ch->enqueued);
+    if (ch->stops == stops) ch->callbacks.insert(ch->callbacks.begin(), first.begin(), first.end());
 }
 
 // Calls the callbacks whose buffers are nearly played, in order, one at a time on the channel's own thread: each
 // may put commands into the channel's queue, which go before the rest.
 void fireDue(Channel *ch) {
     Channel::Pending p;
+    uint32_t stops;
     {
         std::lock_guard guard(ch->lock);
+        stops = ch->stops;
         if (ch->firing || ch->callbacks.empty() || ch->callbacks.front().after >= ch->completed + kLead) return;
         p = ch->callbacks.front();
         ch->callbacks.pop_front();
@@ -165,7 +175,12 @@ void fireDue(Channel *ch) {
     }
     dispatch_async(ch->calls, ^{
         GuestMemory &mem = memory();
-        if (GuestAddr proc = mem.read<uint32_t>(ch->guest + kCallBackOffset)) {
+        bool current;
+        {
+            std::lock_guard guard(ch->lock);
+            current = ch->stops == stops;
+        }
+        if (GuestAddr proc = current ? mem.read<uint32_t>(ch->guest + kCallBackOffset) : 0) {
             mem.write<uint16_t>(ch->scratch, p.cmd);
             mem.write<int16_t>(ch->scratch + 2, p.param1);
             mem.write<uint32_t>(ch->scratch + 4, p.param2);
@@ -173,7 +188,7 @@ void fireDue(Channel *ch) {
             if (trace) log("Sound Manager: callback 0x%08x(0x%08x, 0x%08x { %u, %d, 0x%08x })", proc, ch->guest, ch->scratch,
                            p.cmd, p.param1, mem.read<uint32_t>(ch->scratch + 4));
             Runtime::threadCpu().call(proc, {ch->guest, ch->scratch});
-            takeGuestQueue(ch);
+            takeGuestQueue(ch, stops);
         }
         {
             std::lock_guard guard(ch->lock);
@@ -395,6 +410,7 @@ void silence(Channel *ch) {
         std::lock_guard guard(ch->lock);
         ch->callbacks.clear();
         ch->generation++;
+        ch->stops++;
         ch->completed = ch->enqueued;
     }
     if (ch->queue) {
@@ -420,7 +436,7 @@ OSErr doCommand(Channel *ch, GuestAddr command, bool immediate) {
             ch->callbacks.push_front({0, cmd, param1, param2});
         } else {
             std::lock_guard guard(ch->lock);
-            ch->callbacks.push_back({ch->enqueued, cmd, param1, param2});
+            (takingQueue == ch && ch->taken ? *ch->taken : ch->callbacks).push_back({ch->enqueued, cmd, param1, param2});
         }
         fireDue(ch);
         return noErr;

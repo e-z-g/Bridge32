@@ -2069,27 +2069,28 @@ B32_THUNK(_FixRatio) {
 }
 // void Enqueue(QElemPtr, QHdrPtr): the element put at the queue's tail (OSUtils.h, 68k-aligned: QHdr qFlags 0,
 // qHead 2, qTail 6; an element's qLink at 0).
+static std::mutex queueLock;
 B32_THUNK(_Enqueue) {
     GuestAddr element = c.args.ptr(), header = c.args.ptr();
-    static std::mutex lock;
-    std::lock_guard guard(lock);
+    std::lock_guard guard(queueLock);
     c.mem.write<uint32_t>(element, 0);
     if (GuestAddr tail = c.mem.read<uint32_t>(header + 6)) c.mem.write<uint32_t>(tail, element);
     else c.mem.write<uint32_t>(header + 2, element);
     c.mem.write<uint32_t>(header + 6, element);
 }
-// OSErr NMInstall(NMRecPtr): a request for the user's attention, logged and not shown. The log has the record's
-// nmStr (offset 24 of the mac68k-aligned NMRec, Notification.h) and nmResp (28).
-B32_THUNK(_NMInstall) {
-    GuestAddr record = c.args.ptr();
-    std::string text;
-    GuestAddr response = 0;
-    if (record) {
-        if (GuestAddr str = c.mem.read<uint32_t>(record + 24)) text.assign(c.mem.ptr<char>(str + 1), c.mem.read<uint8_t>(str));
-        response = c.mem.read<uint32_t>(record + 28);
+// OSErr Dequeue(QElemPtr, QHdrPtr): the element out of the queue, qErr (-1) when it isn't in it.
+B32_THUNK(_Dequeue) {
+    GuestAddr element = c.args.ptr(), header = c.args.ptr();
+    std::lock_guard guard(queueLock);
+    GuestAddr before = 0;
+    for (GuestAddr at = c.mem.read<uint32_t>(header + 2); at; before = at, at = c.mem.read<uint32_t>(at)) {
+        if (at != element) continue;
+        const GuestAddr next = c.mem.read<uint32_t>(at);
+        c.mem.write<uint32_t>(before ? before : header + 2, next);
+        if (c.mem.read<uint32_t>(header + 6) == element) c.mem.write<uint32_t>(header + 6, before);
+        return c.ret(0);
     }
-    log("NMInstall: a notification, not shown (text \"%s\", response routine 0x%08x)", text.c_str(), response);
-    c.ret(0);
+    c.ret(uint32_t(-1));
 }
 // void SleepQInstall(SleepQRecPtr): there are no sleep requests to pass on.
 B32_THUNK(_SleepQInstall) { c.args.ptr(); }
