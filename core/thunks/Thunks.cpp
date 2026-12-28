@@ -14,6 +14,10 @@
 #include <cstdlib>
 #include <cstring>
 
+namespace b32::gl {
+std::atomic<int> listPairs{0};  // display lists being compiled with a pair of glBegin and glEnd open (retina.mm)
+void (*callInListPair)(const char *name) = nullptr;
+}  // namespace b32::gl
 namespace b32 {
 
 std::unordered_map<std::string, ThunkFn> &ThunkRegistry::all() {
@@ -299,6 +303,7 @@ void ThunkTable::dispatch(Runtime &rt, Cpu &cpu, uint32_t index) {
         const char *v = getenv("B32_WATCH_HOST");
         return v ? GuestAddr(std::strtoul(v, nullptr, 16)) : GuestAddr(0);
     }();
+    if (gl::listPairs.load(std::memory_order_relaxed) > 0) gl::callInListPair(name);
     if (watchHost && rt.mem().isMapped(watchHost)) {
         GuestAddr ret = cpu.returnAddress();
         uint32_t before = rt.mem().read<uint32_t>(watchHost);

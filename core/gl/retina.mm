@@ -24,6 +24,7 @@
 #include "core/thunks/Thunks.h"
 
 #import <AppKit/AppKit.h>
+#include <sys/stat.h>
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl.h>
 #include <OpenGL/glext.h>
@@ -42,6 +43,10 @@
 
 using namespace b32;
 
+namespace b32::gl {
+extern std::atomic<int> listPairs;  // Thunks.cpp
+extern void (*callInListPair)(const char *name);
+}  // namespace b32::gl
 namespace {
 
 constexpr GLenum kFramebuffer = 0x8D40, kReadFramebuffer = 0x8CA8, kDrawFramebuffer = 0x8CA9;
@@ -597,6 +602,45 @@ RETINA_THUNK(_glPopAttrib) {
         applyScissor(box, scale);
     }
 }
+// Apple's OpenGL on Apple Silicon leaves out parts of a display list made of very many pairs of glBegin and glEnd, a polygon
+// each, depending on what was drawn just before the list. The cloth and two rails of Amju Super Cool Pool's table never showed, and
+// letters showed as rings. While a list is compiled, a glEnd of points, lines, triangles or quads waits. The next glBegin
+// of the same kind goes on in the same pair, and any other call but those allowed between the two ends it first.
+struct ListPair {
+    bool compiling = false;
+    bool open = false;    // a glBegin given to the host and no glEnd so far
+    bool inside = false;  // the program is between its glBegin and glEnd
+    bool whole = false;   // every vertex of the pair counted
+    GLenum mode = 0;
+    uint32_t corners = 0, vertices = 0;
+};
+static thread_local ListPair lists;
+static void closeListPair() {
+    if (!lists.open) return;
+    lists.open = lists.inside = false;
+    b32::gl::listPairs--;
+    glEnd();
+}
+static void callInListPair(const char *name) {
+    if (!lists.open || strncmp(name, "_gl", 3) != 0) return;
+    const char *call = name + 3;
+    auto is = [&](const char *start) { return strncmp(call, start, strlen(start)) == 0; };
+    if (!strcmp(call, "Begin") || !strcmp(call, "End") || !strcmp(call, "EndList")) return;
+    if (is("Vertex") && !is("VertexPointer") && !is("VertexAttribPointer")) {
+        lists.vertices++;
+        return;
+    }
+    if (is("ArrayElement") || is("Eval") || is("CallList")) {
+        lists.whole = false;
+        if (lists.inside) return;
+    }
+    if ((is("Normal") || is("Color") || is("TexCoord") || is("MultiTexCoord") || is("Material") || is("EdgeFlag") || is("Index") ||
+         is("FogCoord") || is("SecondaryColor")) &&
+        !strstr(call, "Pointer") && !is("ColorMask") && !is("ColorTable") && !is("ColorMaterial") && !is("ColorSubTable") && !is("IndexMask"))
+        return;
+    if (!lists.inside) closeListPair();
+}
+[[maybe_unused]] static const bool listPairsHooked = (b32::gl::callInListPair = callInListPair, true);
 RETINA_THUNK(_glNewList) {
     GLuint list = c.args.u32();
     GLenum mode = c.args.u32();
@@ -604,11 +648,126 @@ RETINA_THUNK(_glNewList) {
         std::lock_guard<std::mutex> guard(listsLock);
         boxesByList.erase(list);
     }
+    lists.compiling = true, lists.open = lists.inside = false;
     glNewList(list, mode);
+}
+// Pairs of glBegin and glEnd joined while a display list is compiled (listPairs, below).
+RETINA_THUNK(_glEndList) {
+    closeListPair();
+    lists.compiling = false;
+    glEndList();
+}
+RETINA_THUNK(_glBegin) {
+    GLenum mode = c.args.u32();
+    static const bool off = getenv("B32_GL_LIST_PAIRS") && !strcmp(getenv("B32_GL_LIST_PAIRS"), "0");
+    const uint32_t corners = mode == GL_POINTS ? 1 : mode == GL_LINES ? 2 : mode == GL_TRIANGLES ? 3 : mode == GL_QUADS ? 4 : 0;
+    if (!lists.compiling || !corners || off) {
+        closeListPair();
+        glBegin(mode);
+        return;
+    }
+    if (!(lists.open && lists.mode == mode)) {
+        closeListPair();
+        glBegin(mode);
+        b32::gl::listPairs++;
+    }
+    lists.open = lists.inside = lists.whole = true;
+    lists.mode = mode, lists.corners = corners, lists.vertices = 0;
+}
+RETINA_THUNK(_glEnd) {
+    if (!lists.inside) {
+        glEnd();
+        return;
+    }
+    lists.inside = false;
+    // Corners left over would move into the next pair's first polygon.
+    if (!lists.whole || lists.vertices % lists.corners) closeListPair();
+}
+// B32_TRACE_GL_LISTS=FILE: each time the file's date changes, 300 glCallList calls with the state they draw in and the samples
+// that passed.
+static bool tracedList(Call &c, GLuint list) {
+    static const char *set = getenv("B32_TRACE_GL_LISTS");
+    if (!set) return false;
+    static int left = 0;
+    static time_t seen = 0;
+    static unsigned calls = 0;
+    struct stat info {};
+    if (left <= 0 && ++calls % 64 == 0 && stat(set, &info) == 0 && info.st_mtime != seen) seen = info.st_mtime, left = 300;
+    if (left <= 0) return false;
+    GLint building = 0;
+    glGetIntegerv(GL_LIST_INDEX, &building);
+    if (building) return false;
+    left--;
+    GLfloat color[4] = {}, diffuse[4] = {}, ambient[4] = {}, matrix[16] = {};
+    GLint texture = 0, source = 0, destination = 0, compare = 0, shade = 0, face = 0, front = 0, environment = 0, alpha = 0;
+    GLboolean depthMask = 0;
+    glGetFloatv(GL_CURRENT_COLOR, color);
+    glGetMaterialfv(GL_FRONT, GL_DIFFUSE, diffuse);
+    glGetMaterialfv(GL_FRONT, GL_AMBIENT, ambient);
+    glGetFloatv(GL_MODELVIEW_MATRIX, matrix);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+    glGetIntegerv(GL_BLEND_SRC, &source);
+    glGetIntegerv(GL_BLEND_DST, &destination);
+    glGetIntegerv(GL_DEPTH_FUNC, &compare);
+    glGetIntegerv(GL_SHADE_MODEL, &shade);
+    glGetIntegerv(GL_CULL_FACE_MODE, &face);
+    glGetIntegerv(GL_FRONT_FACE, &front);
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask);
+    glGetTexEnviv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, &environment);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_ALPHA_SIZE, &alpha);
+    // The same list without culling and without the depth test, drawn nowhere: what hides a part that does not show.
+    GLuint query = 0, samples = 0, uncut = 0, undepth = 0;
+    glGenQueries(1, &query);
+    for (int pass = 0; pass < 2; pass++) {
+        const GLenum what = pass ? GL_DEPTH_TEST : GL_CULL_FACE;
+        glPushAttrib(GL_ALL_ATTRIB_BITS);
+        glColorMask(0, 0, 0, 0), glDepthMask(0), glDisable(what);
+        glPushMatrix();
+        glBeginQuery(GL_SAMPLES_PASSED, query);
+        glCallList(list);
+        glEndQuery(GL_SAMPLES_PASSED);
+        glPopMatrix();
+        glPopAttrib();
+        glGetQueryObjectuiv(query, GL_QUERY_RESULT, pass ? &undepth : &uncut);
+    }
+    glBeginQuery(GL_SAMPLES_PASSED, query);
+    glCallList(list);
+    glEndQuery(GL_SAMPLES_PASSED);
+    glGetQueryObjectuiv(query, GL_QUERY_RESULT, &samples);
+    glDeleteQueries(1, &query);
+    // The polygons in it, from the feedback mode with everything in view.
+    static std::vector<GLfloat> feedback(1 << 20);
+    int polygons = 0, corners = 0;
+    {
+        glPushAttrib(GL_ALL_ATTRIB_BITS);
+        glMatrixMode(GL_PROJECTION), glPushMatrix(), glLoadIdentity(), glOrtho(-1e4, 1e4, -1e4, 1e4, -1e4, 1e4);
+        glMatrixMode(GL_MODELVIEW), glPushMatrix(), glLoadIdentity();
+        glDisable(GL_CULL_FACE);
+        glFeedbackBuffer(GLsizei(feedback.size()), GL_3D, feedback.data());
+        glRenderMode(GL_FEEDBACK);
+        glCallList(list);
+        const GLint count = glRenderMode(GL_RENDER);
+        for (GLint i = 0; i < count;) {
+            if (feedback[size_t(i)] != GLfloat(GL_POLYGON_TOKEN)) { i++; continue; }
+            const int n = int(feedback[size_t(i) + 1]);
+            polygons++, corners += n, i += 2 + n * 3;
+        }
+        if (count < 0) polygons = -1;
+        glMatrixMode(GL_PROJECTION), glPopMatrix(), glMatrixMode(GL_MODELVIEW), glPopMatrix();
+        glPopAttrib();
+    }
+    log("list %u from 0x%08x: %u samples (%u uncull, %u undepth, %d polygons of %d corners); at %.1f,%.1f,%.1f; color %.2f %.2f %.2f %.2f%s, diffuse %.2f %.2f %.2f %.2f; texture %d %s (alpha %d, env 0x%x, gen %d); "
+        "blend %d 0x%x 0x%x; depth %d 0x%x write %d; cull %d 0x%x 0x%x; light %d (0 on %d), alpha test %d, fog %d, polygon offset %d",
+        list, c.cpu.returnAddress(), samples, uncut, undepth, polygons, corners, matrix[12], matrix[13], matrix[14], color[0], color[1], color[2], color[3],
+        glIsEnabled(GL_COLOR_MATERIAL) ? " (material)" : "", diffuse[0], diffuse[1], diffuse[2], diffuse[3], texture,
+        glIsEnabled(GL_TEXTURE_2D) ? "on" : "off", alpha, environment, glIsEnabled(GL_TEXTURE_GEN_S), glIsEnabled(GL_BLEND), source, destination,
+        glIsEnabled(GL_DEPTH_TEST), compare, depthMask, glIsEnabled(GL_CULL_FACE), face, front, glIsEnabled(GL_LIGHTING), glIsEnabled(GL_LIGHT0),
+        glIsEnabled(GL_ALPHA_TEST), glIsEnabled(GL_FOG), glIsEnabled(GL_POLYGON_OFFSET_FILL));
+    return true;
 }
 RETINA_THUNK(_glCallList) {
     GLuint list = c.args.u32();
-    glCallList(list);
+    if (!tracedList(c, list)) glCallList(list);
     ListBoxes boxes;
     {
         std::lock_guard<std::mutex> guard(listsLock);

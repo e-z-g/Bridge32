@@ -20,6 +20,8 @@
 
 #include <AudioToolbox/AudioToolbox.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <map>
 #include <tuple>
@@ -40,6 +42,8 @@ struct Callback {
     // AudioUnit version 1's AUInputRenderCallback (kAudioUnitProperty_SetInputCallback, SDL 1.2's): the flags by
     // value and one AudioBuffer rather than a list: OSStatus (*)(refCon, flags, timeStamp, bus, AudioBuffer *).
     bool version1 = false;
+    // The most frames the guest takes in a call (kAudioUnitProperty_MaximumFramesPerSlice), or 0 for any number.
+    std::atomic<uint32_t> most{0};
 };
 
 struct Unit {
@@ -51,6 +55,7 @@ struct Unit {
     // unit is disposed: the host may be calling one when the guest replaces it.
     std::map<std::pair<AudioUnitScope, AudioUnitElement>, Callback *> renders;
     std::vector<Callback *> notifications;
+    uint32_t most = 0;  // kAudioUnitProperty_MaximumFramesPerSlice as the guest set it
     Callback *renderFor(AudioUnitScope scope, AudioUnitElement element);
 };
 
@@ -62,6 +67,7 @@ Callback *Unit::renderFor(AudioUnitScope scope, AudioUnitElement element) {
     std::lock_guard guard(lock);
     Callback *&r = renders[{scope, element}];
     if (!r) r = new Callback;
+    r->most = most;
     return r;
 }
 
@@ -80,8 +86,8 @@ GuestHeap &guestHeap() { return objc::Bridge::shared()->runtime().heap(); }
 
 constexpr uint32_t kTimeStampOffset = 4, kBufferListOffset = 4 + 64;
 
-OSStatus callGuest(void *data, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *timeStamp, UInt32 bus,
-                   UInt32 frames, AudioBufferList *ioData) {
+OSStatus callGuestOnce(void *data, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *timeStamp, UInt32 bus,
+                       UInt32 frames, AudioBufferList *ioData) {
     auto *unit = static_cast<Callback *>(data);
     GuestMemory &mem = guestMemory();
     static std::once_flag first;
@@ -137,6 +143,32 @@ OSStatus callGuest(void *data, AudioUnitRenderActionFlags *flags, const AudioTim
         for (uint32_t i = 0; i < count; i++)
             if (ioData->mBuffers[i].mData) std::fwrite(ioData->mBuffers[i].mData, 1, ioData->mBuffers[i].mDataByteSize, dump);
         std::fflush(dump);
+    }
+    return status;
+}
+// The guest's callback for what the host requests, in slices of the most frames the guest takes in a call. A Song In The Void
+// (PortAudio) set a device buffer and a largest slice of 64 frames. The device here goes on with 512, a unit limited to 64
+// refuses that without calling anyone, and the game had no sound and waited for its voice.
+OSStatus callGuest(void *data, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *timeStamp, UInt32 bus,
+                   UInt32 frames, AudioBufferList *ioData) {
+    const uint32_t most = static_cast<Callback *>(data)->most;
+    if (!most || frames <= most || !ioData) return callGuestOnce(data, flags, timeStamp, bus, frames, ioData);
+    const uint32_t count = ioData->mNumberBuffers;
+    std::vector<uint8_t> storage(offsetof(AudioBufferList, mBuffers) + sizeof(AudioBuffer) * std::max(count, 1u));
+    auto *part = reinterpret_cast<AudioBufferList *>(storage.data());
+    part->mNumberBuffers = count;
+    AudioTimeStamp when = timeStamp ? *timeStamp : AudioTimeStamp{};
+    OSStatus status = noErr;
+    for (uint32_t done = 0; done < frames && status == noErr;) {
+        const uint32_t now = std::min(most, frames - done);
+        for (uint32_t i = 0; i < count; i++) {
+            const AudioBuffer &whole = ioData->mBuffers[i];
+            const uint32_t each = whole.mDataByteSize / frames;
+            part->mBuffers[i] = {whole.mNumberChannels, now * each, whole.mData ? static_cast<uint8_t *>(whole.mData) + done * each : nullptr};
+        }
+        status = callGuestOnce(data, flags, timeStamp ? &when : nullptr, bus, now, part);
+        when.mSampleTime += now;
+        done += now;
     }
     return status;
 }
@@ -296,7 +328,20 @@ B32_THUNK(_AudioUnitUninitialize) {
     if (Unit *unit = unitFor(c, c.args.u32())) c.ret(uint32_t(AudioUnitUninitialize(unit->host)));
 }
 B32_THUNK(_AudioOutputUnitStart) {
-    if (Unit *unit = unitFor(c, c.args.u32())) c.ret(uint32_t(AudioOutputUnitStart(unit->host)));
+    if (Unit *unit = unitFor(c, c.args.u32())) {
+        OSStatus status = AudioOutputUnitStart(unit->host);
+        if (status != noErr || getenv("B32_TRACE_SOUND")) {
+            AudioStreamBasicDescription in = {}, out = {};
+            UInt32 size = sizeof in, running = 0, small = sizeof running;
+            AudioUnitGetProperty(unit->host, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &in, &size);
+            size = sizeof out;
+            AudioUnitGetProperty(unit->host, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &out, &size);
+            AudioUnitGetProperty(unit->host, kAudioOutputUnitProperty_IsRunning, kAudioUnitScope_Global, 0, &running, &small);
+            log("AudioOutputUnitStart: %d, running %u, from %g Hz %u channels %u bits flags 0x%x to %g Hz %u channels", int(status), running,
+                in.mSampleRate, in.mChannelsPerFrame, in.mBitsPerChannel, in.mFormatFlags, out.mSampleRate, out.mChannelsPerFrame);
+        }
+        c.ret(uint32_t(status));
+    }
 }
 B32_THUNK(_AudioOutputUnitStop) {
     if (Unit *unit = unitFor(c, c.args.u32())) c.ret(uint32_t(AudioOutputUnitStop(unit->host)));
@@ -324,13 +369,24 @@ B32_THUNK(_AudioUnitSetProperty) {
         return;
     }
     if (property == kAudioUnitProperty_SetRenderCallback) {
+        // A callback given with the output scope is the input's. Mac OS X of the time looked at the element only, and today's units
+        // accept it and never call it (PortAudio gives it so: A Song In The Void had no sound, and waited for its voice).
+        if (scope == kAudioUnitScope_Output) {
+            static bool said = false;
+            if (!said) log("AudioUnitSetProperty: a render callback with the output scope, set on the input");
+            said = true;
+            scope = kAudioUnitScope_Input;
+        }
         // AURenderCallbackStruct { proc, refCon }: two guest words.
         Callback *render = unit->renderFor(scope, element);
         render->proc = data ? c.mem.read<uint32_t>(data) : 0;
         render->refCon = data ? c.mem.read<uint32_t>(data + 4) : 0;
         render->version1 = false;
         AURenderCallbackStruct callback = {render->proc ? callGuest : nullptr, render};
-        c.ret(uint32_t(AudioUnitSetProperty(unit->host, property, scope, element, &callback, sizeof callback)));
+        OSStatus status = AudioUnitSetProperty(unit->host, property, scope, element, &callback, sizeof callback);
+        if (status != noErr || getenv("B32_TRACE_SOUND"))
+            log("AudioUnitSetProperty: render callback 0x%08x, scope %u, element %u: %d", render->proc, scope, element, int(status));
+        c.ret(uint32_t(status));
         return;
     }
     // AudioUnitConnection { AudioUnit sourceAudioUnit; UInt32 sourceOutputNumber, destInputNumber }: the source is a
@@ -365,6 +421,14 @@ B32_THUNK(_AudioUnitSetProperty) {
         return;
     }
     std::vector<uint8_t> value = ga::copyIn(c.mem, data, data ? size : 0, ga::unitPropertyLayout(property));
+    // The host's unit has room for whatever the device requests, and the guest has slices of its size (callGuest).
+    if (property == kAudioUnitProperty_MaximumFramesPerSlice && value.size() >= 4) {
+        UInt32 &frames = *reinterpret_cast<UInt32 *>(value.data());
+        std::lock_guard guard(lock);
+        unit->most = frames;
+        for (auto &[key, r] : unit->renders) r->most = frames;
+        frames = std::max<UInt32>(frames, 4096);
+    }
     OSStatus status = AudioUnitSetProperty(unit->host, property, scope, element, data ? value.data() : nullptr, size);
     // A big-endian guest names its own byte order in the formats it sets (kAudioFormatFlagsNativeEndian), and
     // today's units refuse big-endian samples on their output (the 3D mixer: kAudioUnitErr_FormatNotSupported). A
@@ -377,6 +441,10 @@ B32_THUNK(_AudioUnitSetProperty) {
             status = AudioUnitSetProperty(unit->host, property, scope, element, value.data(), size);
         }
     }
+    // B32_TRACE_SOUND=1: each property set and what the host's unit answered.
+    static const bool trace = getenv("B32_TRACE_SOUND") != nullptr;
+    if (trace || status != noErr) log("AudioUnitSetProperty %u, scope %u, element %u, %u bytes (first word %u): %d", property, scope, element, size,
+                                        data && size >= 4 ? c.mem.read<uint32_t>(data) : 0, int(status));
     c.ret(uint32_t(status));
 }
 
@@ -418,6 +486,11 @@ B32_THUNK(_AudioUnitGetProperty) {
         if (size) c.mem.write<uint32_t>(size, 4);
         c.ret(0);
         return;
+    }
+    if (property == kAudioUnitProperty_MaximumFramesPerSlice && unit->most) {
+        if (data) c.mem.write<uint32_t>(data, unit->most);
+        if (size) c.mem.write<uint32_t>(size, 4);
+        return c.ret(0);
     }
     // Properties holding a CF object (the caller owns it): a 4-byte guest
     // reference in place of the host pointer.

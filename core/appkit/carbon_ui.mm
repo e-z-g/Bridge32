@@ -357,6 +357,7 @@ bool handingEventToGuest = false;
 void deliverMouse(NSView *view, NSEvent *event, uint32_t kind);
 GuestAddr mouseEvent(NSView *view, NSEvent *event, uint32_t kind);
 void clickContent(NSView *view, NSEvent *event, GuestAddr target);
+NSView *deepestControlView(NSView *v, NSPoint p);
 void deliverKey(NSView *view, NSEvent *event, uint32_t kind);
 }  // namespace
 
@@ -1509,6 +1510,51 @@ void deliverMouse(NSView *view, NSEvent *event, uint32_t kind) {
     releaseEvent(runtime(), carbon);
     if (kind == kMouseDown && result == kEventNotHandled) clickContent(view, event, target);
 }
+// A press that the program's mouse handlers leave, in a compositing window: the standard window handler gives it to the view
+// under the pointer (CarbonEvents.h). kEventControlHitTest (3) gives the part pressed. With a part, the view is sent
+// kEventControlClick (13), and when it leaves that alone, kEventControlTrack (51), and kEventControlHit (1) for the part
+// it tracked. Only for views of the program's own classes. Gene Pool takes the hit test itself for its press.
+void clickView(NSView *content, NSEvent *event) {
+    const NSPoint at = [content convertPoint:event.locationInWindow fromView:nil];
+    CControl *control = nullptr;
+    NSView *hit = nil;
+    for (NSView *sub in content.subviews.reverseObjectEnumerator) {
+        if (sub.hidden || !NSPointInRect(at, sub.frame)) continue;
+        hit = deepestControlView(sub, [content convertPoint:at toView:sub]);
+        if (hit) break;
+    }
+    if (auto found = hit ? controlByView.find(hit) : controlByView.end(); found != controlByView.end()) control = found->second;
+    if (!control || !control->ownClass || !control->target) return;
+    Runtime &rt = runtime();
+    const GuestAddr handle = control->handle, target = control->target;
+    NSPoint local = [hit convertPoint:event.locationInWindow fromView:nil];
+    if (!hit.isFlipped) local.y = hit.bounds.size.height - local.y;
+    auto send = [&](uint32_t kind, NSPoint where, int16_t &part) {
+        GuestAddr sent = makeEvent(rt, kClassControl, kind);
+        setParam<uint32_t>(sent, kDirectObject, handle);
+        setPoint(sent, kMouseLocationParam, where.x, where.y);
+        setParam<uint32_t>(sent, kWindowRefParam, control->window ? control->window->handle : 0);
+        setParam<uint32_t>(sent, kModifiersParam, carbonModifiers(event.modifierFlags));
+        setParam<uint16_t>(sent, kMouseButtonParam, uint16_t(event.buttonNumber + 1));
+        setParam<uint32_t>(sent, kClickCountParam, uint32_t(event.clickCount));
+        setParam<uint32_t>(sent, kMouseChordParam, buttonsAt(event, kMouseDown));
+        setParam<int16_t>(sent, fourCC("cprt"), part);
+        const int32_t result = dispatchTo(sent, target, false);
+        if (auto &bytes = events[sent]->params[fourCC("cprt")]; bytes.size() >= 2) {
+            int16_t value;
+            std::memcpy(&value, bytes.data(), 2);
+            part = int16_t(GuestMemory::inGuestOrder(value));
+        }
+        releaseEvent(rt, sent);
+        return result;
+    };
+    int16_t part = 0;
+    if (send(3, local, part) == kEventNotHandled || !part || !controls.count(handle)) return;
+    if (send(13, globalMouse(), part) != kEventNotHandled || !controls.count(handle)) return;
+    int16_t tracked = part;
+    if (send(51, local, tracked) == kEventNotHandled || !tracked || !controls.count(handle)) return;
+    send(1, local, tracked);
+}
 // A press in a window's content that the program's mouse handlers leave: Carbon's standard window handler sends the
 // window kEventWindowClickContentRgn (37), unless the window is compositing (CarbonEvents.h), with the parameters the
 // header lists. Flash Player 10's projector (Don't Look Back, Windosill) answers a click there and nowhere else: its
@@ -1517,7 +1563,7 @@ void clickContent(NSView *view, NSEvent *event, GuestAddr target) {
     if (view != view.window.contentView) return;
     for (auto &[handle, w] : windows) {
         if (w->window != view.window || w->target != target) continue;
-        if (w->compositing) return;
+        if (w->compositing) return clickView(view, event);
         Runtime &rt = runtime();
         GuestAddr click = makeEvent(rt, kClassWindow, 37);
         NSPoint local = [view convertPoint:event.locationInWindow fromView:nil], where = globalMouse();

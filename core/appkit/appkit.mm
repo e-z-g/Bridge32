@@ -510,6 +510,10 @@ void scheduleInput(NSString *spec) {
                         target = w;
                         break;
                     }
+                // An open drawer's window says it is not visible (Fish has three).
+                if (!target)
+                    for (NSWindow *w in NSApp.windows)
+                        if ([NSStringFromClass(w.class) isEqualToString:@"NSDrawerWindow"] && w.windowNumber > 0 && NSPointInRect(cocoa, w.frame)) target = w;
                 if (!target) {
                     log("scripted click at screen %.0f,%.0f: no visible window there; the application's windows:", screenPoint.x, screenPoint.y);
                     for (NSWindow *w in NSApp.windows)
@@ -532,6 +536,12 @@ void scheduleInput(NSString *spec) {
                 NSRect content = [target contentRectForFrameRect:target.frame];
                 CGPoint local = CGPointMake(cocoa.x - content.origin.x, NSMaxY(content) - cocoa.y);
                 log("scripted click at screen %.0f,%.0f: '%s' at %.0f,%.0f", screenPoint.x, screenPoint.y, target.title.UTF8String, local.x, local.y);
+                // A button in a drawer is pressed itself: its tracking there ends without the action on a posted release.
+                if ([NSStringFromClass(target.class) isEqualToString:@"NSDrawerWindow"]) {
+                    NSView *frameView = target.contentView.superview ?: target.contentView;
+                    NSView *hit = [frameView hitTest:[frameView convertPoint:[target convertPointFromScreen:cocoa] fromView:nil]];
+                    if ([hit isKindOfClass:NSButton.class]) return [(NSButton *)hit performClick:nil];
+                }
                 screenClickWindow = target;
                 postMouse(NSEventTypeMouseMoved, local);
                 after(0.15, ^{ screenClickWindow = target; postMouse(NSEventTypeMouseMoved, local); });
