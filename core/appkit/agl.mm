@@ -36,6 +36,9 @@ namespace b32::appkit {
 // carbon_ui.mm: a view for a part of a Carbon window, from which AppKit never drags the window; retained.
 NSView *carbonPane(NSRect frame);
 }  // namespace b32::appkit
+namespace b32::gl {
+bool keepsBackBuffer();  // opengl.mm
+}
 namespace {
 // AGL attribute numbers.
 constexpr int32_t kNone = 0, kAllRenderers = 1, kRGBA = 4, kDouble = 5, kStereo = 6, kPixelSize = 2, kColorSize = 2 /* AGL_BUFFER_SIZE */,
@@ -194,6 +197,8 @@ uint32_t choosePixelFormat(Call &c, GuestAddr attribs) {
         default: break;
         }
     }
+    if (b32::gl::keepsBackBuffer() && std::find(out.begin(), out.end(), NSOpenGLPixelFormatAttribute(NSOpenGLPFADoubleBuffer)) != out.end())
+        out.insert(out.begin(), NSOpenGLPFABackingStore);
     out.push_back(0);
     NSOpenGLPixelFormat *format = [[NSOpenGLPixelFormat alloc] initWithAttributes:out.data()];
     return format ? hostHandle(format) : 0;

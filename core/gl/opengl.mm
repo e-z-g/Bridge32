@@ -704,6 +704,24 @@ namespace {
 void present(NSOpenGLContext *context);  // below
 void updateForNewSize(NSOpenGLContext *context);
 }
+// Whether the back buffer of a double-buffered format keeps its picture after a swap (NSOpenGLPFABackingStore), as it did in a
+// window on the Macs of the time. GameMaker 7's runner draws a message box once and then one letter more each frame. With
+// two buffers in turn each had half of the letters (RunMan). The copy after each swap costs some 0.6 ms a frame
+// (Fairy Cubes, 540 frames a second without and 410 with it). Only that runner has it, as no other program here has
+// needed it. The runner has gamedata.dat and archive.dat beside the program. B32_GL_KEEP_BACK=1 or 0 sets it for any.
+namespace b32::gl {
+bool keepsBackBuffer() {
+    static const bool keep = [] {
+        if (const char *setting = getenv("B32_GL_KEEP_BACK")) return strcmp(setting, "0") != 0;
+        NSString *folder = NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent;
+        for (NSString *name in @[ @"gamedata.dat", @"archive.dat" ])
+            if (![NSFileManager.defaultManager fileExistsAtPath:[folder stringByAppendingPathComponent:name]]) return false;
+        log("GameMaker 7's runner: the back buffer keeps its picture after a swap");
+        return true;
+    }();
+    return keep;
+}
+}  // namespace b32::gl
 // Single buffering. A single-buffered context's picture doesn't reach a layer-backed view, which every view is now. A
 // format with no double buffer in the guest's list, and +[NSOpenGLView defaultPixelFormat], which a view made without a
 // format has too and which is single-buffered today, are double-buffered here with the back buffer kept after a swap
@@ -863,6 +881,8 @@ B32_OVERRIDE_WHEN(isPixelFormat, "initWithAttributes:") {
     for (size_t i = 0; i < out.size(); i += withValue.count(out[i]) ? 2 : 1)
         if (out[i] == NSOpenGLPFADoubleBuffer || out[i] == 90 || out[i] == 96 || out[i] == 97) single = false;
     if (single) out.insert(out.begin(), {NSOpenGLPFADoubleBuffer, NSOpenGLPFABackingStore});
+    else if (b32::gl::keepsBackBuffer() && std::find(out.begin(), out.end(), NSOpenGLPixelFormatAttribute(NSOpenGLPFADoubleBuffer)) != out.end())
+        out.insert(out.begin(), NSOpenGLPFABackingStore);
     out.push_back(0);
     NSOpenGLPixelFormat *format = [(NSOpenGLPixelFormat *)o.receiver initWithAttributes:out.data()];
     if (single && format) rememberSingle(format);
