@@ -46,6 +46,8 @@ void registerCFunctions(const CFunction *functions, size_t count, LibraryLoader 
 
 // The thunk of every function so registered.
 ThunkFn cTableThunk();
+// How many OpenGL calls of the tables this thread has made.
+uint32_t glCallsHere();
 
 // Whether a buffer is bound for 'a' (array) or 'e' (element) pointers;
 // installed by the GL module.

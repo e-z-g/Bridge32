@@ -716,8 +716,20 @@ B32_THUNK(_CGLSetCurrentContext) {
     uint32_t handle = c.args.u32();
     c.ret(uint32_t(CGLSetCurrentContext(handle ? b32::appkit::cglFromGuest(handle) : nullptr)));
 }
-B32_THUNK(_CGLLockContext) { c.ret(uint32_t(CGLLockContext(cglContext(c)))); }
-B32_THUNK(_CGLUnlockContext) { c.ret(uint32_t(CGLUnlockContext(cglContext(c)))); }
+namespace {
+thread_local int lockedContexts = 0;
+}
+int b32::appkit::contextsLockedHere() { return lockedContexts; }
+B32_THUNK(_CGLLockContext) {
+    CGLError result = CGLLockContext(cglContext(c));
+    if (result == kCGLNoError) lockedContexts++;
+    c.ret(uint32_t(result));
+}
+B32_THUNK(_CGLUnlockContext) {
+    CGLError result = CGLUnlockContext(cglContext(c));
+    if (result == kCGLNoError && lockedContexts > 0) lockedContexts--;
+    c.ret(uint32_t(result));
+}
 // CGLContextObj CGLRetainContext(CGLContextObj), void CGLReleaseContext(CGLContextObj), CGLError
 // CGLUpdateContext(CGLContextObj), CGLClearDrawable(CGLContextObj): on the context behind a record as behind a handle
 // (Boxer retains the record its NSOpenGLContext's CGLContextObj gave). Retain answers what it was given.

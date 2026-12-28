@@ -123,8 +123,12 @@ void *pointerOrOffset(Call &c, uint32_t word, char code) {
 
 BeforeGLCall beforeGL = nullptr;
 
+thread_local uint32_t glCalls = 0;
 void cThunk(Call &c) {
-    if (beforeGL && c.name[0] == '_' && c.name[1] == 'g' && c.name[2] == 'l') beforeGL();
+    if (c.name[0] == '_' && c.name[1] == 'g' && c.name[2] == 'l') {
+        glCalls++;
+        if (beforeGL) beforeGL();
+    }
     Prepared &p = prepare(c);
 #if defined(__arm64__)
     static const bool debugging = getenv("B32_TRACE_ARGS") || getenv("B32_GL_ERRORS");
@@ -336,6 +340,7 @@ void registerCFunctions(const CFunction *functions, size_t count, LibraryLoader 
 }
 
 ThunkFn cTableThunk() { return cThunk; }
+uint32_t glCallsHere() { return glCalls; }
 void setBufferBoundQuery(BufferBoundQuery query) { bufferBound = query; }
 void setBeforeGLCall(BeforeGLCall hook) { beforeGL = hook; }
 

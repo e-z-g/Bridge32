@@ -7,6 +7,7 @@
 
 #include "core/GuestClock.h"
 #include "core/Log.h"
+#include "core/objc/Dispatch.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
 #include "core/appkit/Carbon.h"
@@ -2714,3 +2715,24 @@ B32_THUNK(_DADiskUnmount) { c.ret(0); }
 B32_DA_CONSTANT(kDADiskDescriptionMatchVolumeMountable)
 B32_DA_CONSTANT(kDADiskDescriptionVolumePathKey)
 B32_DA_CONSTANT(kDADiskDescriptionWatchVolumePath)
+
+// -[NSHost name] of the current host: the Mac's host name. NSHost looks for a name of each of the Mac's addresses in
+// turn, and each search without an answer lasts some seconds. Durak stood at its first picture for 40 s.
+// +currentHost gives a new object each time, so each one is marked.
+namespace {
+char currentHostKey;
+bool isHostClass(id receiver) { return object_isClass(receiver) && receiver == [NSHost class]; }
+bool isCurrentHost(id receiver) {
+    return !object_isClass(receiver) && [receiver isKindOfClass:[NSHost class]] && objc_getAssociatedObject(receiver, &currentHostKey);
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isHostClass, "currentHost") {
+    NSHost *host = [NSHost currentHost];
+    if (host) objc_setAssociatedObject(host, &currentHostKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    o.c.ret(o.bridge.toGuest(host));
+}
+B32_OVERRIDE_WHEN(isCurrentHost, "name") {
+    char name[256] = {};
+    if (gethostname(name, sizeof name - 1) != 0 || !name[0]) std::strcpy(name, "localhost");
+    o.c.ret(o.bridge.toGuest(@(name)));
+}

@@ -74,8 +74,6 @@ const int installQuery = (setBufferBoundQuery(glBufferBound), 0);
 const CFunction kCGL[] = {
     {"CGLGetCurrentContext", "h:"},
     {"CGLSetCurrentContext", "i:h"},
-    {"CGLLockContext", "i:h"},
-    {"CGLUnlockContext", "i:h"},
     {"CGLSetParameter", "i:hup"},
     {"CGLGetParameter", "i:hup"},
     {"CGLEnable", "i:hu"},
@@ -1241,7 +1239,54 @@ void present(NSOpenGLContext *context) {
     b32::gl::retinaAfterPresent();
 }
 }  // namespace
-B32_OVERRIDE_WHEN(isOpenGLContext, "flushBuffer") { present((NSOpenGLContext *)o.receiver); }
+// A program that draws on the main thread and shows the picture from another thread, with no lock. Durak draws from a
+// timer and calls -flushBuffer from its display link's thread. Apple's OpenGL runs on Metal now, and it ends the program
+// when a swap comes in the middle of a draw ("A command encoder is already encoding to this command buffer"). Such a swap
+// is made on the main thread, between two of its frames. The sign of such a program is a thread that swaps with no OpenGL
+// call since its last swap, for a context the main thread has made current. A program that locks the context (cocos2d) is
+// left alone.
+namespace {
+std::mutex swapsLock;
+struct Swaps {
+    bool onMain = false;   // the main thread has made the context current
+    bool waiting = false;  // a swap is on its way to the main thread
+};
+std::unordered_map<const void *, Swaps> swaps;
+bool swapOnMainThread(NSOpenGLContext *context) {
+    if (NSThread.isMainThread) return false;
+    static thread_local uint32_t callsAtLastSwap = 0;
+    uint32_t calls = glCallsHere();
+    bool drew = calls != callsAtLastSwap;
+    callsAtLastSwap = calls;
+    if (drew || b32::appkit::contextsLockedHere()) return false;
+    {
+        std::lock_guard<std::mutex> guard(swapsLock);
+        Swaps &s = swaps[context];
+        if (!s.onMain) return false;
+        if (s.waiting) return true;
+        s.waiting = true;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [context makeCurrentContext];
+        present(context);
+        std::lock_guard<std::mutex> guard(swapsLock);
+        swaps[context].waiting = false;
+    });
+    return true;
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isOpenGLContext, "makeCurrentContext") {
+    auto *context = (NSOpenGLContext *)o.receiver;
+    if (NSThread.isMainThread) {
+        std::lock_guard<std::mutex> guard(swapsLock);
+        swaps[context].onMain = true;
+    }
+    [context makeCurrentContext];
+}
+B32_OVERRIDE_WHEN(isOpenGLContext, "flushBuffer") {
+    auto *context = (NSOpenGLContext *)o.receiver;
+    if (!swapOnMainThread(context)) present(context);
+}
 B32_THUNK(_CGLFlushDrawable) {
     b32::appkit::announceKeyWindowsOnce();
     b32::gl::anaglyphBeforePresent();
