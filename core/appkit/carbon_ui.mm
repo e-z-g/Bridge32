@@ -421,6 +421,8 @@ static void userRaised(NSWindow *ns);
 // key window. Lazarus keeps its forms' and application's active state from them, and Game Maker 7's runner (built with
 // Lazarus) freezes its game while the application isn't active.
 - (void)sendActivation:(NSNotification *)note kind:(uint32_t)kind {
+    static const bool trace = getenv("B32_TRACE_EVENTS") != nullptr;
+    if (trace) log("window '%s' %s", ((NSWindow *)note.object).title.UTF8String, kind == 5 ? "activated" : "deactivated");
     for (auto &[handle, window] : windows)
         if (window->window == note.object) {
             GuestAddr event = makeEvent(runtime(), kClassWindow, kind);
@@ -482,6 +484,15 @@ static void userRaised(NSWindow *ns);
     // The full-screen picture's window is made here and became key. On a Mac aglSetFullScreen left the program's window
     // active under the picture. Amelie's Cafe stops its loading while its window is deactivated, and stayed black.
     if (isPictureWindow(NSApp.keyWindow)) return;
+    // In a test run's background application (B32_ASSUME_ACTIVE) only another window of the program ends it, not the
+    // application's moment in front at its start (Blender's editor hears nothing in a window it counts as inactive).
+    static const bool assume = getenv("B32_ASSUME_ACTIVE") != nullptr;
+    if (assume) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (NSApp.keyWindow && NSApp.keyWindow != note.object) [self sendActivation:note kind:6];
+        });
+        return;
+    }
     [self sendActivation:note kind:6];
 }
 @end
@@ -1401,6 +1412,7 @@ double lastGuestPull = 0;
 
 GuestAddr keyboardEvent(NSEvent *event, uint32_t kind);
 PumpedEvent pumpOne(double seconds, bool handedToGuest = true) {
+    if (handedToGuest) b32::appkit::eventsRead = true;
     if (!NSThread.isMainThread) {
         // A guest that runs its event loop on a thread of its own (Torque's Improviso): AppKit hands out events
         // on the main thread only, so the pull is done there.
@@ -1866,6 +1878,7 @@ void pumpCarbonEvents(double seconds) { pumpOne(seconds, false); }
 // timers hold their call until the next pump the program asked for (Depths of Peril installs its frame timer, shows
 // a first frame and only then makes the objects the timer uses).
 bool presentPumping = false;
+bool eventsRead = false;  // the program has read events, or runs its event loop
 namespace {
 // The main run loop's nesting depth and when its outermost level last turned (timers or sources about to run).
 // A guest that returns to the run loop between frames (Unity 2.5 from NSApplicationMain, its player loop on a
@@ -1880,6 +1893,7 @@ __attribute__((constructor)) void watchRunLoopTurns() {
             if (activity == kCFRunLoopEntry) runLoopDepth++;
             else if (activity == kCFRunLoopExit) runLoopDepth--;
             else if (runLoopDepth == 1) lastOuterTurn = NSProcessInfo.processInfo.systemUptime;
+            if (activity == kCFRunLoopBeforeSources && NSApp.running) eventsRead = true;
         });
     CFRunLoopAddObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
 }
@@ -2711,8 +2725,17 @@ void showWindowNow(Call &c, CWindow *w) {
             orderShownWindow(w);
             // In a test run's background application the window never becomes key: say it did (B32_ASSUME_ACTIVE).
             static const bool assume = getenv("B32_ASSUME_ACTIVE") != nullptr;
-            if (assume && !wasVisible && !w->window.keyWindow && !visibleInFrontOf(w))
-                [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:w->window];
+            // A program becomes the front one when it first reads events, so windows shown before that become active then
+            // (Blender's editor hears nothing in a window activated while it was still being made).
+            if (assume && !wasVisible && !w->window.keyWindow && !visibleInFrontOf(w)) {
+                NSWindow *shown = w->window;
+                if (b32::appkit::eventsRead)
+                    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:shown];
+                else
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (shown.visible && !shown.keyWindow) [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:shown];
+                    });
+            }
         });
     linkWindows(c);
     if (w && !wasVisible && !w->dialog && !w->panesOnly) {
@@ -7835,7 +7858,9 @@ B32_THUNK(_ReceiveNextEvent) {
     uint32_t typeCount = c.args.u32();
     GuestAddr typeList = c.args.ptr();
     double timeout = c.args.f64();
-    c.args.u32();
+    // Without `pull` the event stays in the queue, for the next call (Blender's editor waits with such a look, then reads
+    // what came, and with the event taken out by the look it heard nothing).
+    const bool pull = c.args.u32() & 0xFF;
     GuestAddr out = c.args.ptr();
     // The launch's Open Application Apple event first, as kEventClassAppleEvent ('eppc') kEventAppleEvent (1) with its
     // class and ID ('evcl', 'evid'), when the program has a handler for it and takes that type. REALbasic converts it
@@ -7849,7 +7874,8 @@ B32_THUNK(_ReceiveNextEvent) {
     };
     const bool takesAppleEvents = asks(kClassAppleEvent, 1), takesUpdates = asks(kClassWindow, kWindowUpdate);
     if (takesAppleEvents && launchEventDue()) {
-        launchEventDelivered = true;
+        launchEventDelivered = pull;
+        if (!pull && !out) return c.ret(0);
         GuestAddr handle = makeEvent(c.rt, kClassAppleEvent, 1);
         setParam<uint32_t>(handle, fourCC("evcl"), 'aevt');
         setParam<uint32_t>(handle, fourCC("evid"), 'oapp');
@@ -7884,7 +7910,9 @@ B32_THUNK(_ReceiveNextEvent) {
     }
     if (!event.valid && !event.mouse) event = pumpTyped(c, types, std::max(timeout, 0.0));
     if (event.mouse) {
+        if (!pull) passedOver.push_front(event);
         if (out) c.mem.write<uint32_t>(out, event.mouse);
+        else if (!pull) return c.ret(0);
         else releaseEvent(c.rt, event.mouse);
         c.ret(0);
         return;
@@ -7916,6 +7944,10 @@ B32_THUNK(_ReceiveNextEvent) {
     const int16_t point[2] = {GuestMemory::inGuestOrder(int16_t(event.where.y)), GuestMemory::inGuestOrder(int16_t(event.where.x))};
     setParamBytes(handle, kMouseLocationParam, point, 4);
     setParam<uint16_t>(handle, kMouseButtonParam, 1);
+    if (!pull) {
+        event.mouse = handle;  // the read to come has the same event
+        passedOver.push_front(event);
+    }
     if (out) c.mem.write<uint32_t>(out, handle);
     c.ret(0);
 }

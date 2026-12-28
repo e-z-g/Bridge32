@@ -59,6 +59,7 @@ bool scriptedPointer(double &x, double &y, bool &down);
 bool takeLatchedPress();
 // Whether a key (a Mac virtual key code) is down now, as GetKeys reports it (the HID keyboard in macsys.mm).
 bool keyIsDown(unsigned short code);
+extern bool eventsRead;  // the program has read events, or runs its event loop
 #ifdef __OBJC__
 // Calls `see` with each event as the application's queue gives it out, on the main thread, before the program has it.
 void observeDequeuedEvents(void (^see)(NSEvent *event));
