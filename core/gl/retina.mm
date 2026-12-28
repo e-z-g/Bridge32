@@ -13,6 +13,8 @@
 // that reads fragment.position. The first of these drops the program's OpenGL back to scale 1 for the rest
 // of the run (logged as "Retina: ...").
 //
+// G5's games (a view of class KDMainView) are drawn at scale 1 too, unless B32_GL_SCALE=2.
+//
 // B32_GL_SCALE=1 keeps every OpenGL surface at scale 1 from the start; B32_GL_SCALE=drop:N drops to 1 after the Nth
 // present, a test of the switch. A program that supports high-resolution
 // displays gets none of this: it sees the real scale and sizes its own drawing.
@@ -442,6 +444,16 @@ void retinaAfterPresent() {
     }();
     static std::atomic<long> presents{0};
     if (dropAt && ++presents == dropAt) dropToOne("B32_GL_SCALE asked for it");
+    // G5's engine (the KD layer) puts its panels and maps together from small tiles, a texel to a point. At twice the size
+    // the filter reads past a tile's edges, and lines show where the tiles meet (Virtual City). B32_GL_SCALE=2 leaves
+    // these games at the screen's scale.
+    static const bool tiled = [] {
+        const char *setting = getenv("B32_GL_SCALE");
+        return !setting || atoi(setting) != 2;
+    }();
+    if (tiled && !droppedToOne.load())
+        if (Class view = objc_getClass("KDMainView"); view && [[NSOpenGLContext currentContext].view isKindOfClass:view])
+            dropToOne("G5's engine draws its pictures in tiles");
     CGLContextObj cgl = CGLGetCurrentContext();
     if (!cgl || !drawingOnScreen()) return;
     int scale = contextScale();

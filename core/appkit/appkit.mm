@@ -152,6 +152,18 @@ void postButtons(NSInteger windowNumber, NSPoint at, NSInteger buttons) {
     ownButtonEvents++;
     [NSApp postEvent:e atStart:NO];
 }
+// WebKit's older web view (WebHTMLView) has an -acceptsFirstMouse: too, and it is NO over a link. The application of a test
+// run is in the background, so Play Now on G5's start pages did nothing. As in firstMouseWhenAssumedActive, it is YES
+// with B32_ASSUME_ACTIVE. The class comes with WebKit, which may be loaded late.
+void webViewTakesFirstClick() {
+    static bool done = !getenv("B32_ASSUME_ACTIVE");
+    if (done) return;
+    Class view = objc_getClass("WebHTMLView");
+    if (!view) return;
+    done = true;
+    if (Method m = class_getInstanceMethod(view, @selector(acceptsFirstMouse:)))
+        method_setImplementation(m, imp_implementationWithBlock(^BOOL(NSView *, NSEvent *) { return YES; }));
+}
 void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta = nullptr);
 void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta) {
     NSWindow *w = mouseInputWindow();
@@ -192,8 +204,11 @@ void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta) {
     scriptedAt = NSMakePoint(content.origin.x + topLeft.x, NSScreen.screens.firstObject.frame.size.height - NSMaxY(content) + topLeft.y);
     if (type == NSEventTypeLeftMouseDown) scriptedDown = true;
     if (type == NSEventTypeLeftMouseUp) scriptedDown = false;
+    // As the window server numbers them: one more for each press, the same for its release.
+    static NSInteger pressNumber = 1000;
+    if (type == NSEventTypeLeftMouseDown || type == NSEventTypeRightMouseDown || type == NSEventTypeOtherMouseDown) pressNumber++;
     NSEvent *e = [NSEvent mouseEventWithType:type location:at modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
-                                windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1 pressure:type == NSEventTypeLeftMouseUp ? 0 : 1];
+                                windowNumber:w.windowNumber context:nil eventNumber:pressNumber clickCount:1 pressure:type == NSEventTypeLeftMouseUp ? 0 : 1];
     // The movement goes in the event itself, where -deltaX and -deltaY read it.
     if (CGEventRef cg = e.CGEvent ? CGEventCreateCopy(e.CGEvent) : nullptr) {
         CGEventSetIntegerValueField(cg, kCGMouseEventDeltaX, int64_t(delta.x));
@@ -207,6 +222,7 @@ void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta) {
         }
         CFRelease(cg);
     }
+    if (type == NSEventTypeLeftMouseDown) webViewTakesFirstClick();
     // B32_TRACE_EVENTS=1: the view a scripted press lands on, and the views above it, and whether the window is key.
     static const bool traceEvents = getenv("B32_TRACE_EVENTS") != nullptr;
     if (traceEvents && type == NSEventTypeLeftMouseDown) {
@@ -655,6 +671,15 @@ bool assumeKeyWindow(id receiver) {
 }
 }  // namespace
 B32_OVERRIDE_WHEN_SUPER(assumeKeyWindow, "isKeyWindow", "isMainWindow") { o.c.ret(1u); }
+// With it, a window that hides while another application is in front stays. Deep Voyage's was gone ten seconds into a test
+// run, though it went on drawing.
+namespace {
+bool assumeStaysVisible(id receiver) {
+    static const bool on = getenv("B32_ASSUME_ACTIVE") != nullptr;
+    return on && !object_isClass(receiver) && [receiver isKindOfClass:[NSWindow class]];
+}
+}  // namespace
+B32_OVERRIDE_WHEN_SUPER(assumeStaysVisible, "setHidesOnDeactivate:") { ((NSWindow *)o.receiver).hidesOnDeactivate = NO; }
 // The events the queue gives out, for the record of keys (GetKeys, the HID keyboard) and the HID mouse. A local monitor sees
 // an event only in -[NSApplication sendEvent:], and Unity 1.x's application class keeps a key press in play from its super's
 // (Phoenix Final's menu did not answer Return).
