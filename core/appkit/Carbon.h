@@ -170,7 +170,7 @@ bool showPortContext(Runtime &rt, CGContextRef ctx, bool last);
 // next flush (qddraw.mm): whether to keep it, the pixels it changed (its rectangle in the bitmap's rows from the top,
 // with the pixels there before it was drawn), and the drawing again, for one port or (0) every one.
 bool deferWindowText(CGContextRef ctx);
-void textDrawn(CGContextRef ctx, int x, int y, int width, int height, const std::vector<uint32_t> &before);
+void textDrawn(CGContextRef ctx, int x, int y, int width, int height, const std::vector<uint32_t> &before, const std::vector<uint32_t> &alone);
 void drawWindowText(Runtime &rt, GuestAddr port);
 // The release callbacks of data providers the guest made over its own bytes (CGDataProviderCreateWithData) whose host
 // providers have gone, called on this guest thread (coregraphics.mm): at the next such provider and at each event.

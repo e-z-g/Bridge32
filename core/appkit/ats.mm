@@ -1286,6 +1286,13 @@ B32_THUNK(_ATSUOffsetToPosition) {
     CTLineRef line = copyLine(c, it->second, kFromTextBeginning, kToTextEnd, &start);
     CGFloat ascent = 0;
     CTLineGetTypographicBounds(line, &ascent, nullptr, nullptr);
+    // A layout with no text has its style's height: the caret of an empty REALbasic field was a dot (Brain Tease II).
+    if (ascent <= 0 && !it->second.runs.empty())
+        if (auto s = styles.find(it->second.runs.front().style); s != styles.end()) {
+            CTFontRef font = copyStyleFont(s->second);
+            ascent = CTFontGetAscent(font);
+            CFRelease(font);
+        }
     double x = CTLineGetOffsetForStringIndex(line, CFIndex(offset >= start ? offset - start : 0), nullptr);
     CFRelease(line);
     int32_t caret[4] = {int32_t(std::lround(x * 65536)), 0, int32_t(std::lround(x * 65536)), int32_t(std::lround(-ascent * 65536))};
@@ -1461,9 +1468,12 @@ B32_THUNK(_ATSUTextDeleted) {
     count = std::min(count, end - at);  // kATSUToTextEnd too
     uint32_t stop = at + count;
     auto moved = [&](uint32_t place) { return place <= at ? place : place >= stop ? place - count : at; };
+    const Run last = layout.runs.empty() ? Run{} : layout.runs.back();
     std::erase_if(layout.runs, [&](const Run &r) {
         return count && !r.toEnd && r.length && r.offset >= at && r.offset + r.length <= stop;
     });
+    // With all of the text gone its style stays, for the characters typed next (Brain Tease II's fields became 12 points).
+    if (layout.runs.empty() && last.length) layout.runs.push_back({at, 0, last.style, false});
     for (Run &r : layout.runs) {
         uint32_t first = moved(r.offset);
         r.length = moved(r.offset + r.length) - first, r.offset = first;
@@ -1985,8 +1995,29 @@ B32_THUNK(_ATSUDrawText) {
                 }
             }
             CTLineDraw(line, context);
+            // The text alone, on nothing, for drawing it again: compared with the pixels before, a text drawn over itself has
+            // only its edges changed, and Brain Tease II's fields showed hollow digits.
+            std::vector<uint32_t> alone;
+            if (!before.empty()) {
+                alone.assign(before.size(), 0);
+                CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+                const uint32_t order = CGBitmapContextGetBitmapInfo(context) & kCGBitmapByteOrderMask;
+                if (CGContextRef own = CGBitmapContextCreate(alone.data(), size_t(bw), size_t(bh), 8, size_t(bw) * 4, space,
+                                                             order | uint32_t(kCGImageAlphaPremultipliedFirst))) {
+                    const CGPoint at = CGPointMake(xArg == kUsePenLocation ? 0 : fixed(xArg), yArg == kUsePenLocation ? 0 : fixed(yArg));
+                    CGContextTranslateCTM(own, -bx, -(CGFloat(CGBitmapContextGetHeight(context)) - by - bh));
+                    CGContextConcatCTM(own, ctm);
+                    CGContextClipToRect(own, CGContextGetClipBoundingBox(context));
+                    CGContextSetTextMatrix(own, flipped ? CGAffineTransformMakeScale(1, -1) : CGAffineTransformIdentity);
+                    CGContextSetTextPosition(own, at.x, at.y);
+                    CTLineDraw(line, own);
+                    CGContextFlush(own);
+                    CGContextRelease(own);
+                }
+                CGColorSpaceRelease(space);
+            }
             CGContextRestoreGState(context);
-            if (!before.empty()) b32::appkit::textDrawn(context, bx, by, bw, bh, before);
+            if (!before.empty()) b32::appkit::textDrawn(context, bx, by, bw, bh, before, alone);
             // B32_DUMP_GLYPHS=folder: each bitmap context drawn into this way saved as <n>_<x>_<y>.png afterwards.
             static const char *dumpFolder = getenv("B32_DUMP_GLYPHS");
             static int dumped = 0;

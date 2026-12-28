@@ -2619,6 +2619,7 @@ B32_THUNK(_InvalRgn) {
 }
 namespace b32::appkit {
 void qdEraseRect(Call &c, int top, int left, int bottom, int right);
+void qdThemeFrame(Call &c, GuestAddr rect, bool active);
 }
 namespace {
 }  // namespace
@@ -5594,10 +5595,16 @@ B32_THUNK(_GetControlFeatures) {
 }
 // OSStatus DrawThemeFocusRect(const Rect *, Boolean hasFocus): the focus ring isn't drawn here.
 B32_THUNK(_DrawThemeFocusRect) { c.ret(0); }
-// OSStatus DrawThemeEditTextFrame(const Rect *, ThemeDrawState): the frame isn't drawn here, as the focus ring.
+// OSStatus DrawThemeEditTextFrame(const Rect *, ThemeDrawState), DrawThemeListBoxFrame: a gray line just outside the rectangle.
+// Brain Tease II's three answer fields could not be seen without it.
 B32_THUNK(_DrawThemeEditTextFrame) {
-    c.args.ptr();
-    c.args.u32();
+    GuestAddr rect = c.args.ptr();
+    b32::appkit::qdThemeFrame(c, rect, c.args.u32() == 1);  // kThemeStateActive
+    c.ret(0);
+}
+B32_THUNK(_DrawThemeListBoxFrame) {
+    GuestAddr rect = c.args.ptr();
+    b32::appkit::qdThemeFrame(c, rect, c.args.u32() == 1);
     c.ret(0);
 }
 // OSStatus GetThemeButtonBackgroundBounds(const Rect *bounds, ThemeButtonKind, const ThemeButtonDrawInfo *, Rect *out):
@@ -5619,8 +5626,6 @@ B32_THUNK(_DrawThemeChasingArrows) { c.ret(0); }
 // SInt32 SendControlMessage(ControlRef, SInt16 message, void *param): no control definition procedure runs here, so
 // every message (RBAppearancePak sends kControlMsgIdle, 18) is answered with 0.
 B32_THUNK(_SendControlMessage) { c.ret(0); }
-// OSStatus DrawThemeListBoxFrame(const Rect *, ThemeDrawState): not drawn, as the focus ring above (Pyramid Tease).
-B32_THUNK(_DrawThemeListBoxFrame) { c.ret(0); }
 // OSStatus CopyThemeIdentifier(CFStringRef *): Aqua in the system's accent, blue or graphite (Appearance.h's
 // kThemeAppearanceAquaBlue and AquaGraphite; Qt 4 asks: Scrabble3D, QtMutatris).
 B32_THUNK(_CopyThemeIdentifier) {
@@ -7600,6 +7605,19 @@ B32_THUNK(_SendEventToEventTarget) {
             setParamBytes(text, kTextInputTextParam, unicodes->second.data(), unicodes->second.size());
             setParam<uint32_t>(text, kTextInputKeyEventParam, event);
             int32_t textResult = dispatchTo(text, target);
+            // Text the window's handlers leave alone goes to the control with the keyboard focus, as the standard window
+            // handler sent it (REALbasic's text fields: Brain Tease II).
+            if (textResult == kEventNotHandled)
+                for (auto &[handle, window] : windows) {
+                    if (window->target != target) continue;
+                    auto focus = keyboardFocus.find(handle);
+                    if (focus == keyboardFocus.end()) break;
+                    CControl *control = controlOf(focus->second);
+                    GuestAddr its = control ? control->target : 0;
+                    if (auto defined = definedControlTargets.find(focus->second); !its && defined != definedControlTargets.end()) its = defined->second;
+                    if (its) textResult = dispatchTo(text, its, false);
+                    break;
+                }
             if (getenv("B32_TRACE_EVENTS")) log("text input event for the dispatched key: %d", textResult);
             releaseEvent(c.rt, text);
         }

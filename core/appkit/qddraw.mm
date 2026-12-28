@@ -1267,6 +1267,22 @@ void qdDrawPicture(Call &c, GuestAddr picture, int top, int left, int bottom, in
 void qdInvertRect(Call &c, int top, int left, int bottom, int right) { drawShape(c, Verb::Invert, Shape::Rect, {top, left, bottom, right}); }
 void qdDrawText(Call &c, const std::string &text) { drawTextAtPen(c, macRoman(text.data(), text.size())); }
 void qdFrameRect(Call &c, int top, int left, int bottom, int right) { drawShape(c, Verb::Frame, Shape::Rect, {top, left, bottom, right}); }
+// The frame of a text field or list, a line of gray around the rectangle, the port's color and pen left as they were.
+void qdThemeFrame(Call &c, GuestAddr rect, bool active) {
+    const GuestAddr port = b32::appkit::currentQuickDrawPort();
+    if (!rect || !port) return;
+    const Rect16 r = readRect(c.mem, rect);
+    const PortState before = b32::appkit::portState(port);
+    b32::appkit::editPortState(port, [&](PortState &p) {
+        const PortState plain;
+        p.penHidden = 0, p.penWidth = p.penHeight = 1, p.penMode = plain.penMode, p.penPixPat = 0;
+        std::memcpy(p.penPattern, plain.penPattern, sizeof p.penPattern);
+        const uint16_t gray = active ? 0x8E8E : 0xC0C0;
+        p.fore = {gray, gray, gray};
+    });
+    drawShape(c, Verb::Frame, Shape::Rect, {int16_t(r.top - 1), int16_t(r.left - 1), int16_t(r.bottom + 1), int16_t(r.right + 1)});
+    b32::appkit::editPortState(port, [&](PortState &p) { p = before; });
+}
 void qdPaintRect(Call &c, int top, int left, int bottom, int right) { drawShape(c, Verb::Paint, Shape::Rect, {top, left, bottom, right}); }
 void qdFrameRoundRect(Call &c, int top, int left, int bottom, int right, int ow, int oh) {
     drawShape(c, Verb::Frame, Shape::RoundRect, {top, left, bottom, right}, ow, oh);
@@ -2824,6 +2840,7 @@ struct PendingText {
     int x, y, width, height;  // in the bitmap's rows, from the top
     std::vector<uint32_t> pixels;
     std::vector<uint8_t> changed;
+    int alphaByte = 0;
 };
 std::vector<PendingText> pendingText;
 void drawPendingText(GuestAddr port, CGContextRef only) {
@@ -2837,8 +2854,16 @@ void drawPendingText(GuestAddr port, CGContextRef only) {
         size_t rowBytes = CGBitmapContextGetBytesPerRow(it->context);
         for (int r = 0; base && r < it->height; r++) {
             auto *row = reinterpret_cast<uint32_t *>(base + size_t(it->y + r) * rowBytes) + it->x;
-            for (int i = 0; i < it->width; i++)
-                if (it->changed[size_t(r * it->width + i)]) row[i] = it->pixels[size_t(r * it->width + i)];
+            for (int i = 0; i < it->width; i++) {
+                const size_t k = size_t(r * it->width + i);
+                if (!it->changed[k]) continue;
+                // The text's own pixel over what is there now (premultiplied, its opacity in the byte that is first in ARGB).
+                auto *to = reinterpret_cast<uint8_t *>(row + i);
+                auto *from = reinterpret_cast<const uint8_t *>(&it->pixels[k]);
+                const int clear = 255 - from[it->alphaByte];
+                for (int b = 0; b < 4; b++)
+                    if (b != it->alphaByte) to[b] = uint8_t(std::min(255, from[b] + (to[b] * clear + 127) / 255));
+            }
         }
         CGContextRelease(it->context);
         it = pendingText.erase(it);
@@ -2877,18 +2902,56 @@ bool deferWindowText(CGContextRef ctx) {
     auto it = portContexts.find(ctx);
     return it != portContexts.end() && !isWorldPort(it->second) && currentQuickDrawPort() != it->second;
 }
-void textDrawn(CGContextRef ctx, int x, int y, int width, int height, const std::vector<uint32_t> &before) {
+void textDrawn(CGContextRef ctx, int x, int y, int width, int height, const std::vector<uint32_t> &before, const std::vector<uint32_t> &alone) {
     auto *base = static_cast<uint8_t *>(CGBitmapContextGetData(ctx));
     size_t rowBytes = CGBitmapContextGetBytesPerRow(ctx);
     if (!base) return;
     PendingText pending{ctx, 0, x, y, width, height, std::vector<uint32_t>(before.size()), std::vector<uint8_t>(before.size())};
+    const uint32_t order = CGBitmapContextGetBitmapInfo(ctx) & kCGBitmapByteOrderMask;
+    pending.alphaByte = order == kCGBitmapByteOrder32Little ? 3 : 0;
+    pending.pixels = alone;
+    // Text whose style has no color took the context's, which `alone` was drawn without: read from its most solid pixel that
+    // the drawing changed.
+    int best = 127;
+    size_t bestAt = 0;
+    const uint8_t *solid = nullptr;
+    for (int r = 0; r < height; r++) {
+        auto *row = reinterpret_cast<const uint32_t *>(base + size_t(y + r) * rowBytes) + x;
+        for (int i = 0; i < width; i++) {
+            const size_t k = size_t(r * width + i);
+            const int alpha = reinterpret_cast<const uint8_t *>(&alone[k])[pending.alphaByte];
+            if (alpha > best && row[i] != before[k]) best = alpha, bestAt = k, solid = reinterpret_cast<const uint8_t *>(row + i);
+        }
+    }
+    if (solid) {
+        auto *was = reinterpret_cast<const uint8_t *>(&before[bestAt]), *text = reinterpret_cast<const uint8_t *>(&alone[bestAt]);
+        int color[4] = {};
+        bool other = false;
+        for (int b = 0; b < 4; b++) {
+            if (b == pending.alphaByte) continue;
+            color[b] = std::clamp((solid[b] * 255 - was[b] * (255 - best)) / best, 0, 255);
+            other = other || std::abs(color[b] - text[b] * 255 / best) > 32;
+        }
+        if (other)
+            for (uint32_t &pixel : pending.pixels) {
+                auto *q = reinterpret_cast<uint8_t *>(&pixel);
+                for (int b = 0; b < 4; b++)
+                    if (b != pending.alphaByte) q[b] = uint8_t(color[b] * q[pending.alphaByte] / 255);
+            }
+    }
+    const std::vector<uint32_t> &own = pending.pixels;
     bool any = false;
     for (int r = 0; r < height; r++) {
         auto *row = reinterpret_cast<const uint32_t *>(base + size_t(y + r) * rowBytes) + x;
         for (int i = 0; i < width; i++) {
             size_t k = size_t(r * width + i);
-            pending.pixels[k] = row[i];
-            pending.changed[k] = row[i] != before[k];
+            auto *text = reinterpret_cast<const uint8_t *>(&own[k]), *now = reinterpret_cast<const uint8_t *>(row + i);
+            const int alpha = text[pending.alphaByte];
+            // A pixel the drawing left as it was, and that is not the text's color, was outside the clip.
+            bool same = true;
+            for (int b = 0; b < 4; b++)
+                if (b != pending.alphaByte) same = same && std::abs(now[b] * alpha / 255 - text[b]) < 24;
+            pending.changed[k] = alpha && (row[i] != before[k] || same || alpha < 16);
             any = any || pending.changed[k];
         }
     }
