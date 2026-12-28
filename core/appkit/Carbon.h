@@ -81,8 +81,9 @@ bool navSelectionPaths(b32::Call &c, GuestAddr desc, std::vector<std::string> &p
 // The same pointer in the frontmost window's content, from its top left, as B32_CLICKS gives it.
 bool scriptedContentPoint(double &x, double &y);
 // The program moved the pointer (CGWarpMouseCursorPosition): the next scripted event first takes a program that
-// moves a pointer of its own by the events' movement to a known place (appkit.mm's postMouse).
-void scriptedPointerWarped();
+// moves a pointer of its own by the events' movement to a known place (appkit.mm's postMouse). True in a run with scripted
+// input, where the scripted pointer moves to the screen point given and the Mac's stays.
+bool scriptedPointerWarped(double x, double y);
 // How many CGLLockContext calls of this thread have no CGLUnlockContext yet.
 int contextsLockedHere();
 // With B32_ASSUME_ACTIVE, once: every window of the application, hidden ones too, is announced as having become key

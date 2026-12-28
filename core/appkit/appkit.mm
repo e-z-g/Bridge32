@@ -128,6 +128,8 @@ bool isClearAt(NSWindow *w, NSPoint at) {
 bool scripted = false, scriptedDown = false;
 NSPoint scriptedAt;  // on the screen, from the main display's top left
 NSPoint scriptedContent;  // in the window's content, from its top left
+NSPoint scriptedAsked;    // the point last asked for, where scriptedContent is where the program put the pointer since
+NSPoint contentCorner;    // the content's top left on the screen, at the last scripted event
 // Set when the program moved the pointer itself (CGWarpMouseCursorPosition): a program that then moves a pointer of
 // its own by each event's movement keeps it where it read the pointer last, before the warp (PTK's captured mouse in
 // full screen, Avernum 6: read before its display was up, on the Mac's screen). The next scripted event first sends
@@ -200,8 +202,11 @@ void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta) {
             }
     }
     scripted = true;
-    scriptedContent = NSMakePoint(topLeft.x, topLeft.y);
-    scriptedAt = NSMakePoint(content.origin.x + topLeft.x, NSScreen.screens.firstObject.frame.size.height - NSMaxY(content) + topLeft.y);
+    scriptedContent = scriptedAsked = NSMakePoint(topLeft.x, topLeft.y);
+    contentCorner = NSMakePoint(content.origin.x, NSScreen.screens.firstObject.frame.size.height - NSMaxY(content));
+    scriptedAt = NSMakePoint(contentCorner.x + topLeft.x, contentCorner.y + topLeft.y);
+    // B32_TRACE_EVENTS=1: each scripted mouse event, and each place the program puts the pointer.
+    if (getenv("B32_TRACE_EVENTS")) log("scripted mouse event %d at %.0f,%.0f, moved %.0f,%.0f", int(type), topLeft.x, topLeft.y, delta.x, delta.y);
     if (type == NSEventTypeLeftMouseDown) scriptedDown = true;
     if (type == NSEventTypeLeftMouseUp) scriptedDown = false;
     // As the window server numbers them: one more for each press, the same for its release.
@@ -514,19 +519,29 @@ void scheduleInput(NSString *spec) {
 // A Unity player with its cursor locked puts the pointer in the middle once, disconnects it from the mouse and turns the
 // view by the movement. It has no pointer to find again, and the jump to the corner turned the view of Jason vs. Zombies
 // upside down.
-void b32::appkit::scriptedPointerWarped() {
+bool b32::appkit::scriptedPointerWarped(double x, double y) {
+    // Without scripted input the Mac's pointer moves. A test run never moves it, as someone may be using the Mac.
+    static const bool scriptedRun = getenv("B32_CLICKS") != nullptr;
+    if (!scriptedRun) return false;
     static const bool unity = [] {
         NSString *contents = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents"];
         for (NSString *data in @[ @"Data/mainData", @"Resources/Data/mainData" ])
             if ([NSFileManager.defaultManager fileExistsAtPath:[contents stringByAppendingPathComponent:data]]) return true;
         return false;
     }();
-    warpPending = !unity;
+    if (unity) return true;
+    warpPending = true;
+    if (scripted) {
+        scriptedAt = NSMakePoint(x, y);
+        scriptedContent = NSMakePoint(x - contentCorner.x, y - contentCorner.y);
+    }
+    if (getenv("B32_TRACE_EVENTS")) log("the program put the pointer at %.0f,%.0f", x, y);
+    return true;
 }
 bool b32::appkit::scriptedContentPoint(double &x, double &y) {
     if (!scripted) return false;
-    x = scriptedContent.x;
-    y = scriptedContent.y;
+    x = scriptedAsked.x;
+    y = scriptedAsked.y;
     return true;
 }
 // A press of the primary button, latched as the application takes it from its queue (a local monitor) until the next
@@ -2636,6 +2651,21 @@ B32_OVERRIDE_WHEN(isImageClass, "imageNamed:") {
     NSImage *image = name ? [(Class)o.receiver imageNamed:name] : nil;
     [image retain];
     o.c.ret(o.bridge.toGuest(image));
+}
+// +[NSSound soundNamed:]: a sound found by name stays, as the name table of the systems of the time held one, once for each sound. Hot Spot X
+// stores its sounds in globals and never retains them, and the sound was freed by the time a tile was placed.
+namespace {
+bool isSoundClass(id receiver) { return object_isClass(receiver) && [(Class)receiver isSubclassOfClass:[NSSound class]]; }
+char namedSoundKey;
+}  // namespace
+B32_OVERRIDE_WHEN(isSoundClass, "soundNamed:") {
+    NSString *name = o.bridge.toHost(o.args.ptr());
+    NSSound *sound = name ? [(Class)o.receiver soundNamed:name] : nil;
+    if (sound && !objc_getAssociatedObject(sound, &namedSoundKey)) {
+        objc_setAssociatedObject(sound, &namedSoundKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [sound retain];
+    }
+    o.c.ret(o.bridge.toGuest(sound));
 }
 // -[CATextLayer setFont:] and -font: a CFTypeRef, declared const void *, which the general path would pass as an address in guest
 // memory. A CTFont, CGFont, NSFont or the font's name (Soundboard).

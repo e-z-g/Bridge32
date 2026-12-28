@@ -120,8 +120,8 @@ B32_THUNK(_CGDisplayScreenSize) {
 B32_THUNK(_CGWarpMouseCursorPosition) {
     float x = c.args.structFloat();  // a CGPoint passed by value
     CGPoint point = CGPointMake(x, c.args.structFloat());
-    appkit::scriptedPointerWarped();
-    c.ret(CGWarpMouseCursorPosition(appkit::gameScreenPoint(point)));
+    point = appkit::gameScreenPoint(point);
+    c.ret(appkit::scriptedPointerWarped(point.x, point.y) ? kCGErrorSuccess : CGWarpMouseCursorPosition(point));
 }
 // The old event status driver (10.5 event_status_driver.h) and IOHIDLib.h's acceleration calls (Bug Defender saves
 // the mouse's acceleration and sets its own). The handle is a number; the acceleration is read from the user's
@@ -158,8 +158,8 @@ B32_THUNK(_IOHIDSetAccelerationWithKey) {
 B32_THUNK(_IOHIDSetMouseLocation) {
     c.args.u32();
     int x = c.args.i32(), y = c.args.i32();
-    appkit::scriptedPointerWarped();
-    CGWarpMouseCursorPosition(appkit::gameScreenPoint(CGPointMake(x, y)));
+    CGPoint point = appkit::gameScreenPoint(CGPointMake(x, y));
+    if (!appkit::scriptedPointerWarped(point.x, point.y)) CGWarpMouseCursorPosition(point);
     c.ret(0);
 }
 // CGError CGSetLocalEventsSuppressionInterval(CFTimeInterval): how long the mouse stays still after
@@ -213,7 +213,10 @@ B32_THUNK(_CGGetLastMouseDelta) {
 B32_THUNK(_CGDisplayMoveCursorToPoint) {
     uint32_t display = c.args.u32();
     float x = c.args.structFloat();
-    c.ret(CGDisplayMoveCursorToPoint(display, appkit::gameScreenPoint(CGPointMake(x, c.args.structFloat()))));
+    CGPoint point = appkit::gameScreenPoint(CGPointMake(x, c.args.structFloat()));
+    CGRect bounds = CGDisplayBounds(display);
+    if (appkit::scriptedPointerWarped(bounds.origin.x + point.x, bounds.origin.y + point.y)) return c.ret(kCGErrorSuccess);
+    c.ret(CGDisplayMoveCursorToPoint(display, point));
 }
 
 #if defined(B32_GUEST_BIG_ENDIAN)

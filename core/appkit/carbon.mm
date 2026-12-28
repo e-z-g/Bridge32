@@ -1199,8 +1199,8 @@ B32_THUNK(_CGEventPost) {
     auto event = (CGEventRef)c.rt.bridge().toHost(c.args.ptr());
     if (!event) return;
     if (CGEventGetType(event) == kCGEventMouseMoved) {
-        b32::appkit::scriptedPointerWarped();
-        CGWarpMouseCursorPosition(b32::appkit::gameScreenPoint(CGEventGetLocation(event)));
+        CGPoint point = b32::appkit::gameScreenPoint(CGEventGetLocation(event));
+        if (!b32::appkit::scriptedPointerWarped(point.x, point.y)) CGWarpMouseCursorPosition(point);
         return;
     }
     log("CGEventPost: an event of type %u isn't posted to the system", unsigned(CGEventGetType(event)));

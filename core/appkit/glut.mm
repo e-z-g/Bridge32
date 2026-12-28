@@ -739,7 +739,7 @@ B32_THUNK(_glutWarpPointer) {
     NSPoint inWindow = [w->view convertPoint:NSMakePoint(x, y) toView:nil];
     NSPoint screen = [w->window convertPointToScreen:inWindow];
     CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
-    CGWarpMouseCursorPosition(CGPointMake(screen.x, top - screen.y));
+    if (!b32::appkit::scriptedPointerWarped(screen.x, top - screen.y)) CGWarpMouseCursorPosition(CGPointMake(screen.x, top - screen.y));
     CGAssociateMouseAndMouseCursorPosition(true);
 }
 
