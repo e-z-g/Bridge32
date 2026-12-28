@@ -988,11 +988,12 @@ B32_THUNK(_DMRegisterExtendedNotifyProc) {
 }
 // CGDirectDisplayID CVDisplayLinkGetCurrentCGDisplay(CVDisplayLinkRef) (1112 episode 03)
 B32_THUNK(_CVDisplayLinkGetCurrentCGDisplay) { c.ret(CVDisplayLinkGetCurrentCGDisplay(linkArg(c))); }
-// uint32_t CGShieldingWindowID(CGDirectDisplayID): the host no longer has it; kCGNullWindowID (0), the window
-// Bridge32 shows a captured display in being AppKit's (TurboRacing).
+// uint32_t CGShieldingWindowID(CGDirectDisplayID): the window that covers a captured display, and kCGNullWindowID (0) when
+// none is captured. The host has neither. ShiVa3D asks it whether the game is full screen, and with 0 there it read no mouse
+// button in AmericansVsAliens, which captures the displays and hides its window. TurboRacing, in a window, has 0.
 B32_THUNK(_CGShieldingWindowID) {
     c.args.u32();
-    c.ret(0);
+    c.ret(displayCaptures > 0 ? 0x7FFFFFF0u : 0u);
 }
 B32_THUNK(_CVDisplayLinkSetCurrentCGDisplayFromOpenGLContext) {
     CVDisplayLinkRef link = linkArg(c);
