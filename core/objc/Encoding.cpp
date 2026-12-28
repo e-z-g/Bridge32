@@ -27,6 +27,11 @@ bool isGeometryStruct(const std::string &name) {
 // Fixes up the ambiguous codes inside a struct once its name is known.
 void markStruct(Type &t) {
     bool geometry = isGeometryStruct(t.name);
+    // CMTime, which has no name in an encoding: its value and epoch are int64_t on both sides, not NSInteger. A movie
+    // track's -insertTimeRange:ofTrack:atTime:error: has two of them before the track (Dream Meanies).
+    if (t.fields.size() == 4 && t.fields[0].code == 'q' && t.fields[1].code == 'i' && t.fields[2].code == 'I' &&
+        t.fields[3].code == 'q')
+        t.fields[0].wide = t.fields[3].wide = true;
     for (auto &f : t.fields) {
         if (geometry && f.code == 'd') f.cgfloat = true;
         if (f.isStruct()) markStruct(f);

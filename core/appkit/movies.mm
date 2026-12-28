@@ -1709,11 +1709,25 @@ B32_THUNK(_QTTimeCompare) {
 // host's, and its pixels are in guest memory when QTVisualContextCopyImageForTime made it (Armado).
 namespace {
 CVPixelBufferRef guestPixelBuffer(Call &c) { return (CVPixelBufferRef)c.rt.bridge().toHost(c.args.ptr()); }
+// A buffer the host made (a decoded frame of an AVAssetReader) has its pixels outside guest memory. While it is locked,
+// the guest has a copy of them, which goes back at the unlock unless the lock was for reading only.
+std::mutex pixelCopiesLock;
+std::unordered_map<CVPixelBufferRef, GuestAddr> pixelCopies;
 }  // namespace
 B32_THUNK(_CVPixelBufferGetBaseAddress) {
     CVPixelBufferRef buffer = guestPixelBuffer(c);
-    void *base = buffer ? CVPixelBufferGetBaseAddress(buffer) : nullptr;
-    c.ret(base ? c.mem.guestAddrOf(base) : 0);
+    auto *base = static_cast<uint8_t *>(buffer ? CVPixelBufferGetBaseAddress(buffer) : nullptr);
+    if (!base) return c.ret(0);
+    const uint8_t *guest = c.mem.ptr<uint8_t>(0);
+    if (base >= guest && base < guest + (uint64_t(1) << 32)) return c.ret(c.mem.guestAddrOf(base));
+    std::lock_guard<std::mutex> guard(pixelCopiesLock);
+    GuestAddr &copy = pixelCopies[buffer];
+    if (!copy) {
+        size_t size = CVPixelBufferGetBytesPerRow(buffer) * CVPixelBufferGetHeight(buffer);
+        copy = c.heap.alloc(uint32_t(size));
+        if (copy) std::memcpy(c.mem.ptr<void>(copy), base, size);
+    }
+    c.ret(copy);
 }
 B32_THUNK(_CVPixelBufferGetBytesPerRow) { c.ret(uint32_t(CVPixelBufferGetBytesPerRow(guestPixelBuffer(c)))); }
 B32_THUNK(_CVPixelBufferGetWidth) { c.ret(uint32_t(CVPixelBufferGetWidth(guestPixelBuffer(c)))); }
@@ -1725,7 +1739,18 @@ B32_THUNK(_CVPixelBufferLockBaseAddress) {
 }
 B32_THUNK(_CVPixelBufferUnlockBaseAddress) {
     CVPixelBufferRef buffer = guestPixelBuffer(c);
-    c.ret(uint32_t(CVPixelBufferUnlockBaseAddress(buffer, c.args.u32())));
+    uint32_t flags = c.args.u32();
+    {
+        std::lock_guard<std::mutex> guard(pixelCopiesLock);
+        if (auto it = pixelCopies.find(buffer); it != pixelCopies.end()) {
+            void *base = CVPixelBufferGetBaseAddress(buffer);
+            if (base && it->second && !(flags & kCVPixelBufferLock_ReadOnly))
+                std::memcpy(base, c.mem.ptr<void>(it->second), CVPixelBufferGetBytesPerRow(buffer) * CVPixelBufferGetHeight(buffer));
+            if (it->second) c.heap.free(it->second);
+            pixelCopies.erase(it);
+        }
+    }
+    c.ret(uint32_t(CVPixelBufferUnlockBaseAddress(buffer, flags)));
 }
 B32_THUNK(_CVPixelBufferRelease) {
     if (CVPixelBufferRef buffer = guestPixelBuffer(c)) CFRelease(buffer);

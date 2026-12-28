@@ -415,6 +415,20 @@ B32_THUNK(_CMTimeMultiply) {
     CMTime a = cmtime(c);
     returnTime(c, out, CMTimeMultiply(a, c.args.i32()));
 }
+// The frames of an AVAssetReader (Dream Meanies' films). Get rule: the image belongs to the sample.
+B32_THUNK(_CMSampleBufferGetPresentationTimeStamp) {
+    StructResult out(c, 24);
+    auto sample = (CMSampleBufferRef)c.rt.bridge().toHost(c.args.ptr());
+    returnTime(c, out, sample ? CMSampleBufferGetPresentationTimeStamp(sample) : kCMTimeInvalid);
+}
+B32_THUNK(_CMSampleBufferGetImageBuffer) {
+    auto sample = (CMSampleBufferRef)c.rt.bridge().toHost(c.args.ptr());
+    c.ret(sample ? c.rt.bridge().toGuest((id)CMSampleBufferGetImageBuffer(sample)) : 0);
+}
+B32_THUNK(_CMSampleBufferInvalidate) {
+    auto sample = (CMSampleBufferRef)c.rt.bridge().toHost(c.args.ptr());
+    c.ret(uint32_t(sample ? CMSampleBufferInvalidate(sample) : kCMSampleBufferError_RequiredParameterMissing));
+}
 B32_THUNK(_CMTimeCompare) {
     CMTime a = cmtime(c);
     c.ret(uint32_t(CMTimeCompare(a, cmtime(c))));
