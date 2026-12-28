@@ -1313,13 +1313,37 @@ B32_THUNK(_glCompileShader) {
     glGetShaderInfoLog(shader, GLsizei(info.size()), nullptr, info.data());
     log("shader %u compiled %s\n%s\n--- log:\n%s", shader, status ? "ok" : "FAILED", source.c_str(), info.c_str());
 }
+// Unity 3's water reads the picture behind it, a color texture, with a shadow lookup: "TXP R0.xyz, R0, texture[4], SHADOW2D;".
+// The drivers of the time gave the texture's color, and Apple Silicon's gives 0, so the water was black (Wake Up Clone). A
+// comparison has one value, so a lookup written to several components is for a color, and becomes a plain 2D one.
+namespace {
+std::string withColorLookups(std::string text) {
+    static const char kShadow[] = ", SHADOW2D";
+    for (size_t at = text.find(kShadow); at != std::string::npos; at = text.find(kShadow, at + 1)) {
+        size_t start = text.find_last_of(";\n", at);
+        start = start == std::string::npos ? 0 : start + 1;
+        const size_t dot = text.find('.', start), comma = text.find(',', start);
+        if (dot == std::string::npos || dot > comma) continue;  // the whole register, which may be either
+        size_t end = dot + 1;
+        while (end < text.size() && std::strchr("xyzwrgba", text[end])) end++;
+        if (end - dot - 1 < 2) continue;
+        text.replace(at, sizeof kShadow - 1, ", 2D");
+    }
+    return text;
+}
+}  // namespace
 // void glProgramStringARB(GLenum target, GLenum format, GLsizei len, const void *string): an assembly program; with
 // B32_TRACE_SHADERS its text, and the GL's error position and message when it is refused.
 B32_THUNK(_glProgramStringARB) {
     GLenum target = c.args.u32(), format = c.args.u32();
     GLsizei length = c.args.i32();
     GuestAddr text = c.args.ptr();
-    glProgramStringARB(target, format, length, c.mem.ptr<void>(text));
+    if (std::string source(c.mem.ptr<char>(text), size_t(length)); source.find("SHADOW2D") != std::string::npos) {
+        source = withColorLookups(std::move(source));
+        glProgramStringARB(target, format, GLsizei(source.size()), source.data());
+    } else {
+        glProgramStringARB(target, format, length, c.mem.ptr<void>(text));
+    }
     b32::gl::retinaProgramString(target, c.mem.ptr<char>(text), size_t(length));
     static const bool trace = getenv("B32_TRACE_SHADERS") != nullptr;
     if (!trace) return;
