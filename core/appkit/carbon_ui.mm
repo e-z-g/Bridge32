@@ -7425,6 +7425,62 @@ B32_THUNK(_RunCurrentEventLoop) {
 }
 
 // OSStatus ReceiveNextEvent(count, list, timeout (double), pull, EventRef *out)
+// The events a ReceiveNextEvent with a list of types passed over: they stay in the queue, for the next pull that asks for
+// them. Bubble Trouble X asks between frames for kEventAppDeactivated (2) alone and tests only the kind, and paused on the
+// kEventMouseUp (2) of the click that started its game.
+namespace {
+std::deque<PumpedEvent> passedOver;
+std::pair<uint32_t, uint32_t> classAndKind(const PumpedEvent &event) {
+    if (event.mouse) {
+        auto at = events.find(event.mouse);
+        return at == events.end() ? std::pair<uint32_t, uint32_t>{0, 0} : std::pair<uint32_t, uint32_t>{at->second->cls, at->second->kind};
+    }
+    static const uint32_t kKeys[] = {kKeyDown, kKeyUp, kKeyRepeat};
+    if (event.what <= 2) return {kClassMouse, event.what == 1 ? kMouseDown : kMouseUp};
+    return {kClassKeyboard, event.what <= 5 ? kKeys[event.what - 3] : 0};
+}
+// The oldest event passed over, else the next from AppKit.
+PumpedEvent pumpQueued(double seconds) {
+    if (passedOver.empty()) return pumpOne(seconds);
+    PumpedEvent event = passedOver.front();
+    passedOver.pop_front();
+    return event;
+}
+// The next event of the types asked (any, with none), within `seconds`.
+PumpedEvent pumpTyped(Call &c, const std::vector<std::pair<uint32_t, uint32_t>> &types, double seconds) {
+    if (types.empty()) return pumpQueued(seconds);
+    auto asked = [&](const PumpedEvent &event) { return std::find(types.begin(), types.end(), classAndKind(event)) != types.end(); };
+    for (auto at = passedOver.begin(); at != passedOver.end(); ++at)
+        if (asked(*at)) {
+            PumpedEvent event = *at;
+            passedOver.erase(at);
+            return event;
+        }
+    const double end = NSProcessInfo.processInfo.systemUptime + seconds;
+    for (int pulls = 0; pulls < 256; pulls++) {
+        PumpedEvent event = pumpOne(std::max(0.0, end - NSProcessInfo.processInfo.systemUptime));
+        if (!event.valid && !event.mouse) {
+            if (seconds <= 0 || NSProcessInfo.processInfo.systemUptime >= end) return event;
+            continue;
+        }
+        if (asked(event)) return event;
+        // Moves are one event, the last, as the Event Manager joins them; the oldest go when nothing pulls them.
+        const auto kind = classAndKind(event);
+        const bool move = kind.first == kClassMouse && (kind.second == kMouseMoved || kind.second == kMouseDragged);
+        if ((move && !passedOver.empty() && classAndKind(passedOver.back()) == kind)) {
+            if (passedOver.back().mouse) releaseEvent(c.rt, passedOver.back().mouse);
+            passedOver.back() = event;
+        } else {
+            passedOver.push_back(event);
+        }
+        if (passedOver.size() > 64) {
+            if (passedOver.front().mouse) releaseEvent(c.rt, passedOver.front().mouse);
+            passedOver.pop_front();
+        }
+    }
+    return {};
+}
+}  // namespace
 B32_THUNK(_ReceiveNextEvent) {
     b32::appkit::drawWindowText(c.rt, 0);
     b32::appkit::releaseProviderData(c);
@@ -7437,10 +7493,13 @@ B32_THUNK(_ReceiveNextEvent) {
     // class and ID ('evcl', 'evid'), when the program has a handler for it and takes that type. REALbasic converts it
     // with ConvertEventRefToEventRecord and hands it to AEProcessAppleEvent, and shows its first window from the
     // handler: Motor Pants!'s window was made and never shown, its title bar grey over a black content.
-    bool takesAppleEvents = typeCount == 0 || !typeList;
+    std::vector<std::pair<uint32_t, uint32_t>> types;
     for (uint32_t i = 0; i < typeCount && typeList; i++)
-        if (c.mem.read<uint32_t>(typeList + i * 8) == kClassAppleEvent && c.mem.read<uint32_t>(typeList + i * 8 + 4) == 1)
-            takesAppleEvents = true;
+        types.push_back({c.mem.read<uint32_t>(typeList + i * 8), c.mem.read<uint32_t>(typeList + i * 8 + 4)});
+    auto asks = [&](uint32_t cls, uint32_t kind) {
+        return types.empty() || std::find(types.begin(), types.end(), std::pair<uint32_t, uint32_t>{cls, kind}) != types.end();
+    };
+    const bool takesAppleEvents = asks(kClassAppleEvent, 1), takesUpdates = asks(kClassWindow, kWindowUpdate);
     if (takesAppleEvents && launchEventDue()) {
         launchEventDelivered = true;
         GuestAddr handle = makeEvent(c.rt, kClassAppleEvent, 1);
@@ -7452,9 +7511,9 @@ B32_THUNK(_ReceiveNextEvent) {
     }
     // What the user did, else a window to be updated (kEventWindowUpdate, its window the direct object: REALbasic
     // draws its windows on it), else wait.
-    PumpedEvent event = pumpOne(0);
+    PumpedEvent event = pumpTyped(c, types, 0);
     uint32_t updating = 0;
-    if (!event.valid && !event.mouse && takeUpdateEvent(c, updating)) {
+    if (!event.valid && !event.mouse && takesUpdates && takeUpdateEvent(c, updating)) {
         GuestAddr handle = makeEvent(c.rt, kClassWindow, kWindowUpdate);
         setParam<uint32_t>(handle, kDirectObject, updating);
         if (out) c.mem.write<uint32_t>(out, handle);
@@ -7465,8 +7524,8 @@ B32_THUNK(_ReceiveNextEvent) {
     // wait failed with eventLoopTimedOutErr at once and it logged an error each time). An update due ends the wait too.
     if (!event.valid && !event.mouse && timeout < 0) {
         while (!event.valid && !event.mouse) {
-            event = pumpOne(0.1);
-            if (!event.valid && !event.mouse && takeUpdateEvent(c, updating)) {
+            event = pumpTyped(c, types, 0.1);
+            if (!event.valid && !event.mouse && takesUpdates && takeUpdateEvent(c, updating)) {
                 GuestAddr handle = makeEvent(c.rt, kClassWindow, kWindowUpdate);
                 setParam<uint32_t>(handle, kDirectObject, updating);
                 if (out) c.mem.write<uint32_t>(out, handle);
@@ -7475,7 +7534,7 @@ B32_THUNK(_ReceiveNextEvent) {
             }
         }
     }
-    if (!event.valid && !event.mouse) event = pumpOne(std::max(timeout, 0.0));
+    if (!event.valid && !event.mouse) event = pumpTyped(c, types, std::max(timeout, 0.0));
     if (event.mouse) {
         if (out) c.mem.write<uint32_t>(out, event.mouse);
         else releaseEvent(c.rt, event.mouse);
@@ -7526,7 +7585,7 @@ PumpedEvent pumpClassic(Call &c, double seconds) {
         return event;
     }
     // What the user did, else an update event.
-    event = pumpOne(0);
+    event = pumpQueued(0);
     if (event.valid || event.mouse) return event;
     // A window with the standard window handler has its update answered by it (kEventWindowUpdate to the window, else
     // kEventWindowDrawContent, the update region emptied as EndUpdate does), and WaitNextEvent never returns it: Jane's
@@ -7623,8 +7682,10 @@ bool fillEvent(Call &c, GuestAddr record, double seconds, bool highLevel = true)
     // gives a WaitNextEvent program when it comes to the front, at its start too, and when it goes to the background.
     // No Gravity waits in a loop of WaitNextEvent and Delay until a resume event says it is in front, and had none
     // (10 December 2026).
+    // A test run in the background (B32_ASSUME_ACTIVE) counts as in front: Bubble Trouble X pauses after a suspend event.
     static bool toldActive = false;
-    bool active = NSApp.isActive;
+    static const bool assumeFront = getenv("B32_ASSUME_ACTIVE") != nullptr;
+    bool active = assumeFront || NSApp.isActive;
     if (active != toldActive) {
         toldActive = active;
         event.valid = true, event.what = 15, event.message = 0x01000000u | (active ? 1u : 0u), event.where = globalMouse();
@@ -7684,7 +7745,7 @@ B32_THUNK(_WaitNextEvent) {
 B32_THUNK(_GetOSEvent) {
     uint16_t mask = uint16_t(c.args.u32());
     GuestAddr record = c.args.ptr();
-    PumpedEvent event = pumpOne(0);
+    PumpedEvent event = pumpQueued(0);
     if (event.mouse) releaseEvent(c.rt, event.mouse);
     bool wanted = event.valid && (mask & (1u << event.what));
     NSPoint where = event.valid ? event.where : globalMouse();

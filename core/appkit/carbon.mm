@@ -2802,9 +2802,10 @@ B32_THUNK(_GetCurrentThread) {
     c.ret(0);
 }
 B32_THUNK(_SameProcess) {
-    c.args.ptr();
-    c.args.ptr();
-    c.mem.write<uint8_t>(c.args.ptr(), 1);
+    GuestAddr one = c.args.ptr(), other = c.args.ptr(), out = c.args.ptr();
+    if (!one || !other || !out) return c.ret(uint32_t(-50));
+    bool same = c.mem.read<uint32_t>(one) == c.mem.read<uint32_t>(other) && c.mem.read<uint32_t>(one + 4) == c.mem.read<uint32_t>(other + 4);
+    c.mem.write<uint8_t>(out, same ? 1 : 0);
     c.ret(0);
 }
 // OSErr GetFrontProcess(ProcessSerialNumber *): the guest's own process (GetCurrentProcess's {0, 2}) while it is
@@ -2812,7 +2813,7 @@ B32_THUNK(_SameProcess) {
 B32_THUNK(_GetFrontProcess) {
     if (GuestAddr psn = c.args.ptr()) {
         __block bool active = false;
-        b32::appkit::onMainThread(^{ active = NSApp.isActive; });
+        b32::appkit::onMainThread(^{ active = getenv("B32_ASSUME_ACTIVE") || NSApp.isActive; });
         c.mem.write<uint32_t>(psn, 0);
         c.mem.write<uint32_t>(psn + 4, active ? 2 : 0);
     }

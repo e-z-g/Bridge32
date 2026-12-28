@@ -223,7 +223,36 @@ bool ensureQueue(Channel *ch, Format format) {
 }
 
 OSErr enqueueSamples(Channel *ch, Format format, GuestAddr samples, uint32_t frames, uint32_t bits, bool bigEndian,
-                     bool unsignedSamples, int doubleBuffer);
+                     bool unsignedSamples, int doubleBuffer, const std::vector<int16_t> *decoded = nullptr);
+
+// IMA 4:1 ('ima4'), as QuickTime has it: each packet has 34 bytes for each channel, one channel after another, for 64
+// frames. The first two bytes, big-endian, have the sample to start from (its top nine bits) and the step's index (the
+// low seven), and the other 32 have two 4-bit codes each, the low one first.
+std::vector<int16_t> decodeIMA4(const uint8_t *in, uint32_t packets, uint32_t channels) {
+    static const int steps[89] = {
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107,
+        118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
+        1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894,
+        6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+        32767};
+    static const int moves[8] = {-1, -1, -1, -1, 2, 4, 6, 8};
+    std::vector<int16_t> out(size_t(packets) * 64 * channels);
+    for (uint32_t packet = 0; packet < packets; packet++)
+        for (uint32_t channel = 0; channel < channels; channel++, in += 34) {
+            int head = in[0] << 8 | in[1], sample = int16_t(head & 0xFF80), index = std::min(head & 0x7F, 88);
+            for (uint32_t i = 0; i < 64; i++) {
+                int code = i & 1 ? in[2 + i / 2] >> 4 : in[2 + i / 2] & 15, step = steps[index];
+                int change = step >> 3;
+                if (code & 1) change += step >> 2;
+                if (code & 2) change += step >> 1;
+                if (code & 4) change += step;
+                sample = std::clamp(code & 8 ? sample - change : sample + change, -32768, 32767);
+                index = std::clamp(index + moves[code & 7], 0, 88);
+                out[(size_t(packet) * 64 + i) * channels + channel] = int16_t(sample);
+            }
+        }
+    return out;
+}
 
 // bufferCmd: the header's samples, as 16-bit native integers, onto the channel's queue.
 OSErr playBuffer(Channel *ch, GuestAddr header) {
@@ -247,6 +276,12 @@ OSErr playBuffer(Channel *ch, GuestAddr header) {
         if (encode == kCmpSH) {
             uint32_t type = mem.read<uint32_t>(header + 40);
             int16_t compression = mem.read<int16_t>(header + 56);
+            // The header counts packets. Bubble Trouble X has its music so, with the identifier fixedCompression.
+            if (type == 'ima4') {
+                if (!format.channels || format.channels > 8 || frames > 1u << 24) return kBadFormat;
+                std::vector<int16_t> decoded = decodeIMA4(mem.ptr<const uint8_t>(samples), frames, format.channels);
+                return enqueueSamples(ch, format, 0, frames * 64, 16, false, false, -1, &decoded);
+            }
             if (compression != 0 && compression != -1) {  // notCompressed, fixedCompression
                 static bool warned = false;
                 if (!warned) log("Sound Manager: compressed sound (id %d) isn't played", compression), warned = true;
@@ -266,10 +301,10 @@ OSErr playBuffer(Channel *ch, GuestAddr header) {
     return enqueueSamples(ch, format, samples, frames, bits, bigEndian, unsignedSamples, -1);
 }
 
-// `frames` frames of samples at `samples` onto the channel's queue as 16-bit native integers; `doubleBuffer` is
+// `decoded`, or `frames` frames of samples at `samples`, onto the channel's queue as 16-bit native integers; `doubleBuffer` is
 // SndPlayDoubleBuffer's buffer they came from, or -1.
 OSErr enqueueSamples(Channel *ch, Format format, GuestAddr samples, uint32_t frames, uint32_t bits, bool bigEndian,
-                     bool unsignedSamples, int doubleBuffer) {
+                     bool unsignedSamples, int doubleBuffer, const std::vector<int16_t> *decoded) {
     GuestMemory &mem = memory();
     if (!format.channels || format.channels > 8 || !(bits == 8 || bits == 16) || format.rate <= 0) return kBadFormat;
     if (!frames) return noErr;
@@ -279,7 +314,9 @@ OSErr enqueueSamples(Channel *ch, Format format, GuestAddr samples, uint32_t fra
     AudioQueueBufferRef buffer = nullptr;
     if (AudioQueueAllocateBuffer(ch->queue, bytes, &buffer) != noErr) return kBadFormat;
     auto *out = static_cast<int16_t *>(buffer->mAudioData);
-    if (bits == 16) {
+    if (decoded) {
+        std::memcpy(out, decoded->data(), bytes);
+    } else if (bits == 16) {
         std::memcpy(out, mem.ptr<const uint8_t>(samples), bytes);  // as bytes: the order is settled below
         if (bigEndian)
             for (uint32_t i = 0; i < count; i++) out[i] = int16_t(__builtin_bswap16(uint16_t(out[i])));

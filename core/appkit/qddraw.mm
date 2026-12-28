@@ -904,7 +904,9 @@ void blitImage(const Surface &s, const std::vector<uint32_t> &image, int w, int 
 }
 
 // Reads a bits opcode (0x90, 0x91, 0x98, 0x99, 0x9A, 0x9B) at the reader and draws it.
-bool pictureBits(Reader &rd, int op, const Surface &s, const PictureMap &map, const PortState &st) {
+// `drawn`: where the QuickTime image just before was drawn, or null. A one-bit image over the same place is the stand-in for a
+// Mac without QuickTime ("QuickTime and a Photo - JPEG decompressor are needed to see this picture"), and is only read past.
+bool pictureBits(Reader &rd, int op, const Surface &s, const PictureMap &map, const PortState &st, const Rect16 *drawn = nullptr) {
     bool direct = op == 0x9A || op == 0x9B, region = op & 1, packed = op != 0x90 && op != 0x91;
     if (direct) rd.skip(4);  // baseAddr
     int rb = rd.u16();
@@ -986,6 +988,8 @@ bool pictureBits(Reader &rd, int op, const Surface &s, const PictureMap &map, co
         }
     }
     if (!rd.ok()) return false;
+    if (drawn && pixelSize == 1 && dst.top == drawn->top && dst.left == drawn->left && dst.bottom == drawn->bottom && dst.right == drawn->right)
+        return true;
     blitImage(s, image, w, h, bounds, src, dst, hasMask ? &mask : nullptr, map, mode & 0x7F, rgbOf(st.back));
     return true;
 }
@@ -1020,7 +1024,8 @@ bool matteOf(GuestAddr base, uint32_t &rgb) {
 // matteSize, matteRect, mode, srcRect, accuracy, maskSize, the matte's description and data, the mask region, then
 // the ImageDescription (idSize at 0, dataSize at 44) and the image's data. Images ImageIO reads (PNG, JPEG, TIFF,
 // GIF...) are drawn, at the matrix's scale and offset; others are left out. REALbasic stores its pictures so.
-void pictureQuickTime(const uint8_t *p, size_t size, const Surface &s, const PictureMap &map, uint32_t backRgb) {
+// True when the image was drawn, with its place in the picture's coordinates in `at`.
+bool pictureQuickTime(const uint8_t *p, size_t size, const Surface &s, const PictureMap &map, uint32_t backRgb, Rect16 &at) {
     Reader rd{p, size};
     rd.u16();  // version
     int32_t m[9];
@@ -1041,7 +1046,7 @@ void pictureQuickTime(const uint8_t *p, size_t size, const Surface &s, const Pic
     }
     size_t desc = rd.at;
     uint32_t idSize = rd.u32();
-    if (!rd.ok() || idSize < 86 || desc + idSize > size) return;
+    if (!rd.ok() || idSize < 86 || desc + idSize > size) return false;
     Reader dr{p + desc, idSize};
     dr.skip(44);
     uint32_t dataSize = dr.u32();
@@ -1054,7 +1059,7 @@ void pictureQuickTime(const uint8_t *p, size_t size, const Surface &s, const Pic
     if (!image) {
         static bool told = false;
         if (!told) log("DrawPicture: a '%.4s' QuickTime image not decoded", reinterpret_cast<const char *>(p + desc + 4)), told = true;
-        return;
+        return false;
     }
     int w = int(CGImageGetWidth(image)), h = int(CGImageGetHeight(image));
     std::vector<uint32_t> pixels(size_t(w) * size_t(h), backRgb);
@@ -1086,10 +1091,11 @@ void pictureQuickTime(const uint8_t *p, size_t size, const Surface &s, const Pic
     if (src.right <= src.left || src.bottom <= src.top) src = {0, 0, h, w};
     // The matrix: Fixed scale at [0][0] and [1][1], offset at [2][0] and [2][1] (rotation is not drawn).
     double sx = m[0] / 65536.0, sy = m[4] / 65536.0, tx = m[6] / 65536.0, ty = m[7] / 65536.0;
-    Rect16 at{int(std::lround(src.top * sy + ty)), int(std::lround(src.left * sx + tx)), int(std::lround(src.bottom * sy + ty)),
-              int(std::lround(src.right * sx + tx))};
+    at = Rect16{int(std::lround(src.top * sy + ty)), int(std::lround(src.left * sx + tx)), int(std::lround(src.bottom * sy + ty)),
+                int(std::lround(src.right * sx + tx))};
     int blitMode = (mode & 0x7F) == 64 ? 0 : (mode & 0x7F);
     blitImage(target, pixels, w, h, Rect16{0, 0, h, w}, src, at, hasMask ? &mask : nullptr, map, blitMode, backRgb);
+    return true;
 }
 
 // Draws a picture (PicHandle) into the current port's dstRect. Version 2 pictures (and version 1 bits): their
@@ -1120,11 +1126,14 @@ void drawPictureOn(Call &c, GuestAddr handle, Rect16 dst, Surface &s, const Port
     if (!v1 && !v2) return;
     rd.at = v2 ? 14 : 12;
     uint32_t foreRgb = rgbOf(st.fore), backRgb = rgbOf(st.back);
-    Rect16 lastRect{0, 0, 0, 0};
+    Rect16 lastRect{0, 0, 0, 0}, imageRect{0, 0, 0, 0};
+    bool imageBefore = false;  // the opcode before was a QuickTime image, drawn at imageRect
     auto mapped = [&](Rect16 r) { return Rect16{map.y(r.top), map.x(r.left), map.y(r.bottom), map.x(r.right)}; };
     for (int guard = 0; guard < 100000 && rd.at < rd.size; guard++) {
         if (v2 && (rd.at & 1)) rd.at++;
         int op = v2 ? rd.u16() : rd.u8();
+        const bool afterImage = imageBefore;
+        imageBefore = false;
         switch (op) {
         case 0x1A: case 0x1B: {  // RGBFgCol, RGBBkCol
             uint32_t r = uint32_t(rd.u16()) >> 8, g = uint32_t(rd.u16()) >> 8, b = uint32_t(rd.u16()) >> 8;
@@ -1141,7 +1150,7 @@ void drawPictureOn(Call &c, GuestAddr handle, Rect16 dst, Surface &s, const Port
         case 0x8200: case 0x8201: {  // a QuickTime image, compressed or not
             uint32_t length = rd.u32();
             size_t start = rd.at;
-            if (op == 0x8200 && start + length <= rd.size) pictureQuickTime(rd.p + start, length, s, map, backRgb);
+            if (op == 0x8200 && start + length <= rd.size) imageBefore = pictureQuickTime(rd.p + start, length, s, map, backRgb, imageRect);
             rd.at = start + length;
             break;
         }
@@ -1160,7 +1169,7 @@ void drawPictureOn(Call &c, GuestAddr handle, Rect16 dst, Surface &s, const Port
         case 0x29: case 0x2A: rd.skip(1), rd.skip(size_t(rd.u8())); break;
         case 0x2B: rd.skip(2), rd.skip(size_t(rd.u8())); break;
         case 0x90: case 0x91: case 0x98: case 0x99: case 0x9A: case 0x9B:
-            if (!pictureBits(rd, op, s, map, st)) goto done;
+            if (!pictureBits(rd, op, s, map, st, afterImage ? &imageRect : nullptr)) goto done;
             break;
         default: {
             static std::mutex lock;
