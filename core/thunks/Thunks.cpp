@@ -155,6 +155,10 @@ static bool servedInHook(const std::string &symbol) {
         "_pthread_mutex_unlock", "_sinf", "_cosf", "_tanf", "_asinf", "_acosf", "_atanf", "_atan2f", "_sqrtf",
         "_floorf", "_ceilf", "_powf", "_fmodf", "_expf", "_logf", "_sin", "_cos", "_tan", "_asin", "_acos", "_atan",
         "_atan2", "_sqrt", "_floor", "_ceil", "_pow", "_fmod", "_exp", "_log",
+        // Python's: errno around each piece of arithmetic, its checks of a result, and the signal its interpreter lock
+        // gives as it is let go. A third of the calls Intestinvaders makes in a race.
+        "___error", "_modf", "_finite", "___isfinited", "___isnand", "___isinfd", "_isnan", "_isinf", "_hypot", "_ldexp",
+        "_frexp", "_fabs", "_rint", "_strrchr", "_strcasecmp", "_pthread_cond_signal",
     };
     return on && arch::kServesInHook && (names.count(symbol) || glStateCall(symbol));
 }
