@@ -1694,7 +1694,9 @@ B32_THUNK(___strncat_chk) {
 }
 B32_THUNK(___memmove_chk) {
     GuestAddr dst = c.args.ptr(), src = c.args.ptr();
-    std::memmove(hostChars(c, dst), hostChars(c, src), c.args.u32());
+    uint32_t size = c.args.u32();
+    std::memmove(hostChars(c, dst), hostChars(c, src), size);
+    c.cpu.hostWrote(dst, size);
     c.ret(dst);
 }
 // int __snprintf_chk(char *s, size_t maxlen, int flag, size_t slen, const char *format, ...)

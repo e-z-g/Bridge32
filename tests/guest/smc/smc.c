@@ -3,6 +3,8 @@
 // here is a way of getting that wrong and running stale code.
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include <strings.h>
 
 #define PAGE 4096
 
@@ -83,6 +85,22 @@ int main(void) {
         __asm__ volatile("movq %1, %%xmm0\n\tmovq %%xmm0, %0" : "=m"(*(volatile uint64_t *)(start - 3)) : "m"(eight)
                          : "xmm0");
         expect("8-byte write over the page's end", run(start), i * 7);
+    }
+
+    // Code copied over older code by the library's copy calls, as JavaScriptCore puts its compiled functions in place.
+    uint8_t made[64];
+    volatile size_t size = FN_SIZE;  // not a constant, or the compiler stores the bytes itself
+    volatile uint8_t *copied = page + 3 * PAGE;
+    for (uint32_t i = 1; i < 500; i++) {
+        emit(made, i);
+        memcpy((void *)copied, made, size);
+        expect("code put there by memcpy", run(copied), i);
+        emit(made, i * 3);
+        memmove((void *)copied, made, size);
+        expect("code put there by memmove", run(copied), i * 3);
+        emit(made, i * 5);
+        bcopy(made, (void *)copied, size);
+        expect("code put there by bcopy", run(copied), i * 5);
     }
 
     if (failures) {

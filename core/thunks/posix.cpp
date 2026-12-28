@@ -151,6 +151,9 @@ B32_THUNK(_fcntl) {
 
 namespace b32 {
 std::string hfsName(const char *path) {
+    // A null path of the program's is the start of its 4 GB here, which nothing backs. Its Mac answers -1 (EFAULT), and
+    // the empty name gives -1 (ENOENT). Free Pascal's FileExists passes one to access for an empty name (Scrabble3D).
+    if ((reinterpret_cast<uintptr_t>(path) & 0xFFFFFFFF) < 0x1000) return "";
     const unsigned char *p = reinterpret_cast<const unsigned char *>(path);
     size_t n = std::strlen(path);
     auto validAt = [&](size_t i) -> size_t {  // the length of a valid UTF-8 sequence at i, else 0

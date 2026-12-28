@@ -23,6 +23,7 @@
 
 // unicorn-env.patch
 extern "C" void *uc_b32_env(uc_engine *uc);
+extern "C" const uint8_t *uc_b32_code_pages(uc_engine *uc);
 
 namespace b32 {
 
@@ -134,6 +135,7 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
     uint32_t mxcsr = 0x1F80;
     check(uc_reg_write(uc_, UC_X86_REG_MXCSR, &mxcsr), "mxcsr");
     findRegisters();
+    codePages_ = uc_b32_code_pages(uc_);
     uc_hook sysenter;
     check(uc_hook_add(uc_, &sysenter, UC_HOOK_INSN, reinterpret_cast<void *>(onSysenter), this, 1, 0,
                       UC_X86_INS_SYSENTER),
@@ -630,6 +632,19 @@ void UnicornCpu::findRegisters() {
     else log("unicorn's CPU state is not laid out as expected: registers through uc_reg_read");
 }
 
+// Algodoo Play's JavaScriptCore copies each function it compiles into place with memcpy, over older ones, and the
+// engine went on with its translation of the older code.
+void UnicornCpu::hostWrote(uint32_t addr, uint32_t size) {
+    if (!codePages_ || !size) return;
+    for (uint32_t page = addr >> 12, last = uint32_t(std::min<uint64_t>(uint64_t(addr) + size - 1, 0xFFFFFFFF) >> 12);; page++) {
+        if (codePages_[page]) {
+            uc_ctl_remove_cache(uc_, addr, uint64_t(addr) + size);
+            return;
+        }
+        if (page == last) return;
+    }
+}
+
 // A call served without leaving the emulator: the stub put its index in eax (arch::writeThunkStub's inHook).
 // Unicorn goes on past the sysenter, to the stub's ret, with the registers the call wrote.
 void UnicornCpu::onSysenter(uc_struct *, void *self) {
@@ -775,6 +790,22 @@ uint32_t UnicornCpu::runUntilSvc() {
             if (raiseMachException(2, 1, 0, 6)) continue;
             uint8_t bytes[8] = {};
             if (mem().isMapped(eip) && mem().isMapped(eip + 7)) std::memcpy(bytes, mem().ptr<uint8_t>(eip), 8);
+            // The code before it and the stack, for code a program makes as it runs, which no file has.
+            std::string code, stack;
+            char word[16];
+            for (GuestAddr at = eip - 64; at < eip + 32; at++)
+                if (mem().isMapped(at)) {
+                    snprintf(word, sizeof word, at == eip ? "|%02x" : " %02x", mem().read<uint8_t>(at));
+                    code += word;
+                }
+            for (GuestAddr at = reg(ESP) - 32; at < reg(ESP) + 96; at += 4)
+                if (mem().isMapped(at)) {
+                    snprintf(word, sizeof word, at == reg(ESP) ? " |%x" : " %x", mem().read<uint32_t>(at));
+                    stack += word;
+                }
+            log("code from 0x%08x:%s", eip - 64, code.c_str());
+            log("stack from esp - 32:%s; eax %x ebx %x ecx %x edx %x esi %x edi %x ebp %x", stack.c_str(), reg(EAX),
+                reg(EBX), reg(ECX), reg(EDX), reg(ESI), reg(EDI), reg(EBP));
             fatal("invalid guest instruction at 0x%08x: %02x %02x %02x %02x %02x %02x %02x %02x (esp=0x%08x)", eip,
                   bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], reg(ESP));
         }

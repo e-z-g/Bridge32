@@ -23,6 +23,7 @@ public:
     std::vector<uint8_t> saveState() override;
     void restoreState(const std::vector<uint8_t> &state) override;
     void setStoppedEip(uint32_t value) override;
+    void hostWrote(uint32_t addr, uint32_t size) override;
 
     // For the engine's unmapped-memory hook.
     bool mapAroundForHook(uint64_t address);
@@ -53,6 +54,7 @@ private:
     uint16_t fptag() const;
 
     uc_struct *uc_ = nullptr;
+    const uint8_t *codePages_ = nullptr;  // a byte for each guest page, set where the engine has translated code
     uint64_t *regs_ = nullptr;  // the engine's general registers and EIP, in place (see findRegisters)
     std::vector<uint8_t> mapped_;  // one bit per host page mapped into this engine
     GuestAddr gdt_ = 0;

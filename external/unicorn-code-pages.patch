@@ -1,0 +1,50 @@
+uc_b32_code_pages hands out the marks unicorn-direct-memory has for pages with
+translated code, for Bridge32's memcpy and memmove: they write guest memory in
+the host, where the engine sees no store, so code copied over older code ran as
+the older code (JavaScriptCore's in Algodoo Play). Applied by CMakeLists.txt at
+configure time.
+
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -413,6 +413,7 @@
+     bool no_exit_request; // Disable check_exit_request temporarily. A
+                           // workaround to treat the IT block as a whole block.
+     bool init_done;       // Whether the initialization is done.
++    uint8_t *b32_code_pages; // B32_CODE_PAGES: a byte for each guest page, set when it has translated code
+ 
+     sigjmp_buf jmp_bufs[UC_MAX_NESTED_LEVEL]; // To support nested uc_emu_start
+     int nested_level;                         // Current nested_level
+diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -274,6 +274,7 @@
+         p->b32_read = map + B32_PAGE_COUNT;
+         p->b32_code = map + 2 * B32_PAGE_COUNT;
+     }
++    env_cpu(env)->uc->b32_code_pages = p->b32_code; /* B32_CODE_PAGES */
+ }
+ 
+ void b32_pages_free(CPUState *cpu)
+diff --git a/uc.c b/uc.c
+--- a/uc.c
++++ b/uc.c
+@@ -706,6 +706,18 @@
+     return uc->init_done && uc->cpu ? uc->cpu->env_ptr : NULL;
+ }
+ 
++/*
++ * B32_CODE_PAGES: a byte for each 4 KB page of the guest, set while the engine may
++ * have translated code of that page. Bridge32 writes guest memory itself in memcpy,
++ * which no store of the engine sees, and drops the translations there when it is
++ * set. NULL if direct memory is off.
++ */
++UNICORN_EXPORT
++const uint8_t *uc_b32_code_pages(uc_engine *uc)
++{
++    return uc->init_done ? uc->b32_code_pages : NULL;
++}
++
+ UNICORN_EXPORT
+ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
+ {

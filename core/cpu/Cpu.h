@@ -73,6 +73,9 @@ public:
     // a JIT drops what it compiled there. Writes the guest makes itself are noticed without this; bytes put there
     // from the host side are not.
     virtual void codeChanged(uint32_t addr, uint32_t size) { (void)addr, (void)size; }
+    // Bytes a host copy (memcpy) put at [addr, addr + size). On x86, new code needs no call before it runs, so an i386
+    // engine drops the translations it has there. Cheap where it has none.
+    virtual void hostWrote(uint32_t addr, uint32_t size) { (void)addr, (void)size; }
 
     // The word a method stub (arch::writeMethodStub) left for its thunk.
     virtual uint32_t stubContext() const = 0;

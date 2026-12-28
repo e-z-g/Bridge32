@@ -305,14 +305,18 @@ B32_THUNK(_strdup) {
 B32_THUNK(_memcpy) {
     GuestAddr dst = c.args.ptr();
     GuestAddr src = c.args.ptr();
-    std::memcpy(hostPtr(c, dst), hostPtr(c, src), c.args.u32());
+    uint32_t size = c.args.u32();
+    std::memcpy(hostPtr(c, dst), hostPtr(c, src), size);
+    c.cpu.hostWrote(dst, size);
     c.ret(dst);
 }
 
 B32_THUNK(_memmove) {
     GuestAddr dst = c.args.ptr();
     GuestAddr src = c.args.ptr();
-    std::memmove(hostPtr(c, dst), hostPtr(c, src), c.args.u32());
+    uint32_t size = c.args.u32();
+    std::memmove(hostPtr(c, dst), hostPtr(c, src), size);
+    c.cpu.hostWrote(dst, size);
     c.ret(dst);
 }
 
@@ -339,7 +343,9 @@ B32_THUNK(_memset_s) {
 }
 B32_THUNK(___memcpy_chk) {
     GuestAddr dst = c.args.ptr(), src = c.args.ptr();
-    std::memcpy(hostPtr(c, dst), hostPtr(c, src), c.args.u32());
+    uint32_t size = c.args.u32();
+    std::memcpy(hostPtr(c, dst), hostPtr(c, src), size);
+    c.cpu.hostWrote(dst, size);
     c.ret(dst);
 }
 B32_THUNK(___memset_chk) {

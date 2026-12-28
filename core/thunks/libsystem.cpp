@@ -527,7 +527,9 @@ B32_THUNK(_strncat) {
 B32_THUNK(_bcopy) {
     GuestAddr src = c.args.ptr();
     GuestAddr dst = c.args.ptr();
-    std::memmove(c.mem.ptr<void>(dst), c.mem.ptr<void>(src), c.args.u32());
+    uint32_t size = c.args.u32();
+    std::memmove(c.mem.ptr<void>(dst), c.mem.ptr<void>(src), size);
+    c.cpu.hostWrote(dst, size);
 }
 B32_THUNK(_memset_pattern16) {
     GuestAddr dst = c.args.ptr();
