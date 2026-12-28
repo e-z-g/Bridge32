@@ -1530,7 +1530,7 @@ GuestAddr keyboardDevice(Call &c) {
     if (!device) {
         static const char *const kDevice[] = {
             nullptr, "_b32hid_QueryInterface", "_b32hid_AddRef", "_b32hid_Release",
-            "_b32hid_unsupported", "_b32hid_null", "_b32hid_unsupported", "_b32hid_null",  // async source, port
+            "_b32hidq_createAsyncEventSource", "_b32hidq_getAsyncEventSource", "_b32hid_unsupported", "_b32hid_null",  // async source, port
             "_b32hid_success", "_b32hid_success", "_b32hid_success",                     // open, close, setRemovalCallback
             "_b32hid_getElementValue", "_b32hid_unsupported", "_b32hid_getElementValue",   // get, set, query
             "_b32hid_success", "_b32hid_success",                                          // start, stop all queues
@@ -1583,6 +1583,17 @@ struct HidQueue {
     bool started = false;
     std::set<uint32_t> cookies;
     std::deque<HidEvent> events;
+    // The callout setEventCallout gave, made from the run loop that has the queue's source (createAsyncEventSource).
+    CFRunLoopSourceRef source = nullptr;
+    std::set<CFRunLoopRef> loops;
+    GuestAddr callback = 0, target = 0, refcon = 0;
+    void add(const HidEvent &event) {
+        if (depth && events.size() >= depth) events.pop_front();
+        events.push_back(event);
+        if (!source) return;
+        CFRunLoopSourceSignal(source);
+        for (CFRunLoopRef loop : loops) CFRunLoopWakeUp(loop);
+    }
 };
 std::mutex hidQueueLock;
 std::map<GuestAddr, HidQueue> hidQueues;
@@ -1603,8 +1614,7 @@ void noteHidKey(unsigned short code, bool down) {
     std::lock_guard guard(hidQueueLock);
     for (auto &[self, q] : hidQueues) {
         if (!q.started || !q.cookies.count(cookie)) continue;
-        if (q.depth && q.events.size() >= q.depth) q.events.pop_front();
-        q.events.push_back({cookie, down ? 1 : 0, now});
+        q.add({cookie, down ? 1 : 0, now});
     }
 }
 }  // namespace b32::appkit
@@ -1617,8 +1627,7 @@ uint32_t hidMouseButtons = 0;
 void queueHidValue(uint32_t cookie, int32_t value, uint64_t now) {  // under hidQueueLock
     for (auto &[self, q] : hidQueues) {
         if (!q.started || !q.cookies.count(cookie)) continue;
-        if (q.depth && q.events.size() >= q.depth) q.events.pop_front();
-        q.events.push_back({cookie, value, now});
+        q.add({cookie, value, now});
     }
 }
 void noteHidMouse(NSEvent *event) {
@@ -1694,16 +1703,77 @@ void startHidMouse() {
 B32_THUNK(_b32hid_allocQueue) {
     static const char *const kQueue[] = {
         nullptr, "_b32hid_QueryInterface", "_b32hid_AddRef", "_b32hid_Release",
-        "_b32hid_unsupported", "_b32hid_null", "_b32hid_unsupported", "_b32hid_null",  // async source, port
+        "_b32hidq_createAsyncEventSource", "_b32hidq_getAsyncEventSource", "_b32hid_unsupported", "_b32hid_null",  // async source, port
         "_b32hidq_create", "_b32hidq_dispose", "_b32hidq_addElement", "_b32hidq_removeElement",
         "_b32hidq_hasElement", "_b32hidq_start", "_b32hidq_stop", "_b32hidq_getNextEvent",
-        "_b32hid_unsupported", "_b32hid_unsupported",  // setEventCallout, getEventCallout
+        "_b32hidq_setEventCallout", "_b32hid_unsupported",  // setEventCallout, getEventCallout
     };
     GuestAddr queue = makeComObject(c, kQueue, sizeof kQueue / sizeof *kQueue);
     b32::appkit::keyIsDown(0);  // the key monitor, on the first call
     std::lock_guard guard(hidQueueLock);
     hidQueues[queue];
     c.ret(queue);
+}
+// IOReturn createAsyncEventSource(void *self, CFRunLoopSourceRef *source), CFRunLoopSourceRef getAsyncEventSource(void
+// *self) and IOReturn setEventCallout(void *self, IOHIDCallbackFunction, void *target, void *refcon). The callout is
+// void (*)(void *target, IOReturn result, void *refcon, void *sender), the sender the queue, on the thread whose run loop has
+// the source (StepMania's keyboard, on a thread of its own). A device's source is one that is never signalled.
+namespace {
+GuestAddr hidSelf(const void *info) { return GuestAddr(reinterpret_cast<uintptr_t>(info)); }
+void hidCallout(void *info) {
+    GuestAddr self = hidSelf(info), callback = 0, target = 0, refcon = 0;
+    {
+        std::lock_guard guard(hidQueueLock);
+        if (HidQueue *q = hidQueue(self); q && !q->events.empty()) callback = q->callback, target = q->target, refcon = q->refcon;
+    }
+    if (callback) Runtime::threadCpu().call(callback, {target, 0, refcon, self});
+}
+CFRunLoopSourceRef hidSource(GuestAddr self) {
+    CFRunLoopSourceContext context{};
+    context.info = reinterpret_cast<void *>(uintptr_t(self));
+    context.perform = hidCallout;
+    context.schedule = [](void *info, CFRunLoopRef loop, CFRunLoopMode) {
+        std::lock_guard guard(hidQueueLock);
+        if (HidQueue *q = hidQueue(hidSelf(info))) q->loops.insert(loop);
+    };
+    context.cancel = [](void *info, CFRunLoopRef loop, CFRunLoopMode) {
+        std::lock_guard guard(hidQueueLock);
+        if (HidQueue *q = hidQueue(hidSelf(info))) q->loops.erase(loop);
+    };
+    return CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &context);
+}
+std::map<GuestAddr, CFRunLoopSourceRef> hidDeviceSources;  // under hidQueueLock
+}  // namespace
+B32_THUNK(_b32hidq_createAsyncEventSource) {
+    GuestAddr self = c.args.ptr(), out = c.args.ptr();
+    CFRunLoopSourceRef source;
+    {
+        std::lock_guard guard(hidQueueLock);
+        HidQueue *q = hidQueue(self);
+        CFRunLoopSourceRef &slot = q ? q->source : hidDeviceSources[self];
+        if (!slot) slot = hidSource(self);
+        source = slot;
+    }
+    CFRetain(source);
+    if (out) c.mem.write<uint32_t>(out, bridge(c).toGuest((id)source));
+    c.ret(0);
+}
+B32_THUNK(_b32hidq_getAsyncEventSource) {
+    GuestAddr self = c.args.ptr();
+    CFRunLoopSourceRef source = nullptr;
+    {
+        std::lock_guard guard(hidQueueLock);
+        if (HidQueue *q = hidQueue(self)) source = q->source;
+        else if (auto it = hidDeviceSources.find(self); it != hidDeviceSources.end()) source = it->second;
+    }
+    c.ret(source ? bridge(c).toGuest((id)source) : 0);
+}
+B32_THUNK(_b32hidq_setEventCallout) {
+    GuestAddr self = c.args.ptr(), callback = c.args.ptr(), target = c.args.ptr(), refcon = c.args.ptr();
+    std::lock_guard guard(hidQueueLock);
+    HidQueue *q = hidQueue(self);
+    if (q) q->callback = callback, q->target = target, q->refcon = refcon;
+    c.ret(q ? 0 : uint32_t(kUnsupported));
 }
 // IOReturn create(void *self, UInt32 flags, UInt32 depth)
 B32_THUNK(_b32hidq_create) {
@@ -1718,8 +1788,15 @@ B32_THUNK(_b32hidq_create) {
 // IOReturn dispose(void *self)
 B32_THUNK(_b32hidq_dispose) {
     GuestAddr self = c.args.ptr();
-    std::lock_guard guard(hidQueueLock);
-    if (HidQueue *q = hidQueue(self)) *q = HidQueue{};
+    CFRunLoopSourceRef source = nullptr;
+    {
+        std::lock_guard guard(hidQueueLock);
+        if (HidQueue *q = hidQueue(self)) source = q->source, *q = HidQueue{};
+    }
+    if (source) {
+        CFRunLoopSourceInvalidate(source);  // its cancel callback uses the lock
+        CFRelease(source);
+    }
     c.ret(0);
 }
 // IOReturn addElement(void *self, IOHIDElementCookie, UInt32 flags), removeElement(void *self, cookie)

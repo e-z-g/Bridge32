@@ -300,6 +300,7 @@ B32_THUNK(_AudioHardwareGetProperty) {
     case kAudioHardwarePropertyDevices:
     case kAudioHardwarePropertyDefaultOutputDevice: value = kDevice; break;
     case kAudioHardwarePropertyDefaultInputDevice: value = kAudioDeviceUnknown; break;
+    case kAudioHardwarePropertyRunLoop: value = c.rt.bridge().toGuest((id)CFRunLoopGetMain()); break;
     default:
         logUnknown(property);
         c.ret(uint32_t(kUnknownProperty));
@@ -336,6 +337,8 @@ bool objectProperty(Call &c, uint32_t object, GuestAddr address, std::vector<uin
         case kAudioHardwarePropertyDefaultOutputDevice:
         case kAudioHardwarePropertyDefaultSystemOutputDevice: word(kDevice); return true;
         case kAudioHardwarePropertyDefaultInputDevice: word(kAudioDeviceUnknown); return true;
+        // The HAL's run loop, where it sends its notices: the main thread's (StepMania made no sound without an answer).
+        case kAudioHardwarePropertyRunLoop: word(c.rt.bridge().toGuest((id)CFRunLoopGetMain())); return true;
         }
         logUnknown(selector);
         return false;
