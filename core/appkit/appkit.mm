@@ -8,6 +8,7 @@
 
 #include "core/Log.h"
 #include "core/appkit/Carbon.h"
+#include "core/appkit/ClassicUI.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
 #include "core/objc/Dispatch.h"
@@ -383,6 +384,11 @@ void scheduleInput(NSString *spec) {
         // mN,I: item I (from 1) of the menu bar's Nth menu (the application menu is 0) chosen, as a click there would,
         // through the menu's own action (a program's menus in the Mac's menu bar: core/appkit/carbon_ui.mm); the bar's
         // titles are logged.
+        if ([what hasPrefix:@"p"]) {  // pN: item N of the next pop-up menu the program shows
+            const int item = [what substringFromIndex:1].intValue;
+            after(when, ^{ b32::appkit::scriptedMenuItem(item); });
+            continue;
+        }
         if ([what hasPrefix:@"m"]) {
             NSArray<NSString *> *at = [[what substringFromIndex:1] componentsSeparatedByString:@","];
             if (at.count != 2) continue;

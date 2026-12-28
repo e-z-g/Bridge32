@@ -68,6 +68,7 @@ void qdTextBox(Call &c, const std::string &text, int top, int left, int bottom, 
 // update region emptied (EndUpdate), the front window (FrontWindow).
 void b32_getMouseLocal(b32::Call &c, b32::GuestAddr out);
 bool b32_buttonDown(b32::Call &c);
+void b32_localToGlobal(int &v, int &h);
 void b32_drawPicture(b32::Call &c, b32::GuestAddr pic, b32::GuestAddr rect);
 void b32_endUpdate(b32::Call &c, b32::GuestAddr window);
 b32::GuestAddr b32_frontWindow(b32::Call &c);
@@ -167,6 +168,8 @@ struct Control {
     // (ControlButtonTextPlacement: normally 0, right of the picture 1, left 2, below 3, above 4).
     GuestAddr picture = 0;
     int graphicAlignment = 0, textPlacement = 0;
+    int16_t menuID = 0, titleWidth = 0;  // a pop-up menu's (NewControl's min and max)
+    int32_t viewSize = 0;  // SetControlViewSize's: how much of a scroll bar's range shows, for the length of its thumb
 };
 std::unordered_map<GuestAddr, Control> controls;
 
@@ -194,9 +197,13 @@ void classicKind(int procID, int &kind, int &variant) {
     case 368: case 374: case 375: kind = 0, variant = 0; break;
     case 369: case 371: kind = 0, variant = 1; break;
     case 370: case 372: kind = 0, variant = 2; break;
+    case 384: case 386: kind = 1, variant = procID & 2; break;  // kControlScrollBarProc, kControlScrollBarLiveProc
     }
 }
 constexpr int kProgressKind = 5, kLittleArrowsKind = 6;  // kControlProgressBarProc 80, kControlLittleArrowsProc 96
+constexpr int kPopupKind = 63, kPopupButtonKind = 25;  // popupMenuProc 1008, kControlPopupButtonProc 400
+bool isPopup(int kind) { return kind == kPopupKind || kind == kPopupButtonKind; }
+constexpr int kMenuPart = 2;  // kControlMenuPart
 constexpr int kUpPart = 20, kDownPart = 21;  // kControlUpButtonPart, kControlDownButtonPart
 constexpr int kSliderKind = 3, kSeparatorKind = 9, kGroupBoxKind = 10, kImageWellKind = 11;  // kControlImageWellProc 176  // kControlSliderProc 48, kControlSeparatorLineProc 144, kControlGroupBoxTextTitleProc 160
 
@@ -207,6 +214,100 @@ template <typename F> void inGrey(F draw) {
     b32::appkit::editPortState(port, [](b32::appkit::PortState &s) { s.fore = b32::appkit::QDColor{0x8888, 0x8888, 0x8888}; });
     draw();
     b32::appkit::editPortState(port, [&](b32::appkit::PortState &s) { s.fore = before; });
+}
+
+// Draws with the port's colours set, and set back after.
+template <typename F> void inColors(uint16_t fore, uint16_t back, F draw) {
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    const b32::appkit::PortState before = b32::appkit::portState(port);
+    b32::appkit::editPortState(port, [&](b32::appkit::PortState &s) {
+        s.fore = b32::appkit::QDColor{fore, fore, fore}, s.back = b32::appkit::QDColor{back, back, back};
+    });
+    draw();
+    b32::appkit::editPortState(port, [&](b32::appkit::PortState &s) { s.fore = before.fore, s.back = before.back; });
+}
+
+// A control's value (0), minimum (1) or maximum (2) in 32 bits: its record has 16, and the ends of those stand for a larger one.
+int32_t wholeValue(Call &c, GuestAddr ctl, const Control &info, int which) {
+    GuestAddr p = ctlRec(c, ctl);
+    const int32_t kept = which == 0 ? info.value : which == 1 ? info.minimum : info.maximum;
+    const int32_t v = c.mem.read<int16_t>(p + (which == 0 ? kValue : which == 1 ? kMin : kMax));
+    return (v == 32767 && kept > v) || (v == -32768 && kept < v) ? kept : v;
+}
+
+// A scroll bar's parts, along its longer side from its start: an arrow at each end, the thumb between them (its length by the
+// view size, else square) and the areas that move by a page before and after it. Without a range there is no thumb.
+constexpr int kPageUpPart = 22, kPageDownPart = 23, kThumbPart = 129;  // kAppearancePartPageUpArea, ...PageDownArea, ...Indicator
+struct ScrollBar {
+    R r;
+    bool vertical = false, live = false;
+    int length = 0, arrow = 0, thumb = 0, thumbAt = 0;  // thumbAt from the bar's start; thumb 0 without one
+    int64_t value = 0, min = 0, max = 0;
+    int track() const { return length - 2 * arrow; }
+    int along(int v, int h) const { return vertical ? v - r.top : h - r.left; }
+    R part(int from, int to) const { return vertical ? R{r.top + from, r.left, r.top + to, r.right} : R{r.top, r.left + from, r.bottom, r.left + to}; }
+    int hit(int v, int h) const {
+        if (max <= min || !r.contains(v, h)) return 0;
+        const int at = along(v, h);
+        if (at < arrow) return kUpPart;
+        if (at >= length - arrow) return kDownPart;
+        if (!thumb) return 0;
+        return at < thumbAt ? kPageUpPart : at >= thumbAt + thumb ? kPageDownPart : kThumbPart;
+    }
+    // The value with the thumb's start at a point along the bar.
+    int64_t valueAt(int start) const {
+        const int span = track() - thumb;
+        if (span <= 0) return value;
+        const int64_t from = std::clamp(start - arrow, 0, span);
+        return min + (from * (max - min) + span / 2) / span;
+    }
+};
+ScrollBar scrollBarOf(Call &c, GuestAddr ctl, const Control &info) {
+    ScrollBar b;
+    b.r = readR(c.mem, ctlRec(c, ctl) + kRect);
+    const int height = b.r.bottom - b.r.top, width = b.r.right - b.r.left;
+    b.vertical = height > width;
+    b.live = info.procID == 386 || info.procID == 26;
+    b.length = std::max(height, width);
+    b.arrow = std::min(std::min(height, width), b.length / 2);
+    b.value = wholeValue(c, ctl, info, 0), b.min = wholeValue(c, ctl, info, 1), b.max = wholeValue(c, ctl, info, 2);
+    if (b.max <= b.min || b.track() < 12) return b;
+    const int64_t range = b.max - b.min;
+    int thumb = info.viewSize > 0 ? int(int64_t(b.track()) * info.viewSize / (range + info.viewSize)) : b.arrow;
+    b.thumb = std::min(std::max(thumb, 12), b.track() - 2);
+    b.thumbAt = b.arrow + int((std::clamp(b.value, b.min, b.max) - b.min) * (b.track() - b.thumb) / range);
+    return b;
+}
+void drawScrollBar(Call &c, const ScrollBar &b, int hilite) {
+    using namespace b32::appkit;
+    const bool on = b.max > b.min && hilite != 255;
+    inColors(0, 0xFFFF, [&] {
+        const R &r = b.r;
+        qdEraseRect(c, r.top, r.left, r.bottom, r.right);
+        if (on) inColors(0xDDDD, 0xFFFF, [&] {
+            const R t = b.part(b.arrow, b.length - b.arrow);
+            qdPaintRect(c, t.top, t.left, t.bottom, t.right);
+        });
+        inColors(on ? 0x5555 : 0xBBBB, 0xFFFF, [&] {
+            qdFrameRect(c, r.top, r.left, r.bottom, r.right);
+            for (int end = 0; end < 2; end++) {
+                const R a = end ? b.part(b.length - b.arrow, b.length) : b.part(0, b.arrow);
+                qdFrameRect(c, a.top, a.left, a.bottom, a.right);
+                const int v = (a.top + a.bottom) / 2, h = (a.left + a.right) / 2, half = std::max(1, b.arrow / 4);
+                for (int i = 0; i <= half; i++) {  // the arrow, a row at a time from its point
+                    const int at = end ? half / 2 - i : i - half / 2;
+                    if (b.vertical) qdPaintRect(c, v + at, h - i, v + at + 1, h + i + 1);
+                    else qdPaintRect(c, v - i, h + at, v + i + 1, h + at + 1);
+                }
+                if (hilite == (end ? kDownPart : kUpPart)) qdInvertRect(c, a.top + 1, a.left + 1, a.bottom - 1, a.right - 1);
+            }
+        });
+        if (on && b.thumb) {
+            const R t = b.part(b.thumbAt, b.thumbAt + b.thumb);
+            inColors(hilite == kThumbPart ? 0x7777 : 0x9999, 0xFFFF, [&] { qdPaintRect(c, t.top + 1, t.left + 1, t.bottom - 1, t.right - 1); });
+            inColors(0x5555, 0xFFFF, [&] { qdFrameRect(c, t.top, t.left, t.bottom, t.right); });
+        }
+    });
 }
 
 // Where a slider's thumb is centred, for its value; and the value for a point along it.
@@ -221,7 +322,7 @@ int sliderValue(const R &r, int h, int min, int max) {
 }
 
 // A standard control drawn: a push button's rounded frame and centred title, a check box's or radio button's box or
-// circle and title, a scroll bar's frame and thumb, a slider's track and thumb, a separator's line, a group box's
+// circle and title, a scroll bar (drawScrollBar), a slider's track and thumb, a separator's line, a group box's
 // frame with its title in a gap at the top (neither erasing what lies inside), a progress bar filled up to its value,
 // the little arrows' two halves, a pop-up's frame and title; dimmed (hilite 255) in grey.
 void drawStandard(Call &c, GuestAddr ctl, const Control &info) {
@@ -256,16 +357,8 @@ void drawStandard(Call &c, GuestAddr ctl, const Control &info) {
             if (value) b32::appkit::qdPaintOval(c, top + 3, r.left + 5, top + box - 3, r.left + box - 1);
         }
         text(r.left + box + 6, baseline);
-    } else if (kind == 1) {  // a scroll bar
-        b32::appkit::qdFrameRect(c, r.top, r.left, r.bottom, r.right);
-        int min = c.mem.read<int16_t>(p + kMin), max = c.mem.read<int16_t>(p + kMax);
-        bool vertical = r.bottom - r.top > r.right - r.left;
-        int span = vertical ? r.bottom - r.top - 32 : r.right - r.left - 32;
-        if (max > min && span > 0) {
-            int at = (value - min) * span / (max - min) + 16;
-            if (vertical) b32::appkit::qdPaintRect(c, r.top + at - 8, r.left + 2, r.top + at + 8, r.right - 2);
-            else b32::appkit::qdPaintRect(c, r.top + 2, r.left + at - 8, r.bottom - 2, r.left + at + 8);
-        }
+    } else if (kind == 1) {
+        drawScrollBar(c, scrollBarOf(c, ctl, info), hilite);
     } else if (kind == kSliderKind) {
         int min = c.mem.read<int16_t>(p + kMin), max = c.mem.read<int16_t>(p + kMax), mid = (r.top + r.bottom) / 2;
         b32::appkit::qdFrameRoundRect(c, mid - 2, r.left + 4, mid + 3, r.right - 4, 4, 4);
@@ -345,7 +438,17 @@ void drawStandard(Call &c, GuestAddr ctl, const Control &info) {
         }
         if (hilite == kUpPart) b32::appkit::qdInvertRect(c, r.top + 1, r.left + 1, mid, r.right - 1);
         if (hilite == kDownPart) b32::appkit::qdInvertRect(c, mid + 1, r.left + 1, r.bottom - 1, r.right - 1);
-    } else {  // a pop-up and anything else: a frame and the title
+    } else if (isPopup(kind)) {  // its title, then a frame with the item chosen and an arrow
+        const int box = r.left + info.titleWidth;
+        if (info.titleWidth > 0 && !title.empty()) text(r.left, baseline);
+        b32::appkit::qdFrameRoundRect(c, r.top, box, r.bottom, r.right, 6, 6);
+        title = b32::appkit::menuItemTitle(b32::appkit::menuWithID(c, info.menuID), value);
+        while (!title.empty() && b32::appkit::qdTextWidth(c, title) > r.right - box - 24) title.pop_back();
+        text(box + 7, baseline);
+        const int h = r.right - 11, v = (r.top + r.bottom) / 2 - 2;
+        for (int i = 0; i < 4; i++) b32::appkit::qdPaintRect(c, v + i, h - 3 + i, v + i + 1, h + 4 - i);
+        if (hilite && hilite != 255) b32::appkit::qdInvertRect(c, r.top + 1, box + 1, r.bottom - 1, r.right - 1);
+    } else {  // anything else: a frame and the title
         b32::appkit::qdFrameRect(c, r.top, r.left, r.bottom, r.right);
         text(r.left + 6, baseline);
     }
@@ -387,7 +490,9 @@ int testControl(Call &c, GuestAddr ctl, int v, int h) {
     if (kind == kSeparatorKind || kind == kGroupBoxKind || kind == kProgressKind) return 0;  // nothing to press: a click goes to what lies inside
     if (kind == kLittleArrowsKind) return v < (r.top + r.bottom) / 2 ? kUpPart : kDownPart;
     if (kind == 0) return variant == 0 ? kInButton : kInCheckBox;
-    if (kind == 1 || kind == kSliderKind) return 129;  // inThumb, kControlIndicatorPart
+    if (kind == 1) return scrollBarOf(c, ctl, it->second).hit(v, h);
+    if (kind == kSliderKind) return 129;  // inThumb, kControlIndicatorPart
+    if (isPopup(kind)) return kMenuPart;
     return kInButton;
 }
 
@@ -409,6 +514,15 @@ GuestAddr newControl(Call &c, GuestAddr window, const R &rect, const std::string
             c.mem.write<uint32_t>(p + kDefProc, def);
             info.own = true;
         }
+    int kind = 0, variant = 0;
+    classicKind(procID, kind, variant);
+    if (!info.own && isPopup(kind)) {  // the menu's id and the title's width came as the minimum and maximum
+        info.menuID = int16_t(min), info.titleWidth = int16_t(std::max(0, max));
+        info.minimum = info.value = 1, info.maximum = b32::appkit::menuItemCount(b32::appkit::menuWithID(c, info.menuID));
+        c.mem.write<int16_t>(p + kValue, 1);
+        c.mem.write<int16_t>(p + kMin, 1);
+        c.mem.write<int16_t>(p + kMax, int16_t(info.maximum));
+    }
     static const bool trace = getenv("B32_TRACE_WINDOWS") != nullptr;
     if (trace) log("control procID %d '%s': %s", procID, title.c_str(), info.own ? "the program's CDEF" : "standard");
     controls[h] = info;
@@ -456,9 +570,48 @@ int trackControl(Call &c, GuestAddr ctl, int v, int h, GuestAddr action) {
     drawControl(c, ctl, part);
     int kind = 0, variant = 0;
     if (auto it = controls.find(ctl); it != controls.end() && !it->second.own) classicKind(it->second.procID, kind, variant);
+    if (isPopup(kind)) {  // the menu over the control with its item on it; the control has the value of the one chosen
+        const Control info = controls[ctl];
+        const R r = readR(c.mem, p + kRect);
+        const int value = c.mem.read<int16_t>(p + kValue);
+        int top = r.top + 2, left = r.left + info.titleWidth + 2;
+        b32_localToGlobal(top, left);
+        const int chosen = b32::appkit::popUpMenu(b32::appkit::menuWithID(c, info.menuID), top, left, value);
+        if (!controls.count(ctl)) return 0;
+        if (chosen) b32::appkit::classicSetControlValue(c, ctl, 0, chosen);
+        c.mem.write<uint8_t>(p + kHilite, 0);
+        drawControl(c, ctl, 0);
+        if (chosen && action) c.cpu.call(action, {ctl, uint32_t(part)});
+        return chosen ? part : 0;
+    }
+    // A scroll bar's thumb follows the pointer from where it was pressed, and goes back when the pointer is far from the bar. A
+    // live one's action routine hears each change, another's value is set when the button comes up. The arrows and page areas
+    // call the action once, then again and again after a third of a second.
+    const bool bar = kind == 1, thumb = bar && part == kThumbPart;
+    const ScrollBar pressed = bar ? scrollBarOf(c, ctl, controls[ctl]) : ScrollBar{};
+    const int grip = bar ? pressed.along(v, h) - pressed.thumbAt : 0;
+    int64_t dragged = pressed.value;
+    const double downAt = NSProcessInfo.processInfo.systemUptime;
+    double nextAction = 0;
+    auto setValue = [&](int64_t value) {
+        b32::appkit::classicSetControlValue(c, ctl, 0, int32_t(value));
+        drawControl(c, ctl, part);
+    };
     for (int guard = 0; guard < 1000000 && b32_buttonDown(c); guard++) {
         int mv, mh;
         mouseLocal(c, mv, mh);
+        if (thumb) {
+            const R near{pressed.r.top - 40, pressed.r.left - 40, pressed.r.bottom + 40, pressed.r.right + 40};
+            const int64_t value = near.contains(mv, mh) ? pressed.valueAt(pressed.along(mv, mh) - grip) : pressed.value;
+            if (value != dragged) {
+                dragged = value;
+                setValue(value);
+                if (action && pressed.live) c.cpu.call(action, {ctl, uint32_t(part)});
+            }
+            if (pthread_main_np()) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+            else usleep(10000);
+            continue;
+        }
         if (kind == kSliderKind) {  // the thumb follows the pointer; a live slider's action routine hears each change
             R r = readR(c.mem, p + kRect);
             int value = sliderValue(r, mh, c.mem.read<int16_t>(p + kMin), c.mem.read<int16_t>(p + kMax));
@@ -477,11 +630,16 @@ int trackControl(Call &c, GuestAddr ctl, int v, int h, GuestAddr action) {
             c.mem.write<uint8_t>(p + kHilite, uint8_t(now));
             drawControl(c, ctl, now);
         }
-        if (now && action && part != 129) c.cpu.call(action, {ctl, uint32_t(part)});
+        const double clock = NSProcessInfo.processInfo.systemUptime;
+        if (now && action && part != 129 && (!bar || clock >= nextAction)) {
+            c.cpu.call(action, {ctl, uint32_t(part)});
+            nextAction = clock + 0.03;
+            if (clock - downAt < 0.33) nextAction = downAt + 0.33;
+        }
         if (pthread_main_np()) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
         else usleep(10000);
     }
-    if (kind == kSliderKind) now = part;
+    if (kind == kSliderKind || thumb) now = part;
     else if (now && kind == 0 && variant != 0) {  // the auto-toggling check box and radio button (371, 372) set themselves
         int procID = controls.count(ctl) ? controls[ctl].procID : 0;
         if (procID == 371) c.mem.write<int16_t>(p + kValue, c.mem.read<int16_t>(p + kValue) ? 0 : 1);
@@ -889,7 +1047,14 @@ int32_t classicControlValue(Call &c, GuestAddr control, int which) {
     GuestAddr p = it != controls.end() ? ctlRec(c, control) : 0;
     if (!p) return 0;
     if (it->second.def) return which == 0 ? it->second.value : which == 1 ? it->second.minimum : it->second.maximum;
-    return c.mem.read<int16_t>(p + (which == 0 ? kValue : which == 1 ? kMin : kMax));
+    return wholeValue(c, control, it->second, which);
+}
+// SetControlViewSize's, for a scroll bar's thumb.
+void classicSetControlViewSize(Call &c, GuestAddr control, int32_t size) {
+    auto it = controls.find(control);
+    if (it == controls.end() || it->second.viewSize == size) return;
+    it->second.viewSize = size;
+    drawControl(c, control);
 }
 void classicSetControlValue(Call &c, GuestAddr control, int which, int32_t value) {
     auto it = controls.find(control);

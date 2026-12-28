@@ -35,12 +35,21 @@ void classicSetControlHilite(Call &c, GuestAddr control, int hilite);
 GuestAddr classicControlOwner(Call &c, GuestAddr control);
 int32_t classicControlValue(Call &c, GuestAddr control, int which);  // 0 value, 1 minimum, 2 maximum
 void classicSetControlValue(Call &c, GuestAddr control, int which, int32_t value);
+void classicSetControlViewSize(Call &c, GuestAddr control, int32_t size);
 uint32_t classicControlRefCon(Call &c, GuestAddr control);
 uint32_t classicControlCommand(GuestAddr control);  // SetControlCommandID's
 void classicSetControlCommand(GuestAddr control, uint32_t command);
 void classicDisposeControl(Call &c, GuestAddr control);
 
 // carbon_ui.mm's, for classicui.mm.
+// A menu by its id (the one known by it, else its 'MENU' resource's), its number of items, and an item's title (from 1).
+GuestAddr menuWithID(Call &c, int16_t id);
+int menuItemCount(GuestAddr menu);
+std::string menuItemTitle(GuestAddr menu, int item);
+// A menu shown at a point of the program's screen with an item there (0: the menu's top), until one is chosen: that item, or 0.
+int popUpMenu(GuestAddr menu, int top, int left, int item);
+// The item the next pop-up menu of a run with scripted input gives (pN in B32_CLICKS), which shows no menu.
+void scriptedMenuItem(int item);
 // HiliteControl for a control that is a view (a dialog's item, a nib's control): false for any other.
 bool carbonHiliteControl(GuestAddr control, int part);
 // Shows or hides a control that is a view: false for any other.

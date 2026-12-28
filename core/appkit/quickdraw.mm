@@ -16,6 +16,7 @@
 #include "core/thunks/Thunks.h"
 
 #import <AppKit/AppKit.h>
+#include <map>
 #include <CoreText/CoreText.h>
 #include <ImageIO/ImageIO.h>
 
@@ -1261,24 +1262,25 @@ B32_THUNK(_GetGWorldDevice) {
     c.ret(screenDeviceHandle(c.rt));
 }
 
-// The eight-byte pattern a guest is handed a pointer to.
-GuestAddr patternBytes(Call &c, uint8_t fill) {
-    GuestAddr pattern = c.heap.alloc(8);
-    uint8_t bytes[8];
-    std::fill(bytes, bytes + 8, fill);
-    c.mem.copyIn(pattern, bytes, 8);
-    return pattern;
+// A pattern of QuickDraw's globals: written where the program asks and that address returned (QuickdrawAPI.h). Without an
+// address, one kept for each. City of Rauma's REALbasic framework gives the address, never set, to PenPat.
+void patternBytes(Call &c, uint8_t even, uint8_t odd) {
+    GuestAddr out = c.args.ptr();
+    if (!out) {
+        static std::map<uint16_t, GuestAddr> kept;
+        GuestAddr &at = kept[uint16_t(even << 8 | odd)];
+        if (!at) at = c.heap.alloc(8);
+        out = at;
+    }
+    for (uint32_t i = 0; i < 8; i++) c.mem.write<uint8_t>(out + i, i & 1 ? odd : even);
+    c.ret(out);
 }
-// ConstPatternParam GetQDGlobalsBlack(void)
-B32_THUNK(_GetQDGlobalsBlack) { c.ret(patternBytes(c, 0xff)); }
-// ConstPatternParam GetQDGlobalsWhite(void)
-B32_THUNK(_GetQDGlobalsWhite) { c.ret(patternBytes(c, 0x00)); }
-// ConstPatternParam GetQDGlobalsGray(void)
-B32_THUNK(_GetQDGlobalsGray) { c.ret(patternBytes(c, 0xaa)); }
-// ConstPatternParam GetQDGlobalsLightGray(void), GetQDGlobalsDarkGray(void): QuickDraw's light and dark grey patterns
-// (one byte repeated, as the others here).
-B32_THUNK(_GetQDGlobalsLightGray) { c.ret(patternBytes(c, 0x88)); }
-B32_THUNK(_GetQDGlobalsDarkGray) { c.ret(patternBytes(c, 0x77)); }
+// Pattern *GetQDGlobalsBlack(Pattern *), and the white, gray, light gray and dark gray ones: two rows in turn.
+B32_THUNK(_GetQDGlobalsBlack) { patternBytes(c, 0xFF, 0xFF); }
+B32_THUNK(_GetQDGlobalsWhite) { patternBytes(c, 0, 0); }
+B32_THUNK(_GetQDGlobalsGray) { patternBytes(c, 0xAA, 0x55); }
+B32_THUNK(_GetQDGlobalsLightGray) { patternBytes(c, 0x88, 0x22); }
+B32_THUNK(_GetQDGlobalsDarkGray) { patternBytes(c, 0x77, 0xDD); }
 
 // --- regions: what a game invalidates and clips with --------------------------
 // The host has no QuickDraw, so these work on Graphite2D's Region

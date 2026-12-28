@@ -986,7 +986,9 @@ B32_THUNK(_ATSUSetAttributes) {
 // OSStatus ATSUGetAttribute(ATSUStyle, ATSUAttributeTag, ByteCount expected, ATSUAttributeValuePtr out, ByteCount
 // *actual): the attributes ATSUSetAttributes keeps (font, size, bold, italic, underline, colour), with their defaults
 // when never set; any other tag is kATSUNotSetErr (-8801, MacErrors.h) and nothing written. Qt 4 reads a style's font
-// and size so (QFontEngineMac).
+// and size so (QFontEngineMac). The ascent, descent and leading (284 to 286, Fixed) are the font's, which a program reads
+// without a value set since Mac OS X 10.2 (ATSUnicodeTypes.h). Qt 4 makes its line height from them, and without them it
+// drew the lines of a text over each other (QtMutatris' About box).
 B32_THUNK(_ATSUGetAttribute) {
     uint32_t handle = c.args.u32(), tag = c.args.u32(), expected = c.args.u32();
     GuestAddr out = c.args.ptr(), actual = c.args.ptr();
@@ -1003,6 +1005,14 @@ B32_THUNK(_ATSUGetAttribute) {
     case 256: bytes[0] = style.bold, size = 1; break;
     case 257: bytes[0] = style.italic, size = 1; break;
     case 258: bytes[0] = style.underline, size = 1; break;
+    case 284: case 285: case 286: {
+        CTFontRef face = copyStyleFont(style);
+        if (!face) return c.ret(uint32_t(int32_t(-8801)));
+        const double value = tag == 284 ? CTFontGetAscent(face) : tag == 285 ? CTFontGetDescent(face) : CTFontGetLeading(face);
+        CFRelease(face);
+        word(uint32_t(int32_t(std::lround(std::max(value, 0.0) * 65536))));
+        break;
+    }
     case 263: {
         const uint16_t rgb[3] = {GuestMemory::inGuestOrder(style.color.red), GuestMemory::inGuestOrder(style.color.green),
                                  GuestMemory::inGuestOrder(style.color.blue)};

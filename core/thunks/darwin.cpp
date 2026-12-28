@@ -5,6 +5,7 @@
 // give up quietly. Guest memory is all in one region, so vm_read_overwrite
 // is a copy and vm_protect has nothing to do.
 
+#include <pwd.h>
 #include <sysdir.h>
 #include "Format.h"
 #include "Thunks.h"
@@ -1329,10 +1330,13 @@ B32_THUNK(_tmpnam) {
     c.mem.copyIn(out, name.c_str(), name.size() + 1);
     c.ret(out);
 }
-// char *getlogin(void): the user's name, in a buffer kept for it.
+// char *getlogin(void): the user's name, in a buffer kept for it. The host's getlogin gives "root" in an application
+// that the Finder or `open` started, so the name is the one of the user the program runs as. Jane's Hotel saves its
+// profile in /Users/<name>/Library, and with "root" it saved nothing and showed its tips again at each Play.
 B32_THUNK(_getlogin) {
     static GuestAddr kept = 0;
-    const char *name = getlogin();
+    const struct passwd *user = ::getpwuid(::getuid());
+    const char *name = user ? user->pw_name : getlogin();
     if (!name) return c.ret(0);
     if (!kept) kept = c.heap.calloc(1, 256);
     size_t n = std::min<size_t>(std::strlen(name), 255);

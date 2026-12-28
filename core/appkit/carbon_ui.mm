@@ -166,6 +166,15 @@ void placeInOrder(CWindow *w, bool front, CWindow *behind = nullptr) {
         windowOrder.push_back(w);
     }
 }
+// Whether one of the program's windows is in front of another: on a higher level (a floating window), or on the same one and
+// before it in the order.
+bool inFrontOf(CWindow *one, CWindow *other) {
+    if (one->window.level != other->window.level) return one->window.level > other->window.level;
+    std::lock_guard guard(windowOrderLock);
+    for (CWindow *w : windowOrder)
+        if (w == one || w == other) return w == one;
+    return false;
+}
 // The nearest window in front of this one in the order that is on the screen, or nullptr: a window shown again goes
 // just behind it.
 CWindow *visibleInFrontOf(CWindow *w) {
@@ -351,6 +360,7 @@ extern double lastClassicPull;
 static bool isPictureWindow(NSWindow *window);
 @interface B32CarbonResponder : NSObject <NSWindowDelegate>
 @end
+static void userRaised(NSWindow *ns);
 @implementation B32CarbonResponder
 - (void)fire:(id)sender {
     auto it = controlByView.find(sender);
@@ -446,6 +456,7 @@ static bool isPictureWindow(NSWindow *window);
         }
 }
 - (void)windowDidBecomeKey:(NSNotification *)note {
+    userRaised(note.object);
     [self sendActivation:note kind:5];
     // B32_FULL_SCREEN=1 (or B32FullScreen in the app's Info.plist) with B32_WINDOWED: the first picture window with a
     // full-screen button to become key goes to full screen, as its green button takes it.
@@ -1067,12 +1078,22 @@ void windowsAbove(GuestAddr port, std::vector<std::array<int, 4>> &out) {
     CWindow *w = windowOf(port);
     if (!w) return;
     CGFloat screen = screenTop();
+    // The program's windows by its order: AppKit's is still the one before when a program draws right after SelectWindow
+    // (City of Rauma). Other windows by AppKit's.
+    std::vector<NSWindow *> above;
+    {
+        std::lock_guard guard(windowOrderLock);
+        for (CWindow *other : windowOrder)
+            if (other != w && !other->overlay && inFrontOf(other, w)) above.push_back(other->window);
+    }
     for (NSWindow *ns in NSApp.orderedWindows) {
-        if (ns == w->window) return;
+        if (ns == w->window) break;
+        bool programs = false;
+        for (auto &[handle, other] : windows) programs = programs || other->window == ns;
+        if (!programs) above.push_back(ns);
+    }
+    for (NSWindow *ns : above) {
         if (!ns.visible) continue;
-        bool overlay = false;  // its pixels aren't in the screen's, and what is behind it shows through
-        for (auto &[handle, other] : windows) overlay = overlay || (other->window == ns && other->overlay);
-        if (overlay) continue;
         NSRect f = ns.frame;
         NSPoint corner = quartzToDesk(NSMakePoint(f.origin.x, screen - NSMaxY(f)));
         out.push_back({int(corner.y), int(corner.x), int(corner.y + f.size.height), int(corner.x + f.size.width)});
@@ -2040,6 +2061,50 @@ void exposeUnder(Call &c, CWindow *gone) {
         invalidate(c, w, int(NSMinY(both)), int(NSMinX(both)), int(NSMaxY(both)), int(NSMaxX(both)));
     }
 }
+// A window about to come to the front: the parts that shown windows in front of it covered are added to its update region, as the
+// Window Manager did. The windows share the screen's pixels, so without it the covering window's picture stayed in the
+// window. City of Rauma shows its game window behind its title window and then selects it.
+void uncover(Call &c, CWindow *w) {
+    if (!w->window.visible || w->dialog || w->panesOnly || w->overlay) return;
+    std::vector<CWindow *> above;
+    {
+        std::lock_guard guard(windowOrderLock);
+        for (CWindow *other : windowOrder)
+            if (other != w && other->window.level == w->window.level && inFrontOf(other, w)) above.push_back(other);
+    }
+    const CGFloat screen = screenTop();
+    for (CWindow *other : above) {
+        if (!other->window.visible || other->overlay) continue;
+        const NSRect f = other->window.frame;  // its title bar too
+        const NSPoint corner = quartzToDesk(NSMakePoint(f.origin.x, screen - NSMaxY(f)));
+        const NSRect both = NSIntersectionRect(NSMakeRect(corner.x, corner.y, f.size.width, f.size.height), globalBounds(w));
+        if (!NSIsEmptyRect(both)) invalidate(c, w, int(NSMinY(both)), int(NSMinX(both)), int(NSMaxY(both)), int(NSMaxX(both)));
+    }
+}
+}  // namespace
+// A window that became key in front of others the program still has before it: the user clicked it. It goes before them in the
+// program's order.
+static void userRaised(NSWindow *ns) {
+    for (auto &[handle, w] : windows) {
+        if (w->window != ns) continue;
+        CWindow *first = nullptr;
+        {
+            std::lock_guard guard(windowOrderLock);
+            for (CWindow *other : windowOrder)
+                if (!first && other != w && other->window.visible && other->window.level == ns.level && inFrontOf(other, w)) first = other;
+        }
+        if (!first) return;
+        Runtime &rt = b32::objc::Bridge::shared()->runtime();
+        Cpu &cpu = Runtime::threadCpu();
+        Call c{rt, cpu, rt.mem(), rt.heap(), Args(cpu), "SelectWindow"};
+        uncover(c, w);
+        std::lock_guard guard(windowOrderLock);
+        std::erase(windowOrder, w);
+        windowOrder.insert(std::find(windowOrder.begin(), windowOrder.end(), first), w);
+        return;
+    }
+}
+namespace {
 // An update begun (BeginUpdate, or the standard window handler's drawing of one): the window's port draws only inside
 // its update region, in the port's local coordinates, as the narrowed visRgn keeps it, and GetPortVisibleRegion
 // answers that region; nothing narrows when the region is empty. Ended (EndUpdate): the port draws everywhere again
@@ -2610,13 +2675,13 @@ B32_THUNK(_ShowHide) {
 // erases it and has it updated (Praat selects its windows first, and they stayed black).
 B32_THUNK(_SelectWindow) {
     CWindow *w = windowOf(c.args.ptr());
-    if (w) placeInOrder(w, true);
+    if (w) uncover(c, w), placeInOrder(w, true);
     if (w) runOnMainThread(^{ if (w->window.visible) [w->window makeKeyAndOrderFront:nil]; });
 }
 // void BringToFront(WindowRef): front of the others; a hidden window stays hidden (AppKit's ordering would show it).
 B32_THUNK(_BringToFront) {
     CWindow *w = windowOf(c.args.ptr());
-    if (w) placeInOrder(w, true);
+    if (w) uncover(c, w), placeInOrder(w, true);
     if (w) runOnMainThread(^{
         if (w->window.visible) [w->window orderFront:nil];
     });
@@ -5048,7 +5113,8 @@ std::unordered_map<GuestAddr, int32_t> controlViewSizes;
 }  // namespace
 B32_THUNK(_SetControlViewSize) {
     GuestAddr handle = c.args.ptr();
-    controlViewSizes[handle] = c.args.i32();
+    const int32_t size = controlViewSizes[handle] = c.args.i32();
+    if (!controlOf(handle)) b32::appkit::classicSetControlViewSize(c, handle, size);
 }
 B32_THUNK(_GetControlViewSize) {
     auto it = controlViewSizes.find(c.args.ptr());
@@ -6542,9 +6608,84 @@ B32_THUNK(_SetMenuItemText) {
                                               encoding:NSMacOSRomanStringEncoding] autorelease];
     item.title = title ?: @"";
 }
-// long PopUpMenuSelect(MenuRef, short top, short left, short popUpItem): no pop-up menu is shown here, and nothing is
-// chosen (0).
-B32_THUNK(_PopUpMenuSelect) { c.ret(0); }
+@interface B32MenuChoice : NSObject {
+@public
+    NSInteger chosen;
+}
+@end
+@implementation B32MenuChoice
+- (void)choose:(NSMenuItem *)item { chosen = [item.menu indexOfItem:item] + 1; }
+@end
+namespace {
+std::deque<int> scriptedMenuItems;
+// A point of the program's screen on the Mac's, in AppKit's coordinates (quartzToGuest's way back).
+NSPoint deskToScreen(int top, int left) {
+    NSPoint quartz = NSMakePoint(left + deskOffset.x, top + deskOffset.y);
+    if (NSWindow *ns = fullScreenWindow) {
+        const NSRect content = [ns contentRectForFrameRect:ns.frame], from = fullScreenContentFrom;
+        if (from.size.width > 0 && from.size.height > 0) {
+            const CGFloat scale = std::min(content.size.width / from.size.width, content.size.height / from.size.height);
+            const CGFloat x = content.origin.x + (content.size.width - from.size.width * scale) / 2;
+            const CGFloat y = screenTop() - NSMaxY(content) + (content.size.height - from.size.height * scale) / 2;
+            quartz = NSMakePoint(x + (quartz.x - from.origin.x) * scale, y + (quartz.y - from.origin.y) * scale);
+        }
+    }
+    return NSMakePoint(quartz.x, screenTop() - quartz.y);
+}
+}  // namespace
+namespace b32::appkit {
+GuestAddr menuWithID(Call &c, int16_t id) { return menuFromResource(c, id); }
+int menuItemCount(GuestAddr menu) {
+    CMenu *m = menuOf(menu);
+    return m ? int(m->menu.numberOfItems) : 0;
+}
+std::string menuItemTitle(GuestAddr menu, int item) {
+    CMenu *m = menuOf(menu);
+    if (!m || item < 1 || item > m->menu.numberOfItems) return "";
+    NSData *bytes = [[m->menu itemAtIndex:item - 1].title dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
+    return std::string(static_cast<const char *>(bytes.bytes), bytes.length);
+}
+void scriptedMenuItem(int item) { scriptedMenuItems.push_back(item); }
+int popUpMenu(GuestAddr handle, int top, int left, int item) {
+    CMenu *m = menuOf(handle);
+    if (!m || !m->menu.numberOfItems) return 0;
+    if (getenv("B32_CLICKS")) {  // a run with scripted input: no menu on the screen of someone who may be using the Mac
+        std::string titles;
+        for (int i = 1; i <= m->menu.numberOfItems; i++) titles += " '" + menuItemTitle(handle, i) + "'";
+        const int chosen = scriptedMenuItems.empty() ? 0 : scriptedMenuItems.front();
+        if (!scriptedMenuItems.empty()) scriptedMenuItems.pop_front();
+        log("pop-up menu with item %d at %d,%d:%s; the scripted choice is %d", item, left, top, titles.c_str(), chosen);
+        return chosen >= 1 && chosen <= m->menu.numberOfItems && [m->menu itemAtIndex:chosen - 1].enabled ? chosen : 0;
+    }
+    __block int chosen = 0;
+    runOnMainThread(^{
+        // A copy, as the menu may be in the menu bar with its items' actions.
+        NSMenu *shown = [[m->menu copy] autorelease];
+        shown.autoenablesItems = NO;
+        B32MenuChoice *choice = [[[B32MenuChoice alloc] init] autorelease];
+        for (NSInteger i = 0; i < shown.numberOfItems; i++) {
+            NSMenuItem *entry = [shown itemAtIndex:i];
+            entry.enabled = [m->menu itemAtIndex:i].enabled;
+            if (!entry.submenu) entry.target = choice, entry.action = @selector(choose:);
+        }
+        NSMenuItem *at = item >= 1 && item <= shown.numberOfItems ? [shown itemAtIndex:item - 1] : nil;
+        [shown popUpMenuPositioningItem:at atLocation:deskToScreen(top, left) inView:nil];
+        chosen = int(choice->chosen);
+    });
+    return chosen;
+}
+}  // namespace b32::appkit
+namespace {
+// The last pop-up or menu bar choice: the menu's id in the high word and the item in the low one.
+uint32_t menuResult(GuestAddr menu, int item) { return item ? uint32_t(uint16_t(menuIdOf(menu))) << 16 | uint32_t(item) : 0; }
+}  // namespace
+// long PopUpMenuSelect(MenuRef, short top, short left, short popUpItem): the menu with that item's top left at the point
+// (global), and what is chosen in it: the menu's id in the high word and the item in the low one, or 0.
+B32_THUNK(_PopUpMenuSelect) {
+    GuestAddr menu = c.args.ptr();
+    const int top = int16_t(c.args.u32()), left = int16_t(c.args.u32()), item = int16_t(c.args.u32());
+    c.ret(menuResult(menu, b32::appkit::popUpMenu(menu, top, left, item)));
+}
 // long MenuSelect(Point): the item chosen in the Mac's menu bar that made the mouse-down being handled (menu id high,
 // item low), else 0. long MenuChoice(void): the same.
 namespace {
@@ -8495,6 +8636,14 @@ void b32_getMouseLocal(Call &c, GuestAddr out) {
     }
     c.mem.write<int16_t>(out, int16_t(p.y));
     c.mem.write<int16_t>(out + 2, int16_t(p.x));
+}
+// A point of the current port on the program's screen (classicui.mm's pop-up menus).
+void b32_localToGlobal(int &v, int &h) {
+    CWindow *w = windowOf(currentPort);
+    if (!w) return;
+    const NSRect bounds = globalBounds(w);
+    const b32::appkit::PortState st = b32::appkit::portState(currentPort);
+    v += int(bounds.origin.y) - st.originV, h += int(bounds.origin.x) - st.originH;
 }
 bool b32_buttonDown(Call &) {
     if (pthread_main_np()) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);

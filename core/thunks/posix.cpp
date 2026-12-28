@@ -171,6 +171,18 @@ std::string hfsName(const char *path) {
     };
     std::string out;
     out.reserve(n);
+    // A run with another home folder (HOME, as bridge32_one.py sets it) uses it for a path a program builds from the user's
+    // name too: /Users/<name>/Library is HOME's Library (Jane's Hotel).
+    static const std::pair<std::string, std::string> homes = [] {
+        const char *set = getenv("HOME");
+        const struct passwd *user = ::getpwuid(::getuid());
+        if (!set || !*set || !user || !std::strcmp(set, user->pw_dir)) return std::pair<std::string, std::string>{};
+        return std::pair<std::string, std::string>{std::string(user->pw_dir) + "/Library/", std::string(set) + "/Library/"};
+    }();
+    if (!homes.first.empty() && !std::strncmp(path, homes.first.c_str(), homes.first.size())) {
+        out = homes.second;
+        path += homes.first.size(), p += homes.first.size(), n -= homes.first.size();
+    }
     for (size_t i = 0; i < n;) {
         size_t len = validAt(i);
         if (len) {
