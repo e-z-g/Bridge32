@@ -18,6 +18,7 @@
 #include "core/thunks/Thunks.h"
 
 #import <AppKit/AppKit.h>
+#include <climits>
 #include <CoreText/CoreText.h>
 #include <ImageIO/ImageIO.h>
 
@@ -539,10 +540,52 @@ bool tilePixPat(const Surface &s, GuestAddr pp, int y, int x0, int x1) {
     return true;
 }
 
+// Adds a region with rows (each the row and the x's where being inside changes from the row above) to the open region.
+void addToOpenRegion(const Region &r) {
+    if (r.empty()) return;
+    if (r.rect) return b32::appkit::qdRegionAddRect(r.top, r.left, r.bottom, r.right);
+    std::vector<uint8_t> record;
+    auto word = [&](int value) { record.push_back(uint8_t(uint16_t(value) >> 8)), record.push_back(uint8_t(value)); };
+    for (int value : {0, r.top, r.left, r.bottom, r.right}) word(value);
+    for (auto &[y, changes] : r.rows) {
+        word(y);
+        for (int x : changes) word(x);
+        word(0x7FFF);
+    }
+    word(0x7FFF);
+    if (record.size() > 0xFFFF) return;
+    record[0] = uint8_t(record.size() >> 8), record[1] = uint8_t(record.size());
+    b32::appkit::qdRegionAddRecord(record);
+}
+// The same with an oval or a rounded rectangle, by its outline. Mike's Arcade cuts its ghosts and dots out of square pictures
+// with ovals, and they were squares when only the rectangle went in.
+void addShapeToOpenRegion(Shape shape, Rect16 r, int ow, int oh) {
+    if (shape == Shape::Rect) return b32::appkit::qdRegionAddRect(r.top, r.left, r.bottom, r.right);
+    if (r.bottom <= r.top || r.right <= r.left) return;
+    Region region;
+    region.rect = false;
+    region.top = INT_MAX, region.left = INT_MAX, region.bottom = INT_MIN, region.right = INT_MIN;
+    std::vector<int> before;
+    for (int y = r.top; y <= r.bottom; y++) {
+        std::vector<int> now, changes;
+        int x0 = 0, x1 = 0;
+        if (y < r.bottom) shapeSpan(shape, r, ow, oh, y, x0, x1);
+        if (x0 < x1) {
+            now = {x0, x1};
+            region.top = std::min(region.top, y), region.bottom = std::max(region.bottom, y + 1);
+            region.left = std::min(region.left, x0), region.right = std::max(region.right, x1);
+        }
+        std::set_symmetric_difference(before.begin(), before.end(), now.begin(), now.end(), std::back_inserter(changes));
+        if (!changes.empty()) region.rows.push_back({y, changes});
+        before = now;
+    }
+    if (!region.rows.empty()) addToOpenRegion(region);
+}
+
 // Draws a shape in the current port: paint (pen pattern and mode), erase (background pattern, patCopy), invert,
 // fill (the given pattern, patCopy) or frame (the outline, the pen's size thick, inside the shape).
 void drawShape(Call &c, Verb verb, Shape shape, Rect16 r, int ow = 0, int oh = 0, const uint8_t *fillPattern = nullptr) {
-    if (verb == Verb::Frame && b32::appkit::qdRegionOpen()) return b32::appkit::qdRegionAddRect(r.top, r.left, r.bottom, r.right);
+    if (verb == Verb::Frame && b32::appkit::qdRegionOpen()) return addShapeToOpenRegion(shape, r, ow, oh);
     Surface s;
     GuestAddr port = b32::appkit::currentQuickDrawPort();
     if (!surfaceForPort(c.rt, port, s) || r.bottom <= r.top || r.right <= r.left) return;
@@ -1516,7 +1559,11 @@ B32_THUNK(_FillCRgn) {
 B32_THUNK(_PaintRgn) { drawRegion(c, Verb::Paint, readRegion(c.mem, c.args.ptr())); }
 B32_THUNK(_EraseRgn) { drawRegion(c, Verb::Erase, readRegion(c.mem, c.args.ptr())); }
 B32_THUNK(_InvertRgn) { drawRegion(c, Verb::Invert, readRegion(c.mem, c.args.ptr())); }
-B32_THUNK(_FrameRgn) { drawRegion(c, Verb::Frame, readRegion(c.mem, c.args.ptr())); }
+B32_THUNK(_FrameRgn) {
+    Region r = readRegion(c.mem, c.args.ptr());
+    if (b32::appkit::qdRegionOpen()) return addToOpenRegion(r);
+    drawRegion(c, Verb::Frame, r);
+}
 B32_THUNK(_FillRgn) {
     Region r = readRegion(c.mem, c.args.ptr());
     GuestAddr pat = c.args.ptr();
@@ -1645,19 +1692,7 @@ void b32::appkit::qdRegionAddLines() {
     }
     for (auto &outline : outlines) {
         Region r = polyRegion(outline);
-        if (r.empty() || r.rows.empty()) continue;
-        std::vector<uint8_t> record;
-        auto word = [&](int value) { record.push_back(uint8_t(uint16_t(value) >> 8)), record.push_back(uint8_t(value)); };
-        for (int value : {0, r.top, r.left, r.bottom, r.right}) word(value);
-        for (auto &[y, changes] : r.rows) {
-            word(y);
-            for (int x : changes) word(x);
-            word(0x7FFF);
-        }
-        word(0x7FFF);
-        if (record.size() > 0xFFFF) continue;
-        record[0] = uint8_t(record.size() >> 8), record[1] = uint8_t(record.size());
-        qdRegionAddRecord(record);
+        if (!r.empty() && !r.rows.empty()) addToOpenRegion(r);
     }
 }
 // Lines: void LineTo(short h, short v), Line(short dh, short dv). In an open polygon they add a point.
@@ -1737,6 +1772,11 @@ B32_THUNK(_FillPoly) {
 }
 B32_THUNK(_FramePoly) {
     std::vector<std::pair<int, int>> pts = readPoly(c.mem, c.args.ptr());
+    if (b32::appkit::qdRegionOpen()) {
+        Region r = polyRegion(pts);
+        if (!r.empty() && !r.rows.empty()) addToOpenRegion(r);
+        return;
+    }
     for (size_t i = 0; i + 1 < pts.size(); i++) drawLine(c, pts[i].first, pts[i].second, pts[i + 1].first, pts[i + 1].second);
 }
 
