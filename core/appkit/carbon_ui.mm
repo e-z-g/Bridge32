@@ -565,6 +565,12 @@ static bool hasField(NSView *view) {
 - (void)otherMouseUp:(NSEvent *)event { [self.clickTaker otherMouseUp:event]; }
 - (void)otherMouseDragged:(NSEvent *)event { [self.clickTaker otherMouseDragged:event]; }
 @end
+// A pane of CreateUserPaneControl's: the views put in it count from its top left, as an HIView's do.
+@interface B32CarbonUserPane : B32CarbonPane
+@end
+@implementation B32CarbonUserPane
+- (BOOL)isFlipped { return YES; }
+@end
 namespace b32::appkit {
 NSView *carbonPane(NSRect frame) { return [[B32CarbonPane alloc] initWithFrame:frame]; }
 }  // namespace b32::appkit
@@ -5272,10 +5278,26 @@ B32_THUNK(_GetIndexedSubControl) {
     c.ret(0);
 }
 // OSStatus SetThemeWindowBackground(WindowRef, ThemeBrush, Boolean): the window's own background stays.
+// A dialog's, sheet's or drawer's brush (1 to 8 and 48 to 51, Appearance.h) gives a compositing window today's dialog color, as
+// GetThemeBrushAsColor's answer for them is now white. Copper's wizard has text boxes with no border, which did not show on
+// white.
 B32_THUNK(_SetThemeWindowBackground) {
-    if (CWindow *w = windowOf(c.args.ptr())) w->themeBackground = true;
-    c.args.u32();
-    c.args.u32();
+    CWindow *w = windowOf(c.args.ptr());
+    const int brush = int16_t(c.args.u32());
+    const bool now = c.args.u32() & 0xff;
+    if (!w) return c.ret(0);
+    w->themeBackground = true;
+    if (w->compositing && ((brush >= 1 && brush <= 8) || (brush >= 48 && brush <= 51))) {
+        __block uint32_t color = 0xFFFFFF;
+        runOnMainThread(^{
+            [w->window.effectiveAppearance performAsCurrentDrawingAppearance:^{
+                NSColor *rgb = [NSColor.windowBackgroundColor colorUsingColorSpace:NSColorSpace.deviceRGBColorSpace];
+                if (rgb) color = uint32_t(lround(rgb.redComponent * 255)) << 16 | uint32_t(lround(rgb.greenComponent * 255)) << 8 | uint32_t(lround(rgb.blueComponent * 255));
+            }];
+        });
+        w->contentColor = color;
+        if (now && w->window.visible) eraseWindowPixels(w), queueWindowDraw(w->handle);
+    }
     c.ret(0);
 }
 B32_THUNK(_GetControlID) {
@@ -5914,7 +5936,7 @@ B32_THUNK(_CreateUserPaneControl) {
     control->kind = Kind::Pane;
     __block NSView *view = nil;
     runOnMainThread(^{
-        view = [[B32CarbonPane alloc] initWithFrame:bounds];
+        view = [[B32CarbonUserPane alloc] initWithFrame:bounds];
         [w->content addSubview:view];
     });
     control->view = view;
@@ -5939,8 +5961,6 @@ B32_THUNK(_HIViewIsCompositingEnabled) {
     CControl *control = controlOf(c.args.ptr());
     c.ret(control && control->window && control->window->compositing ? 1 : 0);
 }
-// OSErr EmbedControl(ControlRef, ControlRef container), AutoEmbedControl(ControlRef, WindowRef): the controls of a
-// window here are one flat list, drawn in order, so embedding changes nothing.
 // OSErr EmbedControl(ControlRef, ControlRef container): only a radio group takes the control into its view, since the
 // others are drawn right as they are, beside each other in the window.
 @class B32RadioGroup;
@@ -5958,7 +5978,47 @@ B32_THUNK(_EmbedControl) {
     }
     c.ret(0);
 }
-B32_THUNK(_AutoEmbedControl) { c.ret(0); }
+// OSErr AutoEmbedControl(ControlRef, WindowRef): the control goes in the deepest pane or group that it fits in (Controls.h), the
+// last made of those at one place, and stays where it is on the screen. Only in a compositing window: in others a control's
+// bounds count from the window, and the flat list draws right. NCH's programs make each page of a wizard as a pane, fill it so
+// and show or hide the panes alone (Copper showed its four pages at the same time).
+B32_THUNK(_AutoEmbedControl) {
+    CControl *control = controlOf(c.args.ptr());
+    CWindow *w = windowOf(c.args.ptr());
+    if (!control || !w) return c.ret(uint32_t(kControlNotFound));
+    if (!w->compositing || !control->view) return c.ret(0);
+    NSView *view = control->view, *content = w->content;
+    // One in no window yet (an HIScrollViewCreate's) joins this one at the frame it has.
+    if (!view.superview) c.cpu.call(c.rt.thunks().stubFor("_HIViewAddSubview"), {rootViewOf(c, w)->handle, control->handle});
+    if (!view.superview) return c.ret(0);
+    __block CControl *into = nullptr;
+    runOnMainThread(^{
+        const NSRect place = [view convertRect:view.bounds toView:content];
+        int deepest = -1;
+        for (CControl *k : w->controls) {
+            NSView *holder = (NSView *)k->view;
+            if (k == control || !holder || ![holder isKindOfClass:B32CarbonPane.class] || [holder isDescendantOf:view]) continue;
+            const NSRect room = [holder convertRect:holder.bounds toView:content];
+            // A pane of the same size and place is beside it, not around it: a wizard's next page.
+            if (!NSContainsRect(NSInsetRect(room, -1, -1), place) || NSEqualRects(room, place)) continue;
+            int depth = 0;
+            for (NSView *v = holder; v && v != content; v = v.superview) depth++;
+            if (depth >= deepest) deepest = depth, into = k;
+        }
+        if (!into || view.superview == (NSView *)into->view) return;
+        const NSRect frame = [view.superview convertRect:view.frame toView:(NSView *)into->view];
+        [view retain];
+        [view removeFromSuperview];
+        [(NSView *)into->view addSubview:view];
+        view.frame = frame;
+        [view release];
+    });
+    if (getenv("B32_TRACE_WINDOWS"))
+        log("AutoEmbedControl(0x%08x %s) in 0x%08x, now at %s", control->handle, object_getClassName(view), into ? into->handle : 0, NSStringFromRect(view.frame).UTF8String);
+    if (into)
+        if (auto it = targets.find(control->target); it != targets.end()) it->second->parent = into->target;
+    c.ret(0);
+}
 // OSErr GetKeyboardFocus(WindowRef, ControlRef *): the control SetKeyboardFocus last gave the window, else none (0).
 namespace {
 std::unordered_map<GuestAddr, GuestAddr> keyboardFocus;  // by window
@@ -11811,6 +11871,24 @@ B32_THUNK(_CreateSeparatorControl) {
         return line;
     }));
 }
+// OSStatus CreatePopupArrowControl(WindowRef, const Rect *, ControlPopupArrowOrientation, ControlPopupArrowSize, ControlRef *): a
+// filled triangle that points east, west, north or south (0 to 3), beside something with a menu (Copper).
+B32_THUNK(_CreatePopupArrowControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
+    const uint32_t orientation = c.args.u32() & 0xffff;
+    c.args.u32();  // the size, which the rect has too
+    GuestAddr out = c.args.ptr();
+    giveControl(c, out, madeControl(c, w, Kind::Pane, ^NSView *{
+        NSImageView *arrow = [[[NSImageView alloc] initWithFrame:frame] autorelease];
+        NSString *names[] = {@"arrowtriangle.right.fill", @"arrowtriangle.left.fill", @"arrowtriangle.up.fill", @"arrowtriangle.down.fill"};
+        arrow.image = [NSImage imageWithSystemSymbolName:names[orientation & 3] accessibilityDescription:nil];
+        arrow.imageScaling = NSImageScaleProportionallyUpOrDown;
+        arrow.contentTintColor = NSColor.controlTextColor;
+        return arrow;
+    }));
+}
 // OSStatus CreateProgressBarControl(WindowRef, const Rect *, SInt32 value, SInt32 minimum, SInt32 maximum,
 // Boolean indeterminate, ControlRef *)
 B32_THUNK(_CreateProgressBarControl) {
@@ -12196,9 +12274,19 @@ B32_THUNK(_GetMenuItemKeyGlyph) {
 // OSErr GetSuperControl(ControlRef, ControlRef *): the controls of a window are one flat list here, so no control has
 // one above it, errNoRootControl (-30586).
 B32_THUNK(_GetSuperControl) {
-    c.args.ptr();
-    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
-    c.ret(uint32_t(-30586));
+    CControl *control = controlOf(c.args.ptr());
+    GuestAddr out = c.args.ptr(), found = 0;
+    if (control && control->window && control->window->compositing && control->view) {
+        NSView *view = control->view, *content = control->window->content;
+        __block NSView *above = nil;
+        runOnMainThread(^{
+            for (above = view.superview; above && above != content && !controlByView.count((void *)above);) above = above.superview;
+        });
+        if (above && above == content) found = rootViewOf(c, control->window)->handle;
+        else if (above) found = controlByView[(void *)above]->handle;
+    }
+    if (out) c.mem.write<uint32_t>(out, found);
+    c.ret(found ? 0 : uint32_t(-30586));
 }
 // OSStatus GetControlKind(ControlRef, ControlKind *): { signature 'appl', kind }, the kinds of ControlDefinitions.h
 // and HIView.h.

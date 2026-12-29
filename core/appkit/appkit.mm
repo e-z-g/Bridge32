@@ -643,7 +643,10 @@ void scheduleInput(NSString *spec) {
                         NSButton *button = (NSButton *)views[i];
                         if ([button isKindOfClass:NSButton.class] && [button.title isEqualToString:title] && button.enabled && !button.hiddenOrHasHiddenAncestor) {
                             log("scripted press of the button '%s' in '%s'", title.UTF8String, w.title.UTF8String ?: "");
-                            return [button performClick:nil];
+                            // From a run-loop block, not from inside this main-queue one, which an alert that the press opens
+                            // would hold up with all the input after it (Copper).
+                            CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ [button performClick:nil]; });
+                            return CFRunLoopWakeUp(CFRunLoopGetMain());
                         }
                         [views addObjectsFromArray:views[i].subviews];
                     }

@@ -1322,6 +1322,10 @@ GuestAddr trampolineGuestImp(IMP imp) {
 }  // namespace
 
 void Bridge::installTrampoline(Class target, GuestAddr sel, const GuestMethod &given, ClassInfo *owner) {
+    // A run with scripted input is not the active program while someone uses the Mac, so a view that leaves the first press to
+    // its window would have none at all: AppKit's answer stands, which is YES in such a run (Chicken's remote screen).
+    static const bool scripted = getenv("B32_CLICKS") != nullptr;
+    if (scripted && !std::strcmp(selName(sel), "acceptsFirstMouse:")) return;
     GuestMethod method = given;
     method.types = completeTypes(hostSel(sel), !owner->isMeta, given.types);
     // A guest +resolveInstanceMethod: would be called by the host runtime from
