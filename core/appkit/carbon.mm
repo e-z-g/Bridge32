@@ -69,6 +69,9 @@ const CFunction kCoreFoundation[] = {
     {"CFLocaleCreateCanonicalLocaleIdentifierFromString", "o:oo"},
     {"CGDisplayUsesOpenGLAcceleration", "u:u"},
     {"NSBitsPerPixelFromDepth", "i:u"},
+    {"NSBitsPerSampleFromDepth", "i:u"},
+    {"NSColorSpaceFromDepth", "o:u"},
+    {"NSNumberOfColorComponents", "i:o"},
     // Unity 4 players' start-up (Get To The Chopper).
     {"CFURLCreateWithBytes", "o:opiuo"},
     {"CFNetworkCopyProxiesForURL", "o:oo"},

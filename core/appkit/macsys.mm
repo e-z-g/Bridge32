@@ -2740,3 +2740,77 @@ B32_OVERRIDE_WHEN(isCurrentHost, "name") {
     if (gethostname(name, sizeof name - 1) != 0 || !name[0]) std::strcpy(name, "localhost");
     o.c.ret(o.bridge.toGuest(@(name)));
 }
+// The user defaults' locale values (NSUserDefaults.h, deprecated in 10.5): the separators, currency, day and month names and
+// date formats, which today's defaults lack. As Foundation's 10.5 release notes have it, they are derived from NSLocale,
+// NSDateFormatter and NSNumberFormatter. They go in the registration domain, behind any the user or program set. The
+// Calculator of 10.1 split its number by NSDecimalSeparator, and with nil no key worked. The words that were in English
+// for every language (NSEarlierTimeDesignations and the like) are left out.
+namespace {
+// A Unicode date pattern in NSCalendarDate's form ("EEEE, MMMM d, yyyy": "%A, %B %e, %Y").
+NSString *calendarFormat(NSString *pattern) {
+    NSMutableString *out = [NSMutableString string];
+    for (NSUInteger i = 0; i < pattern.length;) {
+        const unichar letter = [pattern characterAtIndex:i];
+        if (letter == '\'') {  // quoted text, '' an apostrophe
+            NSUInteger end = i + 1;
+            while (end < pattern.length && [pattern characterAtIndex:end] != '\'') end++;
+            [out appendString:end == i + 1 ? @"'" : [pattern substringWithRange:NSMakeRange(i + 1, end - i - 1)]];
+            i = end + 1;
+            continue;
+        }
+        NSUInteger n = 1;
+        while (i + n < pattern.length && [pattern characterAtIndex:i + n] == letter) n++;
+        i += n;
+        switch (letter) {
+        case 'y': case 'u': [out appendString:n == 2 ? @"%y" : @"%Y"]; break;
+        case 'M': case 'L': [out appendString:n >= 4 ? @"%B" : n == 3 ? @"%b" : @"%m"]; break;
+        case 'd': [out appendString:n == 2 ? @"%d" : @"%e"]; break;
+        case 'E': case 'c': [out appendString:n >= 4 ? @"%A" : @"%a"]; break;
+        case 'H': case 'k': [out appendString:@"%H"]; break;
+        case 'h': case 'K': [out appendString:@"%I"]; break;
+        case 'm': [out appendString:@"%M"]; break;
+        case 's': [out appendString:@"%S"]; break;
+        case 'a': case 'b': case 'B': [out appendString:@"%p"]; break;
+        case 'z': case 'v': case 'V': [out appendString:@"%Z"]; break;
+        case 'G': break;
+        // Today's patterns part the time and AM or PM with a narrow space, which Mac Roman lacks.
+        case 0x202F: case 0x00A0: while (n--) [out appendString:@" "]; break;
+        default: while (n--) [out appendFormat:@"%C", letter]; break;
+        }
+    }
+    return out;
+}
+}  // namespace
+namespace b32::appkit {
+void registerLocaleDefaults() {
+    @autoreleasepool {
+        NSLocale *locale = NSLocale.currentLocale;
+        NSDateFormatter *dates = [[NSDateFormatter new] autorelease];
+        NSNumberFormatter *numbers = [[NSNumberFormatter new] autorelease];
+        dates.locale = numbers.locale = locale;
+        NSMutableDictionary *values = [NSMutableDictionary dictionary];
+        auto put = [&](NSString *key, id value) { if (value) values[key] = value; };
+        put(@"NSDecimalSeparator", numbers.decimalSeparator);
+        put(@"NSThousandsSeparator", numbers.groupingSeparator);
+        put(@"NSCurrencySymbol", locale.currencySymbol);
+        put(@"NSInternationalCurrencyString", locale.currencyCode);
+        put(@"NSWeekDayNameArray", dates.weekdaySymbols);
+        put(@"NSShortWeekDayNameArray", dates.shortWeekdaySymbols);
+        put(@"NSMonthNameArray", dates.monthSymbols);
+        put(@"NSShortMonthNameArray", dates.shortMonthSymbols);
+        if (dates.AMSymbol && dates.PMSymbol) put(@"NSAMPMDesignation", @[dates.AMSymbol, dates.PMSymbol]);
+        auto format = [&](NSDateFormatterStyle date, NSDateFormatterStyle time) {
+            dates.dateStyle = date;
+            dates.timeStyle = time;
+            return calendarFormat(dates.dateFormat);
+        };
+        put(@"NSDateFormatString", format(NSDateFormatterFullStyle, NSDateFormatterNoStyle));
+        put(@"NSShortDateFormatString", format(NSDateFormatterShortStyle, NSDateFormatterNoStyle));
+        put(@"NSTimeFormatString", format(NSDateFormatterNoStyle, NSDateFormatterMediumStyle));
+        put(@"NSTimeDateFormatString", format(NSDateFormatterFullStyle, NSDateFormatterLongStyle));
+        put(@"NSShortTimeDateFormatString", format(NSDateFormatterShortStyle, NSDateFormatterShortStyle));
+        [NSUserDefaults.standardUserDefaults registerDefaults:values];
+        if (getenv("B32_TRACE_LOCALE")) log("the locale's defaults: %s", values.description.UTF8String);
+    }
+}
+}  // namespace b32::appkit

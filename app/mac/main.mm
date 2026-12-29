@@ -30,6 +30,7 @@
 
 namespace b32::appkit {
 void startControllerMapping();  // core/appkit/controller.mm
+void registerLocaleDefaults();  // core/appkit/macsys.mm
 }
 
 namespace {
@@ -222,6 +223,7 @@ int main(int argc, char **argv) {
         NSWindow.allowsAutomaticWindowTabbing = NO;
 
         b32::appkit::startControllerMapping();
+        b32::appkit::registerLocaleDefaults();
 
         chooseLayoutFor(path.fileSystemRepresentation);
         // Never destroyed: quitting runs exit()'s static destructors while the

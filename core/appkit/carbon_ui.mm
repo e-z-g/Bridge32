@@ -7661,7 +7661,9 @@ B32_THUNK(_SendEventToEventTarget) {
     // Then the Text Services Manager's turn: raw key handlers get a press "before the Text Services Manager processes
     // them" (Carbon Event Manager Programming Guide), and the press becomes text for the focus. Peggle Deluxe takes
     // every raw key down (noErr) and still has its name field's characters from kEventTextInputUnicodeForKeyEvent
-    // alone, so the text event follows whatever the raw handler answered. The raw event's result is returned.
+    // alone, so the text event follows whatever the raw handler answered. A raw handler's answer is returned; with none, the text
+    // handler's: REALbasic's loop passes a key left unhandled on as an EventRecord, and each one typed went into Turing
+    // Time's boxes twice.
     if (toFocus && it->second->cls == kClassKeyboard &&
         (it->second->kind == kKeyDown || it->second->kind == kKeyRepeat)) {
         CEvent *key = it->second;
@@ -7689,6 +7691,7 @@ B32_THUNK(_SendEventToEventTarget) {
                 }
             if (getenv("B32_TRACE_EVENTS")) log("text input event for the dispatched key: %d", textResult);
             releaseEvent(c.rt, text);
+            if (result == kEventNotHandled) result = textResult;
         }
     }
     CEvent *e = it->second;

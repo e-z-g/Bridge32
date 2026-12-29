@@ -553,3 +553,58 @@ id answerNil(id, SEL) { return nil; }
     return YES;
 }
 @end
+
+// A box in a nib from before keyed archives has a byte of its border (two bits) and its type (NSBoxType times 4), then its title
+// position. Today's -[NSBox initWithCoder:] takes the type for a title position and drops it: separator lines came out as
+// boxes, and groups with no title showed the default "Title" (Pseudo and Launcher on Mac OS X 10.1). In that system's nibs
+// each of the 31 boxes with 11 there (a separator with a groove) is at most 5 points thick, and none of the others.
+// The byte is read here as AppKit decodes it, the type bits are taken out, and the type is set afterwards.
+#include <cstdarg>
+namespace {
+struct OldBox {
+    int depth = 0;
+    int type = -1, position = 0;
+};
+thread_local OldBox oldBox;
+void (*hostDecodeValues)(id, SEL, const char *, ...);
+void decodeValues(id self, SEL _cmd, const char *types, ...) {
+    // Every argument is a pointer, on the stack. More of them than the types name are passed on unread.
+    void *at[24];
+    va_list args;
+    va_start(args, types);
+    for (void *&one : at) one = va_arg(args, void *);
+    va_end(args);
+    hostDecodeValues(self, _cmd, types, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7], at[8], at[9], at[10], at[11], at[12], at[13],
+                     at[14], at[15], at[16], at[17], at[18], at[19], at[20], at[21], at[22], at[23]);
+    if (oldBox.depth && oldBox.type < 0 && std::strcmp(types, "ff@@ccc") == 0) {
+        auto *first = static_cast<unsigned char *>(at[4]), *second = static_cast<unsigned char *>(at[5]);
+        oldBox.type = *first >> 2;
+        oldBox.position = *second;
+        *first &= 3;
+    }
+}
+id (*hostBoxInitWithCoder)(id, SEL, NSCoder *);
+id boxInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
+    if (coder.allowsKeyedCoding) return hostBoxInitWithCoder(self, _cmd, coder);
+    const OldBox outer = oldBox;  // a box in a box is decoded as part of the outer one
+    oldBox = OldBox{outer.depth + 1};
+    NSBox *box = hostBoxInitWithCoder(self, _cmd, coder);
+    const OldBox read = oldBox;
+    oldBox = outer;
+    if (box && read.type > 0 && read.type <= NSBoxCustom) box.boxType = NSBoxType(read.type);
+    if (box && read.type >= 0 && read.position <= NSBelowBottom && box.titlePosition != NSTitlePosition(read.position))
+        box.titlePosition = NSTitlePosition(read.position);
+    return box;
+}
+[[maybe_unused]] const bool boxesRead = [] {
+    Method values = class_getInstanceMethod(NSUnarchiver.class, @selector(decodeValuesOfObjCTypes:));
+    Method init = class_getInstanceMethod(NSBox.class, @selector(initWithCoder:));
+    if (!values || !init) return false;
+    hostDecodeValues = reinterpret_cast<void (*)(id, SEL, const char *, ...)>(method_getImplementation(values));
+    if (!class_addMethod(NSUnarchiver.class, @selector(decodeValuesOfObjCTypes:), reinterpret_cast<IMP>(decodeValues), method_getTypeEncoding(values)))
+        method_setImplementation(values, reinterpret_cast<IMP>(decodeValues));
+    hostBoxInitWithCoder = reinterpret_cast<id (*)(id, SEL, NSCoder *)>(method_getImplementation(init));
+    method_setImplementation(init, reinterpret_cast<IMP>(boxInitWithCoder));
+    return true;
+}();
+}  // namespace

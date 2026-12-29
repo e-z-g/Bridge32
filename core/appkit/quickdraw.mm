@@ -445,6 +445,17 @@ B32_THUNK(_GetCCursor) {
     c.mem.write<uint32_t>(handle, c.heap.calloc(1, 96));
     c.ret(handle);
 }
+// void DisposeCCursor(CCrsrHandle), and DisposeCCrsr, its older name: one from GetCCursor (Turing Time's toolbar).
+namespace {
+void disposeColorCursor(Call &c) {
+    GuestAddr handle = c.args.ptr();
+    if (!handle) return;
+    c.heap.free(c.mem.read<uint32_t>(handle));
+    c.heap.free(handle);
+}
+}  // namespace
+B32_THUNK(_DisposeCCursor) { disposeColorCursor(c); }
+B32_THUNK(_DisposeCCrsr) { disposeColorCursor(c); }
 // void GetCWMgrPort(CGrafPtr *), GetWMgrPort(GrafPtr *): the Window Manager's port, the whole screen (the screen's
 // PixMap and its bounds), made the first time it is asked for.
 namespace {

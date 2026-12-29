@@ -518,8 +518,11 @@ GuestAddr newControl(Call &c, GuestAddr window, const R &rect, const std::string
     classicKind(procID, kind, variant);
     if (!info.own && isPopup(kind)) {  // the menu's id and the title's width came as the minimum and maximum
         info.menuID = int16_t(min), info.titleWidth = int16_t(std::max(0, max));
-        info.minimum = info.value = 1, info.maximum = b32::appkit::menuItemCount(b32::appkit::menuWithID(c, info.menuID));
-        c.mem.write<int16_t>(p + kValue, 1);
+        info.minimum = 1, info.maximum = b32::appkit::menuItemCount(b32::appkit::menuWithID(c, info.menuID));
+        // No item chosen in a menu with none: REALbasic's PopupMenu reads the item at the value less 1, and with 1 here an
+        // empty menu's text was an out of bounds error (Turing Time's "Create a new Machine").
+        info.value = std::min(1, info.maximum);
+        c.mem.write<int16_t>(p + kValue, int16_t(info.value));
         c.mem.write<int16_t>(p + kMin, 1);
         c.mem.write<int16_t>(p + kMax, int16_t(info.maximum));
     }

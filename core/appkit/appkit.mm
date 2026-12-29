@@ -2541,6 +2541,29 @@ B32_THUNK(_NSFrameRectWithWidth) {
     NSRect r = rectArg(c);
     NSFrameRectWithWidth(r, c.args.f32());
 }
+B32_THUNK(_NSFrameRectWithWidthUsingOperation) {
+    NSRect r = rectArg(c);
+    CGFloat width = c.args.f32();
+    NSFrameRectWithWidthUsingOperation(r, width, NSCompositingOperation(c.args.u32()));
+}
+// The other bezels and the groove: a rect and a clip rect, as NSDrawLightBezel.
+#define B32_BEZEL_THUNK(name)            \
+    B32_THUNK(_##name) {                 \
+        NSRect r = rectArg(c);           \
+        name(r, rectArg(c));             \
+    }
+B32_BEZEL_THUNK(NSDrawGrayBezel)
+B32_BEZEL_THUNK(NSDrawWhiteBezel)
+B32_BEZEL_THUNK(NSDrawDarkBezel)
+B32_BEZEL_THUNK(NSDrawGroove)
+#undef B32_BEZEL_THUNK
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+B32_THUNK(_NSHighlightRect) { NSHighlightRect(rectArg(c)); }
+// NSInterfaceStyle NSInterfaceStyleForKey(NSString *, NSResponder *): NSMacintoshInterfaceStyle (3), the only one a Mac
+// has. TextEdit of 10.1 calls it as a nib loads for its first document, and stopped there.
+B32_THUNK(_NSInterfaceStyleForKey) { c.ret(3u); }
+#pragma clang diagnostic pop
 B32_THUNK(_NSEraseRect) { NSEraseRect(rectArg(c)); }
 B32_THUNK(_NSRectClip) { NSRectClip(rectArg(c)); }
 
@@ -2724,6 +2747,11 @@ B32_THUNK(_CGSReleaseTransition) { c.ret(0); }
 B32_THUNK(_NSFileTypeForHFSTypeCode) {
     OSType type = c.args.u32();
     c.ret(c.rt.bridge().toGuest(NSFileTypeForHFSTypeCode(type)));
+}
+// NSString *NSHFSTypeOfFile(NSString *path): the file's type in the same form.
+B32_THUNK(_NSHFSTypeOfFile) {
+    NSString *path = (NSString *)c.rt.bridge().toHost(c.args.ptr());
+    c.ret(c.rt.bridge().toGuest(path ? NSHFSTypeOfFile(path) : nil));
 }
 B32_THUNK(_NSHFSTypeCodeFromFileType) {
     NSString *s = (NSString *)c.rt.bridge().toHost(c.args.ptr());

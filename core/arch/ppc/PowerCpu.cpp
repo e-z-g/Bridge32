@@ -284,7 +284,14 @@ void writeThunkStub(GuestMemory &mem, GuestAddr stub, uint32_t index, bool) {
     mem.write<uint32_t>(stub + 4, kBlr);
 }
 
-void writeSentinel(GuestMemory &mem, GuestAddr addr) { mem.write<uint32_t>(addr, kSc); }
+void writeSentinel(GuestMemory &mem, GuestAddr addr) {
+    mem.write<uint32_t>(addr, kSc);
+    // REALbasic's runtime walks the stack when it raises an exception, and searches from each return address for a blr, with a
+    // zero word after it where the function has a traceback table. From here the search ran off the page (Turing Time). A blr and a
+    // word other than zero end it: no table.
+    mem.write<uint32_t>(addr + 4, 0x4E800020);
+    mem.write<uint32_t>(addr + 8, 0x4E800020);
+}
 
 // Constructors and destructors don't return `this` in GCC's PowerPC C++ ABI.
 GuestAddr thisReturningShim(GuestMemory &mem, GuestHeap &heap, GuestAddr target) { return target; }

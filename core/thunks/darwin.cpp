@@ -1230,12 +1230,19 @@ B32_THUNK(_vm_read_overwrite) {
 
 // --- processes and threads -----------------------------------------------------------------------
 
-#if !defined(B32_GUEST_I386)
-B32_THUNK(_fork) {  // i386's is in core/arch
+#if !defined(B32_GUEST_I386) && !defined(B32_GUEST_PPC)
+B32_THUNK(_fork) {  // i386's and PowerPC's are in core/arch
     setGuestErrno(c, ENOSYS);
     c.ret(uint32_t(-1));
 }
+B32_THUNK(_vfork) { thunk__fork(c); }
 #endif
+// pid_t forkpty(int *master, char *name, struct termios *, struct winsize *): no child on a terminal of its own, as a failed
+// fork. REALbasic's Shell looks it up by name with 21 others, and does nothing when one is missing (Turing Time).
+B32_THUNK(_forkpty) {
+    setGuestErrno(c, ENOSYS);
+    c.ret(uint32_t(-1));
+}
 // int pthread_atfork(prepare, parent, child): accepted, and the handlers are never run. A guest's fork child is a new
 // launcher process that runs the child's code from the fork on (i386: core/arch), so no handler state would
 // carry over. High Sierra's libcrypto (LibreSSL's arc4random, under libcurl) registers one (SuperTuxKart).
