@@ -303,6 +303,9 @@ std::vector<std::string> MachOLoader::requiredDylibs(const std::string &path) {
 
 Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
     std::vector<uint8_t> file = readFile(path);
+#if defined(B32_GUEST_I386)
+    if (std::vector<uint8_t> program = unpackedProgram(path, file); !program.empty()) file = std::move(program);
+#endif
     auto [sliceOffset, sliceSize] = pickSlice(file);
     const uint8_t *slice = file.data() + sliceOffset;
 

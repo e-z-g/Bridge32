@@ -1,0 +1,25 @@
+A sysenter of the program ends its block again (unicorn-sysenter lets a block go on
+after one, for Bridge32's stubs). The stub of a packed program (MPRESS, UPX) makes
+its system calls so, and each returns where edx points (core/loader/Packed.cpp).
+Applied by CMakeLists.txt at configure time, after unicorn-sysenter.
+
+--- a/qemu/target/i386/translate.c
++++ b/qemu/target/i386/translate.c
+@@ -8274,6 +8274,17 @@
+              * wrote are read again after the helper, as after any helper.
+              */
+             tcg_temp_free_i32(tcg_ctx, addend);
++            /*
++             * B32_GUEST_SYSENTER: only for Bridge32's stubs, which load eax with
++             * 0xB32 in its top twelve bits just before. After any other sysenter
++             * the block ends, as the system call returns where edx points.
++             */
++            if (pc_start < s->base.pc_first + 5 ||
++                cpu_ldub_code(env, pc_start - 5) != 0xB8 ||
++                cpu_ldub_code(env, pc_start - 1) != 0xB3 ||
++                (cpu_ldub_code(env, pc_start - 2) & 0xF0) != 0x20) {
++                gen_eob(s);
++            }
+         }
+         break;
+     case 0x135: /* sysexit */

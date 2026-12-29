@@ -919,6 +919,9 @@ B32_THUNK(_HideMenuBar) {
 }
 B32_THUNK(_ShowMenuBar) { [NSMenu setMenuBarVisible:YES]; }
 B32_THUNK(_UpdateSystemActivity) { c.ret(0); }
+// UInt32 PMFeatures(void) (Power.h): the Power Manager's features, one a bit. hasWakeupTimer and hasSleep are set.
+// MacMAME takes any feature for a Mac with a Power Manager.
+B32_THUNK(_PMFeatures) { c.ret(1u << 0 | 1u << 17); }
 
 // A real display link whose callback runs guest code, on the link's thread.
 namespace {

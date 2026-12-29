@@ -1134,6 +1134,10 @@ PefLoader Runtime::makePefLoader() {
             return 0;
         }
         std::string name = "_" + symbol;
+        // Mac OS X has no InputSprocket, and a weak import of a missing library is null. A program tests that before a call
+        // (MacMAME), so a stub would pass its test. Weak imports of CarbonLib keep their stubs: a Mac has those calls,
+        // and MacMAME calls ClockGetTime with no test.
+        if (weak && library == "InputSprocketLib") return 0;
         if (symbolClass == 1) return resolve(name);  // data
         if (symbolClass == 0) return resolve(name);  // a code address itself
         return thunkVector(name);

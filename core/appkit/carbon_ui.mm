@@ -6903,6 +6903,34 @@ B32_THUNK(_PopUpMenuSelect) {
     const int top = int16_t(c.args.u32()), left = int16_t(c.args.u32()), item = int16_t(c.args.u32());
     c.ret(menuResult(menu, b32::appkit::popUpMenu(menu, top, left, item)));
 }
+// OSStatus InitContextualMenus(void); Boolean IsShowContextualMenuClick(const EventRecord *): a mouse-down (what 1) with
+// the control key (0x1000 in modifiers, at 14); OSStatus ContextualMenuSelect(MenuRef, Point, Boolean reserved, UInt32
+// helpType, ConstStr255Param helpString, const AEDesc *selection, UInt32 *type, SInt16 *menuID, UInt16 *item): the menu,
+// with no plug-in's items added (MacMAME's game list).
+B32_THUNK(_InitContextualMenus) { c.ret(0); }
+B32_THUNK(_IsShowContextualMenuClick) {
+    GuestAddr event = c.args.ptr();
+    c.ret(event && c.mem.read<uint16_t>(event) == 1 && (c.mem.read<uint16_t>(event + 14) & 0x1000) ? 1 : 0);
+}
+B32_THUNK(_ContextualMenuSelect) {
+    GuestAddr menu = c.args.ptr();
+    const uint32_t point = c.args.u32();
+    c.args.u32();
+    c.args.u32();
+    c.args.ptr();
+    c.args.ptr();
+    GuestAddr type = c.args.ptr(), menuID = c.args.ptr(), item = c.args.ptr();
+#if defined(B32_GUEST_BIG_ENDIAN)
+    const int top = int16_t(point >> 16), left = int16_t(point & 0xFFFF);
+#else
+    const int top = int16_t(point & 0xFFFF), left = int16_t(point >> 16);
+#endif
+    const uint32_t chosen = menuResult(menu, b32::appkit::popUpMenu(menu, top, left, 0));
+    if (type) c.mem.write<uint32_t>(type, chosen & 0xFFFF ? 1 : 0);  // kCMMenuItemSelected, kCMNothingSelected
+    if (menuID) c.mem.write<uint16_t>(menuID, uint16_t(chosen >> 16));
+    if (item) c.mem.write<uint16_t>(item, uint16_t(chosen));
+    c.ret(chosen & 0xFFFF ? 0 : uint32_t(-128));  // userCanceledErr
+}
 // long MenuSelect(Point): the item chosen in the Mac's menu bar that made the mouse-down being handled (menu id high,
 // item low), else 0. long MenuChoice(void): the same.
 namespace {

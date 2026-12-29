@@ -32,6 +32,7 @@ using namespace b32;
 
 namespace {
 
+constexpr uint16_t kClockComponentCmd = 50, kGetClockComponentCmd = 51;
 constexpr uint16_t kQuietCmd = 3, kFlushCmd = 4, kReInitCmd = 5, kCallBackCmd = 13, kAvailableCmd = 24, kVersionCmd = 25,
                    kVolumeCmd = 46, kGetVolumeCmd = 47, kSoundCmd = 80, kBufferCmd = 81, kRateCmd = 82, kGetRateCmd = 85,
                    kRateMultiplierCmd = 86, kGetRateMultiplierCmd = 87;
@@ -476,6 +477,9 @@ OSErr doCommand(Channel *ch, GuestAddr command, bool immediate) {
     case kVersionCmd:
         if (param2) mem.write<uint32_t>(param2, 0x00030000);
         return noErr;
+    case kClockComponentCmd:
+    case kGetClockComponentCmd:  // a channel's clock component: none here, and MacMAME then times by the processor's
+        return -200;  // noHardwareErr
     case kAvailableCmd:
     case kReInitCmd:
     default:

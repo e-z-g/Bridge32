@@ -121,4 +121,7 @@ private:
     Resolver resolve_;
 };
 
+// The program that a packed file (MPRESS, UPX) has in it, or nothing for any other file (Packed.cpp, i386 only).
+std::vector<uint8_t> unpackedProgram(const std::string &path, const std::vector<uint8_t> &file);
+
 }  // namespace b32

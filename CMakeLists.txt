@@ -60,7 +60,8 @@ else()
         # lookup took eleven instructions and four loads. unicorn-stack-order leaves out the
         # barrier that keeps x86's order between threads for i386 accesses to the thread's own
         # stack. unicorn-code-pages shows Bridge32 which pages have translated code.
-        # unicorn-empty-block stops an endless loop over the pages of a block without instructions. The last
+        # unicorn-empty-block stops an endless loop over the pages of a block without instructions.
+        # unicorn-guest-sysenter ends a block after a sysenter of the program. The last
         # is the PowerPC target's: a running time base, the AltiVec registers, XER's
         # carry, and a per-target helper name.
         set(B32_UNICORN_PATCHES unicorn-parallel:B32_CF_PARALLEL:qemu/include/exec/exec-all.h
@@ -79,7 +80,8 @@ else()
                                 unicorn-direct-memory:B32_DIRECT_MEMORY:qemu/accel/tcg/cputlb.c
                                 unicorn-stack-order:B32_STACK_ORDER:qemu/tcg/tcg-op.c
                                 unicorn-code-pages:B32_CODE_PAGES:uc.c
-                                unicorn-empty-block:B32_EMPTY_BLOCK:qemu/accel/tcg/cputlb.c)
+                                unicorn-empty-block:B32_EMPTY_BLOCK:qemu/accel/tcg/cputlb.c
+                                unicorn-guest-sysenter:B32_GUEST_SYSENTER:qemu/target/i386/translate.c)
         if(B32_GUEST_ARCH STREQUAL "ppc")
             list(APPEND B32_UNICORN_PATCHES unicorn-ppc:B32_PPC:qemu/target/ppc/timebase_helper.c)
         endif()
@@ -181,7 +183,7 @@ elseif(B32_GUEST_ARCH STREQUAL "ppc")
     target_compile_definitions(b32core PUBLIC B32_GUEST_PPC=1 B32_GUEST_BIG_ENDIAN=1 B32_GUEST_MAC=1)
     target_link_libraries(b32core PUBLIC "-framework IOKit" "-framework CoreServices")
 else()
-    target_sources(b32core PRIVATE core/arch/i386/X86Cpu.cpp core/objc/LegacyImage.mm core/objc/legacy_thunks.mm core/thunks/macos.cpp core/thunks/spawn.cpp core/thunks/machlink.cpp core/thunks/Discs.mm core/thunks/libxml.cpp core/thunks/libcrypto.cpp core/thunks/libstdcxx_string.cpp core/thunks/libstdcxx_wstring.cpp core/thunks/libstdcxx_stream.cpp core/thunks/libstdcxx_locale.cpp core/thunks/javascriptcore.mm core/thunks/steam.mm core/thunks/java.mm core/thunks/eon.cpp core/thunks/opcode_tree.cpp)
+    target_sources(b32core PRIVATE core/arch/i386/X86Cpu.cpp core/loader/Packed.cpp core/objc/LegacyImage.mm core/objc/legacy_thunks.mm core/thunks/macos.cpp core/thunks/spawn.cpp core/thunks/machlink.cpp core/thunks/Discs.mm core/thunks/libxml.cpp core/thunks/libcrypto.cpp core/thunks/libstdcxx_string.cpp core/thunks/libstdcxx_wstring.cpp core/thunks/libstdcxx_stream.cpp core/thunks/libstdcxx_locale.cpp core/thunks/javascriptcore.mm core/thunks/steam.mm core/thunks/java.mm core/thunks/eon.cpp core/thunks/opcode_tree.cpp)
     target_link_libraries(b32core PUBLIC "-framework JavaScriptCore")
     target_compile_definitions(b32core PUBLIC B32_GUEST_I386=1 B32_GUEST_MAC=1)
     target_link_libraries(b32core PUBLIC "-framework IOKit" "-framework CoreServices")
