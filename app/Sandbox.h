@@ -160,6 +160,27 @@ inline void enterSandbox(NSString *bundlePath) {
         }
     }
 
+    // B32_SANDBOX_NO_ASKING=1, for test runs: the folders that need the user's permission in macOS (the account's Desktop,
+    // Documents and Downloads, its media folders, other disks) are closed, so the question never comes up. So is
+    // the automount folder /home, a network volume for macOS: Amaya's file pane opened it and stood still, and the question
+    // stayed on the screen after the program had ended (29 December 2026). The folders a run may write in stay open, and
+    // those of B32_SANDBOX_READ.
+    if (getenv("B32_SANDBOX_NO_ASKING")) {
+        const struct passwd *account = getpwuid(getuid());
+        profile += "(deny file-read-data (require-all (require-any\n  (subpath \"/Volumes\")\n  (subpath \"/System/Volumes/Data/home\")"
+                   "\n  (subpath \"/Network\")";
+        if (account && account->pw_dir)
+            for (NSString *folder in @[@"Desktop", @"Documents", @"Downloads", @"Pictures", @"Movies", @"Music", @".Trash",
+                                       @"Library/Mobile Documents", @"Library/CloudStorage"])
+                profile += "\n  (subpath " + sandboxQuote([@(account->pw_dir) stringByAppendingPathComponent:folder]) + ")";
+        profile += ")\n  (require-not (require-any";
+        for (NSString *dir in writable) profile += "\n  (subpath " + sandboxQuote(dir) + ")";
+        if (const char *more = getenv("B32_SANDBOX_READ"))
+            for (NSString *dir in [@(more) componentsSeparatedByString:@":"])
+                if (dir.length) profile += "\n  (subpath " + sandboxQuote(dir) + ")";
+        profile += "))))\n";
+    }
+
     char *error = nullptr;
     if (sandbox_init(profile.c_str(), 0, &error) != 0) {
         // Not running the guest unprotected when protection was asked for.

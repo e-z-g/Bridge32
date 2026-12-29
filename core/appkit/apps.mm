@@ -382,6 +382,38 @@ B32_THUNK(_PtrToXHand) {
     if (!bytes.empty()) c.mem.copyIn(c.mem.read<uint32_t>(handle), bytes.data(), bytes.size());
     c.ret(0);
 }
+// OSErr GetIconFamilyData(IconFamilyHandle, OSType, Handle): one element of a family, whose bytes are an .icns file's (big-
+// endian: 'icns' and the size, then for each element its type, its size with these eight bytes, and the data). An empty
+// handle and noIconDataAvailableErr (-2582) when it has none. wxWidgets goes on with the null family that
+// IconRefToIconFamily gives here, and looks at the handles' sizes (Amaya's icons).
+B32_THUNK(_GetIconFamilyData) {
+    GuestAddr family = c.args.ptr();
+    const uint32_t type = c.args.u32();
+    GuestAddr handle = c.args.ptr();
+    std::vector<uint8_t> found;
+    if (GuestAddr data = family ? c.mem.read<uint32_t>(family) : 0) {
+        auto word = [&](uint32_t at) {
+            const auto *b = c.mem.ptr<uint8_t>(data + at);
+            return uint32_t(b[0]) << 24 | uint32_t(b[1]) << 16 | uint32_t(b[2]) << 8 | b[3];
+        };
+        const uint32_t total = std::min(word(4), uint32_t(16) << 20);
+        for (uint32_t at = 8; at + 8 <= total;) {
+            const uint32_t size = word(at + 4);
+            if (size < 8 || size > total - at) break;
+            if (word(at) == type) {
+                const auto *bytes = c.mem.ptr<uint8_t>(data + at + 8);
+                found.assign(bytes, bytes + size - 8);
+                break;
+            }
+            at += size;
+        }
+    }
+    if (handle) {
+        giveBlock(c, handle, uint32_t(found.size()));
+        if (!found.empty()) c.mem.copyIn(c.mem.read<uint32_t>(handle), found.data(), found.size());
+    }
+    c.ret(found.empty() ? status(-2582) : 0);
+}
 // GrowZoneUPP GetGrowZone(void): none is installed.
 B32_THUNK(_GetGrowZone) { c.ret(0); }
 // long TempFreeMem(void): 256 MB, as a program of the time would hear on a large Mac.

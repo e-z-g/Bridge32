@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <sys/mount.h>
+#include <sys/attr.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -874,6 +875,14 @@ uint32_t nextDirectoryIterator = 0x30000000;
 // 104 and 112, the resource fork's 120 and 128, valence 136, textEncodingHint 140. (The host's own is four
 // bytes longer from the permissions on, which hold a pointer there.)
 constexpr uint32_t kCatalogInfoSize = 144;
+// The names in a folder. An automount map's folder (/home, an empty one on most Macs) has none here: to open it is access to
+// a network volume for macOS, which asks the user first, and Amaya's file pane, which looks into each folder of the disk,
+// stood in open() until the answer.
+NSArray<NSString *> *listing(const char *path) {
+    struct statfs fs;
+    if (::statfs(path, &fs) == 0 && std::strcmp(fs.f_fstypename, "autofs") == 0) return @[];
+    return [NSFileManager.defaultManager contentsOfDirectoryAtPath:@(path) error:nil];
+}
 void writeCatalogInfo(Call &c, GuestAddr info, const std::string &path, const struct stat &st) {
     if (!info) return;
     bool directory = S_ISDIR(st.st_mode);
@@ -896,8 +905,16 @@ void writeCatalogInfo(Call &c, GuestAddr info, const std::string &path, const st
     c.mem.write<uint8_t>(info + 65, 0);  // userAccess
     c.mem.write<uint16_t>(info + 66, uint16_t(st.st_mode));
     if (directory) {
-        NSArray *entries = [NSFileManager.defaultManager contentsOfDirectoryAtPath:@(path.c_str()) error:nil];
-        c.mem.write<uint32_t>(info + 136, uint32_t(entries.count));  // valence: how many items it holds
+        // valence: how many items it holds, from the file system's count. Listing the folder for it opened each folder of a
+        // listing, /home among them (see listing below).
+        struct attrlist wanted = {};
+        wanted.bitmapcount = ATTR_BIT_MAP_COUNT;
+        wanted.dirattr = ATTR_DIR_ENTRYCOUNT;
+        struct {
+            uint32_t length, entries;
+        } counted = {};
+        if (::getattrlist(path.c_str(), &wanted, &counted, sizeof counted, 0) != 0) counted.entries = 0;
+        c.mem.write<uint32_t>(info + 136, counted.entries);
     } else {
         c.mem.write<uint64_t>(info + 104, uint64_t(st.st_size));
         c.mem.write<uint64_t>(info + 112, uint64_t(st.st_blocks) * 512);
@@ -915,6 +932,8 @@ B32_THUNK(_FSOpenIterator) {
         c.ret(uint32_t(kDirNFErr));
         return;
     }
+    static const bool trace = getenv("B32_TRACE_FILES") != nullptr;
+    if (trace) log("FSOpenIterator(%s)", path);
     uint32_t handle;
     {
         std::lock_guard guard(directoryIteratorLock);
@@ -922,7 +941,7 @@ B32_THUNK(_FSOpenIterator) {
         DirectoryIterator &it = directoryIterators[handle];
         it.base = path;
         it.position = 0;
-        NSArray *entries = [NSFileManager.defaultManager contentsOfDirectoryAtPath:@(path) error:nil];
+        NSArray *entries = listing(path);
         it.entries.reserve(entries.count);
         for (NSString *entry in entries) it.entries.push_back(entry.fileSystemRepresentation);
     }
@@ -962,7 +981,7 @@ B32_THUNK(_FSGetCatalogInfoBulk) {
         for (; count < maximum && it.position < it.entries.size(); count++, it.position++) {
             const std::string &leaf = it.entries[it.position];
             std::string path = (it.base == "/" ? "" : it.base) + "/" + leaf;
-            struct stat st;
+            struct stat st = {};
             ::stat(path.c_str(), &st);
             writeCatalogInfo(c, infos ? infos + uint32_t(count) * kCatalogInfoSize : 0, path, st);
             if (names) {

@@ -411,12 +411,24 @@ bool wrappingLink(const char *path) {
     if (::lstat(path, &st) != 0 || !S_ISLNK(st.st_mode)) return false;
     return ::stat((bundle + "/Contents/B32Guest").c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
+// The file a wrapping link stands for: what the program had at `path`, which may be a link of its bundle (Amaya's program
+// is one into Amaya11.4.4/wx/bin, and it finds its folder by reading it). Any other path is given back as it is.
+std::string unwrapped(std::string path) {
+    for (int i = 0; i < 8 && wrappingLink(path.c_str()); i++) {
+        char target[PATH_MAX];
+        ssize_t n = ::readlink(path.c_str(), target, sizeof target);
+        if (n <= 0) break;
+        std::string to(target, size_t(n));
+        path = to[0] == '/' ? to : path.substr(0, path.rfind('/') + 1) + to;
+    }
+    return path;
+}
 void statPath(Call &c, int (*host)(const char *, struct stat *), bool inode64) {
     std::string hostName = hfsName(c.mem.cstr(c.args.ptr()));
+    if (host == ::lstat) hostName = unwrapped(hostName);
     const char *path = hostName.c_str();
     GuestAddr out = c.args.ptr();
     struct stat st;
-    if (host == ::lstat && wrappingLink(path)) host = ::stat;
     int rc = host(path, &st), error = errno;
     // Since macOS 11 the system's libraries and framework programs are only in the dyld shared cache, not files;
     // a guest that checks one exists before loading it (pyglet's find_framework: gw0rp) is told it's a file.
@@ -1796,11 +1808,7 @@ B32_THUNK(_readlink) {
     const char *path = c.mem.cstr(c.args.ptr());
     GuestAddr buf = c.args.ptr();
     uint32_t size = c.args.u32();
-    if (wrappingLink(path)) {  // not a link, as on a Mac
-        setGuestErrno(c, EINVAL);
-        return c.ret(uint32_t(-1));
-    }
-    retErrno(c, ::readlink(path, c.mem.ptr<char>(buf), size));
+    retErrno(c, ::readlink(unwrapped(path).c_str(), c.mem.ptr<char>(buf), size));  // EINVAL where a Mac had no link
 }
 B32_THUNK(_symlink) {
     const char *target = c.mem.cstr(c.args.ptr());
