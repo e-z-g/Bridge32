@@ -204,6 +204,14 @@ std::string hfsName(const char *path) {
     return out;
 }
 }  // namespace b32
+// int nice(int increment): the program's priority, the new one returned. -1 is a value too, so errno is cleared first.
+B32_THUNK(_nice$UNIX2003) {
+    errno = 0;
+    const int value = ::nice(c.args.i32());
+    if (value == -1 && errno) return retErrno(c, -1);
+    c.ret(uint32_t(value));
+}
+B32_THUNK(_nice) { thunk__nice$UNIX2003(c); }
 #define B32_PATH_CALL(symbol, call)                       \
     B32_THUNK(symbol) {                                   \
         std::string hostName = hfsName(c.mem.cstr(c.args.ptr())); \

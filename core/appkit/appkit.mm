@@ -655,6 +655,36 @@ void scheduleInput(NSString *spec) {
             });
             continue;
         }
+        // oTITLE: the item with that title chosen in the first pop-up menu that has it, as bTITLE. An open menu takes no scripted
+        // keys or presses.
+        if ([what hasPrefix:@"o"]) {
+            NSString *title = [[what substringFromIndex:1] stringByReplacingOccurrencesOfString:@"_" withString:@" "];
+            after(when, ^{
+                for (NSWindow *w in visibleWindows()) {
+                    NSMutableArray<NSView *> *views = [NSMutableArray arrayWithObject:w.contentView.superview ?: w.contentView];
+                    for (NSUInteger i = 0; i < views.count; i++) {
+                        NSPopUpButton *popUp = (NSPopUpButton *)views[i];
+                        NSInteger at = -1;  // spaces at the ends of a title left out: Hewbo's converter indents its formats
+                        if ([popUp isKindOfClass:NSPopUpButton.class])
+                            for (NSInteger n = 0; n < popUp.numberOfItems && at < 0; n++)
+                                if ([[[popUp itemAtIndex:n].title stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] isEqualToString:title]) at = n;
+                        if (at >= 0 && popUp.enabled && !popUp.hiddenOrHasHiddenAncestor) {
+                            log("scripted choice of '%s' in a pop-up menu of '%s'", title.UTF8String, w.title.UTF8String ?: "");
+                            CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+                                NSMenuItem *item = [popUp itemAtIndex:at];
+                                [popUp selectItemAtIndex:at];
+                                if (item.action) [NSApp sendAction:item.action to:item.target from:item];
+                                else [popUp sendAction:popUp.action to:popUp.target];
+                            });
+                            return CFRunLoopWakeUp(CFRunLoopGetMain());
+                        }
+                        [views addObjectsFromArray:views[i].subviews];
+                    }
+                }
+                log("scripted choice: no pop-up menu with '%s'", title.UTF8String);
+            });
+            continue;
+        }
         // rx,y: the right button.
         const bool right = [what hasPrefix:@"r"];
         if (right) what = [what substringFromIndex:1];
