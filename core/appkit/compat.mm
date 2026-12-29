@@ -499,6 +499,29 @@ void viewControllerLoadView(NSViewController *self, SEL _cmd) {
 }();
 }  // namespace
 
+// +[NSWorkspace sharedWorkspace] sent to a program's subclass gives an instance of the subclass, as AppKit did then.
+// Today's gives the plain NSWorkspace, which has none of the subclass's methods or variables (AppLaunch's ALWorkSpace).
+namespace {
+id (*hostSharedWorkspace)(id, SEL);
+id sharedWorkspaceOf(id self, SEL _cmd) {
+    Class cls = self;
+    if (cls == NSWorkspace.class || class_getImageName(cls)) return hostSharedWorkspace(self, _cmd);
+    static NSMutableDictionary<NSString *, id> *shared = [[NSMutableDictionary alloc] init];
+    @synchronized(shared) {
+        NSString *name = NSStringFromClass(cls);
+        if (!shared[name]) shared[name] = [[[cls alloc] init] autorelease];
+        return shared[name];
+    }
+}
+[[maybe_unused]] const bool workspacesOfSubclasses = [] {
+    if (Method m = class_getClassMethod([NSWorkspace class], @selector(sharedWorkspace))) {
+        hostSharedWorkspace = reinterpret_cast<id (*)(id, SEL)>(method_getImplementation(m));
+        method_setImplementation(m, reinterpret_cast<IMP>(sharedWorkspaceOf));
+    }
+    return true;
+}();
+}  // namespace
+
 // Apps of the time named their document types by CFBundleTypeName ("Xcode Project File") when they asked
 // for a document class (Xcode 2's -makeDocumentWithContentsOfFile:ofType:). A type that lists
 // LSItemContentTypes is known to today's AppKit by those UTIs alone, so it finds no class for the old name.

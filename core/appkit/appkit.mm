@@ -88,7 +88,7 @@ B32_DATA(_NSFontIdentityMatrix, 4) {
 // B32_CLICKS="seconds:x,y seconds:x,y-x2,y2 seconds:@x,y seconds:kCODE seconds:mN,I ...": input for a test run with no one at the
 // screen, posted into the application's own event queue (nothing outside it is moved or pressed). A point is
 // in the frontmost window's content, from its top left, in points (a negative y is above it, in a toolbar): a click there, or a drag between two
-// points over a quarter second (x,y*SECONDS holds the button that long); @x,y is a click at a point of the screen, in whichever window is there, and @x,y-x2,y2 a drag; rx,y (and rx,y*SECONDS) is a press of the right button; w+N or w-N turns the wheel by N lines at the pointer; ~x,y only moves the pointer to a point of the content, with no press; kCODE presses and lets go of the key with that virtual key code (36 Return,
+// points over a quarter second (x,y*SECONDS holds the button that long); @x,y is a click at a point of the screen, in whichever window is there, and @x,y-x2,y2 a drag; rx,y (and rx,y*SECONDS) is a press of the right button; bTITLE presses the button of that title (an underscore for a space); w+N or w-N turns the wheel by N lines at the pointer; ~x,y only moves the pointer to a point of the content, with no press; kCODE presses and lets go of the key with that virtual key code (36 Return,
 // kCODE*SECONDS holds it that long;
 // 49 Space, 53 Escape, 123-126 the arrows). Times count from the application's start.
 namespace {
@@ -117,7 +117,21 @@ NSWindow *inputWindow() {
     // A panel is not in -orderedWindows, so visibleWindows has it last. While it is the key window it is the one in front
     // (HexAddict's Preferences, whose button starts a game).
     if (NSWindow *key = NSApp.keyWindow; [key isKindOfClass:[NSPanel class]] && key.isVisible && !isAppKitsOwn(key)) return key;
+    // A sheet covers its window, and is not the key window while another program is the active one (arRsync).
+    for (NSWindow *w in visibleWindows())
+        if (NSWindow *sheet = w.attachedSheet; sheet.isVisible) return sheet;
     return visibleWindows().firstObject ?: NSApp.windows.firstObject;
+}
+// The button of a sheet or a modal panel at a point of its content (from the top left), or nil. While another program is
+// the active one, AppKit drops the first press on such a window, so a scripted press of a button there is done directly.
+NSButton *panelButtonAt(CGPoint topLeft) {
+    NSWindow *w = inputWindow();
+    if (NSApp.active || (w != NSApp.modalWindow && !w.sheetParent)) return nil;
+    NSView *content = w.contentView, *frameView = content.superview ?: content;
+    NSPoint at = [content convertPoint:NSMakePoint(topLeft.x, content.isFlipped ? topLeft.y : content.bounds.size.height - topLeft.y) toView:nil];
+    NSView *hit = [frameView hitTest:[frameView convertPoint:at fromView:nil]];
+    while (hit && ![hit isKindOfClass:NSButton.class]) hit = hit.superview;
+    return static_cast<NSButton *>(hit);
 }
 // The window a scripted click goes to: the input window, past any that lets clicks through (a guest window drawn clear
 // over a full-screen picture, carbon_ui.mm's ShowWindow), as the user's click would pass it.
@@ -598,6 +612,28 @@ void scheduleInput(NSString *spec) {
             });
             continue;
         }
+        // bTITLE: the button with that title in the input window, an underscore for a space (bRun_Sync), pressed directly.
+        if ([what hasPrefix:@"b"]) {
+            NSString *title = [[what substringFromIndex:1] stringByReplacingOccurrencesOfString:@"_" withString:@" "];
+            after(when, ^{
+                NSMutableArray<NSWindow *> *windows = [NSMutableArray arrayWithObject:inputWindow() ?: [[NSWindow new] autorelease]];
+                [windows addObjectsFromArray:visibleWindows()];  // a panel's button, when the program is not the active one
+                for (NSWindow *w in windows) {
+                    NSView *top = w.contentView.superview ?: w.contentView;
+                    NSMutableArray<NSView *> *views = top ? [NSMutableArray arrayWithObject:top] : [NSMutableArray array];
+                    for (NSUInteger i = 0; i < views.count; i++) {
+                        NSButton *button = (NSButton *)views[i];
+                        if ([button isKindOfClass:NSButton.class] && [button.title isEqualToString:title] && button.enabled && !button.hiddenOrHasHiddenAncestor) {
+                            log("scripted press of the button '%s' in '%s'", title.UTF8String, w.title.UTF8String ?: "");
+                            return [button performClick:nil];
+                        }
+                        [views addObjectsFromArray:views[i].subviews];
+                    }
+                }
+                log("scripted press: no button '%s' in the application's %lu windows", title.UTF8String, (unsigned long)windows.count - 1);
+            });
+            continue;
+        }
         // rx,y: the right button.
         const bool right = [what hasPrefix:@"r"];
         if (right) what = [what substringFromIndex:1];
@@ -625,6 +661,11 @@ void scheduleInput(NSString *spec) {
         CGPoint from = CGPointMake(xy[0].doubleValue, xy[1].doubleValue), to = CGPointMake(xy2[0].doubleValue, xy2[1].doubleValue);
         after(when, ^{
             log("scripted %s%s at %.0f,%.0f", right ? "right " : "", ends.count > 1 ? "drag" : "click", from.x, from.y);
+            if (!right && ends.count == 1)
+                if (NSButton *button = panelButtonAt(from)) {
+                    log("  its button '%s' pressed directly", button.title.UTF8String ?: "");
+                    return [button performClick:nil];
+                }
             // The pointer rests on the spot for a moment first: UIs that pick their control from the pointer's
             // place each frame (Unity's) see it there before the press.
             postMouse(NSEventTypeMouseMoved, from);

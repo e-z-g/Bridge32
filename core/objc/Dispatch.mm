@@ -62,6 +62,11 @@ bool hostCallOnMainThread(id recv, const char *name) {
         (!strcmp(name, "nextEventMatchingMask:untilDate:inMode:dequeue:") || !strcmp(name, "sendEvent:") ||
          !strcmp(name, "discardEventsMatchingMask:beforeEvent:") || !strcmp(name, "postEvent:atStart:")))
         return true;
+    // An alert, which today's AppKit refuses on another thread with an exception (arRsync's at the end of a sync).
+    static Class alertClass = objc_getClass("NSAlert");
+    if (!pthread_main_np() && alertClass && !object_isClass(recv) && [recv isKindOfClass:alertClass] &&
+        (!strcmp(name, "runModal") || !strncmp(name, "beginSheetModalForWindow:", 25)))
+        return true;
 #if !defined(B32_GUEST_PPC)
     // An i386 program only with B32_MAIN_THREAD_WINDOWS=1 (Penny Arcade Adventures sizes its window from another
     // thread, which today's AppKit stops with an exception), until the i386 games that run are checked with it on.

@@ -470,8 +470,6 @@ constexpr b32::CFunction kCalls3[] = {
     {"CFURLSetResourcePropertyForKey", "C:oooO"},  // 4 programs
     {"CFURLWriteBookmarkDataToFile", "C:ooZO"},  // 2 programs
     {"CFURLWriteDataAndPropertiesToResource", "C:ooop"},  // 46 programs
-    {"CFUserNotificationCancel", "i:o"},  // 3 programs
-    {"CFUserNotificationCreate", "o:odZpo"},  // 7 programs
     {"CFUserNotificationDisplayNotice", "i:dZoooooo"},  // 41 programs
     {"CFWriteStreamCreateWithAllocatedBuffers", "o:oo"},  // 8 programs
     {"CFWriteStreamScheduleWithRunLoop", "v:ooo"},  // 30 programs

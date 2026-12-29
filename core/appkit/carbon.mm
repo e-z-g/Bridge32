@@ -2927,6 +2927,151 @@ B32_THUNK(_CFUserNotificationDisplayAlert) {
     if (response) c.mem.write<uint32_t>(response, answer);
     c.ret(0);
 }
+// CFUserNotificationRef CFUserNotificationCreate(CFAllocatorRef, CFTimeInterval timeout, CFOptionFlags, SInt32 *error,
+//     CFDictionaryRef) and SInt32 CFUserNotificationReceiveResponse(CFUserNotificationRef, CFTimeInterval timeout,
+//     CFOptionFlags *response): the notification is an object of Bridge32's, and waiting for its answer shows it as an alert
+// of the program's, as above, with its checkboxes, pop-up menu and text fields. The answer's low two bits are the button,
+// 1 << (8 + i) a checked box and the top byte the pop-up's choice (arRsync's first-run question). One that is never waited
+// for is shown by the system, as CFUserNotificationCreate itself does it.
+@interface B32UserNotification : NSObject {
+@public
+    NSDictionary *content;
+    NSDictionary *answers;
+    CFUserNotificationRef shown;  // the system's, for one not waited for
+    CFOptionFlags flags;
+    bool waited;
+}
+@end
+@implementation B32UserNotification
+- (void)dealloc {
+    if (shown) CFRelease(shown);
+    [content release];
+    [answers release];
+    [super dealloc];
+}
+@end
+namespace {
+NSArray *several(id value) { return [value isKindOfClass:NSArray.class] ? value : value ? @[value] : @[]; }
+CFOptionFlags runNotification(B32UserNotification *n) {
+    NSDictionary *d = n->content;
+    // Each text goes through the strings of the bundle at the localization URL, as in the system's.
+    NSURL *strings = d[(__bridge NSString *)kCFUserNotificationLocalizationURLKey];
+    NSBundle *bundle = [strings isKindOfClass:NSURL.class] ? [NSBundle bundleWithURL:strings] : nil;
+    auto local = [&](NSString *value) { return bundle ? [bundle localizedStringForKey:value value:value table:nil] : value; };
+    auto text = [&](CFStringRef key) -> NSString * {
+        id value = d[(__bridge NSString *)key];
+        return [value isKindOfClass:NSString.class] ? local(value) : nil;
+    };
+    NSString *standard = text(kCFUserNotificationDefaultButtonTitleKey), *alternate = text(kCFUserNotificationAlternateButtonTitleKey),
+             *other = text(kCFUserNotificationOtherButtonTitleKey);
+    log("notification: %s: %s [%s] [%s] [%s]", text(kCFUserNotificationAlertHeaderKey).UTF8String ?: "",
+        text(kCFUserNotificationAlertMessageKey).UTF8String ?: "", standard.UTF8String ?: "", alternate.UTF8String ?: "", other.UTF8String ?: "");
+    NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+    alert.messageText = text(kCFUserNotificationAlertHeaderKey) ?: @"";
+    alert.informativeText = text(kCFUserNotificationAlertMessageKey) ?: @"";
+    [alert addButtonWithTitle:standard ?: @"OK"];
+    if (alternate) [alert addButtonWithTitle:alternate].keyEquivalent = @"\e";
+    if (other) [alert addButtonWithTitle:other];
+    NSMutableArray<NSView *> *rows = [NSMutableArray array];
+    NSMutableArray<NSTextField *> *fields = [NSMutableArray array];
+    NSMutableArray<NSButton *> *boxes = [NSMutableArray array];
+    NSArray *values = several(d[(__bridge NSString *)kCFUserNotificationTextFieldValuesKey]);
+    for (NSString *title in several(d[(__bridge NSString *)kCFUserNotificationTextFieldTitlesKey])) {
+        [rows addObject:[NSTextField labelWithString:local(title)]];
+        Class kind = n->flags & CFUserNotificationSecureTextField(CFIndex(fields.count)) ? NSSecureTextField.class : NSTextField.class;
+        NSTextField *field = [[[kind alloc] initWithFrame:NSMakeRect(0, 0, 230, 22)] autorelease];
+        if (fields.count < values.count) field.stringValue = [values[fields.count] description];
+        [fields addObject:field], [rows addObject:field];
+    }
+    NSPopUpButton *menu = nil;
+    if (NSArray *titles = several(d[(__bridge NSString *)kCFUserNotificationPopUpTitlesKey]); titles.count) {
+        menu = [[[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 230, 25)] autorelease];
+        for (NSString *title in titles) [menu addItemWithTitle:local(title)];
+        if (NSUInteger chosen = (n->flags >> 24) & 0xFF; chosen < titles.count) [menu selectItemAtIndex:NSInteger(chosen)];
+        [rows addObject:menu];
+    }
+    for (NSString *title in several(d[(__bridge NSString *)kCFUserNotificationCheckBoxTitlesKey])) {
+        NSButton *box = [NSButton checkboxWithTitle:local(title) target:nil action:nil];
+        box.state = n->flags & CFUserNotificationCheckBoxChecked(CFIndex(boxes.count)) ? NSControlStateValueOn : NSControlStateValueOff;
+        [boxes addObject:box], [rows addObject:box];
+    }
+    if (rows.count) {
+        CGFloat height = 0;
+        for (NSView *row in rows) height += row.frame.size.height + 6;
+        NSView *all = [[[NSView alloc] initWithFrame:NSMakeRect(0, 0, 230, height)] autorelease];
+        for (NSView *row in rows) {
+            height -= row.frame.size.height + 6;
+            [row setFrameOrigin:NSMakePoint(0, height)];
+            [all addSubview:row];
+        }
+        alert.accessoryView = all;
+    }
+    const NSModalResponse pressed = [alert runModal];
+    CFOptionFlags answer = kCFUserNotificationDefaultResponse;
+    if (pressed == NSAlertSecondButtonReturn) answer = alternate ? kCFUserNotificationAlternateResponse : kCFUserNotificationOtherResponse;
+    if (pressed == NSAlertThirdButtonReturn) answer = kCFUserNotificationOtherResponse;
+    for (NSUInteger i = 0; i < boxes.count; i++)
+        if (boxes[i].state == NSControlStateValueOn) answer |= CFUserNotificationCheckBoxChecked(CFIndex(i));
+    if (menu) answer |= CFUserNotificationPopUpSelection(CFIndex(menu.indexOfSelectedItem));
+    n->answers = [@{(__bridge NSString *)kCFUserNotificationTextFieldValuesKey : [fields valueForKey:@"stringValue"]} retain];
+    return answer;
+}
+B32UserNotification *notification(Call &c) {
+    id object = bridge(c).toHost(c.args.ptr());
+    return [object isKindOfClass:B32UserNotification.class] ? object : nil;
+}
+}  // namespace
+B32_THUNK(_CFUserNotificationCreate) {
+    c.args.ptr();
+    const double timeout = c.args.f64();
+    const CFOptionFlags flags = c.args.u32();
+    GuestAddr error = c.args.ptr();
+    NSDictionary *content = bridge(c).toHost(c.args.ptr());
+    if (error) c.mem.write<int32_t>(error, 0);
+    B32UserNotification *n = [[B32UserNotification alloc] init];
+    n->content = [content copy];
+    n->flags = flags;
+    [n retain];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+        SInt32 failed = 0;
+        if (!n->waited) n->shown = CFUserNotificationCreate(nullptr, timeout, flags, &failed, (__bridge CFDictionaryRef)n->content);
+        [n release];
+    });
+    c.ret(bridge(c).toGuest(n));
+}
+B32_THUNK(_CFUserNotificationReceiveResponse) {
+    B32UserNotification *n = notification(c);
+    const double timeout = c.args.f64();
+    GuestAddr response = c.args.ptr();
+    __block CFOptionFlags answer = kCFUserNotificationCancelResponse;
+    __block SInt32 failed = n ? 0 : -1;
+    if (n && n->shown) failed = CFUserNotificationReceiveResponse(n->shown, timeout, &answer);
+    else if (n) {
+        n->waited = true;
+        b32::appkit::onMainThread(^{ answer = runNotification(n); });
+    }
+    if (response) c.mem.write<uint32_t>(response, uint32_t(answer));
+    c.ret(uint32_t(failed));
+}
+// SInt32 CFUserNotificationCancel(CFUserNotificationRef), and what was typed in the text fields: CFDictionaryRef
+// CFUserNotificationGetResponseDictionary(CFUserNotificationRef) and CFStringRef CFUserNotificationGetResponseValue(
+// CFUserNotificationRef, CFStringRef key, CFIndex).
+B32_THUNK(_CFUserNotificationCancel) {
+    B32UserNotification *n = notification(c);
+    if (n) n->waited = true;
+    c.ret(uint32_t(n && n->shown ? CFUserNotificationCancel(n->shown) : 0));
+}
+B32_THUNK(_CFUserNotificationGetResponseDictionary) {
+    B32UserNotification *n = notification(c);
+    c.ret(n && n->answers ? bridge(c).toGuest(n->answers) : 0);
+}
+B32_THUNK(_CFUserNotificationGetResponseValue) {
+    B32UserNotification *n = notification(c);
+    NSString *key = bridge(c).toHost(c.args.ptr());
+    const uint32_t index = c.args.u32();
+    NSArray *found = n && n->answers && key ? several(n->answers[key]) : @[];
+    c.ret(index < found.count ? bridge(c).toGuest(found[index]) : 0);
+}
 B32_THUNK(_CPSSetFrontProcess) { c.ret(0); }
 B32_THUNK(_ExitToShell) { c.rt.exit(0); }
 

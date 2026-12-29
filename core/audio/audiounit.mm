@@ -346,6 +346,14 @@ B32_THUNK(_AudioOutputUnitStart) {
 B32_THUNK(_AudioOutputUnitStop) {
     if (Unit *unit = unitFor(c, c.args.u32())) c.ret(uint32_t(AudioOutputUnitStop(unit->host)));
 }
+// OSStatus AudioUnitReset(AudioUnit, AudioUnitScope, AudioUnitElement): PortAudio does so as it stops (Audacity's Play).
+B32_THUNK(_AudioUnitReset) {
+    Unit *unit = unitFor(c, c.args.u32());
+    if (!unit) return;
+    const AudioUnitScope scope = c.args.u32();
+    const AudioUnitElement element = c.args.u32();
+    c.ret(uint32_t(AudioUnitReset(unit->host, scope, element)));
+}
 
 // OSStatus AudioUnitSetProperty(AudioUnit, AudioUnitPropertyID, AudioUnitScope,
 //     AudioUnitElement, const void *data, UInt32 size)
