@@ -2056,6 +2056,9 @@ B32_THUNK(_DisposeNibReference) {
     nibs.erase(handle);
     c.heap.free(handle);
 }
+namespace {
+bool menuBarFromNib = false;  // the bar shown is a nib's, whose menus are not in `menuBar`
+}
 // OSStatus SetMenuBarFromNib(IBNibRef, CFStringRef name)
 B32_THUNK(_SetMenuBarFromNib) {
     ensureCarbonApplication();
@@ -2069,6 +2072,7 @@ B32_THUNK(_SetMenuBarFromNib) {
     }
     appTarget(c);
     NSApp.mainMenu = buildMenu(c, doc, e)->menu;
+    menuBarFromNib = true;
     c.ret(0);
 }
 // OSStatus CreateMenuFromNib(IBNibRef, CFStringRef name, MenuRef *out): the nib's menu, in no menu bar yet.
@@ -2693,7 +2697,7 @@ void drawUserPanes(CWindow *w) {
 // A window coming into view has its content erased to white and all of it to be updated, as the Window Manager did
 // (REALbasic draws its windows only on the update events that follow).
 namespace {
-void eraseWindowPixels(CWindow *w);
+void eraseWindowPixels(CWindow *w, NSRect part = NSZeroRect);
 }
 // A guest window the size of the whole screen a full-screen picture stands for (Peggle Deluxe sizes its event window to
 // the 800 x 600 mode after CGLSetFullScreen and shows it) was under that picture on a real Mac, which took over the
@@ -3356,7 +3360,11 @@ void queueOwnDraw(CControl *control) {
         Runtime &rt = b32::objc::Bridge::shared()->runtime();
         Cpu &cpu = Runtime::threadCpu();
         Call c{rt, cpu, rt.mem(), rt.heap(), Args(cpu), "kEventControlDraw"};
-        drawWindowRect(c, control->window, contentRectOf(control));
+        // HIToolbox painted a compositing window's background under a view before it drew again, and a view draws only its
+        // lines or text (Audio Overload's scope went black under all its earlier lines).
+        const NSRect place = contentRectOf(control);
+        if (control->window->compositing && !NSIsEmptyRect(place)) eraseWindowPixels(control->window, place);
+        drawWindowRect(c, control->window, place);
         showWindowPixels(rt, control->window);
     });
     CFRunLoopWakeUp(CFRunLoopGetMain());
@@ -3400,6 +3408,12 @@ B32_THUNK(_HIViewNewTrackingArea) {
     c.ret(0);
 }
 B32_THUNK(_HIViewDisposeTrackingArea) {
+    c.args.ptr();
+    c.ret(0);
+}
+// OSStatus SetWindowProxyFSSpec(WindowRef, const FSSpec *): no proxy icon here either (Nestopia, as it opens a game).
+B32_THUNK(_SetWindowProxyFSSpec) {
+    c.args.ptr();
     c.args.ptr();
     c.ret(0);
 }
@@ -3874,6 +3888,14 @@ bool b32::appkit::sizeCarbonControl(GuestAddr handle, int width, int height) {
     CControl *control = controlOf(handle);
     if (!control) return false;
     NSView *view = control->view;
+    if (control->kind == Kind::Tabs && control->label) {  // its box has the size, and the tabs keep theirs across its top
+        NSView *box = control->label;
+        runOnMainThread(^{
+            [box setFrameSize:NSMakeSize(width, std::max(height - 11, 0))];
+            [view setFrameOrigin:NSMakePoint(NSMidX(box.frame) - view.frame.size.width / 2, box.frame.origin.y - 11)];
+        });
+        return true;
+    }
     runOnMainThread(^{ [view setFrameSize:NSMakeSize(width, height)]; });
     return true;
 }
@@ -5573,12 +5595,41 @@ void applyFontStyle(Call &c, CControl *control, GuestAddr rec) {
     });
 }
 }  // namespace
+// A ControlButtonContentInfo { ControlContentType (short), then a resource's ID or a handle } on a button: a color icon by
+// its ID (kControlContentCIconRes, 2) or handle (130), or a CGImage (134). Others leave its title alone. Audio Overload's
+// Play, Stop and the rest are six 'cicn' buttons with no titles.
+namespace {
+void setButtonContent(Call &c, CControl *control, GuestAddr info) {
+    if (!control || !info || ![control->view isKindOfClass:NSButton.class]) return;
+    const int type = c.mem.read<int16_t>(info);
+    NSImage *picture = nil;
+    if (type == 2 || type == 130) {
+        GuestAddr icon = type == 130 ? c.mem.read<uint32_t>(info + 2)
+                                     : GuestAddr(c.cpu.call(c.rt.thunks().stubFor("_GetCIcon"), {uint32_t(c.mem.read<uint16_t>(info + 2))}));
+        picture = b32::appkit::iconPicture(c, icon);
+        if (type == 2 && icon) c.cpu.call(c.rt.thunks().stubFor("_DisposeCIcon"), {icon});
+    } else if (type == 134) {
+        id image = bridge(c).toHost(c.mem.read<uint32_t>(info + 2));
+        if (image && CFGetTypeID((__bridge CFTypeRef)image) == CGImageGetTypeID())
+            picture = [[[NSImage alloc] initWithCGImage:(__bridge CGImageRef)image size:NSZeroSize] autorelease];
+    }
+    if (!picture) return;
+    NSButton *button = (NSButton *)control->view;
+    runOnMainThread(^{
+        button.image = picture;
+        button.imageScaling = NSImageScaleProportionallyDown;
+        button.imagePosition = button.title.length ? NSImageLeft : NSImageOnly;
+    });
+}
+}  // namespace
 B32_THUNK(_SetControlData) {
     CControl *control = controlOf(c.args.ptr());
     int part = int16_t(c.args.u32());
     uint32_t tag = c.args.u32();
     uint32_t size = c.args.u32();
     GuestAddr data = c.args.ptr();
+    // A button's picture (kControlContentTag, 'cont').
+    if (control && tag == fourCC("cont") && data && size >= 6) setButtonContent(c, control, data);
     // A tab's name (kControlTabInfoTag, 'tabi'), the tab the part code: a ControlTabInfoRec (version 0, a Str255 at
     // 4) or ControlTabInfoRecV1 (version 1, a CFStringRef at 4).
     if (control && control->kind == Kind::Tabs && tag == fourCC("tabi") && data && size >= 8) {
@@ -6302,6 +6353,17 @@ void showMenuBar() {
         log("the menu bar: %zu of the program's menus", shown.size());
     });
 }
+// A changed menu bar shows when the main run loop next comes round, as Mac OS X's Menu Manager drew it from the event loop
+// (Nestopia never calls DrawMenuBar, and had no menus). A nib's bar stays until the program sets another.
+void queueMenuBar() {
+    static std::atomic<bool> queued{false};
+    if (menuBarFromNib || queued.exchange(true)) return;
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+        queued = false;
+        if (!menuBarFromNib) showMenuBar();
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
 }  // namespace
 
 B32_THUNK(_CountMenuItems) {
@@ -6723,6 +6785,7 @@ B32_THUNK(_SetApplicationDockTileMenu) {
 B32_THUNK(_DeleteMenu) {
     int16_t id = int16_t(c.args.u32());
     menuBar.erase(std::remove_if(menuBar.begin(), menuBar.end(), [&](GuestAddr h) { return menuIdOf(h) == id; }), menuBar.end());
+    queueMenuBar();
 }
 // void InsertMenu(MenuRef, MenuID before): into the menu bar before the menu of that id, at the end for 0 or an id not
 // there; -1 makes it a hierarchical menu, which isn't shown.
@@ -6732,6 +6795,7 @@ B32_THUNK(_InsertMenu) {
     if (before == -1 || !handle || std::find(menuBar.begin(), menuBar.end(), handle) != menuBar.end()) return;
     auto at = std::find_if(menuBar.begin(), menuBar.end(), [&](GuestAddr h) { return before && menuIdOf(h) == before; });
     menuBar.insert(at, handle);
+    queueMenuBar();
 }
 // void InvalMenuBar(void): the menu bar drawn again, as DrawMenuBar (Snake Quest).
 B32_THUNK(_InvalMenuBar) { showMenuBar(); }
@@ -8780,6 +8844,8 @@ B32_THUNK(_SetMenuBar) {
     menuBar.clear();
     uint32_t count = std::min<uint32_t>(c.mem.read<uint32_t>(list), 64);
     for (uint32_t i = 0; i < count; i++) menuBar.push_back(c.mem.read<uint32_t>(list + 4 + i * 4));
+    menuBarFromNib = false;
+    queueMenuBar();
 }
 // short GetWVariant(WindowRef): the window definition's variant, 0 (a document window).
 B32_THUNK(_GetWVariant) {
@@ -9718,12 +9784,13 @@ void disposeDialog(Call &c, CDialog *d) {
 // A dialog's place in the screen's pixels erased to white as it comes up, as a window's content was on a Mac: the
 // program's drawing in its port (user items) is shown over them, and before this the pixels were whatever the window
 // behind had drawn there (CrossCards' About box showed its title picture through it).
-void eraseWindowPixels(CWindow *w);
-void eraseDialogPixels(CDialog *d) { eraseWindowPixels(d->window); }
+void eraseWindowPixels(CWindow *w, NSRect part);
+void eraseDialogPixels(CDialog *d) { eraseWindowPixels(d->window, NSZeroRect); }
 // A window's place in the screen's pixels erased to its content colour (white unless SetWindowContentColor named
 // another), but for the parts of it the windows in front cover: a
-// window shown behind another (Street Cred's backdrop, behind its stage) leaves the other's picture alone.
-void eraseWindowPixels(CWindow *window) {
+// window shown behind another (Street Cred's backdrop, behind its stage) leaves the other's picture alone. `part`, in the
+// content's coordinates, is the only part erased when it is not empty.
+void eraseWindowPixels(CWindow *window, NSRect part) {
     // An overlay window's pixels are its own (overlayPixels), clear where nothing is drawn. The screen's under it are the
     // windows' behind it (fishdog.net's games: the backdrop turned white under every picture).
     if (window->overlay) return;
@@ -9738,6 +9805,10 @@ void eraseWindowPixels(CWindow *window) {
     NSRect g = globalBounds(window);
     int t = std::max(int(g.origin.y), top), l = std::max(int(g.origin.x), left);
     int b = std::min(int(NSMaxY(g)), bottom), r = std::min(int(NSMaxX(g)), right);
+    if (!NSIsEmptyRect(part)) {
+        t = std::max(t, int(std::floor(g.origin.y + NSMinY(part)))), l = std::max(l, int(std::floor(g.origin.x + NSMinX(part))));
+        b = std::min(b, int(std::ceil(g.origin.y + NSMaxY(part)))), r = std::min(r, int(std::ceil(g.origin.x + NSMaxX(part))));
+    }
     if (r <= l) return;
     std::vector<std::array<int, 4>> above;
     b32::appkit::windowsAbove(window->handle, above);
@@ -11345,7 +11416,9 @@ B32_THUNK(_CreateBevelButtonControl) {
     GuestAddr rect = c.args.ptr();
     NSRect bounds = rect ? readRect(c, rect) : NSZeroRect;
     NSString *title = (NSString *)bridge(c).toHost(c.args.ptr());
-    for (int i = 0; i < 6; i++) c.args.u32();
+    c.args.u32(), c.args.u32();  // thickness, behavior
+    GuestAddr info = c.args.ptr();
+    for (int i = 0; i < 3; i++) c.args.u32();  // the menu
     GuestAddr out = c.args.ptr();
     NSString *label = [title isKindOfClass:[NSString class]] ? title : @"";
     auto *control = new CControl{};
@@ -11364,6 +11437,7 @@ B32_THUNK(_CreateBevelButtonControl) {
     controlByView[button] = control;
     controls[control->handle] = control;
     if (w) w->controls.push_back(control);
+    setButtonContent(c, control, info);
     if (out) c.mem.write<uint32_t>(out, control->handle);
     c.ret(0);
 }

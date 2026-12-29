@@ -23,6 +23,9 @@
 #include <set>
 #include <vector>
 
+namespace b32::audio {
+void setDeviceFrames(uint32_t frames);  // audiounit.mm
+}
 using namespace b32;
 
 namespace {
@@ -544,9 +547,11 @@ void setDeviceProperty(Call &c, uint32_t property, GuestAddr data) {
     case kAudioDevicePropertyNominalSampleRate: device.rate = c.mem.read<Float64>(data); break;
     case kAudioDevicePropertyBufferFrameSize:
         device.frames = std::clamp(c.mem.read<uint32_t>(data), kMinFrames, kMaxFrames);
+        b32::audio::setDeviceFrames(device.frames);
         break;
     case kAudioDevicePropertyBufferSize:
         device.frames = std::clamp(c.mem.read<uint32_t>(data) / kFrameBytes, kMinFrames, kMaxFrames);
+        b32::audio::setDeviceFrames(device.frames);
         break;
     case kAudioDevicePropertyStreamFormat: device.rate = c.mem.read<Float64>(data); break;
     default:

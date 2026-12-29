@@ -3158,6 +3158,26 @@ B32_THUNK(_PlotCIcon) {
     b32::appkit::showAfterCopyInto(c.rt, dst.base);
 }
 
+// A CIcon as a picture for AppKit, clear outside its mask (a button's: setButtonContent in carbon_ui.mm), or nil.
+NSImage *b32::appkit::iconPicture(Call &c, GuestAddr handle) {
+    GuestAddr record = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (!record) return nil;
+    Surface src = surfaceForBits(c.mem, record), mask = surfaceForBits(c.mem, record + 50);
+    const int width = src.right - src.left, height = src.bottom - src.top;
+    if (width <= 0 || height <= 0 || width > 512 || height > 512) return nil;
+    NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:width pixelsHigh:height bitsPerSample:8
+        samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:width * 4 bitsPerPixel:32] autorelease];
+    for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++) {
+            uint8_t *to = rep.bitmapData + (y * width + x) * 4;
+            const bool shown = !mask.base || getRaw(mask, x, y);
+            const uint32_t rgb = shown ? rgbOfValue(src, getRaw(src, x, y)) : 0;
+            to[0] = uint8_t(rgb >> 16), to[1] = uint8_t(rgb >> 8), to[2] = uint8_t(rgb), to[3] = shown ? 255 : 0;
+        }
+    NSImage *image = [[[NSImage alloc] initWithSize:NSMakeSize(width, height)] autorelease];
+    [image addRepresentation:rep];
+    return image;
+}
 // PixPatHandle NewPixPat(void): a full-colour pattern (patType 1) with a PixMap (patMap 2) and an empty data
 // handle (patData 6) for the program to fill, patXData 10, patXValid 14 (-1), patXMap 16, pat1Data 20 (black).
 namespace {

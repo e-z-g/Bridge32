@@ -414,6 +414,19 @@ B32_THUNK(_GetIconFamilyData) {
     }
     c.ret(found.empty() ? status(-2582) : 0);
 }
+// StringPtr LMGetCurApName(void): the program's name, at most 31 characters (Audio Overload's Open button, for its panel).
+B32_THUNK(_LMGetCurApName) {
+    static const GuestAddr name = [&] {
+        NSString *title = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: NSProcessInfo.processInfo.processName;
+        NSData *text = [title dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
+        const uint8_t length = uint8_t(std::min<NSUInteger>(text.length, 31));
+        const GuestAddr at = c.heap.calloc(1, 32);
+        c.mem.write<uint8_t>(at, length);
+        c.mem.copyIn(at + 1, text.bytes, length);
+        return at;
+    }();
+    c.ret(name);
+}
 // GrowZoneUPP GetGrowZone(void): none is installed.
 B32_THUNK(_GetGrowZone) { c.ret(0); }
 // long TempFreeMem(void): 256 MB, as a program of the time would hear on a large Mac.

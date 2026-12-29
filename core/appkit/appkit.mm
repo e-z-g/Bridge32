@@ -287,8 +287,18 @@ void postMouse(NSEventType type, CGPoint topLeft, const NSPoint *givenDelta) {
     // As the window server numbers them: one more for each press, the same for its release.
     static NSInteger pressNumber = 1000;
     if (type == NSEventTypeLeftMouseDown || type == NSEventTypeRightMouseDown || type == NSEventTypeOtherMouseDown) pressNumber++;
+    // A press soon after another at the same place is the second of a double-click, as the window server counts them.
+    static NSInteger clicks = 1;
+    static NSTimeInterval lastPress = 0;
+    static NSPoint lastPlace = NSZeroPoint;
+    if (type == NSEventTypeLeftMouseDown) {
+        const NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        const bool again = now - lastPress < NSEvent.doubleClickInterval && fabs(at.x - lastPlace.x) < 4 && fabs(at.y - lastPlace.y) < 4;
+        clicks = again ? clicks + 1 : 1;
+        lastPress = now, lastPlace = at;
+    }
     NSEvent *e = [NSEvent mouseEventWithType:type location:at modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
-                                windowNumber:w.windowNumber context:nil eventNumber:pressNumber clickCount:1 pressure:type == NSEventTypeLeftMouseUp ? 0 : 1];
+                                windowNumber:w.windowNumber context:nil eventNumber:pressNumber clickCount:clicks pressure:type == NSEventTypeLeftMouseUp ? 0 : 1];
     // The movement goes in the event itself, where -deltaX and -deltaY read it.
     if (CGEventRef cg = e.CGEvent ? CGEventCreateCopy(e.CGEvent) : nullptr) {
         CGEventSetIntegerValueField(cg, kCGMouseEventDeltaX, int64_t(delta.x));
@@ -430,6 +440,11 @@ void scheduleScriptedInput() {
     const char *spec = getenv("B32_CLICKS");
     if (done || !spec) return;
     done = true;
+    // A press on a list in a program that is not the active one only brings it to the front (NSTableView looks for itself, past
+    // -acceptsFirstMouse:). A test's program is not the active one while someone uses the Mac, so in a run with scripted
+    // input the press goes through (Audio Overload's list of files).
+    if (Method m = class_getInstanceMethod(NSTableView.class, NSSelectorFromString(@"_shouldAllowClickThroughForEvent:")))
+        method_setImplementation(m, imp_implementationWithBlock(^BOOL(id, NSEvent *) { return YES; }));
     // B32_TRACE_EVENTS=1: each press and release as the application is about to send it on.
     if (getenv("B32_TRACE_EVENTS"))
         [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp

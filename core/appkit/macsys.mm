@@ -2554,6 +2554,9 @@ B32_THUNK(_Gestalt) {
     // 2.0, at least what it wants whether it reads it as 0x200 or 0x20000.
     // The Appearance Manager (Gestalt.h): 'appr' bit 0 present, not in compatibility mode; 'apvr' its version in BCD,
     // 1.1 (Iconographer asks for both, and quit without them).
+    // The Menu Manager's attributes, all seven of Gestalt.h's as on Mac OS X 10.3 and later. Programs look at bit 1 (menus
+    // have the Aqua layout) to know Mac OS X from Mac OS 9 (Audio Overload).
+    case 'menu': value = 0x7F; break;
     case 'appr': value = 1 << 0; break;
     case 'apvr': value = 0x0110; break;
     case 'dplv': value = 0x00020000; break;

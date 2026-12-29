@@ -20,6 +20,10 @@ typedef struct _CGLContextObject *CGLContextObj;
 @class NSEvent;
 #endif
 
+#ifdef __OBJC__
+@class NSImage;
+#endif
+
 namespace b32 {
 
 class Runtime;
@@ -101,6 +105,9 @@ GuestAddr newHandleOfSize(Call &c, uint32_t size);
 std::string movieDataRefPath(GuestAddr dataRef);
 // A Memory Manager handle resized to `size` bytes, its contents kept and any new bytes zeroed (carbon_files.mm).
 void setHandleSize(Call &c, GuestAddr master, uint32_t size);
+#ifdef __OBJC__
+NSImage *iconPicture(Call &c, GuestAddr cicon);  // a CIconHandle's picture (qddraw.mm)
+#endif
 // A window filling the main display, for aglSetFullScreen.
 // The view a game's "full screen" picture goes in: a borderless window over the whole screen, or with
 // B32_WINDOWED=1 (or B32Windowed in the app's Info.plist) an ordinary window of the size the game asked for.

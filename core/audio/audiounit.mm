@@ -29,6 +29,9 @@
 #include <unordered_map>
 #include <vector>
 
+namespace b32::audio {
+void setDeviceFrames(uint32_t frames);  // the I/O size the guest set on its device
+}
 using namespace b32;
 namespace ga = b32::audio;
 
@@ -173,7 +176,29 @@ OSStatus callGuest(void *data, AudioUnitRenderActionFlags *flags, const AudioTim
     return status;
 }
 
+// The I/O size the guest set on its device (hal.mm), given to a unit that plays. On a Mac the device and the unit are the same
+// hardware. Nestopia sets it to one emulated frame's sound and takes that much in each callback, and with 512 frames its store
+// of sound overflowed in seconds. Sizes under 512 stay at 512, as shorter callbacks leave translated code little time.
+std::atomic<uint32_t> deviceFrames{0};
+void giveDeviceFrames(AudioUnit unit) {
+    AudioComponentDescription about = {};
+    if (!deviceFrames || AudioComponentGetDescription(AudioComponentInstanceGetComponent(unit), &about) != noErr ||
+        about.componentType != kAudioUnitType_Output)
+        return;
+    const UInt32 frames = std::max<UInt32>(deviceFrames, 512);
+    const OSStatus status = AudioUnitSetProperty(unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0, &frames, sizeof frames);
+    if (status != noErr || getenv("B32_TRACE_SOUND")) log("the output unit's buffer of %u frames: %d", frames, int(status));
+}
 }  // namespace
+void b32::audio::setDeviceFrames(uint32_t frames) {
+    if (deviceFrames.exchange(frames) == frames) return;
+    std::vector<AudioUnit> all;  // set outside the lock, which the callbacks take
+    {
+        std::lock_guard guard(lock);
+        for (auto &[handle, unit] : units) all.push_back(unit->host);
+    }
+    for (AudioUnit unit : all) giveDeviceFrames(unit);
+}
 
 // AudioComponent AudioComponentFindNext(AudioComponent, const AudioComponentDescription *)
 B32_THUNK(_AudioComponentFindNext) {
@@ -329,6 +354,7 @@ B32_THUNK(_AudioUnitUninitialize) {
 }
 B32_THUNK(_AudioOutputUnitStart) {
     if (Unit *unit = unitFor(c, c.args.u32())) {
+        giveDeviceFrames(unit->host);
         OSStatus status = AudioOutputUnitStart(unit->host);
         if (status != noErr || getenv("B32_TRACE_SOUND")) {
             AudioStreamBasicDescription in = {}, out = {};
