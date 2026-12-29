@@ -315,17 +315,22 @@ B32_THUNK(_ReadIconFromFSRef) {
     if (out) c.mem.write<uint32_t>(out, err == noErr ? takeHandle(c, reinterpret_cast<Handle>(family)) : 0);
     c.ret(status(err));
 }
+// OSErr ReadIconFile(const FSSpec *, IconFamilyHandle *): the same, from an FSSpec (Express Scribe).
+B32_THUNK(_ReadIconFile) {
+    GuestAddr spec = c.args.ptr(), out = c.args.ptr();
+    IconFamilyHandle family = nullptr;
+    FSRef ref;
+    const std::string path = spec ? b32::appkit::specFilePath(c, spec) : std::string();
+    OSStatus err = path.empty() ? OSStatus(kParamErr) : FSPathMakeRef(reinterpret_cast<const UInt8 *>(path.c_str()), &ref, nullptr);
+    if (err == noErr) err = ReadIconFromFSRef(&ref, &family);
+    if (out) c.mem.write<uint32_t>(out, err == noErr ? takeHandle(c, reinterpret_cast<Handle>(family)) : 0);
+    c.ret(status(err));
+}
 // OSErr IconRefToIconFamily(IconRef, IconSelectorValue, IconFamilyHandle *): noIconDataAvailableErr (-2582).
 B32_THUNK(_IconRefToIconFamily) {
     c.args.ptr(), c.args.u32();
     if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
     c.ret(status(-2582));
-}
-// OSErr RegisterIconRefFromIconFile(OSType, OSType, const FSSpec *, IconRef *): noSuchIconErr (-2580).
-B32_THUNK(_RegisterIconRefFromIconFile) {
-    c.args.u32(), c.args.u32(), c.args.ptr();
-    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
-    c.ret(status(-2580));
 }
 // OSStatus FSNewAliasFromPath(const char *from, const char *target, OptionBits, AliasHandle *, Boolean *isDirectory).
 B32_THUNK(_FSNewAliasFromPath) {
@@ -970,8 +975,6 @@ B32_THUNK(_vImagePermuteChannels_ARGB8888) {
     c.ret(0);
 }
 
-// OSStatus PlotIconRefInContext(...): no icons are served (carbon.mm), so there is nothing to draw.
-B32_THUNK(_PlotIconRefInContext) { c.ret(0); }
 B32_THUNK(_GetIconSuite) {
     GuestAddr out = c.args.ptr();
     if (out) c.mem.write<uint32_t>(out, 0);

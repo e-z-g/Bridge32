@@ -582,6 +582,7 @@ B32_THUNK(_dlopen) {
         return;
     }
     std::string name = c.mem.cstr(path);
+    if (name.find("/../..") != std::string::npos) name = hfsName(name.c_str());  // from the folder the program was built for
 #if defined(B32_GUEST_MAC) && defined(B32_GUEST_I386)
     // Steam's client library, which Steam ships for 64-bit only: the host's, called through steam.mm.
     if (name.size() >= 17 && name.compare(name.size() - 17, 17, "steamclient.dylib") == 0) {

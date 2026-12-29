@@ -154,6 +154,12 @@ std::string hfsName(const char *path) {
     // A null path of the program's is the start of its 4 GB here, which nothing backs. Its Mac answers -1 (EFAULT), and
     // the empty name gives -1 (ENOENT). Free Pascal's FileExists passes one to access for an empty name (Scrabble3D).
     if ((reinterpret_cast<uintptr_t>(path) & 0xFFFFFFFF) < 0x1000) return "";
+    // A path that climbs two folders or more from the program's folder in a wrapped app climbs from Contents/MacOS, where the
+    // program was built to be, as climbFromContents does for chdir: B32Guest is the one level more. Eclipse looks for its
+    // plugins at Contents/MacOS/../../../plugins from its resolved path.
+    static constexpr char kInside[] = "/Contents/B32Guest/MacOS/../..";
+    if (const char *climb = std::strstr(path, kInside); climb && (climb[sizeof kInside - 1] == '/' || !climb[sizeof kInside - 1]))
+        return hfsName((std::string(path, size_t(climb - path)) + "/Contents/MacOS/" + (climb + sizeof "/Contents/B32Guest/MacOS/" - 1)).c_str());
     const unsigned char *p = reinterpret_cast<const unsigned char *>(path);
     size_t n = std::strlen(path);
     auto validAt = [&](size_t i) -> size_t {  // the length of a valid UTF-8 sequence at i, else 0

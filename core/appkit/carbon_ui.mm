@@ -2659,12 +2659,6 @@ B32_THUNK(_CreateStandardFontMenu) {
     if (count) c.mem.write<uint32_t>(count, 0);
     c.ret(0);
 }
-// OSErr UnregisterIconRef(OSType creator, OSType iconType): no icons are registered.
-B32_THUNK(_UnregisterIconRef) {
-    c.args.u32();
-    c.args.u32();
-    c.ret(0);
-}
 B32_THUNK(_ReleaseWindow) {
     GuestAddr handle = c.args.ptr();
     CWindow *w = windowOf(handle);
@@ -3531,6 +3525,47 @@ B32_THUNK(_SetDragItemFlavorData) { c.ret(0); }
 B32_THUNK(_SetDragSendProc) { c.ret(0); }
 B32_THUNK(_GetFlavorDataSize) { c.ret(uint32_t(-1853)); }
 B32_THUNK(_HideDragHilite) { c.ret(0); }
+B32_THUNK(_ShowDragHilite) { c.ret(0); }
+B32_THUNK(_GetDragMouse) {  // OSErr GetDragMouse(DragRef, Point *mouse, Point *pinned)
+    c.args.ptr();
+    const NSPoint at = globalMouse();
+    for (int i = 0; i < 2; i++)
+        if (GuestAddr out = c.args.ptr()) c.mem.write<int16_t>(out, int16_t(at.y)), c.mem.write<int16_t>(out + 2, int16_t(at.x));
+    c.ret(0);
+}
+B32_THUNK(_PasteboardSetPromiseKeeper) { c.ret(0); }
+// Boolean HIViewIsValid(HIViewRef), OSStatus HIViewSetBoundsOrigin(HIViewRef, x, y): a view's contents stay from its top left.
+// OSStatus SetMouseTrackingRegionEnabled(MouseTrackingRef, Boolean). OSStatus CollapseAllWindows(Boolean): to the Dock or back.
+B32_THUNK(_HIViewIsValid) { c.ret(controlOf(c.args.ptr()) ? 1 : 0); }
+B32_THUNK(_HIViewSetBoundsOrigin) { c.ret(controlOf(c.args.ptr()) ? 0 : uint32_t(kControlNotFound)); }
+B32_THUNK(_SetMouseTrackingRegionEnabled) { c.ret(0); }
+B32_THUNK(_CollapseAllWindows) {
+    const bool collapse = c.args.u32() & 0xff;
+    runOnMainThread(^{
+        for (auto &[handle, w] : windows)
+            if (collapse ? w->window.visible : w->window.miniaturized) collapse ? [w->window miniaturize:nil] : [w->window deminiaturize:nil];
+    });
+    c.ret(0);
+}
+// OSStatus GetWindowDefaultButton(WindowRef, ControlRef *): the button whose key is Return.
+B32_THUNK(_GetWindowDefaultButton) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr out = c.args.ptr(), found = 0;
+    if (w)
+        for (CControl *k : w->controls)
+            if ([(id)k->view isKindOfClass:NSButton.class] && [((NSButton *)k->view).keyEquivalent isEqualToString:@"\r"]) found = k->handle;
+    if (out) c.mem.write<uint32_t>(out, found);
+    c.ret(0);
+}
+// OSErr GetTabContentRect(ControlRef, Rect *): inside the tabs control's box.
+B32_THUNK(_GetTabContentRect) {
+    CControl *control = controlOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    NSView *box = control ? control->label ?: (NSView *)control->view : nil;
+    if (!box) return c.ret(uint32_t(kControlNotFound));
+    if (out) writeRect(c, out, NSInsetRect(NSMakeRect(box.frame.origin.x, box.frame.origin.y + 11, box.frame.size.width, box.frame.size.height - 11), 4, 4));
+    c.ret(0);
+}
 // OSStatus SetWindowProxyFSSpec(WindowRef, const FSSpec *): no proxy icon here either (Nestopia, as it opens a game).
 B32_THUNK(_SetWindowProxyFSSpec) {
     c.args.ptr();
@@ -3662,12 +3697,34 @@ namespace {
 void sendBoundsChanged(Call &c, CWindow *w, NSRect before);
 NSRect sendBoundsChanging(Call &c, CWindow *w, NSRect before, NSRect proposed);
 }
+// A compositing window the program moved or sized while it shows: moved, it takes its picture along, and a part it did not cover
+// has its background painted and its views drawn. Without that Express Scribe's file dialog, which grows after it opens, showed
+// the main window's status bar along its bottom.
+namespace {
+void placeChanged(CWindow *w, NSRect before) {
+    const NSRect now = globalBounds(w);
+    if (!w->compositing || w->overlay || !w->window.visible || NSEqualRects(before, now)) return;
+    if (NSEqualSizes(before.size, now.size)) {
+        w->userMoved = true;
+        return showWindowPixels(runtime(), w);
+    }
+    if (!NSEqualPoints(before.origin, now.origin)) {
+        eraseWindowPixels(w);
+    } else {
+        const CGFloat wider = now.size.width - before.size.width, taller = now.size.height - before.size.height;
+        if (wider > 0) eraseWindowPixels(w, NSMakeRect(before.size.width, 0, wider, now.size.height));
+        if (taller > 0) eraseWindowPixels(w, NSMakeRect(0, before.size.height, now.size.width, taller));
+    }
+    queueWindowDraw(w->handle);
+}
+}  // namespace
 B32_THUNK(_MoveWindow) {
     GuestAddr handle = c.args.ptr();
     int h = int16_t(c.args.u32()), v = int16_t(c.args.u32());
     bool front = c.args.u32() & 0xFF;
     CWindow *w = windowOf(handle);
     if (!w) return;
+    const NSRect before = globalBounds(w);
     // front brings the window forward as SelectWindow does, but a hidden window stays hidden, with no activate event
     // until ShowWindow: Real Ball moves its window, front, between InstallEventHandler and ShowWindow, and its
     // kEventWindowActivated handler reached objects it had not made yet.
@@ -3682,6 +3739,7 @@ B32_THUNK(_MoveWindow) {
         if (front && w->window.visible) [w->window makeKeyAndOrderFront:nil];
     });
     b32::appkit::syncWindowPort(c.rt, handle);
+    placeChanged(w, before);
 }
 // void SizeWindow(WindowRef, short width, short height, Boolean update): the content that size, its top left kept.
 B32_THUNK(_SizeWindow) {
@@ -3704,6 +3762,7 @@ B32_THUNK(_SizeWindow) {
     });
     b32::appkit::syncWindowPort(c.rt, handle);
     sendBoundsChanged(c, w, before);
+    if (windowOf(handle) == w) placeChanged(w, before);
 }
 // long GrowWindow(WindowRef, Point start, const Rect *sizeConstraints): answers 0, the window not resized, which the
 // Window Manager answers when the pointer comes back where it started (Worms Reloaded calls it for a click its
@@ -3856,7 +3915,7 @@ void setWindowBoundsNow(Call &c, CWindow *w, NSRect rect) {
         // A compositing window's views are drawn again when its size changes, as HIToolbox invalidated its content.
         // Qt 4 marks only the views it changes, and the margins Kakuro Nichiyou's window gained when a puzzle opened
         // stayed black.
-        if (w->compositing && !NSEqualSizes(before.size, globalBounds(w).size)) queueWindowDraw(w->handle);
+        placeChanged(w, before);
     }
     c.ret(0);
 }
@@ -4521,6 +4580,14 @@ B32_THUNK(_PMSessionGetGraphicsContext) {
     if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
     c.ret(128);
 }
+B32_THUNK(_PMSessionBeginDocumentNoDialog) { c.ret(128); }
+B32_THUNK(_PMSessionBeginPageNoDialog) { c.ret(128); }
+B32_THUNK(_PMSessionEndPageNoDialog) { c.ret(0); }
+B32_THUNK(_PMSessionEndDocumentNoDialog) { c.ret(0); }
+B32_THUNK(_PMSessionSetDestination) { c.ret(0); }
+B32_THUNK(_PMSessionSetDocumentFormatGeneration) { c.ret(0); }
+B32_THUNK(_PMSetJobNameCFString) { c.ret(0); }
+B32_THUNK(_PMSetPageRange) { c.ret(0); }
 B32_THUNK(_PMSetCopies) { c.ret(0); }
 B32_THUNK(_PMSetFirstPage) { c.ret(0); }
 B32_THUNK(_PMSetLastPage) { c.ret(0); }
@@ -5347,6 +5414,20 @@ void drawViewWithContext(Call &c, CControl *control, NSRect clip) {
     part = NSIntegralRect(NSIntersectionRect(part, NSMakeRect(0, 0, vw, vh)));
     if (NSIsEmptyRect(part)) return CGContextRestoreGState(ctx);
     CGContextClipToRect(ctx, part);
+    // The windows in front are left out, since the pixels under them are theirs. Express Scribe's main window draws its status bar
+    // again while its file dialog is open, and it showed along the dialog's bottom.
+    if (!w->overlay) {
+        std::vector<std::array<int, 4>> above;
+        b32::appkit::windowsAbove(w->handle, above);
+        for (const auto &a : above) {
+            const CGRect cover = CGRectMake(a[1] - vx, a[0] - vy, a[3] - a[1], a[2] - a[0]);
+            if (!CGRectIntersectsRect(cover, part)) continue;
+            CGContextBeginPath(ctx);
+            CGContextAddRect(ctx, CGRectUnion(cover, part));
+            CGContextAddRect(ctx, cover);
+            CGContextEOClip(ctx);
+        }
+    }
     GuestAddr region = c.heap.calloc(1, 10), rgn = c.heap.calloc(1, 4);
     mem.write<uint32_t>(rgn, region);
     const int16_t box[5] = {10, int16_t(NSMinY(part)), int16_t(NSMinX(part)), int16_t(NSMaxY(part)), int16_t(NSMaxX(part))};
@@ -5811,6 +5892,10 @@ void setButtonContent(Call &c, CControl *control, GuestAddr info) {
         id image = bridge(c).toHost(c.mem.read<uint32_t>(info + 2));
         if (image && CFGetTypeID((__bridge CFTypeRef)image) == CGImageGetTypeID())
             picture = [[[NSImage alloc] initWithCGImage:(__bridge CGImageRef)image size:NSZeroSize] autorelease];
+    }
+    if (type == 132) {  // kControlContentIconRef: as large as the button lets it be, up to the size the icon has
+        const NSSize room = ((NSButton *)control->view).frame.size;
+        picture = b32::appkit::iconImageSized(c.mem.read<uint32_t>(info + 2), std::clamp<double>(std::min(room.width, room.height) - 6, 12, 48));
     }
     if (!picture) return;
     NSButton *button = (NSButton *)control->view;
@@ -7068,10 +7153,17 @@ B32_THUNK(_SetApplicationDockTileMenu) {
     c.args.ptr();
     c.ret(0);
 }
+// The root menu (AcquireRootMenu's), when there is one, has an item for each menu of the bar: InsertMenu and DeleteMenu change it
+// too. NCH's programs fetch it first and then insert their menus (Express Scribe had only its Window menu).
+namespace {
+void rootMenuInserted(GuestAddr menu, GuestAddr before);
+void rootMenuDeleted(int16_t id);
+}  // namespace
 // void DeleteMenu(MenuID): out of the menu bar.
 B32_THUNK(_DeleteMenu) {
     int16_t id = int16_t(c.args.u32());
     menuBar.erase(std::remove_if(menuBar.begin(), menuBar.end(), [&](GuestAddr h) { return menuIdOf(h) == id; }), menuBar.end());
+    rootMenuDeleted(id);
     queueMenuBar();
 }
 // void InsertMenu(MenuRef, MenuID before): into the menu bar before the menu of that id, at the end for 0 or an id not
@@ -7081,7 +7173,9 @@ B32_THUNK(_InsertMenu) {
     int16_t before = int16_t(c.args.u32());
     if (before == -1 || !handle || std::find(menuBar.begin(), menuBar.end(), handle) != menuBar.end()) return;
     auto at = std::find_if(menuBar.begin(), menuBar.end(), [&](GuestAddr h) { return before && menuIdOf(h) == before; });
+    const GuestAddr next = at == menuBar.end() ? 0 : *at;
     menuBar.insert(at, handle);
+    rootMenuInserted(handle, next);
     queueMenuBar();
 }
 // void InvalMenuBar(void): the menu bar drawn again, as DrawMenuBar (Snake Quest).
@@ -7540,6 +7634,25 @@ void showRootMenu(Call &c) {
     for (NSMenuItem *item in root->menu.itemArray)
         if (GuestAddr handle = hierarchicalOf(item); handle && !item.hidden) menuBar.push_back(handle);
     showMenuBar();
+}
+void rootMenuInserted(GuestAddr menu, GuestAddr before) {
+    CMenu *root = menuOf(rootMenu), *added = menuOf(menu);
+    if (!root || !added) return;
+    NSInteger at = root->menu.numberOfItems;
+    for (NSInteger i = 0; i < root->menu.numberOfItems; i++) {
+        const GuestAddr of = hierarchicalOf([root->menu itemAtIndex:i]);
+        if (of == menu) return;
+        if (before && of == before) at = i;
+    }
+    NSMenuItem *item = [[[NSMenuItem alloc] initWithTitle:added->menu.title ?: @"" action:nil keyEquivalent:@""] autorelease];
+    [root->menu insertItem:item atIndex:at];
+    setHierarchical(item, added);
+}
+void rootMenuDeleted(int16_t id) {
+    CMenu *root = menuOf(rootMenu);
+    if (!root) return;
+    for (NSInteger i = root->menu.numberOfItems - 1; i >= 0; i--)
+        if (const GuestAddr of = hierarchicalOf([root->menu itemAtIndex:i]); of && menuIdOf(of) == id) [root->menu removeItemAtIndex:i];
 }
 // The item with a command ID in a menu or its hierarchical menus, or (a NULL menu) the root menu's and then any menu's:
 // its menu and 1-based index.
@@ -10678,7 +10791,7 @@ NSImage *newItemImage(CGImageRef cg) {
 // An item's look on every window showing it (main thread).
 void refreshToolbarItem(Call &c, CToolbarItem *item) {
     NSString *label = item->label ?: @"", *help = item->help;
-    NSImage *image = newItemImage(item->image);
+    NSImage *image = newItemImage(item->image) ?: [b32::appkit::iconImageSized(item->iconRef, 32) retain];
     BOOL enabled = !(item->attributes & kToolbarItemDisabled);
     NSArray *shown = [item->shown copy];
     runOnMainThread(^{
@@ -10722,7 +10835,7 @@ void refreshToolbarItem(Call &c, CToolbarItem *item) {
     view.action = @selector(clicked:);
     view.autovalidates = NO;
     view.enabled = !(item->attributes & kToolbarItemDisabled);
-    if (NSImage *image = newItemImage(item->image)) {
+    if (NSImage *image = newItemImage(item->image) ?: [b32::appkit::iconImageSized(item->iconRef, 32) retain]) {
         view.image = image;
         [image release];
     }
@@ -11086,6 +11199,7 @@ B32_THUNK(_HIToolbarItemSetIconRef) {
     GuestAddr icon = c.args.ptr();
     if (!item) return c.ret(uint32_t(-50));
     item->iconRef = icon;
+    refreshToolbarItem(c, item);
     c.ret(0);
 }
 B32_THUNK(_HIToolbarItemCopyIconRef) {
@@ -12118,6 +12232,20 @@ B32_THUNK(_CreateSeparatorControl) {
         return line;
     }));
 }
+// OSStatus CreateImageWellControl(WindowRef, const Rect *, const ControlButtonContentInfo *, ControlRef *): a frame for a picture.
+B32_THUNK(_CreateImageWellControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
+    c.args.ptr();
+    GuestAddr out = c.args.ptr();
+    giveControl(c, out, madeControl(c, w, Kind::Image, ^NSView *{
+        NSImageView *well = [[[NSImageView alloc] initWithFrame:frame] autorelease];
+        well.imageFrameStyle = NSImageFrameGrayBezel;
+        well.imageScaling = NSImageScaleProportionallyDown;
+        return well;
+    }));
+}
 // OSStatus CreatePlacardControl(WindowRef or NULL, const Rect *, ControlRef *): a small panel for a message at a window's edge.
 B32_THUNK(_CreatePlacardControl) {
     CWindow *w = windowOf(c.args.ptr());
@@ -12268,7 +12396,24 @@ void createImage(Call &c) {
 }
 }  // namespace
 B32_THUNK(_CreatePictureControl) { createImage(c); }
-B32_THUNK(_CreateIconControl) { createImage(c); }
+// OSStatus CreateIconControl(WindowRef, const Rect *, const ControlButtonContentInfo *, Boolean dontTrack, ControlRef *): an icon by
+// its IconRef (132), else an empty place.
+B32_THUNK(_CreateIconControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
+    GuestAddr info = c.args.ptr();
+    c.args.u32();
+    GuestAddr out = c.args.ptr();
+    NSImage *picture = info && c.mem.read<int16_t>(info) == 132 ? b32::appkit::iconImage(c.mem.read<uint32_t>(info + 2)) : nil;
+    giveControl(c, out, madeControl(c, w, Kind::Image, ^NSView *{
+        if (!picture) return [[[B32CarbonPane alloc] initWithFrame:frame] autorelease];
+        NSImageView *view = [[[NSImageView alloc] initWithFrame:frame] autorelease];
+        view.image = picture;
+        view.imageScaling = NSImageScaleProportionallyUpOrDown;
+        return view;
+    }));
+}
 // OSStatus CreateRoundButtonControl(WindowRef, const Rect *, ControlRoundButtonSize, ControlButtonContentInfo *,
 // ControlRef *): a round button with no picture.
 B32_THUNK(_CreateRoundButtonControl) {

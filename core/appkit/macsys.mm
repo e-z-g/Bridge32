@@ -947,6 +947,23 @@ B32_THUNK(_QLThumbnailImageCreate) {
     CGImageRef image = create && url ? create(kCFAllocatorDefault, url, most, options) : nullptr;
     c.ret(image ? c.rt.bridge().toGuest((__bridge id)image) : 0);
 }
+// OSStatus ICGetSeed(ICInstance, long *): a number that changes with the Internet preferences, which do not change here. OSStatus
+// ICGetConfigName(ICInstance, Boolean, Str255). OSErr LaunchApplication(LaunchPBPtr): fnfErr, as `open` serves the newer calls.
+// OSAError OSAScriptError(...): errOSASystemError (-1750). OverlayApplicationDockTileImage and RestoreApplicationDockTileImage.
+B32_THUNK(_ICGetSeed) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<int32_t>(out, 1);
+    c.ret(0);
+}
+B32_THUNK(_ICGetConfigName) {
+    c.args.ptr(), c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint8_t>(out, 0);
+    c.ret(0);
+}
+B32_THUNK(_LaunchApplication) { c.ret(uint32_t(int32_t(-43))); }
+B32_THUNK(_OSAScriptError) { c.ret(uint32_t(int32_t(-1750))); }
+B32_THUNK(_OverlayApplicationDockTileImage) { c.ret(0); }
+B32_THUNK(_RestoreApplicationDockTileImage) { c.ret(0); }
 B32_THUNK(_UTCreateStringForOSType) {
     CFStringRef text = UTCreateStringForOSType(c.args.u32());
     c.ret(text ? c.rt.bridge().toGuest((__bridge id)text) : 0);

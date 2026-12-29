@@ -230,6 +230,30 @@ NSString *dateText(int64_t seconds) {
 }
 @end
 
+// A text cell with an icon in front of its text: kDataBrowserIconAndTextType ('ticn') and kDataBrowserIconType ('icnr').
+@interface B32IconCell : NSTextFieldCell
+@property(nonatomic, retain) NSImage *icon;
+@end
+@implementation B32IconCell
+- (id)copyWithZone:(NSZone *)zone {
+    B32IconCell *copy = [super copyWithZone:zone];
+    copy->_icon = [_icon retain];
+    return copy;
+}
+- (void)dealloc {
+    [_icon release];
+    [super dealloc];
+}
+- (void)drawInteriorWithFrame:(NSRect)frame inView:(NSView *)view {
+    if (!self.icon) return [super drawInteriorWithFrame:frame inView:view];
+    const CGFloat size = std::min<CGFloat>(16, frame.size.height - 1);
+    [self.icon drawInRect:NSMakeRect(frame.origin.x + 1, frame.origin.y + (frame.size.height - size) / 2, size, size) fromRect:NSZeroRect
+                operation:NSCompositingOperationSourceOver fraction:self.enabled ? 1 : 0.5 respectFlipped:YES hints:nil];
+    frame.origin.x += size + 3, frame.size.width -= size + 3;
+    [super drawInteriorWithFrame:frame inView:view];
+}
+@end
+
 namespace {
 void changed(Browser &b) {
     if (b.dirty) return;
@@ -263,7 +287,7 @@ NSCell *cellFor(uint32_t type) {
         return cell;
     }
     default: {
-        NSTextFieldCell *cell = [[[NSTextFieldCell alloc] initTextCell:@""] autorelease];
+        NSTextFieldCell *cell = [[[B32IconCell alloc] initTextCell:@""] autorelease];
         cell.lineBreakMode = NSLineBreakByTruncatingTail;
         cell.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
         return cell;
@@ -357,6 +381,10 @@ void addColumn(Browser &b, const BrowserColumn &about, uint32_t position) {
     if (!column) return;
     uint32_t number = ((B32BrowserItem *)item)->number, type = column->about.type;
     cell.enabled = browser->active && itemFlag(*browser, number, kActive, true);
+    if ((type == 'ticn' || type == 'icnr') && [cell isKindOfClass:B32IconCell.class]) {
+        ItemData shown;
+        ((B32IconCell *)cell).icon = itemData(*browser, number, column->about.property, shown) && shown.icon ? b32::appkit::iconImage(shown.icon) : nil;
+    }
     if (type != 'menu' && type != 'sldr' && type != 'prog' && type != 'rank') return;
     ItemData data;
     if (!itemData(*browser, number, column->about.property, data)) return;

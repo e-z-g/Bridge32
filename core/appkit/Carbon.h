@@ -107,6 +107,8 @@ std::string movieDataRefPath(GuestAddr dataRef);
 void setHandleSize(Call &c, GuestAddr master, uint32_t size);
 #ifdef __OBJC__
 NSImage *iconPicture(Call &c, GuestAddr cicon);  // a CIconHandle's picture (qddraw.mm)
+NSImage *iconImage(GuestAddr iconRef);  // an IconRef's picture, or nil (icons.mm)
+NSImage *iconImageSized(GuestAddr iconRef, double size);  // a copy of it that many points wide
 #endif
 // A window filling the main display, for aglSetFullScreen.
 // The view a game's "full screen" picture goes in: a borderless window over the whole screen, or with
