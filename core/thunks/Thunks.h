@@ -232,6 +232,16 @@ private:
     std::unordered_map<std::string, uint32_t> byName_;
 };
 
+// While one is in scope, the calling thread's host locale has the guest's LC_CTYPE (setlocale, locale.cpp), so the host's
+// multibyte conversions are the guest's.
+class GuestCtype {
+public:
+    GuestCtype();
+    ~GuestCtype();
+
+private:
+    void *before_ = nullptr;  // locale_t
+};
 // Stores the host's errno in the calling guest thread's errno (libsystem.cpp).
 void setGuestErrno(Call &c, int value);
 // A guest's file path as HFS+ took it: unchanged when it is UTF-8, else each byte outside a valid sequence written as

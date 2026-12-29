@@ -664,7 +664,6 @@ B32_THUNK(_sigdelset) {
 }
 B32_THUNK(_towlower_l) { c.ret(uint32_t(towlower(wint_t(c.args.u32())))); }
 B32_THUNK(_towupper_l) { c.ret(uint32_t(towupper(wint_t(c.args.u32())))); }
-B32_THUNK(____mb_cur_max) { c.ret(1); }
 B32_THUNK(_getlogin_r) {
     GuestAddr out = c.args.ptr();
     uint32_t size = c.args.u32();

@@ -1,7 +1,7 @@
 // Locales, collation, number parsing and wide characters: what GCC's
 // libstdc++ needs from libSystem for its "generic" locale model, and the
 // xlocale (*_l) functions LLVM's libc++ calls instead. The guest always runs
-// in the C locale: newlocale hands out a token, and every *_l function runs
+// in the C locale but for setlocale's LC_CTYPE: newlocale hands out a token, and every *_l function runs
 // as its plain counterpart. wchar_t, wint_t and mbstate_t (128 bytes)
 // have the same layout in both ABIs, so their buffers pass straight through.
 
@@ -11,6 +11,7 @@
 #include "core/Runtime.h"
 
 #include <algorithm>
+#include <atomic>
 #include <clocale>
 #include <fnmatch.h>
 #include <memory>
@@ -20,6 +21,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <ctype.h>
+#include <wctype.h>
 #include <runetype.h>
 #include <xlocale.h>
 #include <string>
@@ -52,16 +55,71 @@ void setEnd(Call &c, GuestAddr endptr, GuestAddr str, const char *hostStr, const
 // --- locale ---------------------------------------------------------------------------
 
 // The C locale has one-byte multibyte characters.
-B32_DATA(___mb_cur_max, 4) { rt.mem().write<int32_t>(addr, 1); }
+namespace {
+GuestAddr mbCurMax = 0;
+std::mutex localeLock;
+std::string categoryNames[6] = {"C", "C", "C", "C", "C", "C"};  // LC_COLLATE (1) to LC_MESSAGES (6)
+std::atomic<locale_t> guestCtype{nullptr};                      // null for "C"
 
-// char *setlocale(int category, const char *locale): only "C" (and the
-// equivalent "" and "POSIX") is available.
+bool isC(const std::string &name) { return name.empty() || name == "C" || name == "POSIX"; }
+}  // namespace
+namespace b32 {
+GuestCtype::GuestCtype() {
+    if (locale_t chosen = guestCtype.load(std::memory_order_acquire)) before_ = ::uselocale(chosen);
+}
+GuestCtype::~GuestCtype() {
+    if (before_) ::uselocale(static_cast<locale_t>(before_));
+}
+}  // namespace b32
+B32_DATA(___mb_cur_max, 4) { rt.mem().write<int32_t>(mbCurMax = addr, 1); }
+B32_THUNK(____mb_cur_max) { c.ret(mbCurMax ? c.mem.read<uint32_t>(mbCurMax) : 1); }
+
+// char *setlocale(int category, const char *locale): the locales this Mac has. LC_CTYPE's encoding goes for the multibyte
+// conversions (3D Converter turns its plug-ins' names into bytes under en_US.UTF-8, and with that refused it opened files
+// with no name). The other categories have the name only: numbers, dates and sorting stay as in "C". "" is "C", as an
+// application from the Finder has no LANG. The name for LC_ALL is the six names with slashes where they differ, and is
+// taken so too.
 B32_THUNK(_setlocale) {
-    c.args.i32();
+    const int category = c.args.i32();
     GuestAddr name = c.args.ptr();
-    const char *requested = name ? c.mem.cstr(name) : nullptr;
-    bool c_locale = !requested || !*requested || !std::strcmp(requested, "C") || !std::strcmp(requested, "POSIX");
-    c.ret(c_locale ? c.rt.internString("C") : 0);
+    if (category < 0 || category > 6) return c.ret(0);
+    std::lock_guard guard(localeLock);
+    if (name) {
+        const std::string requested = c.mem.cstr(name);
+        std::string names[6];
+        if (category == 0 && requested.find('/') != std::string::npos) {
+            size_t at = 0;
+            for (std::string &one : names) {
+                size_t end = requested.find('/', at);
+                one = requested.substr(std::min(at, requested.size()), end == std::string::npos ? end : end - at);
+                at = end == std::string::npos ? requested.size() : end + 1;
+            }
+        } else {
+            for (std::string &one : names) one = requested;
+        }
+        locale_t ctype = nullptr;
+        for (int i = 0; i < 6; i++) {
+            if (category && i != category - 1) continue;
+            if (isC(names[i])) {
+                names[i] = "C";
+                continue;
+            }
+            locale_t found = ::newlocale(LC_ALL_MASK, names[i].c_str(), nullptr);
+            if (!found) return c.ret(0);
+            if (i == LC_CTYPE - 1) ctype = found;  // kept: another thread may be in a conversion with the one before
+            else ::freelocale(found);
+        }
+        for (int i = 0; i < 6; i++)
+            if (!category || i == category - 1) categoryNames[i] = names[i];
+        if (!category || category == LC_CTYPE) {
+            guestCtype.store(ctype, std::memory_order_release);
+            if (mbCurMax) c.mem.write<int32_t>(mbCurMax, ctype ? int32_t(MB_CUR_MAX_L(ctype)) : 1);
+        }
+    }
+    std::string answer = categoryNames[category ? category - 1 : 0];
+    if (!category && std::any_of(categoryNames, categoryNames + 6, [&](const std::string &one) { return one != answer; }))
+        for (int i = 1; i < 6; i++) answer += "/" + categoryNames[i];
+    c.ret(c.rt.internString(answer.c_str()));
 }
 
 B32_THUNK(_strcoll) {
@@ -142,8 +200,42 @@ B32_THUNK(_strtold) {
 
 // --- wide characters -------------------------------------------------------------------
 
-B32_THUNK(_btowc) { c.ret(uint32_t(std::btowc(c.args.i32()))); }
-B32_THUNK(_wctob) { c.ret(uint32_t(std::wctob(wint_t(c.args.u32())))); }
+B32_THUNK(_btowc) { GuestCtype ctype; c.ret(uint32_t(std::btowc(c.args.i32()))); }
+B32_THUNK(_wctob) { GuestCtype ctype; c.ret(uint32_t(std::wctob(wint_t(c.args.u32())))); }
+
+// The character functions of ctype.h and wctype.h that a program calls rather than has inline (isascii: 3D Converter's
+// FFmpeg), the rest are in darwin.cpp and below.
+B32_THUNK(_isascii) { c.ret(uint32_t(::isascii(c.args.i32()))); }
+B32_THUNK(_toascii) { c.ret(uint32_t(::toascii(c.args.i32()))); }
+B32_THUNK(_ishexnumber) { c.ret(uint32_t(::ishexnumber(c.args.i32()))); }
+B32_THUNK(_isideogram) { c.ret(uint32_t(::isideogram(c.args.i32()))); }
+B32_THUNK(_isnumber) { c.ret(uint32_t(::isnumber(c.args.i32()))); }
+B32_THUNK(_isphonogram) { c.ret(uint32_t(::isphonogram(c.args.i32()))); }
+B32_THUNK(_isrune) { c.ret(uint32_t(::isrune(c.args.i32()))); }
+B32_THUNK(_isspecial) { c.ret(uint32_t(::isspecial(c.args.i32()))); }
+B32_THUNK(_iswascii) { GuestCtype ctype; c.ret(uint32_t(::iswascii(wint_t(c.args.u32())))); }
+B32_THUNK(_iswblank) { GuestCtype ctype; c.ret(uint32_t(::iswblank(wint_t(c.args.u32())))); }
+B32_THUNK(_iswcntrl) { GuestCtype ctype; c.ret(uint32_t(::iswcntrl(wint_t(c.args.u32())))); }
+B32_THUNK(_iswgraph) { GuestCtype ctype; c.ret(uint32_t(::iswgraph(wint_t(c.args.u32())))); }
+B32_THUNK(_iswhexnumber) { GuestCtype ctype; c.ret(uint32_t(::iswhexnumber(wint_t(c.args.u32())))); }
+B32_THUNK(_iswideogram) { GuestCtype ctype; c.ret(uint32_t(::iswideogram(wint_t(c.args.u32())))); }
+B32_THUNK(_iswnumber) { GuestCtype ctype; c.ret(uint32_t(::iswnumber(wint_t(c.args.u32())))); }
+B32_THUNK(_iswphonogram) { GuestCtype ctype; c.ret(uint32_t(::iswphonogram(wint_t(c.args.u32())))); }
+B32_THUNK(_iswrune) { GuestCtype ctype; c.ret(uint32_t(::iswrune(wint_t(c.args.u32())))); }
+B32_THUNK(_iswspecial) { GuestCtype ctype; c.ret(uint32_t(::iswspecial(wint_t(c.args.u32())))); }
+B32_THUNK(_iswctype) {
+    wint_t ch = wint_t(c.args.u32());
+    GuestCtype ctype;
+    c.ret(uint32_t(::iswctype(ch, wctype_t(c.args.u32()))));
+}
+B32_THUNK(_wctype) { c.ret(uint32_t(::wctype(c.mem.cstr(c.args.ptr())))); }
+B32_THUNK(_wctrans) { c.ret(uint32_t(::wctrans(c.mem.cstr(c.args.ptr())))); }
+B32_THUNK(_towctrans) {
+    wint_t ch = wint_t(c.args.u32());
+    GuestCtype ctype;
+    c.ret(uint32_t(::towctrans(ch, wctrans_t(c.args.i32()))));
+}
+B32_THUNK(_wcwidth) { GuestCtype ctype; c.ret(uint32_t(::wcwidth(wchar_t(c.args.u32())))); }
 
 // size_t mbrtowc(wchar_t *pwc, const char *s, size_t n, mbstate_t *ps)
 B32_THUNK(_mbrtowc) {
@@ -151,6 +243,7 @@ B32_THUNK(_mbrtowc) {
     const char *s = hostPtr(c, c.args.ptr());
     size_t n = c.args.u32();
     auto *ps = reinterpret_cast<mbstate_t *>(hostPtr(c, c.args.ptr()));
+    GuestCtype ctype;
     c.ret(uint32_t(std::mbrtowc(pwc, s, n, ps)));
 }
 
@@ -159,6 +252,7 @@ B32_THUNK(_wcrtomb) {
     char *s = hostPtr(c, c.args.ptr());
     wchar_t wc = wchar_t(c.args.u32());
     auto *ps = reinterpret_cast<mbstate_t *>(hostPtr(c, c.args.ptr()));
+    GuestCtype ctype;
     c.ret(uint32_t(std::wcrtomb(s, wc, ps)));
 }
 
@@ -590,15 +684,17 @@ B32_THUNK(_wcsncpy) {
     std::wcsncpy(hostWide(c, dst), src, c.args.u32());
     c.ret(dst);
 }
-// size_t mbstowcs(wchar_t *, const char *, size_t) and wcstombs: the C locale.
+// size_t mbstowcs(wchar_t *, const char *, size_t) and wcstombs.
 B32_THUNK(_mbstowcs) {
     wchar_t *dst = hostWide(c, c.args.ptr());
     const char *src = c.mem.cstr(c.args.ptr());
+    GuestCtype ctype;
     c.ret(uint32_t(std::mbstowcs(dst, src, c.args.u32())));
 }
 B32_THUNK(_wcstombs) {
     char *dst = hostPtr(c, c.args.ptr());
     const wchar_t *src = hostWide(c, c.args.ptr());
+    GuestCtype ctype;
     c.ret(uint32_t(std::wcstombs(dst, src, c.args.u32())));
 }
 

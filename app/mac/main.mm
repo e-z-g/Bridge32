@@ -31,6 +31,7 @@
 namespace b32::appkit {
 void startControllerMapping();  // core/appkit/controller.mm
 void registerLocaleDefaults();  // core/appkit/macsys.mm
+void startTestPanels();  // core/appkit/testpanels.mm
 }
 
 namespace {
@@ -224,6 +225,7 @@ int main(int argc, char **argv) {
 
         b32::appkit::startControllerMapping();
         b32::appkit::registerLocaleDefaults();
+        b32::appkit::startTestPanels();
 
         chooseLayoutFor(path.fileSystemRepresentation);
         // Never destroyed: quitting runs exit()'s static destructors while the

@@ -1355,6 +1355,7 @@ B32_THUNK(_getlogin) {
 B32_THUNK(_mblen) {
     GuestAddr s = c.args.ptr();
     uint32_t n = c.args.u32();
+    GuestCtype ctype;
     c.ret(uint32_t(mblen(s ? c.mem.ptr<char>(s) : nullptr, n)));
 }
 // double __powidf2(double, int): compiler-rt's x to an integer power, as the compiler's own helper does it.

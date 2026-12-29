@@ -1497,6 +1497,7 @@ B32_THUNK(_getcwd) {
 // size_t mbsrtowcs(wchar_t *dst, const char **src, size_t len, mbstate_t *): wchar_t is four bytes on both sides;
 // the state is the host's own (a guest's is left as it is).
 B32_THUNK(_mbsrtowcs) {
+    GuestCtype ctype;
     GuestAddr dst = c.args.ptr(), srcp = c.args.ptr();
     uint32_t len = c.args.u32();
     c.args.ptr();
@@ -1517,6 +1518,7 @@ B32_THUNK(_mbsrtowcs) {
 }
 // size_t wcsrtombs(char *dst, const wchar_t **src, size_t len, mbstate_t *)
 B32_THUNK(_wcsrtombs) {
+    GuestCtype ctype;
     GuestAddr dst = c.args.ptr(), srcp = c.args.ptr();
     uint32_t len = c.args.u32();
     c.args.ptr();
@@ -1542,6 +1544,7 @@ B32_THUNK(_wcsrtombs) {
 // size_t wcsnrtombs(char *dst, const wchar_t **src, size_t nwc, size_t len, mbstate_t *): as wcsrtombs, of at most
 // nwc wide characters (4 bytes on both sides). The state isn't carried between calls, as for wcsrtombs above.
 B32_THUNK(_wcsnrtombs) {
+    GuestCtype ctype;
     GuestAddr dst = c.args.ptr(), srcp = c.args.ptr();
     uint32_t nwc = c.args.u32(), len = c.args.u32();
     c.args.ptr();

@@ -12210,3 +12210,6 @@ B32_THUNK(_SetDrawerPreferredEdge) { c.ret(0); }
 B32_THUNK(_SetDrawerOffsets) { c.ret(0); }
 // OSStatus FlushSpecificEventsFromQueue(EventQueueRef, EventComparatorUPP, void *): no event waits in a queue here.
 B32_THUNK(_FlushSpecificEventsFromQueue) { c.ret(0); }
+// EventRef FindSpecificEventInQueue(EventQueueRef, EventComparatorUPP, void *): none, as above. Qt 4's Cocoa builds look
+// for the next key event so at each key press (3D Converter's name field).
+B32_THUNK(_FindSpecificEventInQueue) { c.ret(0); }
