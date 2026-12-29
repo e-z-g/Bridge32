@@ -204,6 +204,10 @@ B32_THUNK(_CGRectEqualToRect) {
 }
 B32_THUNK(_CGRectIsEmpty) { c.ret(CGRectIsEmpty(rect(c))); }
 B32_THUNK(_CGRectIsNull) { c.ret(CGRectIsNull(rect(c))); }
+B32_THUNK(_CGSizeEqualToSize) {
+    const float aw = c.args.f32(), ah = c.args.f32(), bw = c.args.f32(), bh = c.args.f32();
+    c.ret(aw == bw && ah == bh);
+}
 B32_THUNK(_CGPointEqualToPoint) {
     CGPoint a = point(c);
     c.ret(CGPointEqualToPoint(a, point(c)));

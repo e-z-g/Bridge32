@@ -575,29 +575,42 @@ bool b32::guestProgramLaunch(const std::string &path, std::string &program, std:
 }
 
 std::string b32::hostShellCommand(const std::string &command) {
-    // The first word, unquoted as the shell would: plain, or in single or double quotes.
-    size_t i = command.find_first_not_of(" \t");
-    if (i == std::string::npos) return command;
-    std::string word;
-    for (char quote = 0; i < command.size(); i++) {
-        char ch = command[i];
-        if (quote) {
-            if (ch == quote) quote = 0;
-            else if (quote == '"' && ch == '\\' && i + 1 < command.size()) word += command[++i];
-            else word += ch;
-        } else if (ch == '\'' || ch == '"') {
-            quote = ch;
-        } else if (ch == ' ' || ch == '\t' || ch == ';' || ch == '|' || ch == '&' || ch == '<' || ch == '>') {
-            break;
-        } else {
-            word += ch;
+    // The next word from `i` on, unquoted as the shell would: plain, or in single or double quotes. `start` is where it begins.
+    size_t i = 0, start = 0;
+    auto next = [&] {
+        std::string word;
+        start = i = std::min(command.find_first_not_of(" \t", i), command.size());
+        for (char quote = 0; i < command.size(); i++) {
+            char ch = command[i];
+            if (quote) {
+                if (ch == quote) quote = 0;
+                else if (quote == '"' && ch == '\\' && i + 1 < command.size()) word += command[++i];
+                else word += ch;
+            } else if (ch == '\'' || ch == '"') {
+                quote = ch;
+            } else if (ch == ' ' || ch == '\t' || ch == ';' || ch == '|' || ch == '&' || ch == '<' || ch == '>') {
+                break;
+            } else {
+                word += ch;
+            }
+        }
+        return word;
+    };
+    std::string word = next();
+    // Past env, its options and its variables, to the program it starts (DiskCatalogMaker's ThumbnailGenerator).
+    if (word == "env" || word == "/usr/bin/env") {
+        word = next();
+        while (!word.empty() && (word[0] == '-' || word.find('=') != std::string::npos)) {
+            if (word == "-u" || word == "-P" || word == "-C") next();
+            word = next();
         }
     }
+    if (word.empty()) return command;
     std::string path = findProgram(word);
     if (path.empty() || !runsAsGuest(path)) return command;
     if (traceSpawn) log("shell runs %s", path.c_str());
     // The original word stays, as the program's argv[0].
-    return shellQuoted(launcher()) + " --b32-exec " + shellQuoted(path) + " " + command.substr(command.find_first_not_of(" \t"));
+    return command.substr(0, start) + shellQuoted(launcher()) + " --b32-exec " + shellQuoted(path) + " " + command.substr(start);
 }
 
 void b32::beginForkChild(Call &c, std::function<void(Call &, uint32_t pid)> resumeParent) {

@@ -144,7 +144,7 @@ void noteWindowMoved(NSWindow *ns);
 struct CEvent {
     uint32_t cls, kind;
     double when;
-    int references = 1;  // the creator's; RetainEvent and the event queue add their own
+    std::atomic<int> references{1};  // the creator's; RetainEvent and the event queue add their own
     std::map<uint32_t, std::vector<uint8_t>> params;
 };
 
@@ -199,7 +199,43 @@ void orderShownWindow(CWindow *w) {
 std::unordered_map<GuestAddr, CControl *> controls;
 std::unordered_map<GuestAddr, CMenu *> menus;
 std::map<int16_t, GuestAddr> menusById;  // GetMenu's, GetNewMBar's, InsertMenu's and a nib's menus by MenuID
-std::unordered_map<GuestAddr, CEvent *> events;
+// The events by handle. A program makes and posts events from any thread, as Carbon let it, and two threads in a plain map at
+// the same time corrupted the host's memory (DiskCatalogMaker's scan). An element stays where it is while others come and go,
+// so the lock is for finding, adding and removing.
+class EventTable {
+    using Map = std::unordered_map<GuestAddr, CEvent *>;
+
+public:
+    struct Place {
+        Map::value_type *element;
+        Map::value_type *operator->() const { return element; }
+        Map::value_type &operator*() const { return *element; }
+        bool operator==(const Place &other) const { return element == other.element; }
+        bool operator!=(const Place &other) const { return element != other.element; }
+    };
+    Place find(GuestAddr handle) {
+        std::lock_guard guard(lock_);
+        auto it = map_.find(handle);
+        return {it == map_.end() ? nullptr : &*it};
+    }
+    Place end() const { return {nullptr}; }
+    size_t count(GuestAddr handle) {
+        std::lock_guard guard(lock_);
+        return map_.count(handle);
+    }
+    CEvent *&operator[](GuestAddr handle) {
+        std::lock_guard guard(lock_);
+        return map_[handle];
+    }
+    void erase(GuestAddr handle) {
+        std::lock_guard guard(lock_);
+        map_.erase(handle);
+    }
+
+private:
+    std::mutex lock_;
+    Map map_;
+} events;
 std::unordered_map<GuestAddr, NSXMLDocument *> nibs;
 // Carbon event loop timers: each one's NSTimer (retained), and the block and interval to make another with. A timer
 // that doesn't repeat stays a Carbon timer after it fires, and SetEventLoopTimerNextFireTime sets it going again
@@ -302,6 +338,9 @@ int32_t dispatchTo(GuestAddr handle, GuestAddr target, bool chain = true) {
 }
 
 void standardQuit(Runtime &rt);
+// Where a menu's command goes: to the user focus, which is the front window's focused control, then the window, then the
+// application (CarbonEvents.h). DiskCatalogMaker's document window has the handler for most of its menus.
+GuestAddr commandTarget();
 
 void sendCommand(Runtime &rt, uint32_t command, GuestAddr target, GuestAddr menu = 0, uint16_t item = 0) {
     GuestAddr event = makeEvent(rt, kClassCommand, kCommandProcess);
@@ -399,7 +438,7 @@ static void userRaised(NSWindow *ns);
     GuestAddr from = 0;
     for (auto &[handle, menu] : menus)
         if (menu->menu == item.menu) from = handle;
-    sendCommand(runtime(), uint32_t(item.tag), applicationTarget, from, from ? uint16_t([item.menu indexOfItem:item] + 1) : 0);
+    sendCommand(runtime(), uint32_t(item.tag), commandTarget(), from, from ? uint16_t([item.menu indexOfItem:item] + 1) : 0);
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     for (auto &[handle, window] : windows)
@@ -537,8 +576,14 @@ static bool hasField(NSView *view) {
 // HIViews have; mouse events go on to the content view, which hands them to the handlers.
 @interface B32HIObjectView : NSView
 @end
+// The views in a view laid out after its size changed, by the settings of HIViewSetLayoutInfo.
+void layoutAfterResize(NSView *holder, NSSize old);
 @implementation B32HIObjectView
 - (BOOL)isFlipped { return YES; }
+- (void)resizeSubviewsWithOldSize:(NSSize)old {
+    [super resizeSubviewsWithOldSize:old];
+    layoutAfterResize(self, old);
+}
 @end
 
 @interface B32CarbonContent : NSView
@@ -570,6 +615,10 @@ static bool hasField(NSView *view) {
 @end
 @implementation B32CarbonUserPane
 - (BOOL)isFlipped { return YES; }
+- (void)resizeSubviewsWithOldSize:(NSSize)old {
+    [super resizeSubviewsWithOldSize:old];
+    layoutAfterResize(self, old);
+}
 @end
 namespace b32::appkit {
 NSView *carbonPane(NSRect frame) { return [[B32CarbonPane alloc] initWithFrame:frame]; }
@@ -577,6 +626,10 @@ NSView *carbonPane(NSRect frame) { return [[B32CarbonPane alloc] initWithFrame:f
 @implementation B32CarbonContent
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 - (BOOL)isFlipped { return YES; }
+- (void)resizeSubviewsWithOldSize:(NSSize)old {
+    [super resizeSubviewsWithOldSize:old];
+    layoutAfterResize(self, old);
+}
 - (BOOL)acceptsFirstResponder { return YES; }
 // A click in a window that isn't key (the full-screen picture's, under a guest window drawn clear) is a click.
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
@@ -1705,6 +1758,14 @@ void deliverKey(NSView *view, NSEvent *event, uint32_t kind) {
 }
 }  // namespace
 
+// AppKit opens an untitled document at launch when Info.plist has an NSDocumentClass, and a Carbon program with one there has no
+// such class: DiskCatalogMaker began with "No document could be created." A program's delegate takes this one's place.
+@interface B32CarbonAppDelegate : NSObject <NSApplicationDelegate>
+@end
+@implementation B32CarbonAppDelegate
+- (BOOL)applicationShouldOpenUntitledFile:(NSApplication *)application { return NO; }
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)application hasVisibleWindows:(BOOL)visible { return NO; }
+@end
 namespace b32::appkit {
 void onMainThread(void (^work)(void)) { runOnMainThread(work); }
 
@@ -1719,6 +1780,7 @@ void ensureCarbonApplication() {
     }
     [NSApplication sharedApplication];
     NSApp.activationPolicy = NSApplicationActivationPolicyRegular;
+    if (!NSApp.delegate) NSApp.delegate = [[B32CarbonAppDelegate alloc] init];
     [NSApp finishLaunching];
     [NSApp activateIgnoringOtherApps:YES];
 }
@@ -3417,6 +3479,58 @@ B32_THUNK(_HIViewDisposeTrackingArea) {
     c.args.ptr();
     c.ret(0);
 }
+// OSStatus SetWindowProxyAlias(WindowRef, AliasHandle), Boolean IsWindowPathSelectEvent(WindowRef, EventRef): no proxy icon, so no
+// path menu. OSStatus HIObjectSetAccessibilityIgnored(HIObjectRef, Boolean): nothing reads it. OSErr
+// HandleControlSetCursor(ControlRef, Point, EventModifiers, Boolean *wasSet): the control sets no cursor (DiskCatalogMaker).
+B32_THUNK(_SetWindowProxyAlias) { c.ret(0); }
+B32_THUNK(_IsWindowPathSelectEvent) { c.ret(0); }
+B32_THUNK(_HIObjectSetAccessibilityIgnored) { c.ret(0); }
+B32_THUNK(_HandleControlSetCursor) {
+    c.args.ptr(), c.args.u32(), c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint8_t>(out, 0);
+    c.ret(0);
+}
+// OSStatus GetWindowResizeLimits(WindowRef, HISize *least, HISize *most): two floats each.
+B32_THUNK(_GetWindowResizeLimits) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr least = c.args.ptr(), most = c.args.ptr();
+    if (!w) return c.ret(uint32_t(-5600));
+    __block NSSize small = NSZeroSize, large = NSZeroSize;
+    runOnMainThread(^{ small = w->window.contentMinSize, large = w->window.contentMaxSize; });
+    if (least) c.mem.write<float>(least, float(small.width)), c.mem.write<float>(least + 4, float(small.height));
+    if (most) c.mem.write<float>(most, float(large.width)), c.mem.write<float>(most + 4, float(large.height));
+    c.ret(0);
+}
+// Boolean IsUserCancelEventRef(EventRef): Escape, or Command and a period.
+B32_THUNK(_IsUserCancelEventRef) {
+    auto it = events.find(c.args.ptr());
+    bool cancel = false;
+    if (it != events.end() && it->second->cls == fourCC("keyb")) {
+        auto &bytes = it->second->params[fourCC("kchr")];
+        cancel = !bytes.empty() && bytes[0] == 0x1B;
+    }
+    c.ret(cancel ? 1 : 0);
+}
+// The Drag Manager's calls for what is dragged: a drag from another program does not reach a program's handlers here, so there is
+// nothing in one. badDragItemErr (-1852) and badDragFlavorErr (-1853), Drag.h.
+B32_THUNK(_CountDragItems) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint16_t>(out, 0);
+    c.ret(0);
+}
+B32_THUNK(_GetDragItemReferenceNumber) { c.ret(uint32_t(-1852)); }
+B32_THUNK(_GetFlavorFlags) { c.ret(uint32_t(-1853)); }
+B32_THUNK(_GetFlavorData) { c.ret(uint32_t(-1853)); }
+B32_THUNK(_GetDragAttributes) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(0);
+}
+B32_THUNK(_AddDragItemFlavor) { c.ret(0); }
+B32_THUNK(_SetDragItemFlavorData) { c.ret(0); }
+B32_THUNK(_SetDragSendProc) { c.ret(0); }
+B32_THUNK(_GetFlavorDataSize) { c.ret(uint32_t(-1853)); }
+B32_THUNK(_HideDragHilite) { c.ret(0); }
 // OSStatus SetWindowProxyFSSpec(WindowRef, const FSSpec *): no proxy icon here either (Nestopia, as it opens a game).
 B32_THUNK(_SetWindowProxyFSSpec) {
     c.args.ptr();
@@ -4385,6 +4499,32 @@ B32_THUNK(_PMCreatePrintSettings) {
 }
 B32_THUNK(_PMSessionDefaultPageFormat) { c.ret(0); }
 B32_THUNK(_PMSessionDefaultPrintSettings) { c.ret(0); }
+// Printing is not served: the print and page setup dialogs answer as if cancelled, so a program goes no further (DiskCatalogMaker).
+// A document begun all the same is kPMCancel (128).
+namespace {
+void printDialogCancelled(Call &c, const char *name) {
+    c.args.ptr(), c.args.ptr();
+    if (GuestAddr accepted = c.args.ptr()) c.mem.write<uint8_t>(accepted, 0);
+    log("%s: printing is not available here; answered as cancelled", name);
+    c.ret(0);
+}
+}  // namespace
+B32_THUNK(_PMSessionPrintDialog) { printDialogCancelled(c, "PMSessionPrintDialog"); }
+B32_THUNK(_PMSessionPageSetupDialog) { printDialogCancelled(c, "PMSessionPageSetupDialog"); }
+B32_THUNK(_PMSessionBeginDocument) { c.ret(128); }
+B32_THUNK(_PMSessionBeginPage) { c.ret(128); }
+B32_THUNK(_PMSessionEndPage) { c.ret(0); }
+B32_THUNK(_PMSessionEndDocument) { c.ret(0); }
+B32_THUNK(_PMSessionError) { c.ret(0); }
+B32_THUNK(_PMSessionGetGraphicsContext) {
+    c.args.ptr(), c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(128);
+}
+B32_THUNK(_PMSetCopies) { c.ret(0); }
+B32_THUNK(_PMSetFirstPage) { c.ret(0); }
+B32_THUNK(_PMSetLastPage) { c.ret(0); }
+B32_THUNK(_PMSetScale) { c.ret(0); }
 B32_THUNK(_PMRelease) { c.ret(0); }
 B32_THUNK(_PMRetain) {
     c.args.ptr();
@@ -5029,6 +5169,31 @@ B32_THUNK(_HIViewClick) {
     c.args.ptr();
     c.ret(uint32_t(control ? kEventNotHandled : kControlNotFound));
 }
+namespace {
+// kEventControlBoundsChanged (154) to a view whose frame changed, when the program has a class or handlers for it, with the
+// attributes and rectangles of the window's event (sendBoundsEvent). DiskCatalogMaker's split view places its two parts on it.
+void sendControlBoundsChanged(CControl *control, NSRect before, NSRect after) {
+    const uint32_t attributes = (NSEqualSizes(before.size, after.size) ? 0u : 1u << 2) | (NSEqualPoints(before.origin, after.origin) ? 0u : 1u << 3);
+    auto found = targets.find(control->target);
+    if (!attributes || found == targets.end()) return;
+    bool heard = control->ownClass;
+    for (Handler *h : found->second->handlers)
+        for (auto [cls, kind] : h->types) heard = heard || (cls == kClassControl && kind == 154);
+    if (!heard) return;
+    auto set = [](GuestAddr event, uint32_t name, NSRect r) {
+        const int16_t v[4] = {GuestMemory::inGuestOrder(int16_t(r.origin.y)), GuestMemory::inGuestOrder(int16_t(r.origin.x)),
+                              GuestMemory::inGuestOrder(int16_t(NSMaxY(r))), GuestMemory::inGuestOrder(int16_t(NSMaxX(r)))};
+        setParamBytes(event, name, v, sizeof v);
+    };
+    Runtime &rt = runtime();
+    GuestAddr event = makeEvent(rt, kClassControl, 154);
+    setParam<uint32_t>(event, kDirectObject, control->handle);
+    setParam<uint32_t>(event, fourCC("attr"), attributes);
+    set(event, fourCC("orct"), before), set(event, fourCC("prct"), before), set(event, fourCC("crct"), after);
+    dispatchTo(event, control->target, false);
+    releaseEvent(rt, event);
+}
+}  // namespace
 // OSStatus HIViewSetFrame(HIViewRef, const HIRect *), HIViewSetVisible(HIViewRef, Boolean), HIViewSetNeedsDisplay(
 // HIViewRef, Boolean)
 B32_THUNK(_HIViewSetFrame) {
@@ -5036,7 +5201,9 @@ B32_THUNK(_HIViewSetFrame) {
     GuestAddr r = c.args.ptr();
     if (!control || !control->view || !r) return c.ret(uint32_t(kControlNotFound));
     NSRect frame = NSMakeRect(c.mem.read<float>(r), c.mem.read<float>(r + 4), c.mem.read<float>(r + 8), c.mem.read<float>(r + 12));
-    runOnMainThread(^{ ((NSView *)control->view).frame = frame; });
+    __block NSRect before = NSZeroRect;
+    runOnMainThread(^{ before = ((NSView *)control->view).frame, ((NSView *)control->view).frame = frame; });
+    sendControlBoundsChanged(control, before, frame);
     c.ret(0);
 }
 B32_THUNK(_HIViewSetVisible) {
@@ -5654,12 +5821,40 @@ void setButtonContent(Call &c, CControl *control, GuestAddr info) {
     });
 }
 }  // namespace
+// GetControlData (kEventControlGetData, 104) or SetControlData (103) on a view of the program's class: the class's handler has the
+// part, the tag, the buffer and its size (CarbonEvents.h). False when no handler answers. DiskCatalogMaker's views give their
+// C++ objects back for the tag 'hioi'.
+namespace {
+bool controlDataEvent(Call &c, CControl *control, uint32_t kind, int16_t part, uint32_t tag, uint32_t size, GuestAddr buffer, uint32_t &moved,
+                      int32_t &status) {
+    if (!control || !control->ownClass || !control->target) return false;
+    GuestAddr event = makeEvent(c.rt, kClassControl, kind);
+    setParam<uint32_t>(event, kDirectObject, control->handle);
+    setParam<int16_t>(event, fourCC("cprt"), part);
+    setParam<uint32_t>(event, fourCC("cdtg"), tag);
+    setParam<uint32_t>(event, fourCC("cdbf"), buffer);
+    setParam<uint32_t>(event, fourCC("cdbs"), size);
+    status = dispatchTo(event, control->target, false);
+    moved = size;
+    if (auto it = events.find(event); it != events.end())
+        if (auto &bytes = it->second->params[fourCC("cdbs")]; bytes.size() >= 4) {
+            uint32_t value;
+            std::memcpy(&value, bytes.data(), 4);
+            moved = GuestMemory::inGuestOrder(value);
+        }
+    releaseEvent(c.rt, event);
+    return status != kEventNotHandled;
+}
+}  // namespace
 B32_THUNK(_SetControlData) {
     CControl *control = controlOf(c.args.ptr());
     int part = int16_t(c.args.u32());
     uint32_t tag = c.args.u32();
     uint32_t size = c.args.u32();
     GuestAddr data = c.args.ptr();
+    uint32_t moved = 0;
+    int32_t status = 0;
+    if (controlDataEvent(c, control, 103, int16_t(part), tag, size, data, moved, status)) return c.ret(uint32_t(status));
     // A button's picture (kControlContentTag, 'cont').
     if (control && tag == fourCC("cont") && data && size >= 6) setButtonContent(c, control, data);
     // A tab's name (kControlTabInfoTag, 'tabi'), the tab the part code: a ControlTabInfoRec (version 0, a Str255 at
@@ -5826,10 +6021,16 @@ B32_THUNK(_SetWindowDefaultButton) { setButtonKey(c, @"\r"); }
 B32_THUNK(_SetWindowCancelButton) { setButtonKey(c, @"\e"); }
 B32_THUNK(_GetControlData) {
     CControl *control = controlOf(c.args.ptr());
-    c.args.u32();
+    const int16_t part = int16_t(c.args.u32());
     uint32_t tag = c.args.u32();
     uint32_t size = c.args.u32();
     GuestAddr out = c.args.ptr(), actual = c.args.ptr();
+    uint32_t moved = 0;
+    int32_t status = 0;
+    if (controlDataEvent(c, control, 104, part, tag, size, out, moved, status)) {
+        if (actual) c.mem.write<uint32_t>(actual, moved);
+        return c.ret(uint32_t(status));
+    }
     constexpr uint32_t kCFStringTag = fourCC("cfst"), kTextTag = fourCC("text");
     // A popup button's menu (kControlPopupButtonMenuHandleTag; SetControlData above).
     if (control && control->kind == Kind::Popup && (tag == fourCC("mhan") || tag == fourCC("omrf"))) {
@@ -5927,22 +6128,23 @@ B32_THUNK(_CreateUserPaneControl) {
     c.args.u32();
     GuestAddr out = c.args.ptr();
     if (out) c.mem.write<uint32_t>(out, 0);
-    if (!w || !rect) return c.ret(uint32_t(-50));
+    if (!rect) return c.ret(uint32_t(-50));
     NSRect bounds = readRect(c, rect);
+    // With no window the pane is in none until HIViewAddSubview puts it in one (DiskCatalogMaker's split view).
     auto *control = new CControl{};
     control->handle = newHandle(c);
-    control->target = makeTarget(c, w->target);
+    control->target = makeTarget(c, w ? w->target : 0);
     control->window = w;
     control->kind = Kind::Pane;
     __block NSView *view = nil;
     runOnMainThread(^{
         view = [[B32CarbonUserPane alloc] initWithFrame:bounds];
-        [w->content addSubview:view];
+        if (w) [w->content addSubview:view];
     });
     control->view = view;
     controlByView[control->view] = control;
     controls[control->handle] = control;
-    w->controls.push_back(control);
+    if (w) w->controls.push_back(control);
     if (out) c.mem.write<uint32_t>(out, control->handle);
     c.ret(0);
 }
@@ -6023,6 +6225,21 @@ B32_THUNK(_AutoEmbedControl) {
 namespace {
 std::unordered_map<GuestAddr, GuestAddr> keyboardFocus;  // by window
 std::unordered_map<GuestAddr, int16_t> keyboardFocusPart;  // by window: the part SetKeyboardFocus gave
+GuestAddr commandTarget() {
+    __block CWindow *front = nullptr;
+    runOnMainThread(^{
+        for (NSWindow *ns in NSApp.orderedWindows) {
+            if (!ns.visible || ns.level > NSNormalWindowLevel) continue;  // floating windows leave the focus where it is
+            for (auto &[handle, w] : windows)
+                if (w->window == ns) front = w;
+            if (front) break;
+        }
+    });
+    if (!front || !front->target) return applicationTarget;
+    if (auto it = keyboardFocus.find(front->handle); it != keyboardFocus.end())
+        if (CControl *focus = controlOf(it->second); focus && focus->window == front && focus->target) return focus->target;
+    return front->target;
+}
 }  // namespace
 B32_THUNK(_GetKeyboardFocus) {
     GuestAddr window = c.args.ptr(), out = c.args.ptr();
@@ -6314,7 +6531,7 @@ CMenu *appMenu(Runtime &rt) {
         std::memcpy(hc + 8, &menuGuest, 4);
         std::memcpy(hc + 12, &itemGuest, 2);
         setParamBytes(event, kDirectObject, hc, sizeof hc);
-        int32_t result = applicationTarget ? dispatchTo(event, applicationTarget) : kEventNotHandled;
+        int32_t result = applicationTarget ? dispatchTo(event, commandTarget()) : kEventNotHandled;
         releaseEvent(runtime(), event);
         if (result != kEventNotHandled) return;
         switch (command) {
@@ -6344,7 +6561,7 @@ CMenu *appMenu(Runtime &rt) {
                 std::memcpy(hc + 8, &menuGuest, 4);
                 std::memcpy(hc + 12, &itemGuest, 2);
                 setParamBytes(event, kDirectObject, hc, sizeof hc);
-                int32_t result = dispatchTo(event, applicationTarget);
+                int32_t result = dispatchTo(event, commandTarget());
                 releaseEvent(runtime(), event);
                 if (result != kEventNotHandled) return;
             }
@@ -6868,8 +7085,13 @@ B32_THUNK(_InsertMenu) {
     queueMenuBar();
 }
 // void InvalMenuBar(void): the menu bar drawn again, as DrawMenuBar (Snake Quest).
-B32_THUNK(_InvalMenuBar) { showMenuBar(); }
-B32_THUNK(_DrawMenuBar) { showMenuBar(); }
+// A nib's bar is shown already, and its menus are not among those of `menuBar` (DiskCatalogMaker lost them here).
+B32_THUNK(_InvalMenuBar) {
+    if (!menuBarFromNib) showMenuBar();
+}
+B32_THUNK(_DrawMenuBar) {
+    if (!menuBarFromNib) showMenuBar();
+}
 B32_THUNK(_ClearMenuBar) {
     menuBar.clear();
     showMenuBar();
@@ -8523,6 +8745,20 @@ B32_THUNK(_RunApplicationEventLoop) {
     autoPressOK(nullptr);
     inApplicationEventLoop = true;
     queueApplicationUpdates();  // what was made invalid before the loop began
+    // The launch's Open Application event, which the loop gave to the program's Apple event handler. A program opens its first
+    // window from there (DiskCatalogMaker had neither a window nor menus without it).
+    if (launchEventDue()) {
+        launchEventDelivered = true;
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+            Runtime &rt = b32::objc::Bridge::shared()->runtime();
+            for (auto key : {std::pair<uint32_t, uint32_t>{'aevt', 'oapp'}, {'aevt', '****'}, {'****', '****'}})
+                if (auto it = appleEventHandlers.find(key); it != appleEventHandlers.end()) {
+                    callAppleEventHandler(rt, Runtime::threadCpu(), 'aevt', 'oapp', it->second.first, it->second.second);
+                    break;
+                }
+        });
+        CFRunLoopWakeUp(CFRunLoopGetMain());
+    }
     [NSApp run];
     inApplicationEventLoop = false;
 }
@@ -9453,6 +9689,17 @@ B32_THUNK(_GetDblTime) { c.ret(30); }
 B32_THUNK(_LMGetDoubleTime) { c.ret(30); }  // half a second, in ticks
 
 // void LocalToGlobal(Point *): by where the current port sits on screen.
+// Rect *QDLocalToGlobalRect(CGrafPtr port, Rect *bounds): both corners, from the port's window.
+B32_THUNK(_QDLocalToGlobalRect) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    if (w && rect) {
+        const NSRect bounds = globalBounds(w);
+        for (uint32_t i = 0; i < 4; i++)
+            c.mem.write<int16_t>(rect + i * 2, int16_t(c.mem.read<int16_t>(rect + i * 2) + (i & 1 ? bounds.origin.x : bounds.origin.y)));
+    }
+    c.ret(rect);
+}
 B32_THUNK(_LocalToGlobal) {
     GuestAddr point = c.args.ptr();
     int16_t v = c.mem.read<int16_t>(point), h = c.mem.read<int16_t>(point + 2);
@@ -11871,6 +12118,26 @@ B32_THUNK(_CreateSeparatorControl) {
         return line;
     }));
 }
+// OSStatus CreatePlacardControl(WindowRef or NULL, const Rect *, ControlRef *): a small panel for a message at a window's edge.
+B32_THUNK(_CreatePlacardControl) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr rect = c.args.ptr();
+    NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
+    GuestAddr out = c.args.ptr();
+    giveControl(c, out, madeControl(c, w, Kind::Pane, ^NSView *{
+        NSBox *box = [[[NSBox alloc] initWithFrame:frame] autorelease];
+        box.boxType = NSBoxCustom;
+        box.titlePosition = NSNoTitle;
+        box.fillColor = NSColor.windowBackgroundColor;
+        box.borderColor = NSColor.separatorColor;
+        return box;
+    }));
+}
+// HIContentBorderMetrics HIWindowGetContentBorderThickness(HIWindowRef): four floats, none set here.
+B32_THUNK(_HIWindowGetContentBorderThickness) {
+    StructResult out(c, 16);
+    for (uint32_t i = 0; i < 4; i++) c.mem.write<float>(GuestAddr(out) + i * 4, 0);
+}
 // OSStatus CreatePopupArrowControl(WindowRef, const Rect *, ControlPopupArrowOrientation, ControlPopupArrowSize, ControlRef *): a
 // filled triangle that points east, west, north or south (0 to 3), beside something with a menu (Copper).
 B32_THUNK(_CreatePopupArrowControl) {
@@ -12113,10 +12380,106 @@ B32_THUNK(_QDSwapPort) {
     b32::appkit::setCurrentPort(c.rt, port);
     c.ret(port != before ? 1 : 0);
 }
-// OSStatus HIViewSetLayoutInfo(HIViewRef, const HILayoutInfo *), HIViewGetLayoutInfo(HIViewRef, HILayoutInfo *):
-// views here don't lay themselves out; the caller's structure is left as it gave it.
-B32_THUNK(_HIViewSetLayoutInfo) { c.ret(controlOf(c.args.ptr()) ? 0 : uint32_t(kControlNotFound)); }
-B32_THUNK(_HIViewGetLayoutInfo) { c.ret(controlOf(c.args.ptr()) ? 0 : uint32_t(kControlNotFound)); }
+// OSStatus HIViewSetLayoutInfo(HIViewRef, const HILayoutInfo *), HIViewGetLayoutInfo(HIViewRef, HILayoutInfo *): how a view follows
+// the view around it, or another, when that one's frame changes (HIView.h). HILayoutInfo is 84 bytes packed to 2: the version;
+// the bindings of the top, left, bottom and right sides at 4, 14, 24 and 34, each { view or NULL, kind, offset }; the scales of
+// x and y at 44 and 54, each { view, kind, ratio }; the positions in x and y at 64 and 74, each { view, kind, offset }. A
+// bound side moves as the side it is bound to has moved. DiskCatalogMaker's lists fill its window so.
+namespace {
+constexpr uint32_t kLayoutInfoSize = 84;
+std::unordered_map<GuestAddr, std::vector<uint8_t>> layoutInfos;  // by view, as the program gave them
+struct LayoutPart {
+    GuestAddr view;
+    uint16_t kind;
+    float amount;
+};
+LayoutPart layoutPart(const std::vector<uint8_t> &info, uint32_t at) {
+    LayoutPart p;
+    uint32_t bits;
+    std::memcpy(&p.view, &info[at], 4), std::memcpy(&p.kind, &info[at + 4], 2), std::memcpy(&bits, &info[at + 6], 4);
+    p.view = GuestMemory::inGuestOrder(p.view), p.kind = GuestMemory::inGuestOrder(p.kind), bits = GuestMemory::inGuestOrder(bits);
+    std::memcpy(&p.amount, &bits, 4);
+    return p;
+}
+}  // namespace
+void layoutAfterResize(NSView *holder, NSSize old) {
+    if (layoutInfos.empty() || NSEqualSizes(old, holder.bounds.size)) return;
+    std::vector<std::pair<CControl *, NSRect>> followers;
+    std::unordered_map<void *, NSRect> was;
+    for (NSView *sub in holder.subviews) {
+        was[(void *)sub] = sub.frame;
+        auto it = controlByView.find((void *)sub);
+        if (it != controlByView.end() && layoutInfos.count(it->second->handle)) followers.push_back({it->second, sub.frame});
+    }
+    const NSRect before = NSMakeRect(0, 0, old.width, old.height), now = holder.bounds;
+    // Twice, as a view may follow one that comes after it.
+    for (int pass = 0; pass < 2; pass++)
+        for (auto &[control, from] : followers) {
+            auto info = layoutInfos.find(control->handle);
+            if (info == layoutInfos.end()) continue;
+            // The frame of what a part names, as it was and as it is: a view beside this one, or the view around it.
+            auto frames = [&](const LayoutPart &p) {
+                CControl *other = p.view ? controlOf(p.view) : nullptr;
+                if (other) if (auto it = was.find((void *)other->view); it != was.end()) return std::pair{it->second, ((NSView *)other->view).frame};
+                return std::pair{before, now};
+            };
+            auto axis = [&](uint32_t least, uint32_t most, uint32_t scale, uint32_t position, bool x) {
+                auto lo = [&](NSRect f) { return x ? NSMinX(f) : NSMinY(f); };
+                auto hi = [&](NSRect f) { return x ? NSMaxX(f) : NSMaxY(f); };
+                CGFloat a = lo(from), b = hi(from);
+                const CGFloat length = b - a;
+                auto moved = [&](const LayoutPart &p) {
+                    auto [then, after] = frames(p);
+                    return p.kind == 1 ? lo(after) - lo(then) : p.kind == 2 ? hi(after) - hi(then) : 0;
+                };
+                const LayoutPart first = layoutPart(info->second, least), second = layoutPart(info->second, most);
+                if (first.kind) a += moved(first);
+                if (second.kind) b += moved(second);
+                if (first.kind && !second.kind) b = a + length;
+                if (second.kind && !first.kind) a = b - length;
+                if (const LayoutPart p = layoutPart(info->second, scale); p.amount > 0) {
+                    const NSRect after = frames(p).second;
+                    b = a + (hi(after) - lo(after)) * p.amount;
+                }
+                if (const LayoutPart p = layoutPart(info->second, position); p.kind) {
+                    const NSRect after = frames(p).second;
+                    const CGFloat size = b - a;
+                    a = p.kind == 1 ? (lo(after) + hi(after) - size) / 2 + p.amount : p.kind == 2 ? lo(after) + p.amount : hi(after) - size - p.amount;
+                    b = a + size;
+                }
+                return std::pair{a, std::max<CGFloat>(b - a, 0)};
+            };
+            const auto [left, width] = axis(14, 34, 44, 64, true);
+            const auto [top, height] = axis(4, 24, 54, 74, false);
+            ((NSView *)control->view).frame = NSMakeRect(left, top, width, height);
+        }
+    for (auto &[control, from] : followers)
+        if (controls.count(control->handle)) sendControlBoundsChanged(control, from, ((NSView *)control->view).frame);
+}
+B32_THUNK(_HIViewSetLayoutInfo) {
+    CControl *control = controlOf(c.args.ptr());
+    GuestAddr info = c.args.ptr();
+    if (!control) return c.ret(uint32_t(kControlNotFound));
+    if (!info) return c.ret(uint32_t(-50));
+    std::vector<uint8_t> &kept = layoutInfos[control->handle];
+    kept.resize(kLayoutInfoSize);
+    std::memcpy(kept.data(), c.mem.ptr<uint8_t>(info), kLayoutInfoSize);
+    c.ret(0);
+}
+B32_THUNK(_HIViewGetLayoutInfo) {
+    CControl *control = controlOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!control) return c.ret(uint32_t(kControlNotFound));
+    auto it = layoutInfos.find(control->handle);
+    // The version stays the caller's, the rest is what was set, or nothing bound.
+    const uint32_t version = out ? c.mem.read<uint32_t>(out) : 0;
+    if (out) {
+        std::vector<uint8_t> none(kLayoutInfoSize, 0);
+        c.mem.copyIn(out, it == layoutInfos.end() ? none.data() : it->second.data(), kLayoutInfoSize);
+        c.mem.write<uint32_t>(out, version);
+    }
+    c.ret(0);
+}
 // Boolean IsValidControlHandle(ControlRef)
 B32_THUNK(_IsValidControlHandle) { c.ret(controlOf(c.args.ptr()) ? 1 : 0); }
 // ControlRef FindControlUnderMouse(Point, WindowRef, ControlPartCode *): the frontmost control of the window under

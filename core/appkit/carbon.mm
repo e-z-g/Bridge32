@@ -3378,6 +3378,18 @@ B32_THUNK(_GetIconRef) {
     c.ret(uint32_t(int32_t(-2582)));  // noSuchIconErr
 }
 B32_THUNK(_ReleaseIconRef) { c.ret(0); }
+// OSErr GetIconRefFromFolder(vRefNum, parent, folder, attributes, privileges, IconRef *): as GetIconRef. OSErr
+// CompositeIconRef(IconRef background, IconRef foreground, IconRef *): the background's, or the other when there is none.
+B32_THUNK(_GetIconRefFromFolder) {
+    for (int i = 0; i < 5; i++) c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(int32_t(-2582)));
+}
+B32_THUNK(_CompositeIconRef) {
+    const uint32_t background = c.args.u32(), foreground = c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, background ? background : foreground);
+    c.ret(0);
+}
 // OSErr GetIconRefFromFile(const FSSpec *, IconRef *, SInt16 *label): as GetIconRef, noSuchIconErr (Angband's About
 // box leaves its icon out).
 B32_THUNK(_GetIconRefFromFile) {

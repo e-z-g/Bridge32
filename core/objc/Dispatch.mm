@@ -855,6 +855,10 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
 #endif
         if (![thrown isKindOfClass:[NSException class]]) @throw;
         NSException *e = thrown;
+        // B32_TRACE_THROWN=1: the host's stack where the exception was thrown.
+        static const bool traceThrown = getenv("B32_TRACE_THROWN") != nullptr;
+        if (traceThrown)
+            for (NSString *frame in e.callStackSymbols) log("    %s", frame.UTF8String);
         log("%c[%s %s] threw %s: %s; returning zero to the guest", object_isClass(recv) ? '+' : '-',
             object_getClassName(recv), name, e.name.UTF8String, e.reason.UTF8String);
         std::memset(result, 0, sizeof result);
@@ -978,6 +982,9 @@ struct HostOwnedMethod {
 };
 constexpr HostOwnedMethod kHostOwnedMethods[] = {
     {"NSButton", "contentView"},
+    // Mac OS X 10.5's, asked of every view now that each has a layer: DiscLabel's views have a -shadow that gives a class of
+    // the program's.
+    {"NSView", "shadow"},
 };
 bool hostCallersKeepSuperMethod(Class target, const char *sel) {
     for (const HostOwnedMethod &m : kHostOwnedMethods)

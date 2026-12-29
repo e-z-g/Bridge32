@@ -882,6 +882,89 @@ B32_THUNK(_UCConvertUTCDateTimeToCFAbsoluteTime) {
     c.mem.write<double>(out, time);
     c.ret(uint32_t(status));
 }
+// OSStatus UCConvertSecondsToCFAbsoluteTime(UInt32 seconds, CFAbsoluteTime *out), UCCompareTextDefault(options, UniChar *, count,
+// UniChar *, count, Boolean *equivalent, SInt32 *order), LSCopyKindStringForTypeInfo(type, creator, extension, CFStringRef *),
+// UTCreateStringForOSType, UTTypeCopyDescription and LSGetExtensionInfo(count, name, UniCharCount *start): the host's
+// (DiskCatalogMaker's columns).
+B32_THUNK(_UCConvertSecondsToCFAbsoluteTime) {
+    const uint32_t seconds = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    CFAbsoluteTime time = 0;
+    OSStatus status = UCConvertSecondsToCFAbsoluteTime(seconds, &time);
+    if (out) c.mem.write<double>(out, time);
+    c.ret(uint32_t(status));
+}
+namespace {
+std::vector<UniChar> uniChars(Call &c, GuestAddr text, uint32_t count) {
+    std::vector<UniChar> out(count);
+    for (uint32_t i = 0; i < count; i++) out[i] = c.mem.read<uint16_t>(text + i * 2);
+    return out;
+}
+}  // namespace
+B32_THUNK(_UCCompareTextDefault) {
+    const uint32_t options = c.args.u32();
+    GuestAddr one = c.args.ptr();
+    const uint32_t oneCount = c.args.u32();
+    GuestAddr two = c.args.ptr();
+    const uint32_t twoCount = c.args.u32();
+    GuestAddr equalOut = c.args.ptr(), orderOut = c.args.ptr();
+    auto a = uniChars(c, one, oneCount), b = uniChars(c, two, twoCount);
+    Boolean equal = false;
+    SInt32 order = 0;
+    OSStatus status = UCCompareTextDefault(options, a.data(), a.size(), b.data(), b.size(), &equal, &order);
+    if (equalOut) c.mem.write<uint8_t>(equalOut, equal);
+    if (orderOut) c.mem.write<int32_t>(orderOut, order);
+    c.ret(uint32_t(status));
+}
+B32_THUNK(_LSCopyKindStringForTypeInfo) {
+    const uint32_t type = c.args.u32(), creator = c.args.u32();
+    CFStringRef extension = (__bridge CFStringRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    CFStringRef kind = nullptr;
+    OSStatus status = LSCopyKindStringForTypeInfo(type, creator, extension, &kind);
+    if (out) c.mem.write<uint32_t>(out, kind ? c.rt.bridge().toGuest((__bridge id)kind) : 0);
+    c.ret(uint32_t(status));
+}
+// OSStatus TECGetTextEncodingFromInternetName(TextEncoding *, ConstStr255Param), and OSStatus GetFontFamilyFromMenuSelection(menu,
+// item, FMFontFamily *, FMFontStyle *): no menu here is made of font families (paramErr).
+B32_THUNK(_TECGetTextEncodingFromInternetName) {
+    GuestAddr out = c.args.ptr(), name = c.args.ptr();
+    TextEncoding encoding = 0;
+    OSStatus status = name ? TECGetTextEncodingFromInternetName(&encoding, c.mem.ptr<unsigned char>(name)) : -50;
+    if (out) c.mem.write<uint32_t>(out, encoding);
+    c.ret(uint32_t(status));
+}
+B32_THUNK(_GetFontFamilyFromMenuSelection) { c.ret(uint32_t(int32_t(-50))); }
+// CGImageRef QLThumbnailImageCreate(allocator, CFURLRef, CGSize most, CFDictionaryRef options): the host's Quick Look, whose call
+// has no header now (DiskCatalogMaker's thumbnails).
+B32_THUNK(_QLThumbnailImageCreate) {
+    c.args.ptr();
+    CFURLRef url = (__bridge CFURLRef)c.rt.bridge().toHost(c.args.ptr());
+    const CGSize most = CGSizeMake(c.args.f32(), c.args.f32());
+    CFDictionaryRef options = (__bridge CFDictionaryRef)c.rt.bridge().toHost(c.args.ptr());
+    using Create = CGImageRef (*)(CFAllocatorRef, CFURLRef, CGSize, CFDictionaryRef);
+    static const auto create = reinterpret_cast<Create>(dlsym(dlopen("/System/Library/Frameworks/QuickLook.framework/QuickLook", RTLD_LAZY), "QLThumbnailImageCreate"));
+    CGImageRef image = create && url ? create(kCFAllocatorDefault, url, most, options) : nullptr;
+    c.ret(image ? c.rt.bridge().toGuest((__bridge id)image) : 0);
+}
+B32_THUNK(_UTCreateStringForOSType) {
+    CFStringRef text = UTCreateStringForOSType(c.args.u32());
+    c.ret(text ? c.rt.bridge().toGuest((__bridge id)text) : 0);
+}
+B32_THUNK(_UTTypeCopyDescription) {
+    CFStringRef type = (__bridge CFStringRef)c.rt.bridge().toHost(c.args.ptr());
+    CFStringRef text = type ? UTTypeCopyDescription(type) : nullptr;
+    c.ret(text ? c.rt.bridge().toGuest((__bridge id)text) : 0);
+}
+B32_THUNK(_LSGetExtensionInfo) {
+    const uint32_t count = c.args.u32();
+    GuestAddr name = c.args.ptr(), out = c.args.ptr();
+    auto text = uniChars(c, name, count);
+    UniCharCount start = 0;
+    OSStatus status = LSGetExtensionInfo(text.size(), text.data(), &start);
+    if (out) c.mem.write<uint32_t>(out, start == kLSInvalidExtensionIndex ? 0xFFFFFFFFu : uint32_t(start));
+    c.ret(uint32_t(status));
+}
 // OSStatus UCConvertCFAbsoluteTimeToSeconds(CFAbsoluteTime, UInt32 *out)
 B32_THUNK(_UCConvertCFAbsoluteTimeToSeconds) {
     CFAbsoluteTime time = c.args.f64();

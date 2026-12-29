@@ -881,6 +881,21 @@ B32_THUNK(_CFNetServiceBrowserCreate) { c.ret(0); }
 B32_THUNK(_CFNetServiceCreate) { c.ret(0); }
 
 // An SInt32, not an object.
+// const CFTimeInterval kCFAbsoluteTimeIntervalSince1904, CFDateRef CFDateFormatterCreateDateFromString(allocator, formatter,
+// string, CFRange *range), and Boolean CFHostSetClient(host, callback, context): no host lookup reports here (DiskCatalogMaker).
+B32_DATA(_kCFAbsoluteTimeIntervalSince1904, 8) { rt.mem().write<double>(addr, kCFAbsoluteTimeIntervalSince1904); }
+B32_THUNK(_CFDateFormatterCreateDateFromString) {
+    c.args.ptr();
+    CFDateFormatterRef formatter = (__bridge CFDateFormatterRef)c.rt.bridge().toHost(c.args.ptr());
+    CFStringRef text = (__bridge CFStringRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr range = c.args.ptr();
+    if (!formatter || !text) return c.ret(0);
+    CFRange used = range ? CFRangeMake(c.mem.read<int32_t>(range), c.mem.read<int32_t>(range + 4)) : CFRangeMake(0, CFStringGetLength(text));
+    CFDateRef date = CFDateFormatterCreateDateFromString(kCFAllocatorDefault, formatter, text, &used);
+    if (range) c.mem.write<int32_t>(range, int32_t(used.location)), c.mem.write<int32_t>(range + 4, int32_t(used.length));
+    c.ret(date ? c.rt.bridge().toGuest((__bridge id)date) : 0);
+}
+B32_THUNK(_CFHostSetClient) { c.ret(0); }
 B32_DATA(_kCFStreamErrorDomainNetServices, 4) { rt.mem().write<int32_t>(addr, kCFStreamErrorDomainNetServices); }
 
 // --- constants ------------------------------------------------------------------------------

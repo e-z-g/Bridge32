@@ -784,6 +784,60 @@ NSComparator guestComparator(OverrideCall &o, GuestAddr function, GuestAddr cont
     } copy] autorelease];
 }
 }  // namespace
+
+// -[NSArray getObjects:], -getObjects:range:, -[NSSet getObjects:count:], -[NSDictionary getObjects:andKeys:] and
+// -getObjects:andKeys:count:: a collection's members written to the program's buffers, which have a word for each. The host's
+// method writes 8-byte pointers, and past the end of the room made for one it corrupted the host's memory (DiskCatalogMaker's
+// Cover Flow panel with a folder of three files open).
+namespace {
+bool isSet(id receiver) { return [receiver isKindOfClass:[NSSet class]]; }
+bool isDictionary(id receiver) { return [receiver isKindOfClass:[NSDictionary class]]; }
+void putMember(OverrideCall &o, GuestAddr buffer, NSUInteger index, id member, bool raw) {
+    if (buffer) o.c.mem.write<uint32_t>(buffer + uint32_t(index) * 4, raw ? uint32_t(uintptr_t(member)) : o.bridge.toGuest(member));
+}
+void putDictionary(OverrideCall &o, GuestAddr objects, GuestAddr keys, NSUInteger most) {
+    CFDictionaryRef dictionary = (__bridge CFDictionaryRef)o.receiver;
+    const NSUInteger count = NSUInteger(CFDictionaryGetCount(dictionary));
+    const int raw = rawCollectionFlags(o.receiver);
+    std::vector<const void *> k(count), v(count);
+    CFDictionaryGetKeysAndValues(dictionary, k.data(), v.data());
+    for (NSUInteger i = 0; i < count && i < most; i++) {
+        putMember(o, objects, i, (__bridge id)v[i], raw & 1);
+        putMember(o, keys, i, (__bridge id)k[i], raw & 2);
+    }
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isArray, "getObjects:") {
+    GuestAddr buffer = o.args.ptr();
+    CFArrayRef array = (__bridge CFArrayRef)o.receiver;
+    const bool raw = rawCollectionFlags(o.receiver) & 1;
+    for (CFIndex i = 0, count = CFArrayGetCount(array); i < count; i++) putMember(o, buffer, NSUInteger(i), (__bridge id)CFArrayGetValueAtIndex(array, i), raw);
+}
+B32_OVERRIDE_WHEN(isArray, "getObjects:range:") {
+    GuestAddr buffer = o.args.ptr();
+    const uint32_t location = o.args.u32(), length = o.args.u32();
+    CFArrayRef array = (__bridge CFArrayRef)o.receiver;
+    const bool raw = rawCollectionFlags(o.receiver) & 1;
+    if (uint64_t(location) + length > uint64_t(CFArrayGetCount(array)))
+        [NSException raise:NSRangeException format:@"-[NSArray getObjects:range:]: range {%u, %u} beyond count %ld", location, length, CFArrayGetCount(array)];
+    for (uint32_t i = 0; i < length; i++) putMember(o, buffer, i, (__bridge id)CFArrayGetValueAtIndex(array, CFIndex(location) + i), raw);
+}
+B32_OVERRIDE_WHEN(isSet, "getObjects:count:") {
+    GuestAddr buffer = o.args.ptr();
+    const uint32_t most = o.args.u32();
+    const bool raw = rawCollectionFlags(o.receiver) & 1;
+    std::vector<const void *> members(size_t(CFSetGetCount((__bridge CFSetRef)o.receiver)));
+    CFSetGetValues((__bridge CFSetRef)o.receiver, members.data());
+    for (size_t i = 0; i < members.size() && i < most; i++) putMember(o, buffer, i, (__bridge id)members[i], raw);
+}
+B32_OVERRIDE_WHEN(isDictionary, "getObjects:andKeys:") {
+    GuestAddr objects = o.args.ptr(), keys = o.args.ptr();
+    putDictionary(o, objects, keys, NSUIntegerMax);
+}
+B32_OVERRIDE_WHEN(isDictionary, "getObjects:andKeys:count:") {
+    GuestAddr objects = o.args.ptr(), keys = o.args.ptr();
+    putDictionary(o, objects, keys, o.args.u32());
+}
 B32_OVERRIDE_WHEN(isArray, "sortedArrayUsingFunction:context:", "sortedArrayUsingFunction:context:hint:") {
     GuestAddr function = o.args.ptr(), context = o.args.ptr();
     returnObject(o, [static_cast<NSArray *>(o.receiver) sortedArrayUsingComparator:guestComparator(o, function, context)]);

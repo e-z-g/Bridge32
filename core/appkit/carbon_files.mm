@@ -308,6 +308,41 @@ B32_THUNK(_NavChooseFile) {
     finishNavReply(c, reply, path, false);
     c.ret(0);
 }
+// OSErr NavChooseFolder(AEDesc *defaultLocation, NavReplyRecord *, NavDialogOptions *, ...): a folder's panel.
+B32_THUNK(_NavChooseFolder) {
+    c.args.ptr();
+    GuestAddr reply = c.args.ptr(), options = c.args.ptr();
+    if (!reply) return c.ret(uint32_t(int32_t(-50)));
+    __block std::string path;
+    NSString *message = optionText(c, options, kNavMessage);
+    if (!getenv("B32_AUTO_OK"))
+        b32::appkit::onMainThread(^{
+            NSOpenPanel *panel = [NSOpenPanel openPanel];
+            panel.canChooseFiles = NO;
+            panel.canChooseDirectories = YES;
+            if (message.length) panel.message = message;
+            if ([panel runModal] == NSModalResponseOK && panel.URL) path = panel.URL.fileSystemRepresentation;
+        });
+    log("NavChooseFolder: %s", path.empty() ? "cancelled" : path.c_str());
+    finishNavReply(c, reply, path, false);
+    c.ret(0);
+}
+// OSStatus FSPathMoveObjectToTrashSync(const char *path, char **target, OptionBits): to the Trash, the new path not given back.
+// OSStatus FSUnmountVolumeSync(FSVolumeRefNum, OptionBits, pid_t *dissenter): fBsyErr (-47), as a program here ejects no disk.
+B32_THUNK(_FSPathMoveObjectToTrashSync) {
+    GuestAddr path = c.args.ptr(), target = c.args.ptr();
+    if (target) c.mem.write<uint32_t>(target, 0);
+    NSString *file = path ? @(c.mem.cstr(path)) : nil;
+    NSError *error = nil;
+    const bool moved = file.length && [NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:file] resultingItemURL:nil error:&error];
+    if (!moved) log("FSPathMoveObjectToTrashSync: %s", error.localizedDescription.UTF8String ?: "no path");
+    c.ret(moved ? 0u : uint32_t(int32_t(-43)));
+}
+B32_THUNK(_FSUnmountVolumeSync) {
+    c.args.u32(), c.args.u32();
+    if (GuestAddr dissenter = c.args.ptr()) c.mem.write<int32_t>(dissenter, 0);
+    c.ret(uint32_t(int32_t(-47)));
+}
 // OSErr NavPutFile(AEDesc *defaultLocation, NavReplyRecord *, NavDialogOptions *, NavEventUPP, OSType fileType,
 // OSType fileCreator, void *): the save panel with the options' savedFileName; under B32_AUTO_OK that name in the
 // program's folder. The file isn't made: the program makes it from the FSSpec.
@@ -346,13 +381,14 @@ B32_THUNK(_NavDisposeReply) {
 // A put dialog's reply gives the chosen folder as the selection and the file's name as saveFileName (offset 24).
 namespace {
 constexpr uint32_t kNavCBRecSize = 254;
-enum class NavKind { getFile, chooseFile, chooseFolder, chooseObject, putFile };
+enum class NavKind { getFile, chooseFile, chooseFolder, chooseObject, putFile, askSave };
 struct NavDialog {
     NavKind kind;
     uint32_t flags = 0;
     NSString *title = nil, *message = nil, *button = nil, *saveName = nil;
     GuestAddr eventProc = 0, user = 0;
     uint32_t action = 0;  // kNavUserAction...
+    uint32_t reason = 0;  // for a dialog about unsaved changes: closing the document (1), quitting (2) or another (0)
     std::vector<std::string> chosen;
     std::string location;  // the folder the panel starts in, from kNavCtlSetLocation
 };
@@ -456,6 +492,41 @@ B32_THUNK(_NavCreatePutFileDialog) {
     GuestAddr eventProc = c.args.ptr(), user = c.args.ptr(), out = c.args.ptr();
     createNavDialog(c, NavKind::putFile, options, eventProc, user, out);
 }
+// NavCreateAskSaveChangesDialog(options, NavAskSaveChangesAction, NavEventUPP, void *, NavDialogRef *): the question whether to save
+// a document's changes, with Save, Cancel and Don't Save (DiskCatalogMaker).
+B32_THUNK(_NavCreateAskSaveChangesDialog) {
+    GuestAddr options = c.args.ptr();
+    const uint32_t reason = c.args.u32();
+    GuestAddr eventProc = c.args.ptr(), user = c.args.ptr(), out = c.args.ptr();
+    createNavDialog(c, NavKind::askSave, options, eventProc, user, out);
+    if (NavDialog *dialog = out ? navDialogOf(c.mem.read<uint32_t>(out)) : nullptr) dialog->reason = reason;
+}
+namespace {
+// The alert, and the user's action: kNavUserActionSaveChanges (6), kNavUserActionDontSaveChanges (7) or cancel (1).
+uint32_t runSaveChangesAlert(NavDialog *dialog) {
+    if (getenv("B32_AUTO_OK")) return 7;
+    __block uint32_t action = 1;
+    b32::appkit::onMainThread(^{
+        NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+        NSString *name = dialog->saveName.length ? [NSString stringWithFormat:@"the document “%@”", dialog->saveName] : @"this document";
+        alert.messageText = dialog->message.length ? dialog->message : [NSString stringWithFormat:@"Do you want to save the changes you made in %@%@?",
+                            name, dialog->reason == 2 ? @" before quitting" : @""];
+        if (!dialog->message.length) alert.informativeText = @"Your changes will be lost if you don’t save them.";
+        [alert addButtonWithTitle:@"Save"];
+        [alert addButtonWithTitle:@"Cancel"].keyEquivalent = @"\033";
+        [alert addButtonWithTitle:@"Don’t Save"];
+        const NSModalResponse answer = [alert runModal];
+        action = answer == NSAlertFirstButtonReturn ? 6 : answer == NSAlertThirdButtonReturn ? 7 : 1;
+    });
+    return action;
+}
+}  // namespace
+// OSErr NavCompleteSave(const NavReplyRecord *, NavTranslationOptions): nothing is left to translate.
+B32_THUNK(_NavCompleteSave) { c.ret(0); }
+// OSErr FSLockRange, FSUnlockRange(SInt16 fork, UInt16 mode, SInt64 offset, UInt64 count, UInt64 *start): a range of a file kept from
+// other programs. Nothing else has these files open.
+B32_THUNK(_FSLockRange) { c.ret(0); }
+B32_THUNK(_FSUnlockRange) { c.ret(0); }
 // OSStatus NavDialogRun(NavDialogRef): under B32_AUTO_OK an open dialog is cancelled and a save goes to the program's
 // folder under the dialog's file name. B32_AUTO_OPEN=PATH, for test runs, answers an open dialog with that file (a
 // relative path from the folder the dialog starts in); scripted clicks do not reach the open panel, which macOS shows
@@ -466,7 +537,10 @@ B32_THUNK(_NavDialogRun) {
     if (!dialog) return c.ret(uint32_t(int32_t(-50)));
     bool save = dialog->kind == NavKind::putFile;
     const char *autoOpen = getenv("B32_AUTO_OPEN");
-    if (autoOpen && *autoOpen && !save) {
+    uint32_t action = 0;
+    if (dialog->kind == NavKind::askSave) {
+        action = runSaveChangesAlert(dialog);
+    } else if (autoOpen && *autoOpen && !save) {
         std::string path = autoOpen;
         if (path[0] != '/' && !dialog->location.empty()) path = dialog->location + "/" + path;
         dialog->chosen = {path};
@@ -476,12 +550,14 @@ B32_THUNK(_NavDialogRun) {
     } else {
         dialog->chosen = runNavPanel(dialog);
     }
-    if (dialog->chosen.empty()) dialog->action = 1;  // kNavUserActionCancel
+    if (dialog->kind == NavKind::askSave) dialog->action = action;
+    else if (dialog->chosen.empty()) dialog->action = 1;  // kNavUserActionCancel
     else if (save) dialog->action = 3;                // kNavUserActionSaveAs
     else if (dialog->kind == NavKind::getFile) dialog->action = 2;  // kNavUserActionOpen
     else dialog->action = 4;                          // kNavUserActionChoose
     if (save && !dialog->chosen.empty()) dialog->saveName = @(dialog->chosen[0].c_str()).lastPathComponent;
-    log("NavDialogRun: %s", dialog->chosen.empty() ? "cancelled" : dialog->chosen[0].c_str());
+    if (dialog->kind == NavKind::askSave) log("NavDialogRun: unsaved changes, action %u", dialog->action);
+    else log("NavDialogRun: %s", dialog->chosen.empty() ? "cancelled" : dialog->chosen[0].c_str());
     if (GuestAddr proc = dialog->eventProc) {
         GuestAddr record = c.heap.calloc(1, kNavCBRecSize);
         c.mem.write<uint32_t>(record + 2, handle);
@@ -2412,6 +2488,9 @@ B32_THUNK(_FSResolveAlias) {
     if (found.empty()) return c.ret(uint32_t(kFnfErr));
     c.ret(uint32_t(int32_t(refForSpecPath(found, fsRef(c, target)))));
 }
+// OSErr FSResolveAliasWithMountFlags(from, alias, target, wasChanged, unsigned long mountFlags): the same, with nothing to mount
+// (DiskCatalogMaker).
+B32_THUNK(_FSResolveAliasWithMountFlags) { thunk__FSResolveAlias(c); }
 // OSErr NewAlias(const FSSpec *fromFile, const FSSpec *target, AliasHandle *): a version 2 record (see ResolveAlias)
 // that names the target and holds its POSIX path (tag 18), its relative levels unknown (0xFFFF), so ResolveAlias
 // finds it by the path. Big-endian, as the record is on disk.
