@@ -2029,8 +2029,16 @@ void yieldHere() {
     auto now = std::chrono::steady_clock::now();
     if (now - last < std::chrono::milliseconds(5)) return;
     last = now;
+    // Not from inside such a turn: a run loop source of AIR's yields in its callback, each yield ran the source again a level
+    // deeper, and CoreFoundation stopped the process at its limit (Incredipede's opening story, after 33 s). The outer
+    // turn's place on the stack marks it, and a yield from higher up means that the turn is over, by longjmp too.
+    static char *turn = nullptr;
+    char here;
+    if (turn && &here < turn) return;
+    turn = &here;
     runMainThreadWork();
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
+    turn = nullptr;
 }
 }  // namespace
 

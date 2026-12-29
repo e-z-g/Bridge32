@@ -299,7 +299,9 @@ int main(int argc, char **argv) {
         alternate.ss_sp = handlerStack;
         alternate.ss_size = sizeof handlerStack;
         sigaltstack(&alternate, nullptr);
-        for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) {
+        // SIGTRAP is how the host's libraries stop on a failed check of theirs. It and the four after it ended a run with no
+        // line in the log.
+        for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGSYS, SIGPIPE, SIGXCPU, SIGXFSZ}) {
             struct sigaction sa = {};
             sa.sa_sigaction = [](int sig, siginfo_t *info, void *context) {
                 void *frames[64];
