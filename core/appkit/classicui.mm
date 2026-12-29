@@ -1381,6 +1381,11 @@ B32_THUNK(_SetControlReference) {
     GuestAddr p = ctlRec(c, ctl);
     if (p) c.mem.write<uint32_t>(p + kRefCon, v);
 }
+// SetControlAction for a control NewControl made: the routine HandleControlClick calls when it is given -1. REALbasic gives it
+// so for its sliders, and without it a slider's knob moved and the program's value did not (Color Schemes).
+void b32::appkit::classicSetControlAction(Call &c, GuestAddr ctl, GuestAddr action) {
+    if (GuestAddr p = ctlRec(c, ctl)) c.mem.write<uint32_t>(p + kAction, action);
+}
 B32_THUNK(_GetControlAction) {
     GuestAddr p = ctlRec(c, c.args.ptr());
     c.ret(p ? c.mem.read<uint32_t>(p + kAction) : 0);

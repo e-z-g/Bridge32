@@ -1127,6 +1127,37 @@ std::string derivedHostTypes(const std::string &guestTypes);
 bool sameScalars(const char *host, const std::string &derived);
 }  // namespace
 
+// A method's types when they have fewer arguments than its selector has colons, which nothing read on a Mac: REALbasic's
+// HTMLViewer adds the eleven methods of its web view's delegate all as "v8@0:4" (Bazinga), and each argument was then read from
+// the stack past the call. The host protocol's method gives the kinds, in their 32-bit sizes, or else every one is an object.
+std::string b32::objc::completeTypes(SEL sel, bool instance, const std::string &types) {
+    size_t colons = 0;
+    for (const char *p = sel_getName(sel); *p; p++) colons += *p == ':';
+    if (!colons || types.empty() || parseSignature(types.c_str()).args.size() >= colons + 2) return types;
+    auto narrow = [](const char *type) {
+        while (*type && std::strchr("rnNoORV", *type)) type++;
+        switch (*type) {
+        case 'q': return 'i';
+        case 'Q': return 'I';
+        case 'd': return 'f';
+        case 'B': return 'c';
+        default: return std::strchr("@#:cCsSiIlLv", *type) ? *type : '@';
+        }
+    };
+    NSMethodSignature *known = nil;
+    if (const char *host = anyProtocolTypes(sel, instance)) {
+        @try {
+            known = [NSMethodSignature signatureWithObjCTypes:host];
+        } @catch (NSException *) {
+        }
+        if (known.numberOfArguments != colons + 2) known = nil;
+    }
+    std::string whole(1, known ? narrow(known.methodReturnType) : types[0]);
+    whole += "@:";
+    for (size_t i = 0; i < colons; i++) whole += known ? narrow([known getArgumentTypeAtIndex:i + 2]) : '@';
+    log("the types of %s are '%s', taken as '%s'", sel_getName(sel), types.c_str(), whole.c_str());
+    return whole;
+}
 std::string Bridge::hostTypesFor(Class lookup, SEL sel, ClassInfo *owner, const std::string &guestTypes) {
     // An override of a host method: the host's encoding is authoritative.
     if (Method m = class_getInstanceMethod(lookup, sel)) return method_getTypeEncoding(m);

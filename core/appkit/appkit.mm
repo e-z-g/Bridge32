@@ -445,6 +445,9 @@ void scheduleScriptedInput() {
     // input the press goes through (Audio Overload's list of files).
     if (Method m = class_getInstanceMethod(NSTableView.class, NSSelectorFromString(@"_shouldAllowClickThroughForEvent:")))
         method_setImplementation(m, imp_implementationWithBlock(^BOOL(id, NSEvent *) { return YES; }));
+    // The controls look at -acceptsFirstMouse:, and a matrix in list mode answers NO (Bones' row numbers).
+    for (Class cls : {NSControl.class, NSButton.class, NSMatrix.class, NSSlider.class, NSSegmentedControl.class, NSTextField.class, NSTextView.class})
+        class_replaceMethod(cls, @selector(acceptsFirstMouse:), imp_implementationWithBlock(^BOOL(id, NSEvent *) { return YES; }), "c@:@");
     // B32_TRACE_EVENTS=1: each press and release as the application is about to send it on.
     if (getenv("B32_TRACE_EVENTS"))
         [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp
@@ -2593,6 +2596,24 @@ B32_THUNK(_NSRectFillList) {
     if (!list.empty()) NSRectFillList(list.data(), NSInteger(list.size()));
 }
 B32_THUNK(_NSDrawWindowBackground) { NSDrawWindowBackground(rectArg(c)); }
+// void NSDrawBitmap(NSRect, NSInteger width, height, bitsPerSample, samplesPerPixel, bitsPerPixel, bytesPerRow, BOOL isPlanar,
+// BOOL hasAlpha, NSString *colorSpaceName, const unsigned char *const data[5]): a bitmap in the program's memory, drawn
+// during the call (Chicken's remote screen).
+B32_THUNK(_NSDrawBitmap) {
+    const NSRect r = rectArg(c);
+    int32_t n[6];
+    for (int32_t &v : n) v = c.args.i32();
+    const bool planar = c.args.u32() & 0xff, alpha = c.args.u32() & 0xff;
+    NSString *space = c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr planes = c.args.ptr();
+    if (!planes || !space || n[0] <= 0 || n[1] <= 0) return;
+    const unsigned char *data[5] = {};
+    for (uint32_t i = 0; i < 5; i++) {
+        if (i && (!planar || int32_t(i) >= n[3])) break;
+        if (GuestAddr plane = c.mem.read<uint32_t>(planes + i * 4)) data[i] = c.mem.ptr<unsigned char>(plane);
+    }
+    if (data[0]) NSDrawBitmap(r, n[0], n[1], n[2], n[3], n[4], n[5], planar, alpha, space, data);
+}
 B32_THUNK(_NSFrameRectWithWidth) {
     NSRect r = rectArg(c);
     NSFrameRectWithWidth(r, c.args.f32());

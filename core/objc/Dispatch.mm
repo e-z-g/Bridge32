@@ -1321,7 +1321,9 @@ GuestAddr trampolineGuestImp(IMP imp) {
 }
 }  // namespace
 
-void Bridge::installTrampoline(Class target, GuestAddr sel, const GuestMethod &method, ClassInfo *owner) {
+void Bridge::installTrampoline(Class target, GuestAddr sel, const GuestMethod &given, ClassInfo *owner) {
+    GuestMethod method = given;
+    method.types = completeTypes(hostSel(sel), !owner->isMeta, given.types);
     // A guest +resolveInstanceMethod: would be called by the host runtime from
     // the method lookups that set up later classes, running guest code before
     // the image is ready; resolvers go in once setupImage is done.

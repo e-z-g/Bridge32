@@ -107,6 +107,7 @@ enum class ExceptionDelivery { Delivered, OuterFrame, NoFrame };
 ExceptionDelivery deliverGuestException(Cpu &cpu, GuestAddr exception);
 #endif
 
+std::string completeTypes(SEL sel, bool instance, const std::string &types);  // a method's types, with any missing arguments
 class Bridge {
 public:
     explicit Bridge(Runtime &rt);

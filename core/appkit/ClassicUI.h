@@ -34,6 +34,7 @@ int classicControlHilite(Call &c, GuestAddr control);
 void classicSetControlHilite(Call &c, GuestAddr control, int hilite);
 GuestAddr classicControlOwner(Call &c, GuestAddr control);
 int32_t classicControlValue(Call &c, GuestAddr control, int which);  // 0 value, 1 minimum, 2 maximum
+void classicSetControlAction(Call &c, GuestAddr control, GuestAddr action);  // the routine a control calls when given -1
 void classicSetControlValue(Call &c, GuestAddr control, int which, int32_t value);
 void classicSetControlViewSize(Call &c, GuestAddr control, int32_t size);
 uint32_t classicControlRefCon(Call &c, GuestAddr control);

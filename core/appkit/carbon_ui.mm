@@ -5015,6 +5015,14 @@ B32_THUNK(_HIViewGetViewForMouseEvent) {
     if (out) c.mem.write<uint32_t>(out, it != controlByView.end() ? it->second->handle : control->handle);
     c.ret(0);
 }
+// OSStatus HIViewClick(HIViewRef, EventRef): the view's response to a press. A program's mouse handler returns this result, and
+// a press left alone goes on to the view under the pointer (clickView, or AppKit's view), so the result is
+// eventNotHandledErr. REALbasic's HTMLViewer makes no web view without the call (Bazinga).
+B32_THUNK(_HIViewClick) {
+    CControl *control = controlOf(c.args.ptr());
+    c.args.ptr();
+    c.ret(uint32_t(control ? kEventNotHandled : kControlNotFound));
+}
 // OSStatus HIViewSetFrame(HIViewRef, const HIRect *), HIViewSetVisible(HIViewRef, Boolean), HIViewSetNeedsDisplay(
 // HIViewRef, Boolean)
 B32_THUNK(_HIViewSetFrame) {
@@ -5471,9 +5479,11 @@ B32_THUNK(_Draw1Control) {
 // void DrawControlInCurrentPort(ControlRef): as Draw1Control, the control's port being the current one here.
 B32_THUNK(_DrawControlInCurrentPort) { thunk__Draw1Control(c); }
 B32_THUNK(_SetControlAction) {
-    CControl *control = controlOf(c.args.ptr());
+    GuestAddr handle = c.args.ptr();
+    CControl *control = controlOf(handle);
     GuestAddr action = c.args.ptr();
     if (control) control->action = action;
+    else b32::appkit::classicSetControlAction(c, handle, action);
 }
 // The calls below take a control that is a ControlRecord too (CreateCustomControl's, classicui.mm's NewControl).
 B32_THUNK(_GetControlBounds) {
@@ -7423,6 +7433,10 @@ B32_THUNK(_GetWindowAttributes) {
         if (style & NSWindowStyleMaskClosable) attributes |= 1 << 0;
         if (style & NSWindowStyleMaskMiniaturizable) attributes |= 1 << 3;
         if (style & NSWindowStyleMaskResizable) attributes |= 1 << 1 | 1 << 2 | 1 << 4;
+        // kWindowCompositingAttribute and kWindowStandardHandlerAttribute (REALbasic's HTMLViewer throws an exception in a
+        // window without the first: Bazinga).
+        if (w->compositing) attributes |= 1 << 19;
+        if (w->standardHandler) attributes |= 1 << 25;
     }
     if (out) c.mem.write<uint32_t>(out, attributes);
     c.ret(w ? 0 : uint32_t(-5600));  // errInvalidWindowRef
