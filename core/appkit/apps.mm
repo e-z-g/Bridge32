@@ -1040,6 +1040,14 @@ B32_THUNK(_SPBCloseDevice) { c.ret(status(-220)); }
 B32_THUNK(_SPBRecord) { c.ret(status(-220)); }
 B32_THUNK(_SPBGetDeviceInfo) { c.ret(status(-220)); }
 B32_THUNK(_SPBSetDeviceInfo) { c.ret(status(-220)); }
+// FMOD 3 stops its recording as it closes, whether or not it recorded (Monorail's exit).
+B32_THUNK(_SPBStopRecording) { c.ret(status(-220)); }
+B32_THUNK(_SPBPauseRecording) { c.ret(status(-220)); }
+B32_THUNK(_SPBResumeRecording) { c.ret(status(-220)); }
+B32_THUNK(_SPBGetRecordingStatus) { c.ret(status(-220)); }
+B32_THUNK(_SPBGetIndexedDevice) { c.ret(status(-220)); }
+B32_THUNK(_SPBMillisecondsToBytes) { c.ret(status(-220)); }
+B32_THUNK(_SPBBytesToMilliseconds) { c.ret(status(-220)); }
 
 // The C library and the Objective-C runtime.
 B32_THUNK(_isblank) {
