@@ -147,8 +147,18 @@ inline void enterSandbox(NSString *bundlePath) {
     // program's settings in the account's own ~/Library/Preferences whatever home folder the run has. The settings
     // then last as long as the run, or are files in the run's home folder. Open XML Converter had entered itself in
     // the settings of the Mac's Microsoft AutoUpdate (26 December 2026).
-    if (getenv("B32_SANDBOX_NO_SETTINGS"))
+    // With the service out of reach, CoreFoundation reads the account's settings files itself, so a program found what an
+    // earlier run or the user had set (Mummy's Treasure offered to overwrite a previous game). Those files are closed
+    // too, but not the system's (.GlobalPreferences has the languages, com.apple.* the frameworks' settings).
+    if (getenv("B32_SANDBOX_NO_SETTINGS")) {
         profile += "(deny mach-lookup (global-name \"com.apple.cfprefsd.agent\") (global-name \"com.apple.cfprefsd.daemon\"))\n";
+        const struct passwd *account = getpwuid(getuid());
+        if (account && account->pw_dir) {
+            const std::string folder = sandboxRegexQuote(@(account->pw_dir)) + "/Library/Preferences/";
+            profile += "(deny file-read-data (require-all (regex #\"^" + folder + ".*\\.plist$\")\n"
+                       "  (require-not (regex #\"^" + folder + "(ByHost/)?(\\.GlobalPreferences|com\\.apple\\.)\"))))\n";
+        }
+    }
 
     char *error = nullptr;
     if (sandbox_init(profile.c_str(), 0, &error) != 0) {
