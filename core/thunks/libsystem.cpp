@@ -913,6 +913,16 @@ B32_THUNK(___isnand) { c.ret(std::isnan(c.args.f64()) ? 1 : 0); }
 B32_THUNK(_finite) { c.ret(std::isfinite(c.args.f64()) ? 1 : 0); }
 B32_THUNK(___isfinited) { c.ret(std::isfinite(c.args.f64()) ? 1 : 0); }
 B32_THUNK(___isnanf) { c.ret(std::isnan(c.args.f32()) ? 1 : 0); }
+// The other checks of i386 math.h, for float (f), double (d) and long double (no letter). Trine stopped on __isinff.
+B32_THUNK(___isinff) { c.ret(std::isinf(c.args.f32()) ? 1 : 0); }
+B32_THUNK(___isinfd) { c.ret(std::isinf(c.args.f64()) ? 1 : 0); }
+B32_THUNK(___isinf) { c.ret(std::isinf(c.args.longDouble()) ? 1 : 0); }
+B32_THUNK(___isnan) { c.ret(std::isnan(c.args.longDouble()) ? 1 : 0); }
+B32_THUNK(___isfinitef) { c.ret(std::isfinite(c.args.f32()) ? 1 : 0); }
+B32_THUNK(___isfinite) { c.ret(std::isfinite(c.args.longDouble()) ? 1 : 0); }
+B32_THUNK(___isnormalf) { c.ret(std::isnormal(c.args.f32()) ? 1 : 0); }
+B32_THUNK(___isnormald) { c.ret(std::isnormal(c.args.f64()) ? 1 : 0); }
+B32_THUNK(___isnormal) { c.ret(std::isnormal(c.args.longDouble()) ? 1 : 0); }
 B32_THUNK(_logbf) { c.retF32(std::logb(c.args.f32())); }
 // kern_return_t mach_wait_until(uint64_t deadline): in mach_absolute_time units.
 B32_THUNK(_mach_wait_until) { c.ret(::mach_wait_until(b32::hostTime(c.args.u64()))); }
