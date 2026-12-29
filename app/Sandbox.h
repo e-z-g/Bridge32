@@ -123,8 +123,10 @@ inline void enterSandbox(NSString *bundlePath) {
     // The Mac itself stays in reach. Without this, a program that looks for others on the local network makes macOS show
     // "Allow Bridge32 to find devices on local networks?", once for each copy the tests make.
     if (getenv("B32_SANDBOX_OFFLINE"))
-        profile += "(deny network-outbound (remote ip))\n(allow network-outbound (remote ip \"localhost:*\"))\n"
-                   "(deny network-outbound (literal \"/private/var/run/mDNSResponder\"))\n";
+        // The Mac itself last: with the resolver's line after it, 127.0.0.1 was refused too (Savage XR's tutorial, a server
+        // in the game itself).
+        profile += "(deny network-outbound (remote ip))\n(deny network-outbound (literal \"/private/var/run/mDNSResponder\"))\n"
+                   "(allow network-outbound (remote ip \"localhost:*\"))\n";
     // B32_SANDBOX_NO_PROGRAMS=1, for test runs: none of the Mac's installed programs is started, nor the tools that
     // reach other programs or start services. Google's Music Manager entered itself with the Mac's Google updater
     // (26 December 2026). The home folder is the account's, whatever HOME is for the run.
