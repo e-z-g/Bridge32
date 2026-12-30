@@ -1505,14 +1505,22 @@ B32_THUNK(_IsDialogEvent) {
     GuestAddr event = c.args.ptr();
     int what = c.mem.read<int16_t>(event);
     GuestAddr window = (what == 6 || what == 8) ? c.mem.read<uint32_t>(event + 2) : b32_frontWindow(c);
-    c.ret(dialogs.count(window) ? 1 : 0);
+    c.ret(dialogs.count(window) || b32::appkit::isViewDialog(window) ? 1 : 0);
 }
 // Boolean DialogSelect(const EventRecord *, DialogRef *, DialogItemIndex *)
 B32_THUNK(_DialogSelect) {
     GuestAddr event = c.args.ptr(), dialogOut = c.args.ptr(), itemOut = c.args.ptr();
     GuestAddr dialog = 0;
     int item = 0;
-    bool hit = dialogEvent(c, event, dialog, item);
+    bool hit;
+    const int what = c.mem.read<int16_t>(event);
+    const GuestAddr window = (what == 6 || what == 8) ? c.mem.read<uint32_t>(event + 2) : b32_frontWindow(c);
+    if (b32::appkit::isViewDialog(window)) {
+        dialog = window, item = what == 6 || what == 8 ? 0 : b32::appkit::takeViewDialogHit(window), hit = item != 0;
+        if (what == 6) b32_endUpdate(c, window);
+    } else {
+        hit = dialogEvent(c, event, dialog, item);
+    }
     if (dialogOut) c.mem.write<uint32_t>(dialogOut, dialog);
     if (itemOut) c.mem.write<int16_t>(itemOut, int16_t(item));
     c.ret(hit ? 1 : 0);

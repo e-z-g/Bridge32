@@ -807,6 +807,60 @@ B32_THUNK(_AUGraphDisconnectNodeInput) {
     c.ret(uint32_t(AUGraphDisconnectNodeInput(graph, dest, c.args.u32())));
 }
 
+// OSStatus AUGraphCountNodeInteractions(AUGraph, AUNode, UInt32 *), AUGraphGetNodeInteractions(AUGraph, AUNode, UInt32 *io,
+// AUNodeInteraction *): an interaction is its type, 1 a connection (source, output, destination, input) and 2 an input callback
+// (destination, input, then the callback, given as none: the graph has the host's stand-in for it).
+B32_THUNK(_AUGraphCountNodeInteractions) {
+    AUGraph graph = graphFor(c.args.u32());
+    const AUNode node = AUNode(c.args.u32());
+    UInt32 count = 0;
+    const OSStatus status = AUGraphCountNodeInteractions(graph, node, &count);
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, count);
+    c.ret(uint32_t(status));
+}
+B32_THUNK(_AUGraphGetNodeInteractions) {
+    AUGraph graph = graphFor(c.args.u32());
+    const AUNode node = AUNode(c.args.u32());
+    const GuestAddr countAt = c.args.ptr(), out = c.args.ptr();
+    UInt32 count = countAt ? c.mem.read<uint32_t>(countAt) : 0;
+    std::vector<AUNodeInteraction> all(count);
+    const OSStatus status = AUGraphGetNodeInteractions(graph, node, &count, all.data());
+    if (status == noErr) {
+        if (countAt) c.mem.write<uint32_t>(countAt, count);
+        for (UInt32 i = 0; i < count && i < all.size() && out; i++) {
+            const AUNodeInteraction &one = all[i];
+            const GuestAddr at = out + i * 20;
+            uint32_t words[5] = {one.nodeInteractionType, 0, 0, 0, 0};
+            if (one.nodeInteractionType == kAUNodeInteraction_Connection)
+                words[1] = uint32_t(one.nodeInteraction.connection.sourceNode), words[2] = one.nodeInteraction.connection.sourceOutputNumber,
+                words[3] = uint32_t(one.nodeInteraction.connection.destNode), words[4] = one.nodeInteraction.connection.destInputNumber;
+            else
+                words[1] = uint32_t(one.nodeInteraction.inputCallback.destNode), words[2] = one.nodeInteraction.inputCallback.destInputNumber;
+            c.mem.writeArray<uint32_t>(at, words, 5);
+        }
+    }
+    c.ret(uint32_t(status));
+}
+// Listeners to audio units' parameters, which a program's panels follow: made and kept, and never called. OSStatus
+// AUListenerCreate(proc, data, CFRunLoopRef, CFStringRef, Float32, ref *), AUEventListenerCreate(..., Float32, Float32, ref *), and the calls
+// that take a listener.
+static void makeListener(Call &c, int floats) {
+    for (int i = 0; i < 4 + floats; i++) c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, c.heap.calloc(1, 16));
+    c.ret(0);
+}
+B32_THUNK(_AUListenerCreate) { makeListener(c, 1); }
+B32_THUNK(_AUEventListenerCreate) { makeListener(c, 2); }
+B32_THUNK(_AUListenerDispose) {
+    if (GuestAddr listener = c.args.ptr()) c.heap.free(listener);
+    c.ret(0);
+}
+B32_THUNK(_AUListenerAddParameter) { c.ret(0); }
+B32_THUNK(_AUListenerRemoveParameter) { c.ret(0); }
+B32_THUNK(_AUParameterListenerNotify) { c.ret(0); }
+B32_THUNK(_AUEventListenerAddEventType) { c.ret(0); }
+B32_THUNK(_AUEventListenerRemoveEventType) { c.ret(0); }
+B32_THUNK(_AUEventListenerNotify) { c.ret(0); }
 B32_THUNK(_AUGraphClearConnections) { c.ret(uint32_t(AUGraphClearConnections(graphFor(c.args.u32())))); }
 
 // OSStatus AUGraphSetNodeInputCallback(AUGraph, AUNode, UInt32 input, const AURenderCallbackStruct *):

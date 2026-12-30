@@ -114,6 +114,8 @@ struct CWindow {
     std::vector<CControl *> controls;
     GuestAddr refcon;
     bool dialog = false;  // a Dialog Manager window: its items are views, not the screen's pixels
+    // One of the modal classes, which are in a window group above the documents' (MacWindows.h): shown, it stays in front of the others.
+    bool modalClass = false;
     // A window from a nib with controls AppKit draws: the screen's pixels show only in its user panes, the rest is
     // the window's own background under the controls (Nanosaur 2's anaglyph calibration window: a picture in a pane
     // among sliders and text, which the black screen behind it hid).
@@ -170,7 +172,11 @@ void placeInOrder(CWindow *w, bool front, CWindow *behind = nullptr) {
         auto it = std::find(windowOrder.begin(), windowOrder.end(), behind);
         windowOrder.insert(it == windowOrder.end() ? it : it + 1, w);
     } else if (front) {
-        windowOrder.insert(windowOrder.begin(), w);
+        // Behind the modal dialogs that show. DiskTracker opens its catalog after its Registration dialog and waits for the dialog.
+        auto at = windowOrder.begin();
+        if (!w->modalClass)
+            while (at != windowOrder.end() && (*at)->modalClass && (*at)->window.visible) ++at;
+        windowOrder.insert(at, w);
     } else {
         windowOrder.push_back(w);
     }
@@ -2564,10 +2570,16 @@ void swapUnder(Call &c, CWindow *w, bool save) {
         }
     if (!save) w->under.clear();
 }
+// A window's whole place on the program's screen, its title bar too.
+NSRect frameBounds(CWindow *w) {
+    const NSRect f = w->window.frame;
+    const NSPoint corner = quartzToDesk(NSMakePoint(f.origin.x, screenTop() - NSMaxY(f)));
+    return NSMakeRect(corner.x, corner.y, f.size.width, f.size.height);
+}
 void exposeUnder(Call &c, CWindow *gone) {
     if (!gone) return;
     swapUnder(c, gone, false);
-    NSRect r = globalBounds(gone);
+    NSRect r = NSUnionRect(globalBounds(gone), frameBounds(gone));
     for (auto &[handle, w] : windows) {
         if (w == gone || !w->window.visible) continue;
         NSRect both = NSIntersectionRect(r, globalBounds(w));
@@ -2587,12 +2599,9 @@ void uncover(Call &c, CWindow *w) {
         for (CWindow *other : windowOrder)
             if (other != w && other->window.level == w->window.level && inFrontOf(other, w)) above.push_back(other);
     }
-    const CGFloat screen = screenTop();
     for (CWindow *other : above) {
         if (!other->window.visible || other->overlay) continue;
-        const NSRect f = other->window.frame;  // its title bar too
-        const NSPoint corner = quartzToDesk(NSMakePoint(f.origin.x, screen - NSMaxY(f)));
-        const NSRect both = NSIntersectionRect(NSMakeRect(corner.x, corner.y, f.size.width, f.size.height), globalBounds(w));
+        const NSRect both = NSIntersectionRect(frameBounds(other), globalBounds(w));
         if (!NSIsEmptyRect(both)) invalidate(c, w, int(NSMinY(both)), int(NSMinX(both)), int(NSMaxY(both)), int(NSMaxX(both)));
     }
 }
@@ -10343,7 +10352,15 @@ NSString *guestPascal(Call &c, GuestAddr p) {
             DItem *it = itemOf(d, int(item));
             if (!it || it->type & kItemDisabled) return;
             d->hit = int16_t(item);
-            if (NSApp.modalWindow == window) [NSApp stopModal];
+            if (NSApp.modalWindow == window) return [NSApp stopModal];
+            // One that the program runs from its own event loop, with DialogSelect: the press is a mouse-down event in the item.
+            // DiskTracker's Registration window stayed after Not Yet.
+            const NSRect g = globalBounds(d->window);
+            PumpedEvent press;
+            press.valid = true, press.what = 1, press.where = NSMakePoint(NSMinX(g) + NSMidX(it->rect), NSMinY(g) + NSMidY(it->rect));
+            postedEvents.push_back(press);
+            [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0
+                                             windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:NO];
             return;
         }
 }
@@ -10724,6 +10741,9 @@ B32_THUNK(_GetNewDialog) {
     // bounds, procID, visible, goAway, refCon, items, title
     CDialog *d = makeDialog(c, resourceRect(p).size, pascalText(p + 21, p[20]), field16(p + 18), kNoIcon);
     if (!d) return c.ret(0);
+    // dBoxProc, movableDBoxProc, and kWindowModalDialogProc to kWindowMovableModalGrowProc (MacWindows.h).
+    const int procID = field16(p + 8);
+    d->window->modalClass = procID == 1 || procID == 5 || (procID >= 1042 && procID <= 1046);
     std::memcpy(&d->window->refcon, p + 14, 4);
     c.mem.write<uint32_t>(d->window->handle + kWindowRefCon, d->window->refcon);
     if (p[10]) [d->window->window makeKeyAndOrderFront:nil];
@@ -10812,6 +10832,11 @@ int16_t runFilteredDialog(Call &c, CDialog *d, GuestAddr filter) {
     return result < 0 ? 0 : result;
 }
 }  // namespace
+bool b32::appkit::isViewDialog(GuestAddr window) { return dialogOf(window) != nullptr; }
+int b32::appkit::takeViewDialogHit(GuestAddr window) {
+    CDialog *d = dialogOf(window);
+    return d ? std::exchange(d->hit, int16_t(0)) : 0;
+}
 // void ModalDialog(ModalFilterUPP, DialogItemIndex *itemHit): runs the frontmost dialog.
 B32_THUNK(_ModalDialog) {
     GuestAddr filter = c.args.ptr(), hit = c.args.ptr();

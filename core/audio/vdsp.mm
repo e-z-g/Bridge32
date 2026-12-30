@@ -7,6 +7,7 @@
 
 #include <Accelerate/Accelerate.h>
 
+#include <cmath>
 #include <vector>
 
 using namespace b32;
@@ -170,3 +171,54 @@ B32_THUNK(_vmul) { combine(c, true); }
 B32_THUNK(_vDSP_vmul) { combine(c, true); }
 B32_THUNK(_dotpr) { dotProduct(c); }
 B32_THUNK(_vDSP_dotpr) { dotProduct(c); }
+
+// Plain calls over float vectors, each vector with its stride: vDSP_vabs(A, C, n), vDSP_vmax(A, B, C, n), vDSP_maxmgv(A, *C, n),
+// vDSP_vsadd(A, *B, C, n), vDSP_vsma(A, *B, C, D, n) and vDSP_vclip(A, *low, *high, D, n). Soundboard draws its waveforms with them.
+namespace {
+struct Vector {
+    GuestAddr base;
+    int32_t stride;
+    Vector(Call &c) : base(c.args.ptr()), stride(c.args.i32()) {}
+    GuestAddr at(uint32_t k) const { return base + uint32_t(int32_t(k) * stride * 4); }
+};
+float scalar(Call &c) { return c.mem.read<float>(c.args.ptr()); }
+}  // namespace
+B32_THUNK(_vDSP_vabs) {
+    const Vector a(c), out(c);
+    const uint32_t n = c.args.u32();
+    for (uint32_t k = 0; k < n; k++) c.mem.write<float>(out.at(k), std::fabs(c.mem.read<float>(a.at(k))));
+}
+B32_THUNK(_vDSP_vmax) {
+    const Vector a(c), b(c), out(c);
+    const uint32_t n = c.args.u32();
+    for (uint32_t k = 0; k < n; k++) c.mem.write<float>(out.at(k), std::fmax(c.mem.read<float>(a.at(k)), c.mem.read<float>(b.at(k))));
+}
+B32_THUNK(_vDSP_maxmgv) {
+    const Vector a(c);
+    const GuestAddr out = c.args.ptr();
+    const uint32_t n = c.args.u32();
+    float most = 0;
+    for (uint32_t k = 0; k < n; k++) most = std::fmax(most, std::fabs(c.mem.read<float>(a.at(k))));
+    c.mem.write<float>(out, most);
+}
+B32_THUNK(_vDSP_vsadd) {
+    const Vector a(c);
+    const float add = scalar(c);
+    const Vector out(c);
+    const uint32_t n = c.args.u32();
+    for (uint32_t k = 0; k < n; k++) c.mem.write<float>(out.at(k), c.mem.read<float>(a.at(k)) + add);
+}
+B32_THUNK(_vDSP_vsma) {
+    const Vector a(c);
+    const float by = scalar(c);
+    const Vector add(c), out(c);
+    const uint32_t n = c.args.u32();
+    for (uint32_t k = 0; k < n; k++) c.mem.write<float>(out.at(k), c.mem.read<float>(a.at(k)) * by + c.mem.read<float>(add.at(k)));
+}
+B32_THUNK(_vDSP_vclip) {
+    const Vector a(c);
+    const float low = scalar(c), high = scalar(c);
+    const Vector out(c);
+    const uint32_t n = c.args.u32();
+    for (uint32_t k = 0; k < n; k++) c.mem.write<float>(out.at(k), std::fmin(std::fmax(c.mem.read<float>(a.at(k)), low), high));
+}

@@ -464,11 +464,46 @@ B32_THUNK(_AudioFileClose) {
 }
 
 // File properties are plain values or ASBDs, as for queues.
+// Properties whose structure is shorter in a 32-bit program, where a 64-bit value is aligned to 4: AudioFramePacketTranslation (20 bytes, 24
+// today) and AudioFormatListItem (44 and 48). Today's call answers an error for the shorter size, and Soundboard opened no sound file.
+static bool shorterFileProperty(Call &c, AudioFileID file, AudioFilePropertyID property, GuestAddr size, GuestAddr data) {
+    const UInt32 room = size ? c.mem.read<uint32_t>(size) : 0;
+    if (property == kAudioFilePropertyPacketToFrame || property == kAudioFilePropertyFrameToPacket) {
+        if (room != 20 || !data) return false;
+        AudioFramePacketTranslation t{c.mem.read<int64_t>(data), c.mem.read<int64_t>(data + 8), c.mem.read<uint32_t>(data + 16)};
+        UInt32 hostSize = sizeof t;
+        const OSStatus status = AudioFileGetProperty(file, property, &hostSize, &t);
+        if (status == noErr) {
+            c.mem.write<int64_t>(data, t.mFrame);
+            c.mem.write<int64_t>(data + 8, t.mPacket);
+            c.mem.write<uint32_t>(data + 16, t.mFrameOffsetInPacket);
+        }
+        c.ret(uint32_t(status));
+        return true;
+    }
+    if (property != kAudioFilePropertyFormatList || !size || !data) return false;
+    std::vector<AudioFormatListItem> items(room / 44);
+    UInt32 hostSize = UInt32(items.size() * sizeof(AudioFormatListItem));
+    const OSStatus status = AudioFileGetProperty(file, property, &hostSize, items.data());
+    const uint32_t count = status == noErr ? hostSize / uint32_t(sizeof(AudioFormatListItem)) : 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const AudioStreamBasicDescription &d = items[i].mASBD;
+        const GuestAddr at = data + i * 44;
+        c.mem.write<double>(at, d.mSampleRate);
+        const uint32_t words[9] = {d.mFormatID, d.mFormatFlags, d.mBytesPerPacket, d.mFramesPerPacket, d.mBytesPerFrame,
+                                   d.mChannelsPerFrame, d.mBitsPerChannel, 0, items[i].mChannelLayoutTag};
+        c.mem.writeArray<uint32_t>(at + 8, words, 9);
+    }
+    c.mem.write<uint32_t>(size, count * 44);
+    c.ret(uint32_t(status));
+    return true;
+}
 B32_THUNK(_AudioFileGetProperty) {
     AudioFileID file = audioFile(c.args.u32());
     AudioFilePropertyID property = c.args.u32();
     GuestAddr size = c.args.ptr();
     GuestAddr data = c.args.ptr();
+    if (shorterFileProperty(c, file, property, size, data)) return;
     UInt32 hostSize = size ? c.mem.read<uint32_t>(size) : 0;
     ga::Layout layout = ga::filePropertyLayout(property);
     std::vector<uint8_t> value = ga::copyIn(c.mem, data, data ? hostSize : 0, layout);
@@ -485,6 +520,7 @@ B32_THUNK(_AudioFileGetPropertyInfo) {
     GuestAddr writable = c.args.ptr();
     UInt32 hostSize = 0, hostWritable = 0;
     OSStatus status = AudioFileGetPropertyInfo(file, property, size ? &hostSize : nullptr, writable ? &hostWritable : nullptr);
+    if (property == kAudioFilePropertyFormatList) hostSize = hostSize / UInt32(sizeof(AudioFormatListItem)) * 44;
     if (size) c.mem.write<uint32_t>(size, hostSize);
     if (writable) c.mem.write<uint32_t>(writable, hostWritable);
     c.ret(uint32_t(status));
@@ -742,6 +778,82 @@ B32_THUNK(_AudioFileInitialize) {
     if (out) c.mem.write<uint32_t>(out, file ? hostHandle(file) : 0);
     c.ret(uint32_t(status));
 }
+// OSStatus AudioFileCreate(const FSRef *folder, CFStringRef name, AudioFileTypeID, const AudioStreamBasicDescription *, UInt32 flags, FSRef
+// *made, AudioFileID *), AudioFileCreateWithURL(CFURLRef, type, format, flags, AudioFileID *) and ExtAudioFileCreateWithURL(CFURLRef, type,
+// format, const AudioChannelLayout *, UInt32 flags, ExtAudioFileRef *). Soundboard writes a copy of each sound it is given.
+B32_THUNK(_AudioFileCreate) {
+    const GuestAddr folder = c.args.ptr();
+    NSString *name = c.rt.bridge().toHost(c.args.ptr());
+    const AudioFileTypeID type = c.args.u32();
+    std::vector<uint8_t> format = ga::copyIn(c.mem, c.args.ptr(), sizeof(AudioStreamBasicDescription), ga::Layout::StreamFormats);
+    const UInt32 flags = c.args.u32();
+    const GuestAddr made = c.args.ptr(), out = c.args.ptr();
+    NSURL *parent = folder ? [(NSURL *)CFURLCreateFromFSRef(nullptr, reinterpret_cast<const FSRef *>(c.mem.ptr<uint8_t>(folder))) autorelease] : nil;
+    NSURL *url = parent && name ? [parent URLByAppendingPathComponent:name] : nil;
+    AudioFileID file = nullptr;
+    const OSStatus status = url ? AudioFileCreateWithURL((CFURLRef)url, type, reinterpret_cast<const AudioStreamBasicDescription *>(format.data()), flags, &file)
+                                : OSStatus(kAudio_ParamError);
+    if (made && file) CFURLGetFSRef((CFURLRef)url, reinterpret_cast<FSRef *>(c.mem.ptr<uint8_t>(made)));
+    if (out) c.mem.write<uint32_t>(out, file ? hostHandle(file) : 0);
+    c.ret(uint32_t(status));
+}
+B32_THUNK(_AudioFileCreateWithURL) {
+    NSURL *url = c.rt.bridge().toHost(c.args.ptr());
+    const AudioFileTypeID type = c.args.u32();
+    std::vector<uint8_t> format = ga::copyIn(c.mem, c.args.ptr(), sizeof(AudioStreamBasicDescription), ga::Layout::StreamFormats);
+    const UInt32 flags = c.args.u32();
+    const GuestAddr out = c.args.ptr();
+    AudioFileID file = nullptr;
+    const OSStatus status = url ? AudioFileCreateWithURL((CFURLRef)url, type, reinterpret_cast<const AudioStreamBasicDescription *>(format.data()), flags, &file)
+                                : OSStatus(kAudio_ParamError);
+    if (out) c.mem.write<uint32_t>(out, file ? hostHandle(file) : 0);
+    c.ret(uint32_t(status));
+}
+B32_THUNK(_ExtAudioFileCreateWithURL) {
+    NSURL *url = c.rt.bridge().toHost(c.args.ptr());
+    const AudioFileTypeID type = c.args.u32();
+    std::vector<uint8_t> format = ga::copyIn(c.mem, c.args.ptr(), sizeof(AudioStreamBasicDescription), ga::Layout::StreamFormats);
+    const GuestAddr layoutAt = c.args.ptr();
+    const UInt32 flags = c.args.u32();
+    const GuestAddr out = c.args.ptr();
+    std::vector<uint8_t> layout;
+    if (layoutAt) layout = ga::copyIn(c.mem, layoutAt, 12 + 20 * std::min(c.mem.read<uint32_t>(layoutAt + 8), 64u), ga::Layout::Words);
+    layout.resize(std::max<size_t>(layout.size(), layout.empty() ? 0 : sizeof(AudioChannelLayout)));
+    ExtAudioFileRef file = nullptr;
+    const OSStatus status = url ? ExtAudioFileCreateWithURL((CFURLRef)url, type, reinterpret_cast<const AudioStreamBasicDescription *>(format.data()),
+                                                            layout.empty() ? nullptr : reinterpret_cast<const AudioChannelLayout *>(layout.data()), flags, &file)
+                                : OSStatus(kAudio_ParamError);
+    if (out) c.mem.write<uint32_t>(out, file ? hostHandle(file) : 0);
+    c.ret(uint32_t(status));
+}
+// OSStatus AudioFileWritePackets(AudioFileID, Boolean cache, UInt32 bytes, const AudioStreamPacketDescription *, SInt64 start, UInt32 *packets,
+// const void *), AudioFileSetProperty(AudioFileID, property, UInt32 size, const void *), AudioFileOptimize(AudioFileID)
+B32_THUNK(_AudioFileWritePackets) {
+    AudioFileID file = audioFile(c.args.u32());
+    const Boolean cache = Boolean(c.args.u32());
+    const UInt32 bytes = c.args.u32();
+    const GuestAddr descriptions = c.args.ptr();
+    const SInt64 start = SInt64(c.args.u64());
+    const GuestAddr countAt = c.args.ptr(), data = c.args.ptr();
+    UInt32 count = countAt ? c.mem.read<uint32_t>(countAt) : 0;
+    std::vector<AudioStreamPacketDescription> packets(descriptions ? count : 0);
+    for (uint32_t i = 0; i < packets.size(); i++) {
+        const GuestAddr at = descriptions + i * 16;
+        packets[i] = {c.mem.read<int64_t>(at), c.mem.read<uint32_t>(at + 8), c.mem.read<uint32_t>(at + 12)};
+    }
+    const OSStatus status = AudioFileWritePackets(file, cache, bytes, packets.empty() ? nullptr : packets.data(), start, &count, data ? c.mem.ptr<void>(data) : nullptr);
+    if (countAt) c.mem.write<uint32_t>(countAt, count);
+    c.ret(uint32_t(status));
+}
+B32_THUNK(_AudioFileSetProperty) {
+    AudioFileID file = audioFile(c.args.u32());
+    const AudioFilePropertyID property = c.args.u32();
+    const uint32_t size = c.args.u32();
+    const GuestAddr data = c.args.ptr();
+    std::vector<uint8_t> value = ga::copyIn(c.mem, data, data ? size : 0, ga::filePropertyLayout(property));
+    c.ret(uint32_t(AudioFileSetProperty(file, property, size, value.data())));
+}
+B32_THUNK(_AudioFileOptimize) { c.ret(uint32_t(AudioFileOptimize(audioFile(c.args.u32())))); }
 // OSStatus AudioFileGetGlobalInfoSize(property, UInt32 specifierSize, void *specifier, UInt32 *size), AudioFileGetGlobalInfo(property,
 // UInt32 specifierSize, void *specifier, UInt32 *size, void *data): the kinds of sound file the Mac has, with their formats, and a
 // kind's name and its extensions, which are objects, 4 bytes each here.

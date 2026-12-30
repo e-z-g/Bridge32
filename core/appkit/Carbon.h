@@ -217,6 +217,10 @@ extern bool portReadInDraw;
 GuestAddr classicSetParent(GuestAddr control, GuestAddr view);
 // A view's top left in its window's content.
 bool viewOriginInContent(GuestAddr view, int &top, int &left);
+// A dialog whose items are AppKit views (GetNewDialog's), for DialogSelect: whether the window is one, and the item pressed or typed in since
+// the last call, 0 for none.
+bool isViewDialog(GuestAddr window);
+int takeViewDialogHit(GuestAddr window);
 int viewControlPart(Call &c, GuestAddr control);
 bool viewControlContains(GuestAddr control, int v, int h);
 void viewControlPressed(GuestAddr control, bool pressed);

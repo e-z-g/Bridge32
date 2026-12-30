@@ -102,6 +102,17 @@ B32_THUNK(_mach_port_allocate_name) {
     std::lock_guard guard(guestPortsLock);
     c.ret(guestPortNames.insert(name).second ? KERN_SUCCESS : KERN_NAME_EXISTS);
 }
+// kern_return_t mach_port_set_attributes(ipc_space_t, mach_port_name_t, mach_port_flavor_t, mach_port_info_t, mach_msg_type_number_t): the
+// length of the port's queue (MACH_PORT_LIMITS_INFO, one word) is set on the host's port. Any other is taken as set.
+B32_THUNK(_mach_port_set_attributes) {
+    c.args.u32();
+    const uint32_t name = c.args.u32();
+    const int flavor = c.args.i32();
+    const GuestAddr info = c.args.ptr();
+    if (flavor != MACH_PORT_LIMITS_INFO || !info || isGuestPortName(name)) return c.ret(KERN_SUCCESS);
+    mach_port_limits limits{c.mem.read<uint32_t>(info)};
+    c.ret(::mach_port_set_attributes(mach_task_self(), name, flavor, reinterpret_cast<mach_port_info_t>(&limits), MACH_PORT_LIMITS_INFO_COUNT));
+}
 B32_THUNK(_mach_port_insert_right) {
     c.args.u32();
     uint32_t name = c.args.u32(), poly = c.args.u32();

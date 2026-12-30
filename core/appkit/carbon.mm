@@ -177,6 +177,14 @@ B32_THUNK(_CFURLCreateFromFSRef) {
     c.args.ptr();
     c.ret(bridge(c).toGuest((__bridge id)CFURLCreateFromFSRef(nullptr, fsRef(c, c.args.ptr()))));
 }
+// OSStatus FSRefMakePath(const FSRef *, UInt8 *path, UInt32 size): today's answers fnfErr for any size above 8192, natively too, and no path
+// is longer than 1024. Soundboard gives it room for 10240.
+B32_THUNK(_FSRefMakePath) {
+    const GuestAddr ref = c.args.ptr(), path = c.args.ptr();
+    const uint32_t size = std::min(c.args.u32(), 4096u);
+    if (!ref || !path) return c.ret(uint32_t(-50));
+    c.ret(uint32_t(FSRefMakePath(fsRef(c, ref), c.mem.ptr<UInt8>(path), size)));
+}
 // OSStatus FSPathMakeRef(const UInt8 *path, FSRef *, Boolean *isDirectory); with B32_TRACE_FILES each path
 // and its result are logged.
 B32_THUNK(_FSPathMakeRef) {
@@ -361,7 +369,6 @@ B32_THUNK(_CFBundleGetDataPointersForNames) {
 namespace {
 const CFunction kFiles[] = {
     {"FSFindFolder", "i:iuup"},
-    {"FSRefMakePath", "i:ppu"},
     {"FSDeleteObject", "i:p"},
 #if !defined(B32_GUEST_BIG_ENDIAN)
     {"FSGetDataForkName", "i:p"},

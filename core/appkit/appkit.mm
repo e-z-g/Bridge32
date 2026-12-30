@@ -2523,6 +2523,18 @@ B32_OVERRIDE_WHEN(isGraphicsContext, "graphicsPort") {
     o.c.ret(o.bridge.toGuest((id)static_cast<NSGraphicsContext *>(o.receiver).CGContext));
 }
 
+// -[CALayer setLayoutManager:] of the layer that AppKit makes for a view with wantsLayer. Today's AppKit throws for its own layers. Before,
+// a CAConstraintLayoutManager there placed the sublayers, and Soundboard's tiles are placed so.
+namespace {
+bool isLayer(id receiver) { return [receiver isKindOfClass:[CALayer class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isLayer, "setLayoutManager:") {
+    id manager = o.bridge.toHost(o.args.ptr());
+    static const auto set = reinterpret_cast<void (*)(id, SEL, id)>(class_getMethodImplementation([CALayer class], @selector(setLayoutManager:)));
+    set(o.receiver, @selector(setLayoutManager:), manager);
+    [static_cast<CALayer *>(o.receiver) setNeedsLayout];
+}
+
 // -[NSImageView setImageScaling:] marks the view for drawing whether the scaling changes or not. zonViewer's view keeps a new picture
 // itself, with no word to AppKit, and sends this after it. Its first picture was not drawn until the size was changed.
 namespace {

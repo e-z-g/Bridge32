@@ -165,6 +165,7 @@ struct VisualContext {
 std::unordered_map<GuestAddr, VisualContext *> visualContexts;  // under moviesLock
 // -[QTMovie quickTimeMovie]'s handles: the AVPlayer of the QTMovie behind each (nil for a movie that is sound only).
 std::unordered_map<GuestAddr, AVPlayer *> qtMoviePlayers;  // under moviesLock
+std::unordered_map<GuestAddr, AVAudioPlayer *> qtMovieSounds;  // the same for the ones that are sound only
 
 // The AVPlayer of a QTMovie whose -quickTimeMovie a call of the Movie Toolbox is given, nil for any other movie.
 AVPlayer *videoPlayerOf(GuestAddr movie) {
@@ -177,6 +178,7 @@ uint32_t inMovieScale(CMTime t) {
 }
 AVAudioPlayer *playerOf(GuestAddr movie) {
     std::lock_guard guard(moviesLock);
+    if (auto sound = qtMovieSounds.find(movie); sound != qtMovieSounds.end()) return sound->second;
     auto it = movies.find(movie);
     return it == movies.end() ? nil : it->second;
 }
@@ -673,23 +675,6 @@ B32_THUNK(_TCGetCurrentTimeCode) { c.ret(0x80008001); }                // badCom
 B32_THUNK(_TCGetCurrentFrameAndTimeCodeDef) { c.ret(0x80008001); }
 B32_THUNK(_TCTimeCodeToString) { c.ret(0x80008001); }
 B32_THUNK(_GetCodecInfo) { c.ret(uint32_t(-8961)); }                   // noCodecErr
-// OSStatus MovieAudioExtractionBegin(Movie, UInt32, MovieAudioExtractionRef *) and its calls: a movie's sound is not read out here.
-B32_THUNK(_MovieAudioExtractionBegin) {
-    c.args.u32(), c.args.u32();
-    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
-    c.ret(uint32_t(-2008));  // invalidMedia
-}
-B32_THUNK(_MovieAudioExtractionEnd) { c.ret(0); }
-B32_THUNK(_MovieAudioExtractionGetProperty) { c.ret(uint32_t(-2195)); }  // kQTPropertyNotSupportedErr
-B32_THUNK(_MovieAudioExtractionGetPropertyInfo) { c.ret(uint32_t(-2195)); }
-B32_THUNK(_MovieAudioExtractionSetProperty) { c.ret(uint32_t(-2195)); }
-B32_THUNK(_MovieAudioExtractionFillBuffer) {
-    c.args.u32();
-    if (GuestAddr frames = c.args.ptr()) c.mem.write<uint32_t>(frames, 0);
-    c.args.u32();
-    if (GuestAddr flags = c.args.ptr()) c.mem.write<uint32_t>(flags, 1);  // kQTMovieAudioExtractionComplete
-    c.ret(0);
-}
 // void SetMovieActive(Movie, Boolean): a movie plays when started whether or not it is active (Phoenix Ball sets it).
 B32_THUNK(_SetMovieActive) {}
 // void MoviesTask(Movie, long maxMilliSecs): a movie's picture drawn as its clock stands; 0 for every movie. The stop
@@ -1674,6 +1659,8 @@ B32_THUNK(_GetMediaLanguage) {
     AVPlayer *video_;
     id endObserver_;
     GuestAddr quickTimeMovie_;  // quickTimeMovie's handle, made when first asked for
+    id delegate_;
+    BOOL idling_;
 @public
     BOOL ended_;  // played to its end (AVPlayer's time can stop short of the duration there)
 }
@@ -1710,8 +1697,57 @@ B32_THUNK(_GetMediaLanguage) {
 + (BOOL)canInitWithFile:(NSString *)path { return [[NSFileManager defaultManager] isReadableFileAtPath:path]; }
 + (BOOL)canInitWithURL:(NSURL *)url { return url.isFileURL ? [self canInitWithFile:url.path] : url != nil; }
 + (BOOL)canInitWithPasteboard:(id)pasteboard { return NO; }
++ (id)movieWithAttributes:(NSDictionary *)attributes error:(NSError **)error {
+    return [[[self alloc] initWithAttributes:attributes error:error] autorelease];
+}
 + (id)movieWithFile:(NSString *)path error:(NSError **)error { return [[[self alloc] initWithFile:path error:error] autorelease]; }
 + (id)movieWithURL:(NSURL *)url error:(NSError **)error { return [[[self alloc] initWithURL:url error:error] autorelease]; }
++ (id)movieWithData:(NSData *)data error:(NSError **)error { return [[[self alloc] initWithData:data error:error] autorelease]; }
+- (id)initWithData:(NSData *)data error:(NSError **)error {
+    return [self initWithDataReference:[B32Compat_QTDataReference dataReferenceWithReferenceToData:data] error:error];
+}
++ (id)movieWithPasteboard:(id)pasteboard error:(NSError **)error { return nil; }
+- (id)initWithPasteboard:(id)pasteboard error:(NSError **)error {
+    [self release];
+    return nil;
+}
+- (id)delegate { return delegate_; }
+- (void)setDelegate:(id)delegate { delegate_ = delegate; }
+- (void)setIdling:(BOOL)idling { idling_ = idling; }
+- (BOOL)isIdling { return idling_; }
+- (BOOL)attachToCurrentThread { return YES; }
+- (BOOL)detachFromCurrentThread { return YES; }
+- (void)invalidate { [self stop]; }
+- (void)gotoPosterTime { [self gotoBeginning]; }
+- (void)gotoNextSelectionPoint {}
+- (void)gotoPreviousSelectionPoint {}
+- (void)generateApertureModeDimensions {}
+- (void)removeApertureModeDimensions {}
+- (uint32_t)quickTimeMovieController { return 0; }
+// A movie here is played and not edited or written.
+- (BOOL)canUpdateMovieFile { return NO; }
+- (BOOL)updateMovieFile { return NO; }
+- (BOOL)removeChapters { return NO; }
+- (void)removeTrack:(id)track {}
+- (NSData *)movieFormatRepresentation { return nil; }
+- (BOOL)writeToFile:(NSString *)path withAttributes:(NSDictionary *)attributes { return [self writeToFile:path withAttributes:attributes error:nil]; }
+- (BOOL)writeToFile:(NSString *)path withAttributes:(NSDictionary *)attributes error:(NSError **)error {
+    if (error) *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:-2195 userInfo:nil];  // kQTPropertyNotSupportedErr
+    return NO;
+}
+// The source is named by one of the attributes, a file, a URL, a data reference or data. The rest go to the movie.
+- (id)initWithAttributes:(NSDictionary *)attributes error:(NSError **)error {
+    id movie = nil;
+    if (id reference = attributes[@"QTMovieDataReferenceAttribute"]) movie = [self initWithDataReference:reference error:error];
+    else if (NSURL *url = attributes[@"QTMovieURLAttribute"]) movie = [self initWithURL:url error:error];
+    else if (NSData *data = attributes[@"QTMovieDataAttribute"])
+        movie = [self initWithDataReference:[B32Compat_QTDataReference dataReferenceWithReferenceToData:data] error:error];
+    else movie = [self initWithFile:attributes[@"QTMovieFileNameAttribute"] error:error];
+    for (NSString *key in attributes)
+        if (![@[ @"QTMovieDataReferenceAttribute", @"QTMovieURLAttribute", @"QTMovieDataAttribute", @"QTMovieFileNameAttribute" ] containsObject:key])
+            [movie setAttribute:attributes[key] forKey:key];
+    return movie;
+}
 - (id)initWithFile:(NSString *)path error:(NSError **)error {
     return [self initWithURL:path ? [NSURL fileURLWithPath:path] : nil error:error];
 }
@@ -1768,6 +1804,7 @@ B32_THUNK(_GetMediaLanguage) {
         {
             std::lock_guard guard(moviesLock);
             qtMoviePlayers.erase(quickTimeMovie_);
+            qtMovieSounds.erase(quickTimeMovie_);
             for (auto &[h, v] : visualContexts)
                 if (v->item && v->item == video_.currentItem) detachOutput(v);
         }
@@ -1790,6 +1827,7 @@ B32_THUNK(_GetMediaLanguage) {
         quickTimeMovie_ = objc::Bridge::shared()->runtime().heap().calloc(1, 16);
         std::lock_guard guard(moviesLock);
         qtMoviePlayers[quickTimeMovie_] = video_;
+        if (player_) qtMovieSounds[quickTimeMovie_] = player_;
     }
     return quickTimeMovie_;
 }
@@ -2112,3 +2150,194 @@ B32_THUNK(_MakeImageDescriptionForEffect) {
     if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
     c.ret(uint32_t(-8961));
 }
+
+// --- a movie's sound read out -------------------------------------------------------------------------------------------
+// OSStatus MovieAudioExtractionBegin(Movie, UInt32 flags, MovieAudioExtractionRef *) and its calls: the sound of the movie's file through
+// ExtAudioFile, which converts it to the format the program sets. Its properties (Movies.h) are of the movie, 'xmov' (the time, 'time', a
+// TimeRecord, and 'disc' and 'qual'), and of the sound, 'xaud' ('asbd', 'clay' and what is left, 'dura'). Soundboard plays and draws its
+// sounds from it.
+namespace {
+struct Extraction {
+    ExtAudioFileRef file = nullptr;
+    AudioStreamBasicDescription format{};  // what the program is given
+    double fileRate = 0;
+    std::vector<uint8_t> layout;           // the guest's AudioChannelLayout, as it is set or as made
+};
+std::mutex extractionsLock;
+std::unordered_map<GuestAddr, Extraction *> extractions;
+constexpr uint32_t kNoSuchProperty = uint32_t(-2195);  // kQTPropertyNotSupportedErr
+constexpr uint32_t kLayoutSize = 32;                    // an AudioChannelLayout with room for one description
+
+Extraction *extractionOf(GuestAddr session) {
+    std::lock_guard guard(extractionsLock);
+    auto it = extractions.find(session);
+    return it == extractions.end() ? nullptr : it->second;
+}
+void writeFormat(Call &c, GuestAddr out, const AudioStreamBasicDescription &d) {
+    c.mem.write<double>(out, d.mSampleRate);
+    const uint32_t words[8] = {d.mFormatID, d.mFormatFlags, d.mBytesPerPacket, d.mFramesPerPacket, d.mBytesPerFrame, d.mChannelsPerFrame, d.mBitsPerChannel, 0};
+    c.mem.writeArray<uint32_t>(out + 8, words, 8);
+}
+AudioStreamBasicDescription readFormat(Call &c, GuestAddr in) {
+    AudioStreamBasicDescription d{};
+    d.mSampleRate = c.mem.read<double>(in);
+    d.mFormatID = c.mem.read<uint32_t>(in + 8), d.mFormatFlags = c.mem.read<uint32_t>(in + 12), d.mBytesPerPacket = c.mem.read<uint32_t>(in + 16);
+    d.mFramesPerPacket = c.mem.read<uint32_t>(in + 20), d.mBytesPerFrame = c.mem.read<uint32_t>(in + 24);
+    d.mChannelsPerFrame = c.mem.read<uint32_t>(in + 28), d.mBitsPerChannel = c.mem.read<uint32_t>(in + 32);
+    return d;
+}
+void makeLayout(Call &c, Extraction *e) {
+    const uint32_t channels = e->format.mChannelsPerFrame;
+    const uint32_t tag = channels == 1 ? kAudioChannelLayoutTag_Mono : channels == 2 ? kAudioChannelLayoutTag_Stereo : kAudioChannelLayoutTag_DiscreteInOrder | channels;
+    e->layout.assign(kLayoutSize, 0);
+    const uint32_t word = GuestMemory::inGuestOrder(tag);
+    std::memcpy(e->layout.data(), &word, 4);
+}
+// The place in the file, in frames at the program's rate, which ExtAudioFile counts at the file's.
+double placeOf(Extraction *e) {
+    SInt64 at = 0;
+    ExtAudioFileTell(e->file, &at);
+    return e->fileRate > 0 ? double(at) / e->fileRate : 0;
+}
+double lengthOf(Extraction *e) {
+    SInt64 frames = 0;
+    UInt32 size = sizeof frames;
+    ExtAudioFileGetProperty(e->file, kExtAudioFileProperty_FileLengthFrames, &size, &frames);
+    return e->fileRate > 0 ? double(frames) / e->fileRate : 0;
+}
+uint32_t propertySize(Extraction *e, uint32_t cls, uint32_t id) {
+    if (cls == 'xaud') return id == 'asbd' ? 40 : id == 'clay' ? uint32_t(e->layout.size()) : id == 'dura' ? 16 : 0;
+    return cls == 'xmov' ? id == 'time' ? 16 : id == 'disc' ? 1 : id == 'qual' ? 4 : 0 : 0;
+}
+}  // namespace
+B32_THUNK(_MovieAudioExtractionBegin) {
+    const GuestAddr movie = c.args.ptr();
+    c.args.u32();
+    const GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    NSURL *url = playerOf(movie).url;
+    if (!url)
+        if (AVAsset *asset = videoPlayerOf(movie).currentItem.asset; [asset isKindOfClass:AVURLAsset.class]) url = static_cast<AVURLAsset *>(asset).URL;
+    if (!url)
+        if (MoviePicture *picture = pictureOf(movie)) url = picture->asset.URL;
+    auto *e = new Extraction;
+    if (!out || !url || ExtAudioFileOpenURL((__bridge CFURLRef)url, &e->file) != noErr) {
+        delete e;
+        return c.ret(uint32_t(-2008));  // invalidMedia
+    }
+    AudioStreamBasicDescription file{};
+    UInt32 size = sizeof file;
+    ExtAudioFileGetProperty(e->file, kExtAudioFileProperty_FileDataFormat, &size, &file);
+    e->fileRate = file.mSampleRate;
+    const uint32_t channels = std::max<uint32_t>(file.mChannelsPerFrame, 1);
+    e->format = {file.mSampleRate, kAudioFormatLinearPCM, kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, 4 * channels, 1, 4 * channels, channels, 32, 0};
+#if defined(B32_GUEST_BIG_ENDIAN)
+    e->format.mFormatFlags |= kAudioFormatFlagIsBigEndian;
+#endif
+    ExtAudioFileSetProperty(e->file, kExtAudioFileProperty_ClientDataFormat, sizeof e->format, &e->format);
+    makeLayout(c, e);
+    const GuestAddr session = c.heap.calloc(1, 16);
+    {
+        std::lock_guard guard(extractionsLock);
+        extractions[session] = e;
+    }
+    c.mem.write<uint32_t>(out, session);
+    c.ret(0);
+}
+B32_THUNK(_MovieAudioExtractionEnd) {
+    const GuestAddr session = c.args.ptr();
+    Extraction *e = extractionOf(session);
+    if (!e) return c.ret(uint32_t(-50));
+    {
+        std::lock_guard guard(extractionsLock);
+        extractions.erase(session);
+    }
+    ExtAudioFileDispose(e->file);
+    delete e;
+    c.heap.free(session);
+    c.ret(0);
+}
+// (session, class, id, type *, ByteCount *size, UInt32 *flags)
+B32_THUNK(_MovieAudioExtractionGetPropertyInfo) {
+    Extraction *e = extractionOf(c.args.ptr());
+    const uint32_t cls = c.args.u32(), id = c.args.u32();
+    const GuestAddr type = c.args.ptr(), sizeOut = c.args.ptr(), flags = c.args.ptr();
+    const uint32_t size = e ? propertySize(e, cls, id) : 0;
+    if (!size) return c.ret(kNoSuchProperty);
+    if (type) c.mem.write<uint32_t>(type, id);
+    if (sizeOut) c.mem.write<uint32_t>(sizeOut, size);
+    if (flags) c.mem.write<uint32_t>(flags, id == 'dura' ? 1 : 3);  // kComponentPropertyFlagCanGetNow, kComponentPropertyFlagCanSetNow
+    c.ret(0);
+}
+// (session, class, id, ByteCount size, void *value, ByteCount *used)
+B32_THUNK(_MovieAudioExtractionGetProperty) {
+    Extraction *e = extractionOf(c.args.ptr());
+    const uint32_t cls = c.args.u32(), id = c.args.u32(), room = c.args.u32();
+    const GuestAddr out = c.args.ptr(), used = c.args.ptr();
+    const uint32_t size = e ? propertySize(e, cls, id) : 0;
+    if (!size) return c.ret(kNoSuchProperty);
+    if (!out || (room < size && id != 'clay')) return c.ret(uint32_t(-50));
+    if (id == 'asbd') writeFormat(c, out, e->format);
+    else if (id == 'clay') c.mem.copyIn(out, e->layout.data(), std::min<size_t>(room, e->layout.size()));
+    else if (id == 'disc') c.mem.write<uint8_t>(out, 0);
+    else if (id == 'qual') c.mem.write<uint32_t>(out, 0x7F);  // kRenderQuality_Max
+    else {
+        const double seconds = id == 'dura' ? std::max(0.0, lengthOf(e) - placeOf(e)) : placeOf(e);
+        const uint32_t scale = e->format.mSampleRate > 0 ? uint32_t(e->format.mSampleRate) : 600;
+        c.mem.write<int64_t>(out, int64_t(std::llround(seconds * scale)));
+        c.mem.write<uint32_t>(out + 8, scale);
+        c.mem.write<uint32_t>(out + 12, 0);
+    }
+    if (used) c.mem.write<uint32_t>(used, std::min(size, room));
+    c.ret(0);
+}
+// (session, class, id, ByteCount size, const void *value)
+B32_THUNK(_MovieAudioExtractionSetProperty) {
+    Extraction *e = extractionOf(c.args.ptr());
+    const uint32_t cls = c.args.u32(), id = c.args.u32(), size = c.args.u32();
+    const GuestAddr in = c.args.ptr();
+    if (!e || !in || !propertySize(e, cls, id) || id == 'dura') return c.ret(kNoSuchProperty);
+    if (id == 'asbd' && size >= 40) {
+        const AudioStreamBasicDescription d = readFormat(c, in);
+        const OSStatus status = ExtAudioFileSetProperty(e->file, kExtAudioFileProperty_ClientDataFormat, sizeof d, &d);
+        if (status != noErr) return c.ret(uint32_t(status));
+        const bool channels = d.mChannelsPerFrame != e->format.mChannelsPerFrame;
+        e->format = d;
+        if (channels) makeLayout(c, e);
+    } else if (id == 'clay' && size >= 12) {
+        e->layout.assign(c.mem.ptr<uint8_t>(in), c.mem.ptr<uint8_t>(in) + size);
+    } else if (id == 'time' && size >= 12) {
+        const double value = double(c.mem.read<int64_t>(in));
+        const uint32_t scale = c.mem.read<uint32_t>(in + 8);
+        if (scale) ExtAudioFileSeek(e->file, SInt64(std::llround(value / scale * e->fileRate)));
+    }
+    c.ret(0);
+}
+// (session, UInt32 *frames, AudioBufferList *, UInt32 *flags)
+B32_THUNK(_MovieAudioExtractionFillBuffer) {
+    Extraction *e = extractionOf(c.args.ptr());
+    const GuestAddr framesAt = c.args.ptr(), list = c.args.ptr(), flags = c.args.ptr();
+    if (!e || !framesAt || !list) return c.ret(uint32_t(-50));
+    const uint32_t count = std::min(c.mem.read<uint32_t>(list), 64u), wanted = c.mem.read<uint32_t>(framesAt);
+    std::vector<uint8_t> storage(offsetof(AudioBufferList, mBuffers) + sizeof(AudioBuffer) * std::max(count, 1u));
+    auto *host = reinterpret_cast<AudioBufferList *>(storage.data());
+    host->mNumberBuffers = count;
+    for (uint32_t i = 0; i < count; i++) {
+        const GuestAddr b = list + 4 + i * 12, samples = c.mem.read<uint32_t>(b + 8);
+        host->mBuffers[i] = {c.mem.read<uint32_t>(b), c.mem.read<uint32_t>(b + 4), samples ? c.mem.ptr<void>(samples) : nullptr};
+    }
+    UInt32 frames = wanted;
+    const OSStatus status = ExtAudioFileRead(e->file, &frames, host);
+    if (status != noErr) frames = 0;
+    c.mem.write<uint32_t>(framesAt, frames);
+    for (uint32_t i = 0; i < count; i++) c.mem.write<uint32_t>(list + 4 + i * 12 + 4, status == noErr ? host->mBuffers[i].mDataByteSize : 0);
+    if (flags) c.mem.write<uint32_t>(flags, frames < wanted ? 1 : 0);  // kQTMovieAudioExtractionComplete
+    c.ret(uint32_t(status));
+}
+// OSErr QTGetTrackPropertyInfo, QTGetTrackProperty, QTSetTrackProperty(Track, class, id, ...): a track has none of them here.
+B32_THUNK(_QTGetTrackPropertyInfo) { c.ret(kNoSuchProperty); }
+B32_THUNK(_QTGetTrackProperty) { c.ret(kNoSuchProperty); }
+B32_THUNK(_QTSetTrackProperty) { c.ret(kNoSuchProperty); }
+// QTSoundDescriptionGetProperty(SoundDescriptionHandle, ...) and its Info: no track has a sound description here (GetMediaSampleDescription).
+B32_THUNK(_QTSoundDescriptionGetProperty) { c.ret(kNoSuchProperty); }
+B32_THUNK(_QTSoundDescriptionGetPropertyInfo) { c.ret(kNoSuchProperty); }
