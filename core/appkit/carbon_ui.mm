@@ -129,6 +129,7 @@ struct CWindow {
     std::vector<uint32_t> overlayPixels;
     size_t overlayWidth = 0, overlayHeight = 0;
     NSRect hostFrame = NSZeroRect;  // the frame when last seen to move (windowDidMove:)
+    NSRect knownBounds = NSZeroRect;  // the content's bounds the program was last given, for a resize that is not its own
     bool userMoved = false;         // dragged by its title bar since the picture was last shown
     // In full screen (B32_WINDOWED's title bar's button): the frame it had before, where the program still sees it.
     NSRect fullScreenFrom = NSZeroRect;
@@ -148,6 +149,7 @@ CGFloat screenTop();
 extern NSWindow *fullScreenWindow;
 extern NSRect fullScreenContentFrom;
 void noteWindowMoved(NSWindow *ns);
+void noteWindowSized(NSWindow *ns);
 struct CEvent {
     uint32_t cls, kind;
     double when;
@@ -502,7 +504,8 @@ static void userRaised(NSWindow *ns);
 }
 - (void)windowDidEnterFullScreen:(NSNotification *)note { [self showAgain:note.object]; }
 - (void)windowDidResize:(NSNotification *)note {
-    if (note.object == fullScreenWindow) [self showAgain:note.object];
+    if (note.object == fullScreenWindow) return [self showAgain:note.object];
+    noteWindowSized(note.object);
 }
 - (void)windowDidExitFullScreen:(NSNotification *)note {
     for (auto &[handle, w] : windows)
@@ -607,6 +610,19 @@ void layoutAfterResize(NSView *holder, NSSize old);
 // A view of a Carbon window with no drawing or clicks of its own. Its clicks go to the window's content view, which gives the
 // program its mouse events. The next responder of a plain NSView is the view around it, and in Gridlock (wxWidgets) that is a
 // text field for its box, where AppKit began to edit the text and kept every event until the release.
+// A static text control: one line where it has the height of one, and wrapped where it has more. The NCH programs make theirs 18 points high, off to the
+// side, and give each its height afterwards.
+@interface B32StaticText : NSTextField
+@end
+@implementation B32StaticText
+- (void)setFrameSize:(NSSize)size {
+    [super setFrameSize:size];
+    const BOOL one = size.height < 2 * (self.font.ascender - self.font.descender);
+    if (self.usesSingleLineMode == one) return;
+    self.usesSingleLineMode = one;
+    self.needsDisplay = YES;
+}
+@end
 @interface B32CarbonPane : NSView
 @end
 @implementation B32CarbonPane
@@ -932,7 +948,7 @@ NSView *simpleNibView(Call &c, NSXMLElement *e, NSString *cls, NSRect frame, NSS
 }
 
 NSTextField *makeLabel(NSString *text, NSRect frame, BOOL small) {
-    NSTextField *label = [NSTextField wrappingLabelWithString:text ?: @""];
+    NSTextField *label = [B32StaticText wrappingLabelWithString:text ?: @""];
     if (small) label.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
     // One line's room: as wide as the text needs, where a word that does not fit would go to a second line, unseen.
     if (frame.size.height < 2 * (label.font.ascender - label.font.descender)) {
@@ -1670,6 +1686,9 @@ void noteWindowMoved(NSWindow *ns) {
         NSRect was = w->hostFrame;
         w->hostFrame = ns.frame;
         if (movingDesk || guestDragging || programMoving || NSIsEmptyRect(was)) return;
+        // A window not shown and a sheet are not dragged: AppKit places them. Switch's question whether to overwrite a file moved the desk and all
+        // its windows 37 points, and the main window's strip was then drawn over its controls.
+        if (!ns.visible || ns.parentWindow) return;
         // Measured at the top left: a program's SizeWindow keeps that corner and moves the frame's origin with no move
         // notification, and measured at the origin, the next small move counted the resize too. Don't Look Back's
         // Flash projector grows its window from 87 x 115 to 655 x 619 and then is nudged 15 points, and its desk
@@ -3094,6 +3113,7 @@ void showWindowNow(Call &c, CWindow *w) {
             wasVisible = w->window.visible;
             clearIfUnderFullScreen(w);
             if (wasVisible) return;
+            if (NSIsEmptyRect(w->knownBounds)) w->knownBounds = globalBounds(w);
             orderShownWindow(w);
             // In a test run's background application the window never becomes key: say it did (B32_ASSUME_ACTIVE).
             static const bool assume = getenv("B32_ASSUME_ACTIVE") != nullptr;
@@ -3213,6 +3233,15 @@ B32_THUNK(_HideSheetWindow) {
     if (!w) return c.ret(uint32_t(-5600));
     runOnMainThread(^{ [w->window.parentWindow removeChildWindow:w->window]; });
     hideWindowNow(c, w);
+    sheetParents.erase(sheet);
+    c.ret(0);
+}
+// OSStatus DetachSheetWindow(WindowRef sheet): a window by itself from then on, shown as it was.
+B32_THUNK(_DetachSheetWindow) {
+    const GuestAddr sheet = c.args.ptr();
+    CWindow *w = windowOf(sheet);
+    if (!w) return c.ret(uint32_t(-5600));
+    runOnMainThread(^{ [w->window.parentWindow removeChildWindow:w->window]; });
     sheetParents.erase(sheet);
     c.ret(0);
 }
@@ -3759,6 +3788,7 @@ void queueOwnDraw(CControl *control) {
     CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
         control->drawQueued = false;
         if (!control->window || [(NSView *)control->view isHidden]) return;
+        if (![(NSView *)control->view isDescendantOf:control->window->content]) return;  // a toolbar item's, which AppKit draws
         Runtime &rt = b32::objc::Bridge::shared()->runtime();
         Cpu &cpu = Runtime::threadCpu();
         Call c{rt, cpu, rt.mem(), rt.heap(), Args(cpu), "kEventControlDraw"};
@@ -3795,6 +3825,36 @@ B32_THUNK(_HIViewSetNeedsDisplayInShape) {
     bool needs = c.args.u32() & 0xff;
     if (control && needs) queueOwnDraw(control);
     if (control && needs) runOnMainThread(^{ ((NSView *)control->view).needsDisplay = YES; });
+    c.ret(control ? 0 : uint32_t(kControlNotFound));
+}
+// OSStatus HIViewSetSubviewsNeedDisplayInShape(HIViewRef, HIShapeRef, Boolean): the view and all in it. VideoPad looks the function up and calls the result
+// without a check. OSStatus HISliderSetTickMarkCount(HIViewRef, ItemCount).
+B32_THUNK(_HIViewSetSubviewsNeedDisplayInShape) {
+    CControl *control = controlOf(c.args.ptr());
+    c.args.ptr();
+    const bool needs = c.args.u32() & 0xff;
+    if (!control || !control->view) return c.ret(uint32_t(kControlNotFound));
+    __block NSArray<NSView *> *inside = nil;
+    NSView *view = (NSView *)control->view;
+    if (needs) {
+        queueOwnDraw(control);
+        runOnMainThread(^{
+            NSMutableArray<NSView *> *all = [NSMutableArray arrayWithObject:view];
+            for (NSUInteger i = 0; i < all.count; i++) [all addObjectsFromArray:all[i].subviews];
+            for (NSView *v in all) v.needsDisplay = YES;
+            inside = [all copy];
+        });
+        for (NSView *v in inside)
+            if (auto it = controlByView.find((void *)v); it != controlByView.end() && it->second != control) queueOwnDraw(it->second);
+        [inside release];
+    }
+    c.ret(0);
+}
+B32_THUNK(_HISliderSetTickMarkCount) {
+    CControl *control = controlOf(c.args.ptr());
+    const uint32_t count = c.args.u32();
+    NSView *view = control ? (NSView *)control->view : nil;
+    if ([view isKindOfClass:[NSSlider class]]) runOnMainThread(^{ ((NSSlider *)view).numberOfTickMarks = NSInteger(count); });
     c.ret(control ? 0 : uint32_t(kControlNotFound));
 }
 // OSStatus HIViewNewTrackingArea(HIViewRef, HIShapeRef, HIViewTrackingAreaID (UInt64), HIViewTrackingAreaRef *) and
@@ -4003,6 +4063,27 @@ B32_THUNK(_GetWindowGreatestAreaDevice) {
     if (bounds) writeRect(c, bounds, NSMakeRect(0, 0, screen.size.width, screen.size.height));
     c.ret(0);
 }
+// OSStatus HIWindowGetGreatestAreaDisplay(WindowRef, WindowRegionCode, HICoordinateSpace, CGDirectDisplayID *, HIRect *): the same, as a display.
+B32_THUNK(_HIWindowGetGreatestAreaDisplay) {
+    for (int i = 0; i < 3; i++) c.args.u32();
+    const GuestAddr display = c.args.ptr(), bounds = c.args.ptr();
+    if (display) c.mem.write<uint32_t>(display, CGMainDisplayID());
+    const NSRect screen = NSScreen.screens.firstObject.frame;
+    const float r[4] = {0, 0, float(screen.size.width), float(screen.size.height)};
+    if (bounds) c.mem.writeArray<float>(bounds, r, 4);
+    c.ret(0);
+}
+// OSStatus HIViewSimulateClick(HIViewRef, HIViewPartCode, UInt32 modifiers, HIViewPartCode *): a press of a button's view, with its action.
+B32_THUNK(_HIViewSimulateClick) {
+    CControl *control = controlOf(c.args.ptr());
+    const uint32_t part = c.args.u32();
+    c.args.u32();
+    const GuestAddr out = c.args.ptr();
+    NSView *view = control ? (NSView *)control->view : nil;
+    if ([view isKindOfClass:[NSButton class]]) runOnMainThread(^{ [(NSButton *)view performClick:nil]; });
+    if (out) c.mem.write<int16_t>(out, int16_t(control ? part : 0));
+    c.ret(control ? 0 : uint32_t(kControlNotFound));
+}
 // void MoveWindow(WindowRef, short h, short v, Boolean front): the content's top left to (h, v) on the screen.
 namespace {
 void sendBoundsChanged(Call &c, CWindow *w, NSRect before);
@@ -4167,7 +4248,32 @@ NSRect sendBoundsEvent(Call &c, CWindow *w, uint32_t kind, NSRect before, NSRect
     return chosen;
 }
 NSRect sendBoundsChanging(Call &c, CWindow *w, NSRect before, NSRect proposed) { return sendBoundsEvent(c, w, 26, before, proposed); }
-void sendBoundsChanged(Call &c, CWindow *w, NSRect before) { sendBoundsEvent(c, w, 27, before, globalBounds(w)); }
+void sendBoundsChanged(Call &c, CWindow *w, NSRect before) {
+    w->knownBounds = globalBounds(w);
+    sendBoundsEvent(c, w, 27, before, w->knownBounds);
+}
+// A size the program did not set: the person drags an edge or presses the green button, or AppKit makes a window smaller than its screen as it shows
+// (Switch asks for 890 points on a screen of 900). The program is sent kEventWindowBoundsChanged, as the Window Manager's resize did, and places its
+// controls again.
+void noteWindowSized(NSWindow *ns) {
+    if (programMoving || sendingBounds) return;
+    for (auto &[handle, w] : windows) {
+        if (w->window != ns) continue;
+        if (!NSIsEmptyRect(w->fullScreenFrom) || w->window == coveringWindow) return;
+        w->hostFrame = ns.frame;  // its new place on the desk, which stays where it is
+        const NSRect before = w->knownBounds, now = globalBounds(w);
+        w->knownBounds = now;
+        if (NSIsEmptyRect(before) || NSEqualSizes(before.size, now.size)) return;
+        if (getenv("B32_TRACE_WINDOWS")) log("window 0x%08x sized %g x %g -> %g x %g", handle, before.size.width, before.size.height, now.size.width, now.size.height);
+        Runtime &rt = runtime();
+        Cpu &cpu = Runtime::threadCpu();
+        Call c{rt, cpu, rt.mem(), rt.heap(), Args(cpu), "kEventWindowBoundsChanged"};
+        b32::appkit::syncWindowPort(rt, handle);
+        sendBoundsChanged(c, w, before);
+        if (windowOf(handle) == w) placeChanged(w, before);
+        return;
+    }
+}
 }
 // OSStatus HIWindowSetBounds(WindowRef, WindowRegionCode, HICoordinateSpace, const HIRect *) and HIWindowGetBounds(..., HIRect
 // *) (10.5): SetWindowBounds and GetWindowBounds with floats.
@@ -5374,6 +5480,20 @@ B32_THUNK(_HIViewGetNextView) {
     uint32_t next = at == NSNotFound ? 0 : controlAmong(siblings, at + 1);
     [siblings release];
     c.ret(next);
+}
+B32_THUNK(_HIViewGetPreviousView) {
+    CControl *control = controlOf(c.args.ptr());
+    if (!control || !control->view) return c.ret(0);
+    __block NSArray<NSView *> *siblings = nil;
+    NSView *view = (NSView *)control->view;
+    runOnMainThread(^{ siblings = [view.superview.subviews copy]; });
+    uint32_t before = 0;
+    for (NSView *v in siblings) {
+        if (v == view) break;
+        if (auto it = controlByView.find((void *)v); it != controlByView.end()) before = it->second->handle;
+    }
+    [siblings release];
+    c.ret(before);
 }
 // Boolean HIViewIsVisible(HIViewRef): shown, with its window, as HIView.h has it ("the view and all its ancestors").
 B32_THUNK(_HIViewIsVisible) {
@@ -7073,6 +7193,12 @@ void showMenuBar() {
             top.submenu = menu->menu;
             [bar addItem:top];
         }
+        // AppKit adds Start Dictation and Emoji & Symbols to an Edit menu each time a menu bar is set, and a Carbon program's bar is set for every
+        // change. Switch had each of them five times. A Carbon program had neither item in Mac OS X.
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            [NSUserDefaults.standardUserDefaults registerDefaults:@{@"NSDisabledDictationMenuItem" : @YES, @"NSDisabledCharacterPaletteMenuItem" : @YES}];
+        });
         NSApp.mainMenu = bar;
         menuBarShown = true;
         // A program sets its menu bar before the application has finished launching, and the launch puts a menu
@@ -7573,6 +7699,7 @@ B32_THUNK(_GetMenu) {
 // and answer noErr (MrBriscola sets its window's when a hand is played).
 B32_THUNK(_HMSetWindowHelpContent) { c.ret(0); }
 B32_THUNK(_HMSetControlHelpContent) { c.ret(0); }
+B32_THUNK(_HMGetControlHelpContent) { c.ret(uint32_t(-50)); }  // none is kept
 B32_THUNK(_HMSetMenuItemHelpContent) { c.ret(0); }
 // The rest of the tag settings (MacHelp.h): HMSetTagDelay(Duration) kept for HMGetTagDelay(Duration *);
 // HMSetHelpTagsDisplayed(Boolean) kept for HMAreHelpTagsDisplayed(); HMDisplayTag, HMHideTag, HMHideTagWithOptions
@@ -10204,6 +10331,18 @@ NSRect portOnScreen(CWindow *w) {
     return NSOffsetRect(globalBounds(w), -st.originH, -st.originV);
 }
 }  // namespace
+// SInt16 GetMenuWidth(MenuRef), GetMenuHeight(MenuRef): AppKit's size of the menu.
+namespace {
+NSSize menuSize(GuestAddr handle) {
+    CMenu *m = menuOf(handle);
+    if (!m || !m->menu) return NSZeroSize;
+    __block NSSize size = NSZeroSize;
+    runOnMainThread(^{ size = m->menu.size; });
+    return size;
+}
+}  // namespace
+B32_THUNK(_GetMenuWidth) { c.ret(uint32_t(int32_t(std::ceil(menuSize(c.args.ptr()).width)))); }
+B32_THUNK(_GetMenuHeight) { c.ret(uint32_t(int32_t(std::ceil(menuSize(c.args.ptr()).height)))); }
 // void CalcMenuSize(MenuRef): AppKit sizes its menus.
 B32_THUNK(_CalcMenuSize) { c.args.ptr(); }
 B32_THUNK(_TickCount) { c.ret(uint32_t(NSProcessInfo.processInfo.systemUptime * 60)); }
@@ -11161,6 +11300,83 @@ GuestAddr delegateTarget(CToolbar *toolbar) {
     }
     return toolbar->target;
 }
+}  // namespace
+// An item's view that the program draws and that no window's content holds: an icon control with a kEventControlDraw handler (the NCH programs' buttons
+// with a menu). AppKit draws it, with its context for kEventParamCGContextRef, and a press in it goes through kEventControlHitTest,
+// kEventControlClick and, released inside, kEventControlHit.
+@interface B32ToolbarPane : NSView
+@property(nonatomic) GuestAddr control;
+@property(nonatomic) int16_t pressed;
+@end
+@implementation B32ToolbarPane
+- (BOOL)isFlipped { return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+// GetControlOwner's window for it is the one with the toolbar.
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    CControl *control = controlOf(self.control);
+    if (!control || !self.window) return;
+    for (auto &[handle, w] : windows)
+        if (w->window == self.window) control->window = w;
+}
+- (int32_t)send:(uint32_t)kind at:(NSPoint)where part:(int16_t *)part event:(NSEvent *)event {
+    CControl *control = controlOf(self.control);
+    if (!control || !control->target) return kEventNotHandled;
+    Runtime &rt = runtime();
+    GuestAddr sent = makeEvent(rt, kClassControl, kind);
+    setParam<uint32_t>(sent, kDirectObject, control->handle);
+    if (event) {
+        setPoint(sent, kMouseLocationParam, where.x, where.y);
+        setParam<uint32_t>(sent, kModifiersParam, carbonModifiers(event.modifierFlags));
+        setParam<uint16_t>(sent, kMouseButtonParam, uint16_t(event.buttonNumber + 1));
+        setParam<uint32_t>(sent, kClickCountParam, uint32_t(event.clickCount));
+    }
+    if (part) setParam<int16_t>(sent, fourCC("cprt"), *part);
+    const int32_t result = dispatchTo(sent, control->target);
+    if (part)
+        if (auto &bytes = events[sent]->params[fourCC("cprt")]; bytes.size() >= 2) {
+            int16_t value;
+            std::memcpy(&value, bytes.data(), 2);
+            *part = int16_t(GuestMemory::inGuestOrder(value));
+        }
+    releaseEvent(rt, sent);
+    return result;
+}
+- (void)drawRect:(NSRect)dirty {
+    CControl *control = controlOf(self.control);
+    CGContextRef context = NSGraphicsContext.currentContext.CGContext;
+    if (!control || !control->target || !context) return;
+    Runtime &rt = runtime();
+    GuestAddr event = makeEvent(rt, kClassControl, 4);
+    setParam<uint32_t>(event, kDirectObject, control->handle);
+    setParam<uint32_t>(event, fourCC("cntx"), rt.bridge().toGuest((id)context));
+    CGContextSaveGState(context);
+    dispatchTo(event, control->target);
+    CGContextRestoreGState(context);
+    releaseEvent(rt, event);
+}
+// The part under a point: the program's answer, or the icon control's one part, kControlIconPart (7).
+- (int16_t)partAt:(NSPoint)at event:(NSEvent *)event {
+    int16_t part = 0;
+    return [self send:3 at:at part:&part event:event] == kEventNotHandled || !part ? 7 : part;
+}
+- (void)mouseDown:(NSEvent *)event {
+    const NSPoint at = [self convertPoint:event.locationInWindow fromView:nil];
+    int16_t part = [self partAt:at event:event];
+    self.pressed = 0;
+    if ([self send:13 at:at part:&part event:event] == kEventNotHandled) self.pressed = [self partAt:at event:event];
+    self.needsDisplay = YES;
+}
+- (void)mouseUp:(NSEvent *)event {
+    const NSPoint at = [self convertPoint:event.locationInWindow fromView:nil];
+    const bool pressed = self.pressed != 0;
+    int16_t part = pressed ? [self partAt:at event:event] : 0;  // the program marks its button up when the pointer is off it
+    self.pressed = 0;
+    if (part && NSPointInRect(at, self.bounds)) [self send:1 at:at part:&part event:event];
+    self.needsDisplay = YES;
+}
+@end
+namespace {
 // An item is asked once for a view of its own (kEventToolbarItemCreateCustomView, its control in
 // kEventParamControlRef), on the program's thread before AppKit asks the delegate on the main thread: REALbasic's
 // search field item, Zoltan!'s question box.
@@ -11170,8 +11386,20 @@ void askForCustomView(Call &c, CToolbarItem *item) {
     GuestAddr event = makeEvent(c.rt, kClassToolbarItem, kToolbarItemCreateCustomView);
     setParam<uint32_t>(event, kParamToolbarItem, item->handle);
     if (dispatchTo(event, item->target) == kNoErr)
-        if (CControl *control = controlOf(eventParam32(event, fourCC("ctrl"))); control && control->view)
+        if (CControl *control = controlOf(eventParam32(event, fourCC("ctrl"))); control && control->view) {
+            NSView *view = (NSView *)control->view;
+            if ([view isMemberOfClass:[B32CarbonPane class]] && hasOwnDrawHandler(control)) {
+                runOnMainThread(^{
+                    B32ToolbarPane *pane = [[B32ToolbarPane alloc] initWithFrame:view.frame];
+                    pane.control = control->handle;
+                    controlByView.erase((void *)control->view);
+                    controlByView[(void *)pane] = control;
+                    [(NSView *)control->view release];
+                    control->view = pane;
+                });
+            }
             item->customView = [control->view retain];
+        }
     releaseEvent(c.rt, event);
 }
 // An item for an identifier, from the delegate or, for the standard spaces and separator, made here.
@@ -12246,6 +12474,32 @@ B32_THUNK(_TXNDataSize) {
     __block NSUInteger length = 0;
     if (view) runOnMainThread(^{ length = view.string.length; });
     c.ret(uint32_t(length * 2));
+}
+// Boolean TXNCanUndoAction(TXNObject, CFStringRef *name), TXNCanRedoAction, void TXNUndo(TXNObject), TXNRedo, OSStatus TXNClearUndo: the text view's undo manager.
+// void TXNUpdate(TXNObject): AppKit draws the view.
+namespace {
+void canUndo(Call &c, bool redo) {
+    NSTextView *view = hiText(c.args.ptr());
+    if (GuestAddr name = c.args.ptr()) c.mem.write<uint32_t>(name, 0);
+    __block bool can = false;
+    if (view) runOnMainThread(^{ can = redo ? view.undoManager.canRedo : view.undoManager.canUndo; });
+    c.ret(can ? 1 : 0);
+}
+}  // namespace
+B32_THUNK(_TXNCanUndoAction) { canUndo(c, false); }
+B32_THUNK(_TXNCanRedoAction) { canUndo(c, true); }
+B32_THUNK(_TXNUndo) {
+    if (NSTextView *view = hiText(c.args.ptr())) runOnMainThread(^{ [view.undoManager undo]; });
+}
+B32_THUNK(_TXNRedo) {
+    if (NSTextView *view = hiText(c.args.ptr())) runOnMainThread(^{ [view.undoManager redo]; });
+}
+B32_THUNK(_TXNClearUndo) {
+    if (NSTextView *view = hiText(c.args.ptr())) runOnMainThread(^{ [view.undoManager removeAllActions]; });
+    c.ret(0);
+}
+B32_THUNK(_TXNUpdate) {
+    if (NSTextView *view = hiText(c.args.ptr())) runOnMainThread(^{ view.needsDisplay = YES; });
 }
 // OSStatus TXNGetLineCount(TXNObject, ItemCount *): lines as the text's line breaks divide it.
 B32_THUNK(_TXNGetLineCount) {

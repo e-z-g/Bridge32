@@ -1020,6 +1020,46 @@ B32_THUNK(_CGDataProviderCreate) {
     c.ret(c.rt.bridge().toGuest((id)CGDataProviderCreateWithCFData((CFDataRef)data)));
 }
 
+// CGDataConsumerRef CGDataConsumerCreate(void *info, const CGDataConsumerCallbacks *): { size_t putBytes(info, const void *, size_t), void
+// releaseConsumer(info) }. The bytes reach the guest's putBytes in pieces of 64 KB or less (VideoPad).
+namespace {
+struct GuestConsumer {
+    Runtime *rt;
+    GuestAddr info, put, release;
+};
+constexpr uint32_t kConsumerChunk = 65536;
+}  // namespace
+B32_THUNK(_CGDataConsumerCreate) {
+    GuestAddr info = c.args.ptr(), callbacks = c.args.ptr();
+    if (!callbacks) return c.ret(0);
+    auto *g = new GuestConsumer{&c.rt, info, c.mem.read<uint32_t>(callbacks), c.mem.read<uint32_t>(callbacks + 4)};
+    static const CGDataConsumerCallbacks hostCallbacks = {
+        [](void *p, const void *data, size_t count) -> size_t {
+            auto *g = static_cast<GuestConsumer *>(p);
+            if (!g->put) return 0;
+            const GuestAddr buffer = g->rt->heap().alloc(kConsumerChunk, 16);
+            size_t done = 0;
+            while (done < count) {
+                const uint32_t piece = uint32_t(std::min<size_t>(count - done, kConsumerChunk));
+                g->rt->mem().copyIn(buffer, static_cast<const uint8_t *>(data) + done, piece);
+                const uint32_t took = uint32_t(Runtime::threadCpu().call(g->put, {g->info, buffer, piece}));
+                done += std::min(took, piece);
+                if (took < piece) break;
+            }
+            g->rt->heap().free(buffer);
+            return done;
+        },
+        [](void *p) {
+            auto *g = static_cast<GuestConsumer *>(p);
+            if (g->release) Runtime::threadCpu().call(g->release, {g->info});
+            delete g;
+        },
+    };
+    c.ret(c.rt.bridge().toGuest((id)CGDataConsumerCreate(g, &hostCallbacks)));
+}
+// const CGFloat *CGImageGetDecode(CGImageRef): 0, the default mapping of an image's samples.
+B32_THUNK(_CGImageGetDecode) { c.ret(0); }
+
 // bool CGFontGetGlyphAdvances(CGFontRef, const CGGlyph glyphs[], size_t count, int advances[]):
 // 16-bit glyphs in, 32-bit advances out, in the guest's byte order.
 B32_THUNK(_CGFontGetGlyphAdvances) {
@@ -1413,6 +1453,56 @@ B32_THUNK(_vImageBoxConvolve_ARGB8888) {
                                                      kernelHeight, kernelWidth,
                                                      background ? c.mem.ptr<uint8_t>(background) : nullptr, flags);
     c.ret(uint32_t(int32_t(result)));
+}
+
+// The rest of vImage that the NCH programs (Switch, VideoPad) call: (src, dest, flags) with the scalars of each between. The calls' temporary
+// buffers are made by vImage itself here.
+B32_THUNK(_vImageScale_ARGB8888) {
+    vImage_Buffer src = imageBuffer(c, c.args.ptr()), dest = imageBuffer(c, c.args.ptr());
+    c.args.ptr();
+    const vImage_Flags flags = c.args.u32();
+    c.ret(flags & kvImageGetTempBufferSize ? 16u : uint32_t(int32_t(vImageScale_ARGB8888(&src, &dest, nullptr, flags))));
+}
+B32_THUNK(_vImageHorizontalReflect_ARGB8888) {
+    vImage_Buffer src = imageBuffer(c, c.args.ptr()), dest = imageBuffer(c, c.args.ptr());
+    c.ret(uint32_t(int32_t(vImageHorizontalReflect_ARGB8888(&src, &dest, c.args.u32()))));
+}
+B32_THUNK(_vImageVerticalReflect_ARGB8888) {
+    vImage_Buffer src = imageBuffer(c, c.args.ptr()), dest = imageBuffer(c, c.args.ptr());
+    c.ret(uint32_t(int32_t(vImageVerticalReflect_ARGB8888(&src, &dest, c.args.u32()))));
+}
+B32_THUNK(_vImageRotate90_ARGB8888) {
+    vImage_Buffer src = imageBuffer(c, c.args.ptr()), dest = imageBuffer(c, c.args.ptr());
+    const uint8_t turns = uint8_t(c.args.u32());
+    const GuestAddr background = c.args.ptr();
+    const Pixel_8888 none = {0, 0, 0, 0};
+    c.ret(uint32_t(int32_t(vImageRotate90_ARGB8888(&src, &dest, turns, background ? c.mem.ptr<uint8_t>(background) : none, c.args.u32()))));
+}
+B32_THUNK(_vImageRotate_ARGB8888) {
+    vImage_Buffer src = imageBuffer(c, c.args.ptr()), dest = imageBuffer(c, c.args.ptr());
+    c.args.ptr();
+    const float angle = c.args.f32();
+    const GuestAddr background = c.args.ptr();
+    const vImage_Flags flags = c.args.u32();
+    const Pixel_8888 none = {0, 0, 0, 0};
+    c.ret(flags & kvImageGetTempBufferSize
+              ? 16u
+              : uint32_t(int32_t(vImageRotate_ARGB8888(&src, &dest, nullptr, angle, background ? c.mem.ptr<uint8_t>(background) : none, flags))));
+}
+B32_THUNK(_vImageConvert_RGB888toARGB8888) {
+    vImage_Buffer rgb = imageBuffer(c, c.args.ptr());
+    const GuestAddr alphaAt = c.args.ptr();
+    vImage_Buffer alpha = imageBuffer(c, alphaAt);
+    const Pixel_8 value = Pixel_8(c.args.u32());
+    vImage_Buffer dest = imageBuffer(c, c.args.ptr());
+    const bool premultiply = (c.args.u32() & 0xFF) != 0;
+    c.ret(uint32_t(int32_t(vImageConvert_RGB888toARGB8888(&rgb, alphaAt ? &alpha : nullptr, value, &dest, premultiply, c.args.u32()))));
+}
+B32_THUNK(_vImageOverwriteChannelsWithScalar_ARGB8888) {
+    const Pixel_8 value = Pixel_8(c.args.u32());
+    vImage_Buffer src = imageBuffer(c, c.args.ptr()), dest = imageBuffer(c, c.args.ptr());
+    const uint8_t channels = uint8_t(c.args.u32());
+    c.ret(uint32_t(int32_t(vImageOverwriteChannelsWithScalar_ARGB8888(value, &src, &dest, channels, c.args.u32()))));
 }
 
 // --- more colors, rects, paths and images ----------------------------------------------------

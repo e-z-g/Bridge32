@@ -2641,3 +2641,7 @@ B32_THUNK(_QTTimeFromString) {
     c.mem.write<int32_t>(out + 8, int32_t(scale));
     c.mem.write<uint32_t>(out + 12, 0);
 }
+// void ClearMoviesStickyError(void), OSErr EnterMoviesOnThread(UInt32 flags), OSErr ExitMoviesOnThread(void): a movie belongs to no thread here.
+B32_THUNK(_ClearMoviesStickyError) {}
+B32_THUNK(_EnterMoviesOnThread) { c.ret(0); }
+B32_THUNK(_ExitMoviesOnThread) { c.ret(0); }

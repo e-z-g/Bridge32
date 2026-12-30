@@ -589,6 +589,8 @@ std::string b32::hostShellCommand(const std::string &command) {
                 if (ch == quote) quote = 0;
                 else if (quote == '"' && ch == '\\' && i + 1 < command.size()) word += command[++i];
                 else word += ch;
+            } else if (ch == '\\' && i + 1 < command.size()) {
+                word += command[++i];
             } else if (ch == '\'' || ch == '"') {
                 quote = ch;
             } else if (ch == ' ' || ch == '\t' || ch == ';' || ch == '|' || ch == '&' || ch == '<' || ch == '>') {
@@ -613,7 +615,37 @@ std::string b32::hostShellCommand(const std::string &command) {
     if (path.empty() || !runsAsGuest(path)) return command;
     if (traceSpawn) log("shell runs %s", path.c_str());
     // The original word stays, as the program's argv[0].
-    return command.substr(0, start) + shellQuoted(launcher()) + " --b32-exec " + shellQuoted(path) + " " + command.substr(start);
+    // B32_QUIET: Bridge32's log lines stay out of the program's stderr, which the command may read (VideoSpec's ffprobe with 2>&1).
+    return command.substr(0, start) + "B32_QUIET=1 " + shellQuoted(launcher()) + " --b32-exec " + shellQuoted(path) + " " + command.substr(start);
+}
+
+// Each command of a shell script (parted by ; | & a new line or a bracket outside quotes) as hostShellCommand gives it.
+std::string b32::hostShellScript(const std::string &script) {
+    std::string out, piece;
+    char quote = 0;
+    auto flush = [&] {
+        out += hostShellCommand(piece);
+        piece.clear();
+    };
+    for (size_t i = 0; i < script.size(); i++) {
+        const char ch = script[i];
+        if (quote) {
+            piece += ch;
+            if (ch == quote) quote = 0;
+            else if (quote == '"' && ch == '\\' && i + 1 < script.size()) piece += script[++i];
+        } else if (ch == '\\' && i + 1 < script.size()) {
+            piece += ch, piece += script[++i];
+        } else if (ch == '\'' || ch == '"') {
+            quote = ch, piece += ch;
+        } else if (ch == ';' || ch == '|' || ch == '&' || ch == '\n' || ch == '\r' || ch == '(' || ch == ')' || ch == '`') {
+            flush();
+            out += ch;
+        } else {
+            piece += ch;
+        }
+    }
+    flush();
+    return out;
 }
 
 void b32::beginForkChild(Call &c, std::function<void(Call &, uint32_t pid)> resumeParent) {

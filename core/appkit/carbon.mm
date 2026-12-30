@@ -2492,6 +2492,50 @@ B32_THUNK(_GetThemeTextDimensions) {
     if (baselineOut) c.mem.write<int16_t>(baselineOut, int16_t(std::lround(font.ascender - height)));
     c.ret(0);
 }
+// OSStatus DrawThemeTextBox(CFStringRef, ThemeFontID, ThemeDrawState, Boolean wrap, const Rect *box, SInt16 just, CGContextRef): the text in the theme's
+// font, into the context given (its y runs down) or the current port. just: 0 left, 1 centered, -1 right. SetThemeTextColor sets the port's color
+// for it, which is the theme's black or gray here by the draw state (0 is inactive).
+B32_THUNK(_SetThemeTextColor) { c.ret(0); }
+B32_THUNK(_DrawThemeTextBox) {
+    NSString *text = (NSString *)c.rt.bridge().toHost(c.args.ptr());
+    const int16_t id = int16_t(c.args.u32());
+    const uint32_t state = c.args.u32();
+    const bool wrap = (c.args.u32() & 0xff) != 0;
+    const GuestAddr box = c.args.ptr();
+    const int16_t just = int16_t(c.args.u32());
+    CGContextRef context = (CGContextRef)c.rt.bridge().toHost(c.args.ptr());
+    if (![text isKindOfClass:[NSString class]] || !box) return c.ret(uint32_t(-50));
+    const int16_t top = c.mem.read<int16_t>(box), left = c.mem.read<int16_t>(box + 2), bottom = c.mem.read<int16_t>(box + 4), right = c.mem.read<int16_t>(box + 6);
+    GuestAddr slot = 0;
+    const GuestAddr port = b32::appkit::currentQuickDrawPort();
+    CGFloat height = 0;
+    if (!context) {
+        slot = c.heap.calloc(1, 16);
+        if (c.cpu.call(c.rt.thunks().stubFor("_QDBeginCGContext"), {port, slot}) == 0) context = (CGContextRef)c.rt.bridge().toHost(c.mem.read<uint32_t>(slot));
+        c.cpu.call(c.rt.thunks().stubFor("_GetPortBounds"), {port, slot + 4});
+        height = c.mem.read<int16_t>(slot + 8);
+    }
+    if (context) {
+        const double size = themeFontSize(id);
+        NSMutableParagraphStyle *style = [[[NSMutableParagraphStyle alloc] init] autorelease];
+        style.alignment = just == 1 ? NSTextAlignmentCenter : just == -1 ? NSTextAlignmentRight : NSTextAlignmentLeft;
+        style.lineBreakMode = wrap ? NSLineBreakByWordWrapping : NSLineBreakByTruncatingTail;
+        NSDictionary *look = @{NSFontAttributeName : id == 2 || id == 4 ? [NSFont boldSystemFontOfSize:size] : [NSFont systemFontOfSize:size],
+                               NSForegroundColorAttributeName : state ? NSColor.blackColor : NSColor.grayColor, NSParagraphStyleAttributeName : style};
+        CGContextSaveGState(context);
+        if (slot) CGContextTranslateCTM(context, 0, height), CGContextScaleCTM(context, 1, -1);
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:context flipped:YES];
+        [text drawWithRect:NSMakeRect(left, top, right - left, bottom - top) options:NSStringDrawingUsesLineFragmentOrigin attributes:look];
+        [NSGraphicsContext restoreGraphicsState];
+        CGContextRestoreGState(context);
+    }
+    if (slot) {
+        c.cpu.call(c.rt.thunks().stubFor("_QDEndCGContext"), {port, slot});
+        c.heap.free(slot);
+    }
+    c.ret(0);
+}
 // TextEncoding GetApplicationTextEncoding(void): Mac Roman (kTextEncodingMacRoman 0), an English system's.
 B32_THUNK(_GetApplicationTextEncoding) { c.ret(0); }
 // short FontScript(void): the current font's script, Roman (smRoman 0).

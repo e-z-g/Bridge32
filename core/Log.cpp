@@ -2,6 +2,11 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <crt_externs.h>
+#include <fcntl.h>
+#include <string>
 #include <unistd.h>
 
 namespace b32 {
@@ -13,7 +18,16 @@ namespace {
 // 256's crash was in ~/Library/Logs/Unity/Player.log, not in the run's log.
 FILE *out() {
     static FILE *file = [] {
-        int fd = dup(STDERR_FILENO);
+        int fd = -1;
+        // B32_CHILD_LOGS=folder: a program started by another (--b32-exec) logs to a file there, as its stderr may lead nowhere (a script's 2>/dev/null).
+        if (const char *folder = getenv("B32_CHILD_LOGS"))
+            if (char **argv = *_NSGetArgv(); *_NSGetArgc() > 2 && !std::strcmp(argv[1], "--b32-exec")) {
+                const char *slash = std::strrchr(argv[2], '/');
+                const std::string path = std::string(folder) + "/" + (slash ? slash + 1 : argv[2]) + "-" + std::to_string(getpid()) + ".log";
+                fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            }
+        if (fd < 0 && getenv("B32_QUIET")) fd = open("/dev/null", O_WRONLY);  // started by a shell command (hostShellCommand)
+        if (fd < 0) fd = dup(STDERR_FILENO);
         FILE *f = fd >= 0 ? fdopen(fd, "w") : nullptr;
         if (!f) return stderr;
         setvbuf(f, nullptr, _IONBF, 0);

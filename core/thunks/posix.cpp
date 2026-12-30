@@ -2325,3 +2325,24 @@ void shmControl(Call &c, bool unix2003) {
 }  // namespace
 B32_THUNK(_shmctl) { shmControl(c, false); }
 B32_THUNK(_shmctl$UNIX2003) { shmControl(c, true); }
+
+// int tgetent(char *bp, const char *name), tgetnum(const char *id), tgetflag, char *tgetstr(const char *id, char **area), tgoto, int tputs(const char *, int, int
+// (*)(int)) (termcap in libncurses): no terminal is described, -1 for "no database". A guest's output is a pipe or a log (VideoSpec's mplayer).
+B32_THUNK(_tgetent) { c.ret(uint32_t(-1)); }
+B32_THUNK(_tgetnum) { c.ret(uint32_t(-1)); }
+B32_THUNK(_tgetflag) { c.ret(0); }
+B32_THUNK(_tgetstr) { c.ret(0); }
+B32_THUNK(_tgoto) { c.ret(0); }
+B32_THUNK(_tputs) { c.ret(0); }
+// void *memccpy(void *to, const void *from, int byte, size_t count): copied up to and with the byte, and the place after it, or 0.
+B32_THUNK(_memccpy) {
+    const GuestAddr to = c.args.ptr(), from = c.args.ptr();
+    const uint8_t byte = uint8_t(c.args.u32());
+    const uint32_t count = c.args.u32();
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t v = c.mem.read<uint8_t>(from + i);
+        c.mem.write<uint8_t>(to + i, v);
+        if (v == byte) return c.ret(to + i + 1);
+    }
+    c.ret(0);
+}

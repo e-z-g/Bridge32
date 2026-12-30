@@ -2982,3 +2982,19 @@ void registerLocaleDefaults() {
     }
 }
 }  // namespace b32::appkit
+
+// void DRNotificationCenterAddObserver(DRNotificationCenterRef, observer, callback, CFStringRef name, DRTypeRef object), and RemoveObserver: no disc recorder
+// comes or goes here, so nothing is posted (Switch). IOReturn IODeregisterForSystemPower(io_object_t *), IOCancelPowerChange(io_connect_t, long).
+B32_THUNK(_DRNotificationCenterAddObserver) {}
+B32_THUNK(_DRNotificationCenterRemoveObserver) {}
+B32_THUNK(_IODeregisterForSystemPower) { c.ret(0); }
+B32_THUNK(_IOCancelPowerChange) { c.ret(0); }
+// int getgroups(int count, gid_t list[])
+B32_THUNK(_getgroups) {
+    const int32_t count = c.args.i32();
+    const GuestAddr list = c.args.ptr();
+    gid_t groups[NGROUPS_MAX];
+    const int n = getgroups(NGROUPS_MAX, groups);
+    if (count > 0 && list) for (int i = 0; i < std::min(n, count); i++) c.mem.write<uint32_t>(list + uint32_t(i) * 4, groups[i]);
+    c.ret(uint32_t(count > 0 ? std::min(n, count) : n));
+}

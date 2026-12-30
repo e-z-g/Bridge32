@@ -272,9 +272,40 @@ B32_THUNK(_AudioComponentInstanceDispose) {
 // The old Component Manager's names for the same thing, with the same shapes: Component
 // FindNextComponent(Component, ComponentDescription *) (whose description is AudioComponentDescription's),
 // OSErr OpenAComponent(Component, ComponentInstance *), OSErr CloseComponent(ComponentInstance).
+//
+// QuickTime's components come after the sound units: picture decoders ('imdc') for the formats this Mac plays through AVFoundation or that are drawn here,
+// movie importers ('eat ') for the files NewMovieFromFile opens, and graphics importers ('grip') for the ones ImageIO reads. They can be found and described,
+// and not opened by their Component. VideoSpec's analysis ends with an error when its list of components has none of a kind.
+namespace {
+struct QuickTimeComponent {
+    uint32_t type, subtype, maker;
+    const char *name;
+};
+constexpr QuickTimeComponent kQuickTime[] = {
+    {'imdc', 'avc1', 'appl', "H.264 Decoder"}, {'imdc', 'mp4v', 'appl', "MPEG-4 Video Decompressor"}, {'imdc', 'jpeg', 'appl', "Apple Photo - JPEG"},
+    {'imdc', 'png ', 'appl', "Apple PNG"}, {'imdc', 'raw ', 'appl', "Apple None"}, {'imdc', 'apch', 'appl', "Apple ProRes 422 (HQ)"},
+    {'imdc', 'apcn', 'appl', "Apple ProRes 422"}, {'imdc', 'apcs', 'appl', "Apple ProRes 422 (LT)"}, {'imdc', 'apco', 'appl', "Apple ProRes 422 (Proxy)"},
+    {'imdc', 'ap4h', 'appl', "Apple ProRes 4444"}, {'eat ', 'mpg4', 'vide', "MPEG-4"}, {'eat ', 'MPG3', 'soun', "MP3"}, {'eat ', 'WAVE', 'soun', "Wave"},
+    {'eat ', 'AIFF', 'soun', "AIFF"}, {'eat ', 'M4A ', 'soun', "AAC Audio"}, {'eat ', 'Midi', 'musi', "Standard MIDI"}, {'grip', 'JPEG', 'appl', "JPEG"},
+    {'grip', 'PNGf', 'appl', "PNG"}, {'grip', 'TIFF', 'appl', "TIFF"}, {'grip', 'GIFf', 'appl', "GIF"}, {'grip', 'BMPf', 'appl', "BMP"},
+    {'grip', '8BPS', 'appl', "Photoshop"}};
+constexpr uint32_t kFirstQuickTime = 0x7E000001, kQuickTimeCount = sizeof kQuickTime / sizeof *kQuickTime;
+bool isQuickTime(uint32_t component) { return component >= kFirstQuickTime && component < kFirstQuickTime + kQuickTimeCount; }
+bool quickTimeType(uint32_t type) { return type == 'imdc' || type == 'eat ' || type == 'grip'; }
+uint32_t nextQuickTime(uint32_t after, const AudioComponentDescription &desc) {
+    for (uint32_t i = isQuickTime(after) ? after - kFirstQuickTime + 1 : 0; i < kQuickTimeCount; i++) {
+        const QuickTimeComponent &q = kQuickTime[i];
+        if ((!desc.componentType || desc.componentType == q.type) && (!desc.componentSubType || desc.componentSubType == q.subtype) &&
+            (!desc.componentManufacturer || desc.componentManufacturer == q.maker))
+            return kFirstQuickTime + i;
+    }
+    return 0;
+}
+}  // namespace
 B32_THUNK(_FindNextComponent) {
-    auto after = static_cast<AudioComponent>(hostPointer(c.cpu.arg(0)));
     AudioComponentDescription desc = ga::readDescription(c.mem, c.cpu.arg(1));
+    if (isQuickTime(c.cpu.arg(0)) || quickTimeType(desc.componentType)) return c.ret(nextQuickTime(c.cpu.arg(0), desc));
+    auto after = static_cast<AudioComponent>(hostPointer(c.cpu.arg(0)));
     // The Component Manager's 'sdev' (kSoundOutputDeviceType) and an old default output subtype are today's
     // output units; a mask of zero bits means "any".
     // AudioUnit version 1's description of the default output ('aunt', 'out ', 'def ': SDL 1.2's) is today's
@@ -285,6 +316,7 @@ B32_THUNK(_FindNextComponent) {
         desc.componentManufacturer = kAudioUnitManufacturer_Apple;
     }
     AudioComponent found = AudioComponentFindNext(after, &desc);
+    if (!found && !desc.componentType) return c.ret(nextQuickTime(0, desc));
     if (!found) log("FindNextComponent found nothing for '%.4s' '%.4s' '%.4s' flags %x mask %x", (char *)&desc.componentType,
                     (char *)&desc.componentSubType, (char *)&desc.componentManufacturer, desc.componentFlags, desc.componentFlagsMask);
     c.ret(found ? hostHandle(found) : 0);
@@ -332,6 +364,18 @@ B32_THUNK(_CloseComponent) {
 // OSErr GetComponentInfo(Component, ComponentDescription *, Handle name, Handle info, Handle icon): the
 // description; the handles are left as they are.
 B32_THUNK(_GetComponentInfo) {
+    if (const uint32_t component = c.cpu.arg(0); isQuickTime(component)) {
+        const QuickTimeComponent &d = kQuickTime[component - kFirstQuickTime];
+        if (GuestAddr out = c.cpu.arg(1)) ga::writeDescription(c.mem, out, {d.type, d.subtype, d.maker, 0, 0});
+        if (GuestAddr name = c.cpu.arg(2)) {
+            const uint32_t length = uint32_t(std::strlen(d.name));
+            c.cpu.call(c.rt.thunks().stubFor("_SetHandleSize"), {name, length + 1});
+            const GuestAddr at = c.mem.read<uint32_t>(name);
+            c.mem.write<uint8_t>(at, uint8_t(length));
+            c.mem.copyIn(at + 1, d.name, length);
+        }
+        return c.ret(0);
+    }
     auto component = static_cast<AudioComponent>(hostPointer(c.args.u32()));
     GuestAddr out = c.args.ptr();
     AudioComponentDescription desc = {};
@@ -1110,4 +1154,12 @@ B32_THUNK(_MusicEventIteratorGetEventInfo) {
         c.mem.write<uint32_t>(dataOut, copy);
     }
     c.ret(uint32_t(err));
+}
+
+// long CountComponents(ComponentDescription *): how many FindNextComponent goes through.
+B32_THUNK(_CountComponents) {
+    AudioComponentDescription desc = ga::readDescription(c.mem, c.cpu.arg(0));
+    uint32_t count = quickTimeType(desc.componentType) ? 0 : AudioComponentCount(&desc);
+    for (uint32_t q = nextQuickTime(0, desc); q; q = nextQuickTime(q, desc)) count++;
+    c.ret(count);
 }

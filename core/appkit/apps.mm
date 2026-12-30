@@ -242,8 +242,34 @@ B32_THUNK(_NSDrawNinePartImage) {
     NSDrawNinePartImage(frame, part[0], part[1], part[2], part[3], part[4], part[5], part[6], part[7], part[8],
                         NSCompositingOperation(operation), alpha, c.args.u32() & 0xff);
 }
-// AppleScript Studio's start (AppleScriptKit, gone from macOS). Its programs' scripts do not run here.
-B32_THUNK(_ASKInitialize) { c.ret(0); }
+// AppleScript Studio's start. macOS 27 has AppleScriptKit in full, though its headers are gone, and the compiled scripts in Contents/Resources/Scripts run in
+// this process: the framework connects them to the nib's objects, which are AppKit's here.
+//
+// AppleScript's do shell script is the event syso/exec, which the system's Standard Additions answer with /bin/sh. A tool of the program's own that is for
+// i386 alone (VideoSpec's ffprobe) does not start there, so this handler goes first, has such a tool run by Bridge32, and leaves the rest to them.
+namespace {
+OSErr shellScriptEvent(const AppleEvent *event, AppleEvent *, SRefCon) {
+    AEDesc text = {typeNull, nullptr};
+    if (AEGetParamDesc(event, keyDirectObject, typeUTF8Text, &text) == noErr) {
+        std::string script(size_t(AEGetDescDataSize(&text)), 0);
+        AEGetDescData(&text, script.data(), Size(script.size()));
+        AEDisposeDesc(&text);
+        const std::string changed = b32::hostShellScript(script);
+        static const bool trace = getenv("B32_TRACE_SPAWN") != nullptr;
+        if (trace) log("do shell script: %s", changed.c_str());
+        if (changed != script) AEPutParamPtr(const_cast<AppleEvent *>(event), keyDirectObject, typeUTF8Text, changed.data(), Size(changed.size()));
+    }
+    return errAEEventNotHandled;
+}
+}  // namespace
+B32_THUNK(_ASKInitialize) {
+    void *kit = dlopen("/System/Library/Frameworks/AppleScriptKit.framework/AppleScriptKit", RTLD_NOW);
+    auto initialize = reinterpret_cast<void (*)()>(kit ? dlsym(kit, "ASKInitialize") : nullptr);
+    log("AppleScriptKit: %s", initialize ? "the system's" : "not in this macOS, so the program's scripts do not run");
+    if (initialize) initialize();
+    AEInstallEventHandler('syso', 'exec', NewAEEventHandlerUPP(shellScriptEvent), 0, false);
+    c.ret(0);
+}
 
 // --- files, icons and Launch Services -----------------------------------------------------------
 
@@ -636,7 +662,6 @@ B32_THUNK(_MCActivate) { c.ret(0); }
 B32_THUNK(_QTVRGetQTVRTrack) { c.ret(0); }
 B32_THUNK(_SGDisposeChannel) { c.ret(0); }
 // long CountComponents(ComponentDescription *): none.
-B32_THUNK(_CountComponents) { c.ret(0); }
 // void GetMovieSelection(Movie, TimeValue *start, TimeValue *duration): nothing is selected.
 B32_THUNK(_GetMovieSelection) {
     c.args.ptr();

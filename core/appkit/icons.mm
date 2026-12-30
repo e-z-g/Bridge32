@@ -362,3 +362,9 @@ B32_THUNK(_IconRefToIconFamily) {
     if (out) c.mem.write<uint32_t>(out, handle);
     c.ret(handle ? 0u : uint32_t(-2582));  // noIconDataAvailableErr
 }
+
+// Boolean IsDataAvailableInIconRef(OSType iconKind, IconRef): an icon here has every size.
+B32_THUNK(_IsDataAvailableInIconRef) {
+    c.args.u32();
+    c.ret(b32::appkit::iconImage(c.args.ptr()) ? 1 : 0);
+}

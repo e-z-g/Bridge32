@@ -1566,6 +1566,9 @@ B32_THUNK(_localeconv) {
     c.ret(lconv);
 }
 
+// long double sinl(long double), cosl
+B32_THUNK(_sinl) { c.retF64(double(std::sin(c.args.longDouble()))); }
+B32_THUNK(_cosl) { c.retF64(double(std::cos(c.args.longDouble()))); }
 // long long llroundl(long double)
 B32_THUNK(_llroundl) { c.ret64(uint64_t(std::llround(c.args.longDouble()))); }
 // long double floorl, ceill, log10l(long double), powl(long double, long double) (architecture/i386/math.h): in
