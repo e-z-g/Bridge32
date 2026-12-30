@@ -6,6 +6,7 @@
 // What a game draws text with is real: a port's pen, colors and font, EraseRect,
 // and the text itself (ATSUDrawText, in ats.mm), into a GWorld's pixels.
 
+#include "core/appkit/moviewriter.h"
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
@@ -935,6 +936,8 @@ B32_THUNK(_OpenPicture) {
     b32::appkit::setCurrentPort(c.rt, world);
     c.ret(handle);
 }
+// PicHandle OpenCPicture(const OpenCPicParams *): the parameters begin with the picture's rectangle, and its resolution follows.
+B32_THUNK(_OpenCPicture) { thunk__OpenPicture(c); }
 B32_THUNK(_ClosePicture) {
     PictureRecording r;
     {
@@ -1997,6 +2000,7 @@ bool isScriptingComponent(GuestAddr instance) {
 
 const bool importerHookSet = [] {
     b32::closeComponentHook = [](GuestAddr instance) {
+        if (b32::appkit::closeCompressionComponent(instance)) return true;
         std::lock_guard guard(importersLock);
         if (dataHandlers.erase(instance) || scriptingComponents.erase(instance)) return true;
         Importer *imp = importerFor(instance);
@@ -2071,6 +2075,7 @@ B32_THUNK(_OpenDefaultComponent) {
     uint32_t type = c.args.u32(), subtype = c.args.u32();
     if (GuestAddr music = b32::openMusicComponent(c.rt, type)) return c.ret(music);
     if (type == kOSAComponentType && (subtype == 'ascr' || subtype == 0)) return c.ret(newScriptingComponent(c));
+    if (type == 'scdi') return c.ret(b32::appkit::newCompressionComponent(c));
     if (type != kGraphicsImporterType) {
         log("OpenDefaultComponent: no '%.4s' '%.4s' component", (char *)&type, (char *)&subtype);
         c.ret(0);
@@ -2086,6 +2091,7 @@ B32_THUNK(_OpenADefaultComponent) {
     GuestAddr instance = b32::openMusicComponent(c.rt, type);
     if (!instance && type == kGraphicsImporterType) instance = newImporter(c);
     if (!instance && type == kOSAComponentType && (subtype == 'ascr' || subtype == 0)) instance = newScriptingComponent(c);
+    if (!instance && type == 'scdi') instance = b32::appkit::newCompressionComponent(c);
     if (!instance) log("OpenADefaultComponent: no '%.4s' '%.4s' component", (char *)&type, (char *)&subtype);
     if (out) c.mem.write<uint32_t>(out, instance);
     c.ret(instance ? 0 : uint32_t(-2005));

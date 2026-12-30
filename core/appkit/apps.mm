@@ -628,7 +628,6 @@ B32_THUNK(_CMGetProfileHeader) {
 
 // --- QuickTime ----------------------------------------------------------------------------------
 
-B32_THUNK(_UpdateMovie) { c.ret(0); }
 B32_THUNK(_MCSetClip) { c.ret(0); }
 B32_THUNK(_MCIsPlayerEvent) { c.ret(0); }
 B32_THUNK(_MCGetVisible) { c.ret(1); }

@@ -2382,6 +2382,12 @@ B32_THUNK(_IOPMAssertionCreateWithName) {
     if (out) c.mem.write<uint32_t>(out, 1);
     c.ret(0);
 }
+// IOReturn IOPMAssertionCreate(CFStringRef type, IOPMAssertionLevel, IOPMAssertionID *): 10.5's form (RoadMovie).
+B32_THUNK(_IOPMAssertionCreate) {
+    c.args.ptr(), c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 1);
+    c.ret(0);
+}
 B32_NOTHING(_IOPMAssertionRelease)
 
 // An IOHIDManager that opens and never reports a device.

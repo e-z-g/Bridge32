@@ -581,6 +581,14 @@ bool endsWith(const std::string &s, const char *suffix) {
     size_t n = std::strlen(suffix);
     return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
 }
+// QuickTime's functions whose names end as a string constant's do (QTMetaDataGetItemCountWithKey, QTVisualContextGetAttribute). RoadMovie called
+// the first as data.
+bool isQuickTimeFunction(const std::string &symbol) {
+    if (symbol.compare(0, 3, "_QT") != 0) return false;
+    for (const char *verb : {"MetaData", "Get", "SetAttribute", "SetName", "Register", "Unregister", "Find", "Insert", "Delete", "PostNotification", "ProcessNotification"})
+        if (symbol.find(verb) != std::string::npos) return true;
+    return false;
+}
 // QTKit's string constants (its headers' QTKIT_EXTERN NSString * const) apart from the ones ending in Attribute, Key and Notification.
 // Taken for functions, their variables were a stub's code: Annotation Transcriber's aperture mode was the object 0x9090c3f4.
 bool isQTKitString(const std::string &symbol) {
@@ -597,6 +605,7 @@ GuestAddr Bridge::resolveHostConstant(const std::string &symbol) {
     // C++ symbols (typeinfo, vtables) aren't ObjC objects, and their first
     // word would crash the runtime's class lookup.
     if (symbol.compare(0, 3, "__Z") == 0) return 0;
+    if (isQuickTimeFunction(symbol)) return 0;
     void *address = dlsym(RTLD_DEFAULT, symbol.c_str() + 1);
     void *value = nullptr;
     if (address && inDataSegment(address)) {

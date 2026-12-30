@@ -2535,6 +2535,36 @@ B32_OVERRIDE_WHEN(isLayer, "setLayoutManager:") {
     [static_cast<CALayer *>(o.receiver) setNeedsLayout];
 }
 
+// SFAuthorizationView, the lock button that asks for an administrator's password. A guest is given no privileges (core/thunks/security.mm), so
+// the view stays locked and disabled and shows no password box. Its rights are an AuthorizationRights structure of 32-bit pointers, which the
+// view would read as 64-bit ones, and Pref Setter stopped there with its first document window.
+namespace {
+bool isAuthorizationView(id receiver) {
+    static Class const view = objc_getClass("SFAuthorizationView");
+    return view && [receiver isKindOfClass:view];
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isAuthorizationView, "setAuthorizationRights:") {
+    o.args.ptr();
+    [static_cast<NSControl *>(o.receiver) setEnabled:NO];
+}
+B32_OVERRIDE_WHEN(isAuthorizationView, "setString:") {
+    o.args.ptr();
+    [static_cast<NSControl *>(o.receiver) setEnabled:NO];
+}
+B32_OVERRIDE_WHEN(isAuthorizationView, "setEnabled:") { o.args.u32(); }
+B32_OVERRIDE_WHEN(isAuthorizationView, "authorizationRights") { o.c.ret(0u); }
+B32_OVERRIDE_WHEN(isAuthorizationView, "authorization") { o.c.ret(0u); }
+B32_OVERRIDE_WHEN(isAuthorizationView, "authorizationState") { o.c.ret(1u); }  // SFAuthorizationViewLockedState
+B32_OVERRIDE_WHEN(isAuthorizationView, "authorize:") {
+    o.args.ptr();
+    o.c.ret(0u);
+}
+B32_OVERRIDE_WHEN(isAuthorizationView, "updateStatus:") {
+    o.args.ptr();
+    o.c.ret(0u);
+}
+
 // -[NSImageView setImageScaling:] marks the view for drawing whether the scaling changes or not. zonViewer's view keeps a new picture
 // itself, with no word to AppKit, and sends this after it. Its first picture was not drawn until the size was changed.
 namespace {

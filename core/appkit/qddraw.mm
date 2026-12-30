@@ -9,6 +9,7 @@
 // a pattern lines up with the port's local coordinates; the pen hangs below and to the right of the point it
 // draws at; a frame lies inside its rect; the clip region and the port's rect both clip.
 
+#include "core/appkit/moviewriter.h"
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
@@ -2862,9 +2863,28 @@ B32_THUNK(_SetDSequenceMatrix) {
 // OSErr CDSequenceEnd(ImageSequence)
 B32_THUNK(_CDSequenceEnd) {
     uint32_t id = c.args.u32();
+    if (b32::appkit::endCompressSequence(id)) return c.ret(0);
     std::lock_guard guard(sequencesLock);
     sequences.erase(id);
     c.ret(0);
+}
+// A PixMap's pixels for a compressor (moviewriter.mm), as R, G, B triples.
+bool b32::appkit::readPixMapRGB(Call &c, GuestAddr handle, GuestAddr rect, std::vector<uint8_t> &rgb, int &width, int &height) {
+    const GuestAddr map = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (!map) return false;
+    const Surface s = surfaceForBits(c.mem, map);
+    Rect16 r = rect ? readRect(c.mem, rect) : Rect16{s.top, s.left, s.bottom, s.right};
+    width = r.right - r.left, height = r.bottom - r.top;
+    if (!s.base || width <= 0 || height <= 0) return false;
+    rgb.assign(size_t(width) * size_t(height) * 3, 0xFF);
+    for (int y = std::max<int>(r.top, s.top); y < std::min<int>(r.bottom, s.bottom); y++) {
+        uint8_t *out = rgb.data() + (size_t(y - r.top) * size_t(width) + size_t(std::max<int>(r.left, s.left) - r.left)) * 3;
+        for (int x = std::max<int>(r.left, s.left); x < std::min<int>(r.right, s.right); x++) {
+            const uint32_t v = rgbOfValue(s, getRaw(s, x, y));
+            *out++ = uint8_t(v >> 16), *out++ = uint8_t(v >> 8), *out++ = uint8_t(v);
+        }
+    }
+    return true;
 }
 // short GetPixDepth(PixMapHandle): pixelSize
 B32_THUNK(_GetPixDepth) {

@@ -9,6 +9,7 @@
 // A guest Movie is a small guest block standing for the player. Times are in QuickTime's default movie time
 // scale, 600 a second.
 #include "Carbon.h"
+#include "moviewriter.h"
 #include "QuickDraw.h"
 
 #include "core/Log.h"
@@ -137,6 +138,7 @@ struct MoviePicture {
     AVAssetReader *reader = nil;
     AVAssetReaderTrackOutput *output = nil;
     CMSampleBufferRef pending = nullptr;  // the next frame, not yet due
+    CVPixelBufferRef shown = nullptr;     // the last frame drawn, for a redraw
     double duration = 0;
     int width = 0, height = 0;            // natural size
     int16_t box[4] = {0, 0, 0, 0};        // top, left, bottom, right
@@ -147,6 +149,7 @@ struct MoviePicture {
     double now() const { return running ? offset + (NSProcessInfo.processInfo.systemUptime - startedAt) : offset; }
 };
 std::unordered_map<GuestAddr, MoviePicture *> pictures;
+std::unordered_map<GuestAddr, std::string> movieSources;  // under moviesLock: the file each movie came from
 
 // A pixel buffer visual context (QTPixelBufferContextCreate): the pixel format and size its images are given in (0 for
 // the movie's natural size), and the latest frame the movie's clock has reached, as decoded (BGRA).
@@ -275,9 +278,18 @@ void task(Call &c, MoviePicture *p) {
             }
         } else {
             drawFrame(c, p, image);
+            CVPixelBufferRetain(image);
+            if (p->shown) CVPixelBufferRelease(p->shown);
+            p->shown = image;
         }
     }
     CFRelease(due);
+}
+// The movie's present frame drawn again, or for the first time, running or not (MCDraw).
+void redraw(Call &c, MoviePicture *p) {
+    CVPixelBufferRef before = p->shown;
+    task(c, p);
+    if (p->shown && p->shown == before) drawFrame(c, p, p->shown);
 }
 // Opens a movie file for a new guest Movie: its sound, and its picture if `pictures` allows one.
 int32_t openMovie(GuestHeap &heap, const std::string &path, bool allowPicture, GuestAddr *out, const char *caller) {
@@ -336,9 +348,27 @@ int32_t openMovie(GuestHeap &heap, const std::string &path, bool allowPicture, G
     else
         log("%s(%s): sound, %.1f s", caller, path.c_str(), player.duration);
     *out = movie;
+    std::lock_guard guard(moviesLock);
+    movieSources[movie] = path;
     return 0;
 }
 }  // namespace
+int16_t b32::appkit::newMovieFileRef(const std::string &path) {
+    std::lock_guard guard(moviesLock);
+    const int16_t ref = nextMovieFile++;
+    movieFiles[ref] = path;
+    return ref;
+}
+GuestAddr b32::appkit::openMovieAt(Call &c, const std::string &path) {
+    GuestAddr movie = 0;
+    openMovie(c.heap, path, true, &movie, "FlattenMovieData");
+    return movie;
+}
+std::string b32::appkit::movieSourcePath(GuestAddr movie) {
+    std::lock_guard guard(moviesLock);
+    auto it = movieSources.find(movie);
+    return it == movieSources.end() ? std::string() : it->second;
+}
 
 B32_THUNK(_EnterMovies) { c.ret(0); }
 // void QTMLYieldCPUTime(long milliSeconds, unsigned long flags) (10.4u QTML.h): gives up the processor for that
@@ -463,7 +493,7 @@ B32_THUNK(_NewMovieFromDataRef) {
 // Movie NewMovie(long flags): an empty movie, with no player (REALbasic's MoviePlayer starts with one).
 B32_THUNK(_NewMovie) {
     c.args.u32();
-    c.ret(c.heap.calloc(1, 16));
+    c.ret(b32::appkit::newWrittenMovie(c));
 }
 // void DisposeMovie(Movie)
 namespace {
@@ -472,6 +502,7 @@ void disposeMovie(GuestHeap &heap, GuestAddr movie) {
     MoviePicture *picture = nullptr;
     {
         std::lock_guard guard(moviesLock);
+        movieSources.erase(movie);
         if (auto it = movies.find(movie); it != movies.end()) {
             player = it->second;
             movies.erase(it);
@@ -488,6 +519,7 @@ void disposeMovie(GuestHeap &heap, GuestAddr movie) {
     }
     if (picture) {
         if (picture->pending) CFRelease(picture->pending);
+        if (picture->shown) CVPixelBufferRelease(picture->shown);
         [picture->reader cancelReading];
         [picture->reader release];
         [picture->output release];
@@ -497,10 +529,14 @@ void disposeMovie(GuestHeap &heap, GuestAddr movie) {
     if (player || picture) heap.free(movie);
 }
 }  // namespace
-B32_THUNK(_DisposeMovie) { disposeMovie(c.heap, c.args.ptr()); }
+B32_THUNK(_DisposeMovie) {
+    const GuestAddr movie = c.args.ptr();
+    if (!b32::appkit::disposeWrittenMovie(c, movie)) disposeMovie(c.heap, movie);
+}
 // TimeValue GetMovieDuration(Movie)
 B32_THUNK(_GetMovieDuration) {
     GuestAddr movie = c.args.ptr();
+    if (b32::appkit::isWrittenMovie(movie)) return c.ret(uint32_t(b32::appkit::writtenDuration(movie)));
     if (MoviePicture *p = pictureOf(movie)) return c.ret(uint32_t(p->duration * kTimeScale));
     if (AVPlayer *video = videoPlayerOf(movie)) return c.ret(inMovieScale(video.currentItem.asset.duration));
     AVAudioPlayer *player = playerOf(movie);
@@ -527,6 +563,7 @@ B32_THUNK(_GetMovieTime) {
 B32_THUNK(_GetMovieIndTrack) {
     GuestAddr movie = c.args.ptr();
     int32_t index = c.args.i32();
+    if (b32::appkit::isWrittenMovie(movie)) return c.ret(b32::appkit::writtenTrack(movie, index, 0));
     c.ret((playerOf(movie) || pictureOf(movie)) && index == 1 ? movie + 8 : 0);
 }
 // Track GetMovieIndTrackType(Movie, long index, OSType trackType, long flags): the one track, when it is the sound's
@@ -537,6 +574,7 @@ B32_THUNK(_GetMovieIndTrackType) {
     int32_t index = c.args.i32();
     uint32_t type = c.args.u32();
     c.args.u32();
+    if (b32::appkit::isWrittenMovie(movie)) return c.ret(b32::appkit::writtenTrack(movie, index, type));
     bool has = (type == 'soun' && playerOf(movie)) || (type == 'vide' && pictureOf(movie));
     c.ret(has && index == 1 ? movie + 8 : 0);
 }
@@ -657,10 +695,15 @@ B32_THUNK(_SetMoviePlayHints) {}
 // at full quality from its own buffers, and the view gives the picture its size.
 B32_THUNK(_SetMediaPlayHints) {}
 B32_THUNK(_SetTrackLoadSettings) {}
-B32_THUNK(_SetTrackDimensions) {}
+B32_THUNK(_SetTrackDimensions) {
+    const GuestAddr track = c.args.ptr();
+    const int32_t width = c.args.i32();
+    b32::appkit::setWrittenDimensions(track, width, c.args.i32());
+}
 // TimeValue GetTrackDuration(Track): the movie's. A track here is its movie's address and 8 (GetMovieIndTrackType).
 B32_THUNK(_GetTrackDuration) {
     const GuestAddr track = c.args.ptr();
+    if (b32::appkit::isWrittenTrack(track)) return c.ret(uint32_t(b32::appkit::writtenDuration(track)));
     c.ret(track > 8 ? uint32_t(c.cpu.call(c.rt.thunks().stubFor("_GetMovieDuration"), {track - 8})) : 0);
 }
 // What a track's media holds beyond its picture and sound: no sample descriptions, no user data, no time code. MediaHandler
@@ -1263,7 +1306,8 @@ B32_THUNK(_GetMovieNextInterestingTime) {
     if (durationOut) c.mem.write<int32_t>(durationOut, lasts);
 }
 B32_THUNK(_GetMovieTimeScale) {
-    c.args.ptr();
+    const GuestAddr movie = c.args.ptr();
+    if (b32::appkit::isWrittenMovie(movie)) return c.ret(uint32_t(b32::appkit::writtenScale(movie)));
     c.ret(uint32_t(kTimeScale));
 }
 // OSStatus NewMovieFromProperties(ItemCount inputCount, QTNewMoviePropertyElement *inputs, ItemCount outputCount,
@@ -1373,20 +1417,160 @@ B32_THUNK(_GetMovieNaturalBoundsRect) {
     const int16_t fields[4] = {0, 0, int16_t(std::abs(size.height)), int16_t(std::abs(size.width))};
     if (box) c.mem.writeArray<int16_t>(box, fields, 4);
 }
-// void SetMovieTimeValue(Movie, TimeValue): the movie's time, in its scale.
-B32_THUNK(_SetMovieTimeValue) {
-    const GuestAddr movie = c.args.ptr();
-    const int32_t value = c.args.i32();
+// void SetMovieTimeValue(Movie, TimeValue): the movie's time, in its scale. void SetMovieTime(Movie, const TimeRecord *): the same, from a
+// 64-bit value and its scale. void GoToEndOfMovie(Movie).
+namespace {
+void setMovieTime(GuestAddr movie, int32_t value) {
     if (AVAudioPlayer *player = playerOf(movie)) player.currentTime = value / kTimeScale;
     if (MoviePicture *p = pictureOf(movie)) {
+        const double before = p->now();
         p->offset = value / kTimeScale;
         p->startedAt = NSProcessInfo.processInfo.systemUptime;
+        if (p->offset < before) openReader(p);  // the frames are read forwards only
         return;
     }
     std::lock_guard guard(moviesLock);
     if (auto it = qtMoviePlayers.find(movie); it != qtMoviePlayers.end())
         [it->second seekToTime:CMTimeMake(value, int32_t(kTimeScale)) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
 }
+}  // namespace
+B32_THUNK(_SetMovieTimeValue) {
+    const GuestAddr movie = c.args.ptr();
+    setMovieTime(movie, c.args.i32());
+}
+B32_THUNK(_SetMovieTime) {
+    const GuestAddr movie = c.args.ptr(), record = c.args.ptr();
+    if (!record) return;
+    const int32_t scale = c.mem.read<int32_t>(record + 8);
+    setMovieTime(movie, int32_t(double(c.mem.read<int64_t>(record)) / (scale > 0 ? scale : kTimeScale) * kTimeScale));
+}
+// REALbasic's movies (Sh-CaBeCa's reading of a dropped movie). A MatrixRecord is nine 32-bit values, the last column in Fract. The movie's
+// one leads from its natural size to its box, and each track's is the identity. The one track is the movie at movie + 8, and its media too.
+namespace {
+void writeMatrix(Call &c, GuestAddr out, double sx, double sy, double tx, double ty) {
+    const int32_t m[9] = {int32_t(sx * 65536), 0, 0, 0, int32_t(sy * 65536), 0, int32_t(tx * 65536), int32_t(ty * 65536), 0x40000000};
+    if (out) c.mem.writeArray<int32_t>(out, m, 9);
+}
+bool knownMovie(GuestAddr movie) { return movie && (playerOf(movie) || pictureOf(movie) || videoPlayerOf(movie)); }
+int32_t durationOf(GuestAddr movie) {
+    if (MoviePicture *p = pictureOf(movie)) return int32_t(p->duration * kTimeScale);
+    if (AVPlayer *video = videoPlayerOf(movie)) return int32_t(inMovieScale(video.currentItem.asset.duration));
+    AVAudioPlayer *player = playerOf(movie);
+    return player ? int32_t(player.duration * kTimeScale) : 0;
+}
+}  // namespace
+B32_THUNK(_GetMovieMatrix) {
+    MoviePicture *p = pictureOf(c.args.ptr());
+    const GuestAddr out = c.args.ptr();
+    if (!p || !p->width || !p->height) return writeMatrix(c, out, 1, 1, 0, 0);
+    writeMatrix(c, out, double(p->box[3] - p->box[1]) / p->width, double(p->box[2] - p->box[0]) / p->height, p->box[1], p->box[0]);
+}
+B32_THUNK(_SetMovieMatrix) {
+    MoviePicture *p = pictureOf(c.args.ptr());
+    const GuestAddr in = c.args.ptr();
+    if (!p) return;
+    double sx = 1, sy = 1, tx = 0, ty = 0;
+    if (in) {
+        sx = c.mem.read<int32_t>(in) / 65536.0, sy = c.mem.read<int32_t>(in + 16) / 65536.0;
+        tx = c.mem.read<int32_t>(in + 24) / 65536.0, ty = c.mem.read<int32_t>(in + 28) / 65536.0;
+    }
+    p->box[0] = int16_t(std::lround(ty)), p->box[1] = int16_t(std::lround(tx));
+    p->box[2] = int16_t(std::lround(ty + sy * p->height)), p->box[3] = int16_t(std::lround(tx + sx * p->width));
+}
+B32_THUNK(_GetTrackMatrix) {
+    c.args.ptr();
+    writeMatrix(c, c.args.ptr(), 1, 1, 0, 0);
+}
+B32_THUNK(_SetTrackMatrix) {}
+// void GetTrackDimensions(Track, Fixed *width, Fixed *height)
+B32_THUNK(_GetTrackDimensions) {
+    const GuestAddr track = c.args.ptr(), width = c.args.ptr(), height = c.args.ptr();
+    MoviePicture *p = track > 8 ? pictureOf(track - 8) : nullptr;
+    int32_t w = p ? p->width << 16 : 0, h = p ? p->height << 16 : 0;
+    b32::appkit::writtenDimensions(track, w, h);
+    if (width) c.mem.write<int32_t>(width, w);
+    if (height) c.mem.write<int32_t>(height, h);
+}
+// OSErr GetMovieVisualBrightness(Movie, Float32 *, UInt32 flags), and its contrast, hue and saturation: 0, the movie as it is. The Set calls
+// answer noErr and change nothing.
+#define B32_MOVIE_VISUAL(name)                              \
+    B32_THUNK(_GetMovieVisual##name) {                      \
+        c.args.ptr();                                       \
+        if (GuestAddr out = c.args.ptr()) c.mem.write<float>(out, 0); \
+        c.ret(0);                                           \
+    }                                                       \
+    B32_THUNK(_SetMovieVisual##name) { c.ret(0); }
+B32_MOVIE_VISUAL(Brightness)
+B32_MOVIE_VISUAL(Contrast)
+B32_MOVIE_VISUAL(Hue)
+B32_MOVIE_VISUAL(Saturation)
+#undef B32_MOVIE_VISUAL
+B32_THUNK(_GetMovieLoadState) { c.ret(100000); }  // kMovieLoadStateComplete
+B32_THUNK(_GetMovieActive) { c.ret(1); }
+B32_THUNK(_GetMoviePreferredVolume) { c.ret(0x100); }
+B32_THUNK(_SetMoviePreferredVolume) {}
+B32_THUNK(_SetMoviePreferredRate) {}
+B32_THUNK(_GetMovieVolume) {
+    AVAudioPlayer *player = playerOf(c.args.ptr());
+    c.ret(player ? uint32_t(std::lround(player.volume * 256)) : 0x100);
+}
+B32_THUNK(_GetTrackVolume) {
+    const GuestAddr track = c.args.ptr();
+    AVAudioPlayer *player = track > 8 ? playerOf(track - 8) : nil;
+    c.ret(player ? uint32_t(std::lround(player.volume * 256)) : 0x100);
+}
+B32_THUNK(_SetMovieProgressProc) {}
+B32_THUNK(_HasMovieChanged) { c.ret(0); }
+B32_THUNK(_ClearMovieChanged) {}
+B32_THUNK(_GetMoviePosterTime) { c.ret(0); }
+B32_THUNK(_SetMoviePosterTime) {}
+B32_THUNK(_SetMovieActiveSegment) {}
+B32_THUNK(_SetMovieSelection) {}
+B32_THUNK(_ClearMovieSelection) {}
+B32_THUNK(_GetMovieActiveSegment) {
+    const GuestAddr movie = c.args.ptr(), start = c.args.ptr(), lasts = c.args.ptr();
+    if (start) c.mem.write<int32_t>(start, 0);
+    if (lasts) c.mem.write<int32_t>(lasts, durationOf(movie));
+}
+// void GetMovieGWorld(Movie, CGrafPtr *port, GDHandle *device)
+B32_THUNK(_GetMovieGWorld) {
+    MoviePicture *p = pictureOf(c.args.ptr());
+    const GuestAddr port = c.args.ptr(), device = c.args.ptr();
+    if (port) c.mem.write<uint32_t>(port, p ? p->port : 0);
+    if (device) c.mem.write<uint32_t>(device, 0);
+}
+B32_THUNK(_GetMovieTrack) {
+    const GuestAddr movie = c.args.ptr();
+    if (b32::appkit::isWrittenMovie(movie)) return c.ret(b32::appkit::writtenTrack(movie, c.args.i32(), 0));
+    c.ret(knownMovie(movie) && c.args.i32() == 1 ? movie + 8 : 0);
+}
+B32_THUNK(_GetTrackMovie) {
+    const GuestAddr track = c.args.ptr();
+    if (GuestAddr movie = b32::appkit::writtenMovieOf(track)) return c.ret(movie);
+    c.ret(track > 8 ? track - 8 : 0);
+}
+B32_THUNK(_GetTrackID) { c.ret(1); }
+B32_THUNK(_GetTrackOffset) { c.ret(0); }
+B32_THUNK(_GetTrackLayer) { c.ret(0); }
+B32_THUNK(_SetTrackLayer) {}
+B32_THUNK(_GetTrackReferenceCount) { c.ret(0); }
+B32_THUNK(_GetTrackReference) { c.ret(0); }
+B32_THUNK(_GetNextTrackReferenceType) { c.ret(0); }
+B32_THUNK(_GetMediaTimeScale) {
+    const int32_t written = b32::appkit::writtenScale(c.args.ptr());
+    c.ret(written ? uint32_t(written) : uint32_t(kTimeScale));
+}
+B32_THUNK(_GetMediaDuration) {
+    const GuestAddr media = c.args.ptr();
+    if (b32::appkit::isWrittenTrack(media)) return c.ret(uint32_t(b32::appkit::writtenMediaDuration(media)));
+    c.ret(uint32_t(media > 8 ? durationOf(media - 8) : 0));
+}
+B32_THUNK(_TrackTimeToMediaTime) { c.ret(c.args.u32()); }
+B32_THUNK(_GoToEndOfMovie) {
+    const GuestAddr movie = c.args.ptr();
+    setMovieTime(movie, durationOf(movie));
+}
+
 // void GetMediaSampleDescription(Media, long index, SampleDescriptionHandle): the handle stays empty, and OSStatus
 // ICMImageDescriptionGetProperty(ImageDescriptionHandle, class, ID, size, void *, ByteCount *) then has no property to give.
 B32_THUNK(_GetMediaSampleDescription) {}
@@ -1416,11 +1600,19 @@ B32_THUNK(_MCGetControllerBoundsRect) {
 // WindowRef), MCClick(MovieController, WindowRef, Point, long when, long modifiers): the player plays by itself; a
 // playing picture's frame due is drawn at MCIdle.
 B32_THUNK(_MCIdle) {
-    if (MoviePicture *p = pictureOf(movieOfController(c.args.ptr())); p && p->running) task(c, p);
+    if (MoviePicture *p = pictureOf(movieOfController(c.args.ptr())); p) task(c, p);  // stopped too: its first frame, or the one gone to
     c.ret(0);
 }
 B32_THUNK(_MCMovieChanged) { c.ret(0); }
-B32_THUNK(_MCDraw) { c.ret(0); }
+// OSErr UpdateMovie(Movie): its present frame, after the window under it was drawn.
+B32_THUNK(_UpdateMovie) {
+    if (MoviePicture *p = pictureOf(c.args.ptr())) redraw(c, p);
+    c.ret(0);
+}
+B32_THUNK(_MCDraw) {
+    if (MoviePicture *p = pictureOf(movieOfController(c.args.ptr()))) redraw(c, p);
+    c.ret(0);
+}
 B32_THUNK(_MCClick) { c.ret(0); }
 // Movie MCGetIndMovie(MovieController, short index): its one movie, at index 0.
 B32_THUNK(_MCGetIndMovie) {
@@ -2341,3 +2533,111 @@ B32_THUNK(_QTSetTrackProperty) { c.ret(kNoSuchProperty); }
 // QTSoundDescriptionGetProperty(SoundDescriptionHandle, ...) and its Info: no track has a sound description here (GetMediaSampleDescription).
 B32_THUNK(_QTSoundDescriptionGetProperty) { c.ret(kNoSuchProperty); }
 B32_THUNK(_QTSoundDescriptionGetPropertyInfo) { c.ret(kNoSuchProperty); }
+
+// --- QuickTime's metadata, and what RoadMovie asks of a movie --------------------------------------------------------
+// OSStatus QTCopyMovieMetaData(Movie, QTMetaDataRef *), QTCopyTrackMetaData: a store with no items in it, so QTMetaDataGetNextItem ends at once and an item added
+// or set is not kept.
+namespace {
+void emptyMetaData(Call &c) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, c.heap.calloc(1, 16));
+    c.ret(0);
+}
+constexpr int32_t kNoMoreItems = -2177;  // kQTMetaDataNoMoreItemsErr
+constexpr int32_t kNotSupported = -2195;  // kQTPropertyNotSupportedErr
+}  // namespace
+B32_THUNK(_QTCopyMovieMetaData) { emptyMetaData(c); }
+B32_THUNK(_QTCopyTrackMetaData) { emptyMetaData(c); }
+B32_THUNK(_QTMetaDataRetain) { c.ret(c.args.ptr()); }
+B32_THUNK(_QTMetaDataRelease) {}  // 16 bytes, left: a store may have been retained
+B32_THUNK(_QTMetaDataGetNextItem) { c.ret(uint32_t(kNoMoreItems)); }
+B32_THUNK(_QTMetaDataGetItemCountWithKey) {
+    for (int i = 0; i < 5; i++) c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(0);
+}
+B32_THUNK(_QTMetaDataGetItemValue) { c.ret(uint32_t(kNotSupported)); }
+B32_THUNK(_QTMetaDataGetItemProperty) { c.ret(uint32_t(kNotSupported)); }
+B32_THUNK(_QTMetaDataGetItemPropertyInfo) { c.ret(uint32_t(kNotSupported)); }
+B32_THUNK(_QTMetaDataAddItem) { c.ret(0); }
+B32_THUNK(_QTMetaDataSetItem) { c.ret(0); }
+B32_THUNK(_QTMetaDataRemoveItem) { c.ret(0); }
+B32_THUNK(_QTMetaDataRemoveItemsWithKey) { c.ret(0); }
+// ComponentResult MediaHasCharacteristic(MediaHandler, OSType, Boolean *): no handlers here, so nothing is claimed. MediaGetPublicInfo the same.
+B32_THUNK(_MediaHasCharacteristic) {
+    c.args.ptr(), c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint8_t>(out, 0);
+    c.ret(0);
+}
+B32_THUNK(_MediaGetPublicInfo) { c.ret(uint32_t(kNotSupported)); }
+B32_THUNK(_MediaSetGraphicsMode) { c.ret(0); }
+B32_THUNK(_GetMovieAudioBalance) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<float>(out, 0);
+    c.ret(0);
+}
+B32_THUNK(_SetMovieAudioBalance) { c.ret(0); }
+B32_THUNK(_SetMediaLanguage) {}
+B32_THUNK(_SetMediaDataRefAttributes) { c.ret(0); }
+B32_THUNK(_QTLockContainer) { c.ret(0); }
+B32_THUNK(_QTUnlockContainer) { c.ret(0); }
+// OSErr GetMaxLoadedTimeInMovie(Movie, TimeValue *): all of it. OSErr QTMovieNeedsTimeTable(Movie, Boolean *): a movie in a file does not.
+B32_THUNK(_GetMaxLoadedTimeInMovie) {
+    const GuestAddr movie = c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<int32_t>(out, b32::appkit::isWrittenMovie(movie) ? b32::appkit::writtenDuration(movie) : durationOf(movie));
+    c.ret(0);
+}
+B32_THUNK(_QTMovieNeedsTimeTable) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint8_t>(out, 0);
+    c.ret(0);
+}
+// void GetTrackNextInterestingTime(Track, short flags, TimeValue, Fixed rate, TimeValue *, TimeValue *): the movie's, whose frames are the track's.
+B32_THUNK(_GetTrackNextInterestingTime) {
+    const GuestAddr track = c.args.ptr();
+    const uint32_t flags = c.args.u32(), time = c.args.u32(), rate = c.args.u32();
+    const GuestAddr timeOut = c.args.ptr(), durationOut = c.args.ptr();
+    if (track > 8) c.cpu.call(c.rt.thunks().stubFor("_GetMovieNextInterestingTime"), {track - 8, flags, 0, 0, time, rate, timeOut, durationOut});
+}
+// long GetMediaSampleCount(Media): a picture's frames, by its length and rate.
+B32_THUNK(_GetMediaSampleCount) {
+    const GuestAddr media = c.args.ptr();
+    AVAsset *asset = nil;
+    if (MoviePicture *p = media > 8 ? pictureOf(media - 8) : nullptr) asset = p->asset;
+    else if (AVPlayer *video = media > 8 ? videoPlayerOf(media - 8) : nil) asset = video.currentItem.asset;
+    AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    c.ret(track ? uint32_t(std::lround(CMTimeGetSeconds(track.timeRange.duration) * track.nominalFrameRate)) : 0);
+}
+// void TranslateMatrix(MatrixRecord *, Fixed deltaH, Fixed deltaV)
+B32_THUNK(_TranslateMatrix) {
+    const GuestAddr matrix = c.args.ptr();
+    const int32_t h = c.args.i32(), v = c.args.i32();
+    if (!matrix) return;
+    c.mem.write<int32_t>(matrix + 24, c.mem.read<int32_t>(matrix + 24) + h);
+    c.mem.write<int32_t>(matrix + 28, c.mem.read<int32_t>(matrix + 28) + v);
+}
+// QTTime QTMakeTimeScaled(QTTime, long timeScale); QTTime QTTimeFromString(NSString *): "days:hours:minutes:seconds.frames/scale", the form of
+// QTStringFromTime.
+B32_THUNK(_QTMakeTimeScaled) {
+    StructResult out(c, 16);
+    const int64_t value = int64_t(c.args.u64());
+    const int32_t scale = c.args.i32();
+    const uint32_t flags = c.args.u32();
+    const int32_t to = c.args.i32();
+    c.mem.write<int64_t>(out, scale > 0 && to > 0 ? llround(double(value) * to / scale) : value);
+    c.mem.write<int32_t>(out + 8, to);
+    c.mem.write<uint32_t>(out + 12, flags);
+}
+B32_THUNK(_QTTimeFromString) {
+    StructResult out(c, 16);
+    NSString *text = c.rt.bridge().toHost(c.args.ptr());
+    const char *s = text.UTF8String ?: "";
+    const bool negative = *s == '-';
+    long long days = 0, hours = 0, minutes = 0, seconds = 0, frames = 0, scale = 0;
+    std::sscanf(s + (negative ? 1 : 0), "%lld:%lld:%lld:%lld.%lld/%lld", &days, &hours, &minutes, &seconds, &frames, &scale);
+    if (scale <= 0) scale = 600, frames = 0;
+    const int64_t value = (((days * 24 + hours) * 60 + minutes) * 60 + seconds) * scale + frames;
+    c.mem.write<int64_t>(out, negative ? -value : value);
+    c.mem.write<int32_t>(out + 8, int32_t(scale));
+    c.mem.write<uint32_t>(out + 12, 0);
+}

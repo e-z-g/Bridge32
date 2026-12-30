@@ -63,6 +63,18 @@ void startTestPanels() {
     replace("runModalForDirectory:file:types:", "q@:@@@", ^NSInteger(NSSavePanel *p, id, id, id) { return answer(p); });
     replace("runModalForTypes:", "q@:@", ^NSInteger(NSSavePanel *p, id) { return answer(p); });
     replace("beginWithCompletionHandler:", "v@:@?", ^(NSSavePanel *p, void (^done)(NSInteger)) { later(^{ done(answer(p)); }); });
+    // File > Open in a document program. Today's NSDocumentController does not read the panel's URLs in its completion block, and it opened an
+    // empty list, in a native program too.
+    class_replaceMethod(NSDocumentController.class, sel_registerName("beginOpenPanelWithCompletionHandler:"),
+                        imp_implementationWithBlock(^(NSDocumentController *, void (^done)(NSArray *)) {
+                            later(^{
+                                NSOpenPanel *panel = [NSOpenPanel openPanel];
+                                panel.canChooseFiles = YES;
+                                answer(panel);
+                                done(answersOf(panel));
+                            });
+                        }),
+                        "v@:@?");
     replace("beginSheetModalForWindow:completionHandler:", "v@:@@?",
             ^(NSSavePanel *p, id, void (^done)(NSInteger)) { later(^{ done(answer(p)); }); });
     replace("beginSheetForDirectory:file:modalForWindow:modalDelegate:didEndSelector:contextInfo:", "v@:@@@@:^v",
