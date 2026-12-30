@@ -8,6 +8,7 @@
 #include "core/appkit/Drag.h"
 #include "core/appkit/Pasteboard.h"
 #include "core/objc/Bridge.h"
+#include "core/objc/Dispatch.h"
 #include "core/thunks/Thunks.h"
 
 #import <AppKit/AppKit.h>
@@ -23,6 +24,7 @@
 
 using namespace b32;
 using namespace b32::appkit;
+using b32::objc::OverrideCall;
 
 namespace {
 
@@ -233,6 +235,7 @@ void b32::appkit::dragWindowMade(GuestAddr window) {
 @property BOOL animatesToDestination;
 @property NSInteger numberOfValidItemsForDrop;
 @property(nonatomic) NSDragOperation last;
+@property(nonatomic, retain) id source;
 @end
 @implementation B32TestDrop
 - (NSDragOperation)_lastDragDestinationOperation { return self.last; }  // asked for by NSView's own draggingUpdated:
@@ -242,7 +245,7 @@ void b32::appkit::dragWindowMade(GuestAddr window) {
 - (NSPoint)draggedImageLocation { return self.at; }
 - (NSImage *)draggedImage { return nil; }
 - (NSPasteboard *)draggingPasteboard { return self.board; }
-- (id)draggingSource { return nil; }
+- (id)draggingSource { return self.source; }
 - (NSInteger)draggingSequenceNumber { return 32; }
 - (void)slideDraggedImageTo:(NSPoint)point {}
 - (NSArray<NSString *> *)namesOfPromisedFilesDroppedAtDestination:(NSURL *)destination { return @[]; }
@@ -254,9 +257,70 @@ void b32::appkit::dragWindowMade(GuestAddr window) {
 - (void)dealloc {
     [_window release];
     [_board release];
+    [_source release];
     [super dealloc];
 }
 @end
+
+// -[NSView dragImage:at:offset:event:pasteboard:source:slideBack:] and the window's in a test run: the drag follows the scripted
+// pointer inside the program. AppKit's follows the Mac's real pointer, which someone may be using (KidsSynth).
+namespace {
+id<NSDraggingDestination> destinationAt(NSWindow *window, NSPoint at, NSArray<NSPasteboardType> *types) {
+    NSView *top = window.contentView.superview ?: window.contentView;
+    for (NSView *v = [top hitTest:at]; v; v = v.superview)
+        for (NSPasteboardType type in v.registeredDraggedTypes)
+            if ([types containsObject:type]) return (id<NSDraggingDestination>)v;
+    return nil;
+}
+bool testDrag(id receiver) {
+    static const bool test = getenv("B32_CLICKS") != nullptr;
+    return test && !object_isClass(receiver) && ([receiver isKindOfClass:NSView.class] || [receiver isKindOfClass:NSWindow.class]);
+}
+}  // namespace
+B32_OVERRIDE_WHEN(testDrag, "dragImage:at:offset:event:pasteboard:source:slideBack:") {
+    NSImage *image = o.bridge.toHost(o.args.ptr());
+    for (int i = 0; i < 4; i++) o.args.f32();  // where it starts, and an offset without a meaning since 10.4
+    o.args.ptr();
+    B32TestDrop *info = [[B32TestDrop new] autorelease];
+    info.board = o.bridge.toHost(o.args.ptr());
+    info.source = o.bridge.toHost(o.args.ptr());
+    info.numberOfValidItemsForDrop = 1;
+    NSArray<NSPasteboardType> *types = info.board.types;
+    id source = info.source;
+    if ([source respondsToSelector:@selector(draggedImage:beganAt:)]) [source draggedImage:image beganAt:NSZeroPoint];
+    id<NSDraggingDestination> over = nil;
+    NSPoint screen = NSZeroPoint;
+    for (int turn = 0; turn < 6000 && dragButtonDown(); turn++) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+        while ([NSApp nextEventMatchingMask:NSEventMaskLeftMouseDragged untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:YES]) {}
+        screen = dragScreenPoint(dragPointer());
+        NSWindow *window = nil;
+        for (NSWindow *w in NSApp.orderedWindows)
+            if (!window && w.visible && NSPointInRect(screen, w.frame)) window = w;
+        info.window = window;
+        info.at = [window convertPointFromScreen:screen];
+        id<NSDraggingDestination> now = window ? destinationAt(window, info.at, types) : nil;
+        if (now != over) {
+            if (over && [over respondsToSelector:@selector(draggingExited:)]) [over draggingExited:info];
+            over = now;
+            info.last = over && [over respondsToSelector:@selector(draggingEntered:)] ? [over draggingEntered:info] : NSDragOperationNone;
+        } else if (over && [over respondsToSelector:@selector(draggingUpdated:)]) {
+            info.last = [over draggingUpdated:info];
+        }
+    }
+    [NSApp nextEventMatchingMask:NSEventMaskLeftMouseUp untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:YES];
+    NSDragOperation done = NSDragOperationNone;
+    if (over && info.last != NSDragOperationNone) {
+        if ((![over respondsToSelector:@selector(prepareForDragOperation:)] || [over prepareForDragOperation:info]) && [over performDragOperation:info]) {
+            done = info.last;
+            if ([over respondsToSelector:@selector(concludeDragOperation:)]) [over concludeDragOperation:info];
+        }
+    } else if (over && [over respondsToSelector:@selector(draggingExited:)]) {
+        [over draggingExited:info];
+    }
+    log("a drag in a test run ended over %s, operation %lu", over ? object_getClassName(over) : "nothing", (unsigned long)done);
+    if ([source respondsToSelector:@selector(draggedImage:endedAt:operation:)]) [source draggedImage:image endedAt:screen operation:done];
+}
 
 void b32::appkit::testFileDrop(NSWindow *window, NSPoint at, NSArray<NSString *> *paths) {
     B32TestDrop *info = [[B32TestDrop new] autorelease];

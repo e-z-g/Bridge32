@@ -12911,6 +12911,7 @@ int32_t b32::appkit::sendDragToControl(uint32_t kind, GuestAddr handle, GuestAdd
 }
 NSPoint b32::appkit::dragPointer() { return globalMouse(); }
 NSPoint b32::appkit::dragPoint(NSPoint cocoa) { return quartzToGuest(NSMakePoint(cocoa.x, screenTop() - cocoa.y)); }
+NSPoint b32::appkit::dragScreenPoint(NSPoint guest) { return guestToCocoa(guest.x, guest.y); }
 bool b32::appkit::dragButtonDown() {
     double x, y;
     bool down = false;

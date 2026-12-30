@@ -17,6 +17,7 @@ b32::GuestAddr dragControlWindow(b32::GuestAddr control);
 int32_t sendDragToControl(uint32_t kind, b32::GuestAddr control, b32::GuestAddr drag, bool &accepts);
 NSPoint dragPointer();
 NSPoint dragPoint(NSPoint cocoa);  // from a point of the screen as Cocoa counts it
+NSPoint dragScreenPoint(NSPoint guest);  // and back
 bool dragButtonDown();
 uint32_t dragModifiers();
 

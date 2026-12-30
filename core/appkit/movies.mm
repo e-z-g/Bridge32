@@ -17,6 +17,7 @@
 #include "core/objc/Dispatch.h"
 #include "core/thunks/Thunks.h"
 
+#import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 #import <CoreMedia/CoreMedia.h>
@@ -1647,8 +1648,66 @@ B32_THUNK(_GetMediaLanguage) {
 - (id)attributeForKey:(NSString *)key {
     if ([key isEqualToString:@"QTMovieLoopsAttribute"]) return @(player_.numberOfLoops < 0);
     if ([key isEqualToString:@"QTMovieLoadStateAttribute"]) return @(100000);  // QTMovieLoadStateComplete (QTMovie.h)
+    AVAsset *asset = video_.currentItem.asset;
+    if ([key isEqualToString:@"QTMovieHasVideoAttribute"]) return @(video_ != nil);
+    if ([key isEqualToString:@"QTMovieHasAudioAttribute"]) return @(player_ != nil || [asset tracksWithMediaType:AVMediaTypeAudio].count > 0);
+    if ([key isEqualToString:@"QTMovieNaturalSizeAttribute"] || [key isEqualToString:@"QTMovieCurrentSizeAttribute"])
+        return [NSValue valueWithSize:[self b32PictureSize]];
+    if ([key isEqualToString:@"QTMovieRateAttribute"]) return @(self.rate);
+    if ([key isEqualToString:@"QTMoviePreferredRateAttribute"]) return @1.0f;
+    if ([key isEqualToString:@"QTMovieVolumeAttribute"]) return @(self.volume);
+    if ([key isEqualToString:@"QTMovieMutedAttribute"]) return @(self.muted);
+    NSURL *url = [asset isKindOfClass:AVURLAsset.class] ? ((AVURLAsset *)asset).URL : player_.url;
+    if ([key isEqualToString:@"QTMovieURLAttribute"]) return url;
+    if ([key isEqualToString:@"QTMovieFileNameAttribute"]) return url.path;
+    if ([key isEqualToString:@"QTMovieDisplayNameAttribute"]) return url.lastPathComponent;
     return nil;
 }
+- (NSSize)b32PictureSize {
+    AVAssetTrack *track = [video_.currentItem.asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    if (!track) return NSZeroSize;
+    const CGSize turned = CGSizeApplyAffineTransform(track.naturalSize, track.preferredTransform);
+    return NSMakeSize(std::abs(turned.width), std::abs(turned.height));
+}
+// A frame as a picture: at a time, now, and the poster's, which is the first frame here. nil for a movie that is sound only.
+- (NSImage *)b32FrameAt:(CMTime)time {
+    AVAsset *asset = video_.currentItem.asset;
+    if (!asset) return nil;
+    AVAssetImageGenerator *frames = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+    frames.appliesPreferredTrackTransform = YES;
+    frames.requestedTimeToleranceBefore = frames.requestedTimeToleranceAfter = kCMTimeZero;
+    CGImageRef frame = [frames copyCGImageAtTime:time actualTime:nullptr error:nil];
+    if (!frame) {  // past the last frame, or between two that are far apart
+        frames.requestedTimeToleranceBefore = frames.requestedTimeToleranceAfter = kCMTimePositiveInfinity;
+        frame = [frames copyCGImageAtTime:time actualTime:nullptr error:nil];
+    }
+    if (!frame) return nil;
+    NSImage *image = [[[NSImage alloc] initWithSize:NSMakeSize(CGImageGetWidth(frame), CGImageGetHeight(frame))] autorelease];
+    [image addRepresentation:[[[NSBitmapImageRep alloc] initWithCGImage:frame] autorelease]];
+    CGImageRelease(frame);
+    return image;
+}
+- (NSImage *)frameImageAtTime:(B32QTTime)time {
+    const long long value = (long long)(uint64_t(time.valueHigh) << 32 | time.valueLow);
+    return [self b32FrameAt:time.timeScale ? CMTimeMake(value, int32_t(time.timeScale)) : kCMTimeZero];
+}
+- (NSImage *)currentFrameImage { return [self b32FrameAt:video_ ? video_.currentTime : kCMTimeZero]; }
+- (NSImage *)posterImage { return [self b32FrameAt:kCMTimeZero]; }
+- (NSDictionary *)movieAttributes {
+    NSMutableDictionary *all = [NSMutableDictionary dictionary];
+    for (NSString *key in @[@"QTMovieHasVideoAttribute", @"QTMovieHasAudioAttribute", @"QTMovieNaturalSizeAttribute", @"QTMovieRateAttribute",
+                            @"QTMovieVolumeAttribute", @"QTMovieMutedAttribute", @"QTMovieURLAttribute", @"QTMovieFileNameAttribute",
+                            @"QTMovieDisplayNameAttribute", @"QTMovieLoadStateAttribute", @"QTMovieLoopsAttribute"])
+        if (id value = [self attributeForKey:key]) all[key] = value;
+    return all;
+}
+// A movie to be made, frame by frame: none is made here, which a program reports (zonMotion).
+- (id)initToWritableData:(id)data error:(NSError **)error {
+    if (error) *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:-50 userInfo:nil];
+    [self release];
+    return nil;
+}
+- (id)initToWritableFile:(NSString *)path error:(NSError **)error { return [self initToWritableData:nil error:error]; }
 // QTKit's media types are AVFoundation's four-letter codes ("vide", "soun"). A movie that is sound only has one sound
 // track. The Fall Trilogy counts the sound tracks of its videos and chooses among them by language when there are two
 // or more.
