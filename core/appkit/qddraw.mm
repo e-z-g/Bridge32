@@ -2988,6 +2988,14 @@ namespace {
 // left alone, as QuickDraw's own calls leave them. The windows share the screen's pixels. The Toy Cars vehicle editor
 // (FLTK) drew its second window's graph over the first. Only for QDBeginCGContext, whose context lasts for one drawing.
 std::map<CGContextRef, std::vector<CGRect>> contextCovered;  // under portContextsLock
+std::vector<CGRect> coveredIn(const std::vector<std::array<int, 4>> &windows, int top, int left, int bottom, int right) {
+    std::vector<CGRect> covered;
+    for (const auto &q : windows) {
+        CGRect one = CGRectIntersection(CGRectMake(q[1] - left, bottom - q[2], q[3] - q[1], q[2] - q[0]), CGRectMake(0, 0, right - left, bottom - top));
+        if (!CGRectIsEmpty(one)) covered.push_back(one);
+    }
+    return covered;
+}
 void clipCovered(CGContextRef ctx, const std::vector<CGRect> &covered) {
     for (const CGRect &r : covered) {
         CGContextBeginPath(ctx);
@@ -3031,11 +3039,7 @@ uint32_t makePortContext(Call &c, GuestAddr port, GuestAddr out, const char *cal
     // The clip box, from the port's top-left coordinates to Quartz's bottom-left ones.
     CGContextClipToRect(ctx, CGRectMake(ps.clipLeft - pl, pb - ps.clipBottom, ps.clipRight - ps.clipLeft, ps.clipBottom - ps.clipTop));
     std::vector<CGRect> covered;
-    if (brief)
-        for (const auto &q : ps.covered) {
-            CGRect one = CGRectIntersection(CGRectMake(q[1] - pl, pb - q[2], q[3] - q[1], q[2] - q[0]), CGRectMake(0, 0, pr - pl, pb - pt));
-            if (!CGRectIsEmpty(one)) covered.push_back(one);
-        }
+    if (brief) covered = coveredIn(ps.covered, pt, pl, pb, pr);
     clipCovered(ctx, covered);
     {
         std::lock_guard guard(portContextsLock);
@@ -3303,11 +3307,19 @@ B32_THUNK(_ClipCGContextToRegion) {
     for (auto &q : b32::appkit::regionRects(c.mem, rgn))
         rects.push_back(CGRectMake(q[1] - left, bottom - q[2], q[3] - q[1], q[2] - q[0]));
     CGAffineTransform moved = CGAffineTransformIdentity;
+    // The windows in front as they are now: REALbasic's text fields keep a context (CreateCGContextForPort) and clip it before each
+    // draw, and those of OMMs's hidden help window drew over its main one.
     std::vector<CGRect> covered;
+    GuestAddr port = 0;
     {
         std::lock_guard guard(portContextsLock);
         if (syncedContexts.count(ctx) && onlyMoved(CGContextGetCTM(ctx))) moved = CGContextGetCTM(ctx);
         if (auto it = contextCovered.find(ctx); it != contextCovered.end()) covered = it->second;
+        if (auto it = portContexts.find(ctx); it != portContexts.end()) port = it->second;
+    }
+    if (Surface ps; port && surfaceForPort(c.rt, port, ps) && !ps.covered.empty()) {
+        const GuestAddr box = port + b32::appkit::kPortRect;
+        covered = coveredIn(ps.covered, c.mem.read<int16_t>(box), c.mem.read<int16_t>(box + 2), c.mem.read<int16_t>(box + 4), c.mem.read<int16_t>(box + 6));
     }
     CGContextResetClip(ctx);
     CGContextTranslateCTM(ctx, -moved.tx, -moved.ty);

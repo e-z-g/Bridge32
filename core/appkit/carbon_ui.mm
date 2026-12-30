@@ -1460,7 +1460,9 @@ void windowsAbove(GuestAddr port, std::vector<std::array<int, 4>> &out) {
     {
         std::lock_guard guard(windowOrderLock);
         for (CWindow *other : windowOrder)
-            if (other != w && !other->overlay && inFrontOf(other, w)) above.push_back(other->window);
+            // A window not shown has no part on the screen, and drawing in it leaves every other alone (OMMs keeps a window of help text
+            // hidden, and the text lay across its main one).
+            if (other != w && !other->overlay && (!w->window.visible || inFrontOf(other, w))) above.push_back(other->window);
     }
     for (NSWindow *ns in NSApp.orderedWindows) {
         if (ns == w->window) break;
