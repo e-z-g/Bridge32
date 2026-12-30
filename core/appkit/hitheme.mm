@@ -314,6 +314,12 @@ B32_THUNK(_GetThemeTextColor) {
     if (status == noErr) putRGB(c, out, rgb);
     c.ret(uint32_t(status));
 }
+bool b32::appkit::themeBrushColour(int brush, uint16_t &red, uint16_t &green, uint16_t &blue) {
+    RGBColor rgb{};
+    if (GetThemeBrushAsColor(ThemeBrush(brush), 32, true, &rgb) != noErr) return false;
+    red = rgb.red, green = rgb.green, blue = rgb.blue;
+    return true;
+}
 B32_THUNK(_GetThemeBrushAsColor) {
     ThemeBrush which = ThemeBrush(c.args.i32());
     SInt16 depth = SInt16(c.args.i32());

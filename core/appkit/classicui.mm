@@ -170,6 +170,7 @@ struct Control {
     int graphicAlignment = 0, textPlacement = 0;
     int16_t menuID = 0, titleWidth = 0;  // a pop-up menu's (NewControl's min and max)
     int32_t viewSize = 0;  // SetControlViewSize's: how much of a scroll bar's range shows, for the length of its thumb
+    GuestAddr parent = 0;  // the view it was added to, in whose coordinates its rectangle is (classicSetParent)
 };
 std::unordered_map<GuestAddr, Control> controls;
 
@@ -200,6 +201,7 @@ void classicKind(int procID, int &kind, int &variant) {
     case 384: case 386: kind = 1, variant = procID & 2; break;  // kControlScrollBarProc, kControlScrollBarLiveProc
     }
 }
+constexpr int kTriangleKind = 4;  // kControlTriangleProc 64 (65 to the left, 66 and 67 that toggle themselves)
 constexpr int kProgressKind = 5, kLittleArrowsKind = 6;  // kControlProgressBarProc 80, kControlLittleArrowsProc 96
 constexpr int kPopupKind = 63, kPopupButtonKind = 25;  // popupMenuProc 1008, kControlPopupButtonProc 400
 bool isPopup(int kind) { return kind == kPopupKind || kind == kPopupButtonKind; }
@@ -334,7 +336,7 @@ void drawStandard(Call &c, GuestAddr ctl, const Control &info) {
     b32::appkit::qdFontMetrics(c, ascent, descent, leading);
     int kind, variant;
     classicKind(info.procID, kind, variant);
-    if (kind != kSeparatorKind && kind != kGroupBoxKind) b32::appkit::qdEraseRect(c, r.top, r.left, r.bottom, r.right);
+    if (kind != kSeparatorKind && kind != kGroupBoxKind && kind != kTriangleKind) b32::appkit::qdEraseRect(c, r.top, r.left, r.bottom, r.right);
     auto text = [&](int h, int baseline) {
         b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &s) { s.penH = int16_t(h), s.penV = int16_t(baseline); });
         b32::appkit::qdDrawText(c, title);
@@ -427,6 +429,15 @@ void drawStandard(Call &c, GuestAddr ctl, const Control &info) {
         if (max > min && span > 0)
             if (int filled = (std::clamp(value, min, max) - min) * span / (max - min))
                 b32::appkit::qdPaintRect(c, r.top + 2, r.left + 2, r.bottom - 2, r.left + 2 + filled);
+    } else if (kind == kTriangleKind) {  // filled in grey: it points down when open (value 1), else to the right, or the left for 65 and 67
+        const int half = std::max(2, std::min(r.right - r.left, r.bottom - r.top) / 2 - 2), h = (r.left + r.right) / 2, v = (r.top + r.bottom) / 2;
+        inGrey([&] {
+            for (int i = 0; i <= half; i++) {
+                if (value) b32::appkit::qdLine(c, h - half + i, v - half / 2 + i, h + half - i, v - half / 2 + i);
+                else if (variant & 1) b32::appkit::qdLine(c, h + half / 2 - i, v - half + i, h + half / 2 - i, v + half - i);
+                else b32::appkit::qdLine(c, h - half / 2 + i, v - half + i, h - half / 2 + i, v + half - i);
+            }
+        });
     } else if (kind == kLittleArrowsKind) {  // an arrow in each half, the pressed half inverted
         int mid = (r.top + r.bottom) / 2, centre = (r.left + r.right) / 2, half = std::max(1, std::min((r.right - r.left - 5) / 2, mid - r.top - 5));
         b32::appkit::qdFrameRoundRect(c, r.top, r.left, r.bottom, r.right, 6, 6);
@@ -454,6 +465,24 @@ void drawStandard(Call &c, GuestAddr ctl, const Control &info) {
     }
 }
 
+// The port's origin moved to a control's parent view while the control is drawn or followed.
+struct InParent {
+    Call &c;
+    GuestAddr owner = 0;
+    int16_t v = 0, h = 0;
+    InParent(Call &call, GuestAddr window, GuestAddr parent) : c(call) {
+        int top = 0, left = 0;
+        if (!parent || !b32::appkit::windowIsCompositing(window) || !b32::appkit::viewOriginInContent(parent, top, left)) return;
+        owner = window;
+        b32::appkit::editPortState(owner, [&](b32::appkit::PortState &s) { v = s.originV, h = s.originH, s.originV = int16_t(-top), s.originH = int16_t(-left); });
+        b32::appkit::syncWindowPort(c.rt, owner);
+    }
+    ~InParent() {
+        if (!owner) return;
+        b32::appkit::editPortState(owner, [&](b32::appkit::PortState &s) { s.originV = v, s.originH = h; });
+        b32::appkit::syncWindowPort(c.rt, owner);
+    }
+};
 void drawControl(Call &c, GuestAddr ctl, int part = 0) {
     auto it = controls.find(ctl);
     GuestAddr p = ctlRec(c, ctl);
@@ -469,8 +498,11 @@ void drawControl(Call &c, GuestAddr ctl, int part = 0) {
         b32::appkit::editPortState(owner, [](b32::appkit::PortState &s) { s = b32::appkit::PortState{}; });
         b32::appkit::syncWindowPort(c.rt, owner);
     }
-    if (it->second.own) callControlDef(c, ctl, kDrawCntl, uint32_t(part));
-    else drawStandard(c, ctl, it->second);
+    {
+        InParent placed(c, owner, it->second.parent);
+        if (it->second.own) callControlDef(c, ctl, kDrawCntl, uint32_t(part));
+        else drawStandard(c, ctl, it->second);
+    }
     if (view) {
         b32::appkit::editPortState(owner, [&](b32::appkit::PortState &s) { s = before; });
         b32::appkit::syncWindowPort(c.rt, owner);
@@ -567,6 +599,7 @@ int trackControl(Call &c, GuestAddr ctl, int v, int h, GuestAddr action) {
     if (!part || !p) return 0;
     GuestAddr owner = c.mem.read<uint32_t>(p + kOwner);
     InPort in(c, owner);
+    InParent placed(c, owner, controls.count(ctl) ? controls[ctl].parent : 0);
     if (action == 0xFFFFFFFFu) action = c.mem.read<uint32_t>(p + kAction);
     int now = part;
     c.mem.write<uint8_t>(p + kHilite, uint8_t(part));
@@ -1246,6 +1279,10 @@ B32_THUNK(_TrackControl) {
 }
 // ControlPartCode HandleControlClick(ControlRef, Point, EventModifiers, ControlActionUPP): TrackControl's, the modifiers
 // aside (MrBriscola, REALbasic, on its New Game button).
+GuestAddr b32::appkit::classicSetParent(GuestAddr control, GuestAddr view) {
+    auto it = controls.find(control);
+    return it == controls.end() ? 0 : std::exchange(it->second.parent, view);
+}
 B32_THUNK(_HandleControlClick) {
     GuestAddr ctl = c.args.ptr();
     int16_t v, h;

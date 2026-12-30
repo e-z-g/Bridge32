@@ -2,6 +2,7 @@
 // engine (ats.mm) draws a string where the port's pen is, in its colors, into its pixels.
 #pragma once
 
+#include <CoreGraphics/CoreGraphics.h>
 #include "core/mem/GuestMemory.h"
 
 #include <array>
@@ -98,6 +99,11 @@ void setCurrentPortText(int16_t font, int16_t face, int16_t size);
 bool renderPicture(Call &c, const std::vector<uint8_t> &pict, int width, int height, std::vector<uint8_t> &rgb, uint32_t background = 0xFFFFFF);
 // SetPort's work: the current port, also written to the program's qd.thePort (quickdraw.mm).
 void setCurrentPort(Runtime &rt, GuestAddr port);
+// A theme brush's colour (hitheme.mm), as GetThemeBrushAsColor gives it. False when the Mac has none for it.
+bool themeBrushColour(int brush, uint16_t &red, uint16_t &green, uint16_t &blue);
+// What draw puts in a rectangle of a window's port, as a picture, clear where it leaves the background: drawn over white and over black,
+// and the port's pixels put back. Null when the port is not a window's of 32 bits, or nothing of the rectangle is on the screen.
+CGImageRef pictureOfDrawing(Call &c, GuestAddr port, int top, int left, int bottom, int right, const std::function<void()> &draw);
 bool copyDescribedPixMap(Call &c, GuestAddr data, GuestAddr descHandle, GuestAddr pixMap, GuestAddr srcRect, GuestAddr dstRect,
                          int mode, GuestAddr maskHandle);
 // Changes a port's state under QuickDraw's lock.

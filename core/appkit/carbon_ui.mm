@@ -137,6 +137,7 @@ struct CWindow {
     std::vector<uint32_t> under;
     NSRect underAt = NSZeroRect;
 };
+CWindow *drawingView = nullptr;  // the window one of whose views is drawing (drawViewWithContext)
 // The program's desk in a window (B32_WINDOWED): below, before makeNSWindow.
 NSPoint guestToCocoa(double h, double v);
 NSPoint quartzToGuest(NSPoint quartz);
@@ -3551,9 +3552,12 @@ B32_THUNK(_HIViewConvertPoint) {
     NSView *content = w->content, *fromView = from ? (NSView *)from->view : nil, *toView = to ? (NSView *)to->view : nil;
     NSWindow *ns = w->window;
     bool compositing = w->compositing;
+    // A view that draws through the window's port, which starts at the content here: REALbasic 2011 sets the port's origin from this
+    // point, and drew RealArchiver's window the title bar's and toolbar's height too low.
+    const bool throughPort = drawingView == w && b32::appkit::portReadInDraw;
     __block NSPoint result = p;
     runOnMainThread(^{
-        CGFloat bar = compositing ? ns.frame.size.height - [ns contentRectForFrameRect:ns.frame].size.height : 0;
+        CGFloat bar = compositing && !throughPort ? ns.frame.size.height - [ns contentRectForFrameRect:ns.frame].size.height : 0;
         // An HIView's coordinates start at its top left; a control's NSView that isn't flipped starts at its bottom
         // left, and the point is turned over in it on the way in and out (wxWidgets 2.8's GL canvas, a user pane: its
         // top came out as its bottom, and its AGL buffer rectangle fell below the window in Gridlock).
@@ -5773,7 +5777,10 @@ void drawViewWithContext(Call &c, CControl *control, NSRect clip) {
         }
     });
     b32::appkit::syncWindowPort(c.rt, handle);
+    CWindow *const outer = drawingView;
+    drawingView = w, b32::appkit::portReadInDraw = false;
     dispatchTo(event, control->target);
+    drawingView = outer;
     if (windowOf(handle) == w) {  // unless the handler closed the window
         b32::appkit::editPortState(handle, [&](b32::appkit::PortState &p) {
             p.originH = before.originH, p.originV = before.originV, p.clip = before.clip;
@@ -8651,16 +8658,17 @@ PumpedEvent pumpQueued(double seconds) {
 PumpedEvent pumpTyped(Call &c, const std::vector<std::pair<uint32_t, uint32_t>> &types, double seconds) {
     if (types.empty()) return pumpQueued(seconds);
     auto asked = [&](const PumpedEvent &event) { return std::find(types.begin(), types.end(), classAndKind(event)) != types.end(); };
-    for (auto at = passedOver.begin(); at != passedOver.end(); ++at)
-        if (asked(*at)) {
-            PumpedEvent event = *at;
-            passedOver.erase(at);
-            return event;
-        }
+    auto waiting = [&](PumpedEvent &event) {
+        for (auto at = passedOver.begin(); at != passedOver.end(); ++at)
+            if (asked(*at)) return event = *at, passedOver.erase(at), true;
+        return false;
+    };
+    if (PumpedEvent event; waiting(event)) return event;
     const double end = NSProcessInfo.processInfo.systemUptime + seconds;
     for (int pulls = 0; pulls < 256; pulls++) {
         PumpedEvent event = pumpOne(std::max(0.0, end - NSProcessInfo.processInfo.systemUptime));
         if (!event.valid && !event.mouse) {
+            if (waiting(event)) return event;  // one the program posted meanwhile (PostEventToQueue)
             if (seconds <= 0 || NSProcessInfo.processInfo.systemUptime >= end) return event;
             continue;
         }
@@ -9667,6 +9675,25 @@ B32_THUNK(_PostEventToQueue) {
     Runtime *rt = &c.rt;
     CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
         if (!events.count(event)) return;
+        // One that no handler takes is for the program's own wait for events, and ends it: REALbasic posts 'rbas' 'wake' when files are
+        // dropped on a window, and handled the drop only at the next move of the mouse (RealConvert Encoding).
+        const uint32_t cls = events[event]->cls, kind = events[event]->kind;
+        bool handled = lastGuestPull <= 0;
+        for (GuestAddr t = target; t && !handled;) {
+            auto found = targets.find(t);
+            if (found == targets.end()) break;
+            for (Handler *h : found->second->handlers)
+                for (auto [c1, k1] : h->types) handled |= c1 == cls && k1 == kind;
+            t = found->second->parent;
+        }
+        if (!handled && passedOver.size() < 64) {
+            PumpedEvent posted;
+            posted.mouse = event;
+            passedOver.push_back(posted);
+            [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0
+                                             windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:NO];
+            return;
+        }
         dispatchTo(event, target);
         releaseEvent(*rt, event);
     });
@@ -10190,7 +10217,9 @@ B32_THUNK(_GlobalToLocal) {
 }
 // QuickDraw's current port, all games ask it to remember for them.
 B32_THUNK(_SetPort) { b32::appkit::setCurrentPort(c.rt, c.args.ptr()); }
-B32_THUNK(_GetPort) { c.mem.write<uint32_t>(c.args.ptr(), currentPort); }
+bool b32::appkit::portReadInDraw = false;
+B32_THUNK(_GetPort) {
+    b32::appkit::portReadInDraw = true; c.mem.write<uint32_t>(c.args.ptr(), currentPort); }
 B32_THUNK(_SetPortDialogPort) { b32::appkit::setCurrentPort(c.rt, c.args.ptr()); }
 B32_THUNK(_GetPortBounds) {
     GuestAddr port = c.args.ptr(), out = c.args.ptr();
@@ -11586,6 +11615,7 @@ B32_THUNK(_SetWindowToolbar) {
         windowToolbars.erase(window);
     }
     showToolbarOn(c, window, toolbar);
+    b32::appkit::syncWindowPort(c.rt, window->handle);
     c.ret(0);
 }
 // OSStatus GetWindowToolbar(WindowRef, HIToolbarRef *)
@@ -11603,7 +11633,13 @@ B32_THUNK(_ShowHideWindowToolbar) {
     bool show = c.args.u32() & 0xFF;
     if (!window) return c.ret(uint32_t(int32_t(-5600)));
     NSWindow *ns = window->window;
-    runOnMainThread(^{ ns.toolbar.visible = show; });
+    runOnMainThread(^{
+        ns.toolbar.visible = show;
+        [ns layoutIfNeeded];
+    });
+    // The content is lower or higher on the screen with it, and so are the port's pixels (RealArchiver's window was drawn a toolbar's
+    // height too low, and its list took no presses).
+    b32::appkit::syncWindowPort(c.rt, window->handle);
     c.ret(0);
 }
 // Boolean IsWindowToolbarVisible(WindowRef)
@@ -11805,8 +11841,76 @@ void viewTree(CControl *top, std::vector<CControl *> &out) {
             viewTree(it->second, out);
 }
 }  // namespace
+// OSStatus HIViewCreateOffscreenImage(HIViewRef, OptionBits, HIRect *outFrame, CGImageRef *outImage): the control drawn into a picture
+// that the caller releases, and its frame. REALbasic draws a list's disclosure triangles so (RealArchiver).
+bool b32::appkit::viewOriginInContent(GuestAddr handle, int &top, int &left) {
+    CControl *control = controlOf(handle);
+    if (!control || !control->window) return false;
+    const NSRect r = contentRectOf(control);
+    top = int(r.origin.y), left = int(r.origin.x);
+    return true;
+}
+B32_THUNK(_HIViewCreateOffscreenImage) {
+    const GuestAddr handle = c.args.ptr();
+    c.args.u32();
+    const GuestAddr frameOut = c.args.ptr(), imageOut = c.args.ptr();
+    if (imageOut) c.mem.write<uint32_t>(imageOut, 0);
+    CGImageRef image = nullptr;
+    __block NSRect frame = NSZeroRect;
+    int top = 0, left = 0, bottom = 0, right = 0;
+    if (CControl *control = controlOf(handle)) {
+        NSView *view = control->view;
+        __block CGImageRef made = nullptr;
+        runOnMainThread(^{
+            frame = view.frame;
+            NSBitmapImageRep *rep = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
+            if (!rep) return;
+            [view cacheDisplayInRect:view.bounds toBitmapImageRep:rep];
+            made = CGImageRetain(rep.CGImage);
+        });
+        image = made;
+    } else if (b32::appkit::classicControlRect(c, handle, top, left, bottom, right)) {
+        frame = NSMakeRect(left, top, right - left, bottom - top);
+        // A hidden one too, which REALbasic keeps for its pictures alone: contrlVis, a byte at 16 of the record.
+        const GuestAddr shown = c.mem.read<uint32_t>(handle) + 16;
+        const uint8_t before = c.mem.read<uint8_t>(shown);
+        c.mem.write<uint8_t>(shown, 255);
+        // In a compositing window a control is drawn in the port as it was made, and its place is measured there.
+        const GuestAddr owner = b32::appkit::classicControlOwner(c, handle);
+        const bool plain = b32::appkit::windowIsCompositing(owner);
+        const b32::appkit::PortState state = b32::appkit::portState(owner);
+        if (plain) {
+            b32::appkit::editPortState(owner, [](b32::appkit::PortState &s) { s = b32::appkit::PortState{}; });
+            b32::appkit::syncWindowPort(c.rt, owner);
+        }
+        const GuestAddr parent = b32::appkit::classicSetParent(handle, 0);
+        image = b32::appkit::pictureOfDrawing(c, owner, top, left, bottom, right, [&] { b32::appkit::classicDrawControl(c, handle); });
+        b32::appkit::classicSetParent(handle, parent);
+        if (plain) {
+            b32::appkit::editPortState(owner, [&](b32::appkit::PortState &s) { s = state; });
+            b32::appkit::syncWindowPort(c.rt, owner);
+        }
+        c.mem.write<uint8_t>(shown, before);
+    } else {
+        return c.ret(uint32_t(kControlNotFound));
+    }
+    if (frameOut) {
+        const float fields[4] = {float(frame.origin.x), float(frame.origin.y), float(frame.size.width), float(frame.size.height)};
+        c.mem.writeArray<float>(frameOut, fields, 4);
+    }
+    if (!image) return c.ret(uint32_t(-50));
+    if (imageOut) c.mem.write<uint32_t>(imageOut, bridge(c).toGuest((id)image));
+    c.ret(0);
+}
 B32_THUNK(_HIViewAddSubview) {
-    CControl *parent = controlOf(c.args.ptr()), *child = controlOf(c.args.ptr());
+    const GuestAddr parentHandle = c.args.ptr(), childHandle = c.args.ptr();
+    CControl *parent = controlOf(parentHandle), *child = controlOf(childHandle);
+    // A control drawn with QuickDraw (NewControl's, classicui.mm) keeps its place in its window, as EmbedControl leaves it. REALbasic stops
+    // at an error here, for the disclosure triangles of a list with folders (RealArchiver).
+    if ((!parent && b32::appkit::classicIsControl(parentHandle)) || (!child && b32::appkit::classicIsControl(childHandle))) {
+        if (parent) b32::appkit::classicSetParent(childHandle, parentHandle);
+        return c.ret(0);
+    }
     if (!parent || !child || !parent->view || !child->view) return c.ret(uint32_t(kControlNotFound));
     if (auto it = targets.find(child->target); it != targets.end()) it->second->parent = parent->target;
     if (getenv("B32_TRACE_WINDOWS"))

@@ -1124,7 +1124,12 @@ bool sameShape(const char *host, const std::string &guest) {
 
 namespace {
 std::string derivedHostTypes(const std::string &guestTypes);
-bool sameScalars(const char *host, const std::string &derived);
+bool sameScalars(const char *host, const std::string &derived, bool delegates);
+// Whether a selector is one that a delegate answers, by its shape: arguments, and not only a setter's one.
+bool isDelegates(const char *name) {
+    const char *colon = std::strchr(name, ':');
+    return colon && (colon[1] || std::strncmp(name, "set", 3) != 0);
+}
 }  // namespace
 
 // A method's types when they have fewer arguments than its selector has colons, which nothing read on a Mac: REALbasic's
@@ -1206,8 +1211,10 @@ std::string Bridge::hostTypesFor(Class lookup, SEL sel, ClassInfo *owner, const 
     // Nor is one that has a double where the guest has a float, or the other way: The Incident's -(float)opacity, which some
     // host protocol has returning a CGFloat, was boxed by key-value coding as a double, and the game asserts that
     // its value has its other values' type.
+    // A method with arguments that is no plain setter is a delegate's, which AppKit calls with its CGFloats as doubles: before 10.6 there
+    // were no protocols to declare, and RealPlayer Converter's -outlineView:heightOfRowByItem:, a float, gave rows of no height.
     if (const char *types = anyProtocolTypes(sel, !owner->isMeta))
-        if (sameShape(types, guestTypes) && sameScalars(types, derivedHostTypes(guestTypes))) return types;
+        if (sameShape(types, guestTypes) && sameScalars(types, derivedHostTypes(guestTypes), isDelegates(sel_getName(sel)))) return types;
     return derivedHostTypes(guestTypes);
 }
 
@@ -1248,7 +1255,7 @@ std::string derivedHostTypes(const std::string &guestTypes) {
 // Whether a host encoding and the guest's (as derived for the host) agree on which values are floats and which
 // doubles. Other differences (NSInteger for int, BOOL as B or c, a struct's name) the trampoline converts, and the
 // host's types are kept for them.
-bool sameScalars(const char *host, const std::string &derived) {
+bool sameScalars(const char *host, const std::string &derived, bool delegates) {
     NSMethodSignature *h = nil, *g = nil;
     @try {
         h = [NSMethodSignature signatureWithObjCTypes:host];
@@ -1263,7 +1270,7 @@ bool sameScalars(const char *host, const std::string &derived) {
     };
     auto differs = [&](const char *a, const char *b) {
         char x = code(a), y = code(b);
-        return (x == 'f' && y == 'd') || (x == 'd' && y == 'f');
+        return (x == 'f' && y == 'd') || (!delegates && x == 'd' && y == 'f');
     };
     if (differs(h.methodReturnType, g.methodReturnType)) return false;
     for (NSUInteger i = 2; i < h.numberOfArguments; i++)

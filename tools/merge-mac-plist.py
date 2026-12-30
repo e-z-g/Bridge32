@@ -56,6 +56,12 @@ def main():
     if identifier.lower().startswith("com.apple."):
         merged["B32GuestBundleIdentifier"] = identifier
         merged["CFBundleIdentifier"] = "local.bridge32." + identifier
+    # An empty identifier, as in a REALbasic program made without one, leaves today's AppKit without open and save panels:
+    # +[NSSavePanel savePanel] is nil in a native program with such an Info.plist too (RealArchiver).
+    if "CFBundleIdentifier" in guest and not identifier.strip():
+        name = str(guest.get("CFBundleName") or guest.get("CFBundleExecutable") or "program")
+        plain = "".join(c if c.isascii() and c.isalnum() else "-" for c in name).strip("-")
+        merged["CFBundleIdentifier"] = "local.bridge32." + (plain or "program")
     merged.update({k: shell[k] for k in FROM_SHELL if k in shell})
     merged.setdefault("NSPrincipalClass", "NSApplication")
     # Retina for what macOS draws (menus, title bar, dialogs), scale 1 for what the program sees unless it says it

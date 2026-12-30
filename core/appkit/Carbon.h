@@ -209,8 +209,14 @@ uint32_t carbonControlFromResource(Call &c, uint32_t window, int top, int left, 
 bool resourceFlipper(uint32_t type, uint32_t &proc, uint32_t &refcon);
 // After TrackControl's click in a classic control ends on a part: kEventControlHit to the control's event target, and
 // when nothing handles it and the control has a command ID, kEventCommandProcess (carbon_ui.mm).
+// Set when the program reads the current port (GetPort), and cleared before each kEventControlDraw: then it draws through the port.
+extern bool portReadInDraw;
 // A control that is an AppKit view, for HandleControlClick and TrackControl: the part a press in it has (0 for no such control, -1
 // when AppKit has already followed the press), whether a point of its window's content is in it, and its look while pressed.
+// The view that HIViewAddSubview put a classic control in (0 for none): its rectangle is then in the view's coordinates. Returns the last.
+GuestAddr classicSetParent(GuestAddr control, GuestAddr view);
+// A view's top left in its window's content.
+bool viewOriginInContent(GuestAddr view, int &top, int &left);
 int viewControlPart(Call &c, GuestAddr control);
 bool viewControlContains(GuestAddr control, int v, int h);
 void viewControlPressed(GuestAddr control, bool pressed);

@@ -3225,6 +3225,40 @@ B32_THUNK(_PlotCIcon) {
 }
 
 // A CIcon as a picture for AppKit, clear outside its mask (a button's: setButtonContent in carbon_ui.mm), or nil.
+CGImageRef b32::appkit::pictureOfDrawing(Call &c, GuestAddr port, int top, int left, int bottom, int right, const std::function<void()> &draw) {
+    Surface s;
+    if (bottom <= top || right <= left || !surfaceForPort(c.rt, port, s) || s.depth != 32) return nullptr;
+    const int x = left + s.dx, y = top + s.dy, width = right - left, height = bottom - top;
+    if (y < s.top || x < s.left || y + height > s.bottom || x + width > s.right) return nullptr;
+    auto row = [&](int i) { return c.mem.ptr<uint8_t>(s.base + uint32_t(y - s.top + i) * s.rowBytes + uint32_t(x - s.left) * 4); };
+    const size_t line = size_t(width) * 4;
+    auto copy = [&](std::vector<uint8_t> &to) {
+        to.resize(line * size_t(height));
+        for (int i = 0; i < height; i++) std::memcpy(&to[line * size_t(i)], row(i), line);
+    };
+    std::vector<uint8_t> before, onWhite, onBlack;
+    copy(before);
+    for (const bool white : {true, false}) {
+        for (int i = 0; i < height; i++) std::memset(row(i), white ? 0xFF : 0, line);
+        draw();
+        copy(white ? onWhite : onBlack);
+    }
+    for (int i = 0; i < height; i++) std::memcpy(row(i), &before[line * size_t(i)], line);
+    const size_t first = s.bgra ? 0 : 1, alpha = s.bgra ? 3 : 0;  // the colours' bytes and the one QuickDraw leaves unused
+    for (size_t i = 0; i < onBlack.size(); i += 4) {
+        int through = 0;
+        for (size_t k = first; k < first + 3; k++) through = std::max(through, onWhite[i + k] - onBlack[i + k]);
+        for (size_t k = first; k < first + 3; k++) onBlack[i + k] = uint8_t(std::min<int>(onBlack[i + k], 255 - through));  // premultiplied
+        onBlack[i + alpha] = uint8_t(255 - through);
+    }
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef over = CGBitmapContextCreate(onBlack.data(), size_t(width), size_t(height), 8, line, space,
+                                              uint32_t(kCGImageAlphaPremultipliedFirst) | uint32_t(s.bgra ? kCGBitmapByteOrder32Little : kCGBitmapByteOrder32Big));
+    CGColorSpaceRelease(space);
+    CGImageRef image = over ? CGBitmapContextCreateImage(over) : nullptr;
+    if (over) CGContextRelease(over);
+    return image;
+}
 NSImage *b32::appkit::iconPicture(Call &c, GuestAddr handle) {
     GuestAddr record = handle ? c.mem.read<uint32_t>(handle) : 0;
     if (!record) return nil;

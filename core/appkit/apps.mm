@@ -1104,8 +1104,6 @@ B32_THUNK(_isblank) {
     c.ret(character == ' ' || character == '\t');
 }
 B32_THUNK(_sigblock) { c.ret(0); }
-// int getopt_long(argc, argv, ...): no options, as a program opened from the Finder has none.
-B32_THUNK(_getopt_long) { c.ret(uint32_t(-1)); }
 B32_THUNK(__objc_flush_caches) {}
 B32_THUNK(__objc_resolve_categories_for_class) {}
 // void objc_exception_get_functions(objc_exception_functions_t *) and the setter: { version, then five functions }.

@@ -7,6 +7,8 @@
 #include "Format.h"
 #include "Thunks.h"
 
+#include <list>
+#include <getopt.h>
 #include <sys/attr.h>
 #include "core/Log.h"
 #include "core/Runtime.h"
@@ -1096,6 +1098,75 @@ B32_DATA(_tzname, 8) {
         rt.mem().write<uint32_t>(addr + 4 * i, copy);
     }
 }
+
+// --- Command-line options ---------------------------------------------------------------------
+// getopt, getopt_long and getopt_long_only by the host's, over copies of the program's arguments that stay from call to call (getopt
+// keeps its place inside a group of letters). Its variables are the program's: optarg points into the program's string, and the
+// arguments are put in getopt's order there too. RealPlayer Converter's helper reads its input and output so.
+B32_DATA(_optarg, 4) { rt.mem().write<uint32_t>(addr, 0); }
+B32_DATA(_optind, 4) { rt.mem().write<int32_t>(addr, 1); }
+B32_DATA(_opterr, 4) { rt.mem().write<int32_t>(addr, 1); }
+B32_DATA(_optopt, 4) { rt.mem().write<int32_t>(addr, '?'); }
+B32_DATA(_optreset, 4) { rt.mem().write<int32_t>(addr, 0); }
+namespace {
+void readOptions(Call &c, int kind) {
+    struct Argument { GuestAddr guest; std::string text; };
+    static std::list<Argument> kept;
+    static std::vector<char *> host;
+    static GuestAddr last = 0;
+    static std::string letters;
+    GuestMemory &mem = c.mem;
+    const int argc = c.args.i32();
+    const GuestAddr argv = c.args.ptr(), lettersAt = c.args.ptr(), table = kind ? c.args.ptr() : 0, indexOut = kind ? c.args.ptr() : 0;
+    if (argc < 0 || !argv) return c.ret(uint32_t(-1));
+    const GuestAddr reset = c.rt.dataSymbol("_optreset"), index = c.rt.dataSymbol("_optind");
+    if (argv != last || int(host.size()) != argc + 1 || mem.read<int32_t>(reset)) {
+        kept.clear(), host.clear(), last = argv;
+        for (int i = 0; i < argc; i++) {
+            const GuestAddr text = mem.read<uint32_t>(argv + uint32_t(i) * 4);
+            kept.push_back({text, text ? mem.cstr(text) : std::string()});
+            host.push_back(kept.back().text.data());
+        }
+        host.push_back(nullptr);
+        ::optreset = 1;
+    }
+    letters = lettersAt ? mem.cstr(lettersAt) : std::string();
+    ::optind = mem.read<int32_t>(index), ::opterr = mem.read<int32_t>(c.rt.dataSymbol("_opterr")), ::optarg = nullptr;
+    // struct option: { const char *name; int has_arg; int *flag; int val; }, the last with no name.
+    constexpr int kLong = 0x10000;
+    std::list<std::string> names;
+    std::vector<struct option> options;
+    for (GuestAddr at = table; at && mem.read<uint32_t>(at); at += 16) {
+        names.push_back(mem.cstr(mem.read<uint32_t>(at)));
+        options.push_back({names.back().c_str(), mem.read<int32_t>(at + 4), nullptr, kLong + int(options.size())});
+    }
+    options.push_back({nullptr, 0, nullptr, 0});
+    int result = kind == 0 ? ::getopt(argc, host.data(), letters.c_str())
+                 : kind == 1 ? ::getopt_long(argc, host.data(), letters.c_str(), options.data(), nullptr)
+                             : ::getopt_long_only(argc, host.data(), letters.c_str(), options.data(), nullptr);
+    if (result >= kLong) {
+        const uint32_t which = uint32_t(result - kLong);
+        const GuestAddr entry = table + which * 16, flag = mem.read<uint32_t>(entry + 8);
+        if (indexOut) mem.write<int32_t>(indexOut, int32_t(which));
+        result = mem.read<int32_t>(entry + 12);
+        if (flag) mem.write<int32_t>(flag, result), result = 0;
+    }
+    GuestAddr value = 0;
+    for (const Argument &a : kept)
+        if (::optarg && ::optarg >= a.text.data() && ::optarg <= a.text.data() + a.text.size()) value = a.guest + uint32_t(::optarg - a.text.data());
+    for (int i = 0; i < argc; i++)
+        for (const Argument &a : kept)
+            if (host[size_t(i)] == a.text.data()) mem.write<uint32_t>(argv + uint32_t(i) * 4, a.guest);
+    mem.write<uint32_t>(c.rt.dataSymbol("_optarg"), value);
+    mem.write<int32_t>(index, ::optind);
+    mem.write<int32_t>(c.rt.dataSymbol("_optopt"), ::optopt);
+    mem.write<int32_t>(reset, 0);
+    c.ret(uint32_t(result));
+}
+}  // namespace
+B32_THUNK(_getopt) { readOptions(c, 0); }
+B32_THUNK(_getopt_long) { readOptions(c, 1); }
+B32_THUNK(_getopt_long_only) { readOptions(c, 2); }
 
 // --- Mach -----------------------------------------------------------------------------------
 

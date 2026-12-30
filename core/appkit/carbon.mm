@@ -1105,10 +1105,15 @@ B32_THUNK(_NormalizeThemeDrawingState) {
     c.ret(0);
 }
 B32_THUNK(_SetThemeBackground) {
-    c.args.u32();
+    const int brush = c.args.i32();
     c.args.u32();
     c.args.u32();
     whiteBackground();
+    // Black, white and the highlight colours (-1 to -5), and a list's even and odd rows (56, 57): a solid colour each. REALbasic
+    // erases a list's chosen row with -5 and writes its text in white (RealArchiver, whose chosen rows were empty).
+    uint16_t red, green, blue;
+    if (((brush >= -5 && brush < 0) || brush == 56 || brush == 57) && b32::appkit::themeBrushColour(brush, red, green, blue))
+        b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](b32::appkit::PortState &s) { s.back = {red, green, blue}; });
     c.ret(0);
 }
 // OSStatus ApplyThemeBackground(ThemeBackgroundKind, const Rect *bounds, ThemeDrawState, SInt16 depth, Boolean
