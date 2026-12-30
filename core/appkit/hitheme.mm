@@ -31,6 +31,26 @@ void putRect(Call &c, GuestAddr p, CGRect r) {
 }
 CGContextRef context(Call &c, GuestAddr guest) { return (CGContextRef)c.rt.bridge().toHost(guest); }
 
+// The part of a track that its kind decides (trackInfo).
+void trackDetails(Call &c, HIThemeTrackDrawInfo &t, GuestAddr p) {
+    switch (t.kind) {
+    case kThemeSmallScrollBar:
+    case kThemeMediumScrollBar:
+        t.trackInfo.scrollbar.viewsize = c.mem.read<int32_t>(p);
+        t.trackInfo.scrollbar.pressState = c.mem.read<uint8_t>(p + 4);
+        break;
+    case kThemeMediumProgressBar:
+    case kThemeLargeProgressBar:
+    case kThemeMediumIndeterminateBar:
+    case kThemeLargeIndeterminateBar:
+        t.trackInfo.progress.phase = c.mem.read<uint8_t>(p);
+        break;
+    default:
+        t.trackInfo.slider.thumbDir = c.mem.read<uint8_t>(p);
+        t.trackInfo.slider.pressState = c.mem.read<uint8_t>(p + 1);
+        break;
+    }
+}
 // HIThemeTrackDrawInfo, i386: version 0, kind 4 (UInt16), bounds 6, min 22, max 26, value 30, reserved 34,
 // attributes 38 (UInt16), enableState 40, filler1 41, trackInfo 42 (scrollbar: viewsize 42, pressState 46;
 // slider: thumbDir 42, pressState 43; progress: phase 42). 48 bytes.
@@ -44,23 +64,7 @@ HIThemeTrackDrawInfo trackInfo(Call &c, GuestAddr p) {
     t.value = c.mem.read<int32_t>(p + 30);
     t.attributes = c.mem.read<uint16_t>(p + 38);
     t.enableState = c.mem.read<uint8_t>(p + 40);
-    switch (t.kind) {
-    case kThemeSmallScrollBar:
-    case kThemeMediumScrollBar:
-        t.trackInfo.scrollbar.viewsize = c.mem.read<int32_t>(p + 42);
-        t.trackInfo.scrollbar.pressState = c.mem.read<uint8_t>(p + 46);
-        break;
-    case kThemeMediumProgressBar:
-    case kThemeLargeProgressBar:
-    case kThemeMediumIndeterminateBar:
-    case kThemeLargeIndeterminateBar:
-        t.trackInfo.progress.phase = c.mem.read<uint8_t>(p + 42);
-        break;
-    default:
-        t.trackInfo.slider.thumbDir = c.mem.read<uint8_t>(p + 42);
-        t.trackInfo.slider.pressState = c.mem.read<uint8_t>(p + 43);
-        break;
-    }
+    trackDetails(c, t, p + 42);
     return t;
 }
 
@@ -85,6 +89,139 @@ B32_THUNK(_HIThemeDrawTrackTickMarks) {
     if (!info || !ctx) return c.ret(uint32_t(-50));
     HIThemeTrackDrawInfo t = trackInfo(c, info);
     c.ret(uint32_t(HIThemeDrawTrackTickMarks(&t, ticks, ctx, orientation)));
+}
+// The same tracks by the Appearance Manager's calls, in the current port with its Rects. ThemeTrackDrawInfo, i386 (68k alignment):
+// kind 0, bounds 2, min 10, max 14, value 18, reserved 22, attributes 26, enableState 28, filler1 29, trackInfo 30 (as above). 36 bytes.
+// Revolution finds a scroll bar's thumb and its pressed part so (TexFinderX).
+namespace {
+HIThemeTrackDrawInfo oldTrackInfo(Call &c, GuestAddr p) {
+    HIThemeTrackDrawInfo t{};
+    t.kind = c.mem.read<uint16_t>(p);
+    const int top = c.mem.read<int16_t>(p + 2), left = c.mem.read<int16_t>(p + 4), bottom = c.mem.read<int16_t>(p + 6), right = c.mem.read<int16_t>(p + 8);
+    t.bounds = CGRectMake(left, top, right - left, bottom - top);
+    t.min = c.mem.read<int32_t>(p + 10), t.max = c.mem.read<int32_t>(p + 14), t.value = c.mem.read<int32_t>(p + 18);
+    t.attributes = c.mem.read<uint16_t>(p + 26);
+    t.enableState = c.mem.read<uint8_t>(p + 28);
+    trackDetails(c, t, p + 30);
+    return t;
+}
+void putQDRect(Call &c, GuestAddr p, CGRect r) {
+    if (!p) return;
+    const int16_t words[4] = {int16_t(lround(CGRectGetMinY(r))), int16_t(lround(CGRectGetMinX(r))), int16_t(lround(CGRectGetMaxY(r))), int16_t(lround(CGRectGetMaxX(r)))};
+    c.mem.writeArray<int16_t>(p, words, 4);
+}
+CGRect thumbOf(const HIThemeTrackDrawInfo &t) {
+    HIShapeRef shape = nullptr;
+    CGRect r = CGRectZero;
+    if (HIThemeGetTrackThumbShape(&t, &shape) == noErr && shape) HIShapeGetBounds(shape, &r);
+    if (shape) CFRelease(shape);
+    return CGRectIsNull(r) ? CGRectZero : r;
+}
+CGRect qdRect(Call &c, GuestAddr p) {
+    const int top = c.mem.read<int16_t>(p), left = c.mem.read<int16_t>(p + 2);
+    return CGRectMake(left, top, c.mem.read<int16_t>(p + 6) - left, c.mem.read<int16_t>(p + 4) - top);
+}
+HIPoint packedPoint(uint32_t packed) {
+    int16_t v, h;
+    b32::appkit::splitPoint(packed, v, h);
+    return CGPointMake(h, v);
+}
+}  // namespace
+// OSStatus DrawThemeTrack(const ThemeTrackDrawInfo *, RgnHandle ghost, ThemeEraseUPP, URefCon)
+B32_THUNK(_DrawThemeTrack) {
+    const HIThemeTrackDrawInfo t = oldTrackInfo(c, c.args.ptr());
+    b32::appkit::drawInCurrentPort(c, [&](CGContextRef ctx) { HIThemeDrawTrack(&t, nullptr, ctx, kHIThemeOrientationNormal); });
+    c.ret(0);
+}
+// OSStatus DrawThemeTrackTickMarks(const ThemeTrackDrawInfo *, ItemCount, ThemeEraseUPP, URefCon)
+B32_THUNK(_DrawThemeTrackTickMarks) {
+    const HIThemeTrackDrawInfo t = oldTrackInfo(c, c.args.ptr());
+    const ItemCount ticks = c.args.u32();
+    b32::appkit::drawInCurrentPort(c, [&](CGContextRef ctx) { HIThemeDrawTrackTickMarks(&t, ticks, ctx, kHIThemeOrientationNormal); });
+    c.ret(0);
+}
+// Boolean HitTestThemeTrack(const ThemeTrackDrawInfo *, Point, AppearancePartCode *)
+B32_THUNK(_HitTestThemeTrack) {
+    const HIThemeTrackDrawInfo t = oldTrackInfo(c, c.args.ptr());
+    const HIPoint at = packedPoint(c.args.u32());
+    ControlPartCode part = 0;
+    const bool hit = HIThemeHitTestTrack(&t, &at, &part);
+    if (GuestAddr out = c.args.ptr()) c.mem.write<int16_t>(out, part);
+    c.ret(hit);
+}
+// OSStatus GetThemeTrackBounds(const ThemeTrackDrawInfo *, Rect *), GetThemeTrackDragRect
+B32_THUNK(_GetThemeTrackBounds) {
+    const HIThemeTrackDrawInfo t = oldTrackInfo(c, c.args.ptr());
+    CGRect r = t.bounds;
+    const OSStatus status = HIThemeGetTrackBounds(&t, &r);
+    putQDRect(c, c.args.ptr(), r);
+    c.ret(uint32_t(status));
+}
+B32_THUNK(_GetThemeTrackDragRect) {
+    const HIThemeTrackDrawInfo t = oldTrackInfo(c, c.args.ptr());
+    CGRect r = CGRectZero;
+    const OSStatus status = HIThemeGetTrackDragRect(&t, &r);
+    putQDRect(c, c.args.ptr(), r);
+    c.ret(uint32_t(status));
+}
+// OSStatus GetThemeTrackThumbRgn(const ThemeTrackDrawInfo *, RgnHandle): the thumb's rectangle, as a region (rgnSize, rgnBBox).
+B32_THUNK(_GetThemeTrackThumbRgn) {
+    const HIThemeTrackDrawInfo t = oldTrackInfo(c, c.args.ptr());
+    const GuestAddr handle = c.args.ptr(), region = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (!region) return c.ret(uint32_t(-50));
+    c.mem.write<uint16_t>(region, 10);
+    putQDRect(c, region + 2, thumbOf(t));
+    c.ret(0);
+}
+// OSStatus GetThemeTrackThumbPositionFromOffset(info, Point, SInt32 *), GetThemeTrackThumbPositionFromRegion(info, RgnHandle, SInt32 *),
+// GetThemeTrackLiveValue(info, SInt32 position, SInt32 *value)
+B32_THUNK(_GetThemeTrackThumbPositionFromOffset) {
+    const HIThemeTrackDrawInfo t = oldTrackInfo(c, c.args.ptr());
+    const HIPoint offset = packedPoint(c.args.u32());
+    CGFloat position = 0;
+    const OSStatus status = HIThemeGetTrackThumbPositionFromOffset(&t, &offset, &position);
+    if (GuestAddr out = c.args.ptr()) c.mem.write<int32_t>(out, int32_t(lround(position)));
+    c.ret(uint32_t(status));
+}
+B32_THUNK(_GetThemeTrackThumbPositionFromRegion) {
+    const HIThemeTrackDrawInfo t = oldTrackInfo(c, c.args.ptr());
+    const GuestAddr handle = c.args.ptr(), region = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (!region) return c.ret(uint32_t(-50));
+    const CGRect r = qdRect(c, region + 2);
+    CGFloat position = 0;
+    const OSStatus status = HIThemeGetTrackThumbPositionFromBounds(&t, &r, &position);
+    if (GuestAddr out = c.args.ptr()) c.mem.write<int32_t>(out, int32_t(lround(position)));
+    c.ret(uint32_t(status));
+}
+B32_THUNK(_GetThemeTrackLiveValue) {
+    const HIThemeTrackDrawInfo t = oldTrackInfo(c, c.args.ptr());
+    const CGFloat position = c.args.i32();
+    SInt32 value = 0;
+    const OSStatus status = HIThemeGetTrackLiveValue(&t, position, &value);
+    if (GuestAddr out = c.args.ptr()) c.mem.write<int32_t>(out, value);
+    c.ret(uint32_t(status));
+}
+// Boolean HitTestThemeScrollBarArrows(const Rect *, ThemeTrackEnableState, ThemeTrackPressState, Boolean isHoriz, Point, Rect *track,
+// ControlPartCode *). Today's scroll bars have no arrows: never hit, and the track is the whole bar.
+B32_THUNK(_HitTestThemeScrollBarArrows) {
+    const GuestAddr bounds = c.args.ptr();
+    for (int i = 0; i < 4; i++) c.args.u32();
+    const GuestAddr track = c.args.ptr(), part = c.args.ptr();
+    if (bounds && track) putQDRect(c, track, qdRect(c, bounds));
+    if (part) c.mem.write<int16_t>(part, 0);
+    c.ret(0);
+}
+// OSStatus GetThemeScrollBarTrackRect(const Rect *, ThemeTrackEnableState, ThemeTrackPressState, Boolean isHoriz, Rect *)
+B32_THUNK(_GetThemeScrollBarTrackRect) {
+    const GuestAddr bounds = c.args.ptr();
+    for (int i = 0; i < 3; i++) c.args.u32();
+    if (GuestAddr track = c.args.ptr(); bounds && track) putQDRect(c, track, qdRect(c, bounds));
+    c.ret(0);
+}
+// OSStatus GetThemeScrollBarArrowStyle(ThemeScrollBarArrowStyle *): one at each end (0).
+B32_THUNK(_GetThemeScrollBarArrowStyle) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint16_t>(out, 0);
+    c.ret(0);
 }
 // OSStatus HIThemeDrawButton(const HIRect *, const HIThemeButtonDrawInfo *, CGContextRef, HIThemeOrientation,
 // HIRect *outLabelRect). i386: version 0, state 4, kind 8 (UInt16), value 10, adornment 12, animation 14 (two

@@ -3130,6 +3130,19 @@ B32_THUNK(_QDBeginCGContext) {
     }
     c.ret(result);
 }
+void b32::appkit::drawInCurrentPort(Call &c, const std::function<void(CGContextRef)> &draw) {
+    const GuestAddr port = currentQuickDrawPort(), variable = c.heap.calloc(1, 4);
+    if (port && makePortContext(c, port, variable, "theme drawing", true) == 0)
+        if (auto ctx = (CGContextRef)c.rt.bridge().toHost(c.mem.read<uint32_t>(variable))) {
+            const int top = c.mem.read<int16_t>(port + kPortRect), left = c.mem.read<int16_t>(port + kPortRect + 2),
+                      bottom = c.mem.read<int16_t>(port + kPortRect + 4);
+            CGContextTranslateCTM(ctx, -left, bottom);
+            CGContextScaleCTM(ctx, 1, -1);
+            draw(ctx);
+            if (showPortContext(c.rt, ctx, true)) CGContextRelease(ctx);
+        }
+    c.heap.free(variable);
+}
 B32_THUNK(_QDEndCGContext) {
     c.args.ptr();
     GuestAddr variable = c.args.ptr();

@@ -3089,6 +3089,8 @@ void showWindowNow(Call &c, CWindow *w) {
         NSRect g = globalBounds(w);
         invalidate(c, w, int(g.origin.y), int(g.origin.x), int(NSMaxY(g)), int(NSMaxX(g)));
     }
+    // A dialog that the program shows and runs itself, with no ModalDialog to erase it: SuperCard's was black once its port was flushed.
+    if (w && !wasVisible && w->dialog) eraseWindowPixels(w);
     if (w) drawUserPanes(w);
 }
 void hideWindowNow(Call &c, CWindow *w) {
@@ -3216,6 +3218,7 @@ B32_THUNK(_ShowHide) {
         NSRect g = globalBounds(w);
         invalidate(c, w, int(g.origin.y), int(g.origin.x), int(NSMaxY(g)), int(NSMaxX(g)));
     }
+    if (w && show && !wasVisible && w->dialog) eraseWindowPixels(w);
 }
 // void SelectWindow(WindowRef): front of the others and active. A hidden window stays hidden until ShowWindow, which then
 // erases it and has it updated (Praat selects its windows first, and they stayed black).
@@ -5766,10 +5769,13 @@ void drawViewWithContext(Call &c, CControl *control, NSRect clip) {
     GuestAddr port = currentPort, handle = w->handle;
     b32::appkit::PortState before = b32::appkit::portState(handle);
     b32::appkit::setCurrentPort(c.rt, handle);
-    const int16_t clipBox[5] = {10, int16_t(NSMinY(part) + frame.origin.y), int16_t(NSMinX(part) + frame.origin.x),
-                                int16_t(NSMaxY(part) + frame.origin.y), int16_t(NSMaxX(part) + frame.origin.x)};
+    // The program's origin stays: Revolution scrolls its menu bar out of the window with SetOrigin, and TexFinderX was drawn 20 points
+    // too low, with a white strip at its top.
+    const int originV = before.originV, originH = before.originH;
+    const int16_t clipBox[5] = {10, int16_t(NSMinY(part) + frame.origin.y + originV), int16_t(NSMinX(part) + frame.origin.x + originH),
+                                int16_t(NSMaxY(part) + frame.origin.y + originV), int16_t(NSMaxX(part) + frame.origin.x + originH)};
     b32::appkit::editPortState(handle, [&](b32::appkit::PortState &p) {
-        p.originH = p.originV = 0;
+        p.originH = int16_t(originH), p.originV = int16_t(originV);
         p.clip.resize(sizeof clipBox);
         for (size_t i = 0; i < 5; i++) {  // a region's words, in the guest's byte order
             int16_t word = GuestMemory::inGuestOrder(clipBox[i]);
@@ -10121,6 +10127,22 @@ B32_THUNK(_GetSystemUIMode) {
     if (b) c.mem.write<uint32_t>(b, 0);
 }
 B32_THUNK(_SysBeep) { NSBeep(); }
+// void SndSetSysBeepState(short), SndGetSysBeepState(short *), OSErr SetSysBeepVolume(long), GetSysBeepVolume(long *): kept for the
+// program. The Mac's own alert volume stays as it is. Revolution turns SysBeep off while its beep plays (sysBeepDisable 0, Enable 1).
+static int16_t beepState = 1;
+static uint32_t beepVolume = 0x01000100;
+B32_THUNK(_SndSetSysBeepState) { beepState = int16_t(c.args.i32()); }
+B32_THUNK(_SndGetSysBeepState) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<int16_t>(out, beepState);
+}
+B32_THUNK(_SetSysBeepVolume) {
+    beepVolume = c.args.u32();
+    c.ret(0);
+}
+B32_THUNK(_GetSysBeepVolume) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, beepVolume);
+    c.ret(0);
+}
 // Boolean StillDown(void), WaitMouseUp(void): whether the button is still held. A program polls these in a loop
 // of its own while a button is pressed (Cythera's main menu); on the main thread the main queue gets a turn each
 // time, where a test run's scripted button-up waits.
@@ -10147,6 +10169,14 @@ B32_THUNK(_WaitMouseMoved) {
     }
     c.ret(0);
 }
+namespace {
+// Where a window's port has its point 0,0 on the program's screen: the content's corner less the port's origin (SetOrigin). Presses in
+// TexFinderX, whose engine scrolls its window with the origin, landed 20 points too high without it.
+NSRect portOnScreen(CWindow *w) {
+    const b32::appkit::PortState st = b32::appkit::portState(w->handle);
+    return NSOffsetRect(globalBounds(w), -st.originH, -st.originV);
+}
+}  // namespace
 // void CalcMenuSize(MenuRef): AppKit sizes its menus.
 B32_THUNK(_CalcMenuSize) { c.args.ptr(); }
 B32_THUNK(_TickCount) { c.ret(uint32_t(NSProcessInfo.processInfo.systemUptime * 60)); }
@@ -10161,7 +10191,7 @@ B32_THUNK(_QDLocalToGlobalRect) {
     CWindow *w = windowOf(c.args.ptr());
     GuestAddr rect = c.args.ptr();
     if (w && rect) {
-        const NSRect bounds = globalBounds(w);
+        const NSRect bounds = portOnScreen(w);
         for (uint32_t i = 0; i < 4; i++)
             c.mem.write<int16_t>(rect + i * 2, int16_t(c.mem.read<int16_t>(rect + i * 2) + (i & 1 ? bounds.origin.x : bounds.origin.y)));
     }
@@ -10172,7 +10202,7 @@ B32_THUNK(_LocalToGlobal) {
     int16_t v = c.mem.read<int16_t>(point), h = c.mem.read<int16_t>(point + 2);
     CWindow *w = windowOf(currentPort);
     if (w) {
-        NSRect bounds = globalBounds(w);
+        const NSRect bounds = portOnScreen(w);
         c.mem.write<int16_t>(point, int16_t(v + bounds.origin.y));
         c.mem.write<int16_t>(point + 2, int16_t(h + bounds.origin.x));
     }
@@ -10192,7 +10222,7 @@ void convertPortPoint(Call &c, int sign) {
     CWindow *w = windowOf(c.args.ptr());
     GuestAddr point = c.args.ptr();
     if (w && point) {
-        NSRect bounds = globalBounds(w);
+        const NSRect bounds = portOnScreen(w);
         c.mem.write<int16_t>(point, int16_t(c.mem.read<int16_t>(point) + sign * int(bounds.origin.y)));
         c.mem.write<int16_t>(point + 2, int16_t(c.mem.read<int16_t>(point + 2) + sign * int(bounds.origin.x)));
     }
@@ -10207,7 +10237,7 @@ B32_THUNK(_GlobalToLocal) {
     int16_t v = c.mem.read<int16_t>(point), h = c.mem.read<int16_t>(point + 2);
     CWindow *w = windowOf(currentPort);
     if (w) {
-        NSRect bounds = globalBounds(w);
+        const NSRect bounds = portOnScreen(w);
         c.mem.write<int16_t>(point, int16_t(v - bounds.origin.y));
         c.mem.write<int16_t>(point + 2, int16_t(h - bounds.origin.x));
     }
