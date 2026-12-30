@@ -2523,6 +2523,17 @@ B32_OVERRIDE_WHEN(isGraphicsContext, "graphicsPort") {
     o.c.ret(o.bridge.toGuest((id)static_cast<NSGraphicsContext *>(o.receiver).CGContext));
 }
 
+// -[NSImageView setImageScaling:] marks the view for drawing whether the scaling changes or not. zonViewer's view keeps a new picture
+// itself, with no word to AppKit, and sends this after it. Its first picture was not drawn until the size was changed.
+namespace {
+bool isImageView(id receiver) { return [receiver isKindOfClass:[NSImageView class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isImageView, "setImageScaling:") {
+    NSImageView *view = o.receiver;
+    view.imageScaling = NSImageScaling(o.args.u32());
+    view.needsDisplay = YES;
+}
+
 // NSBitmapImageRep's planes: -initWithBitmapDataPlanes:... takes an array of up to five plane pointers
 // (or NULL, for the rep to allocate them), and -getBitmapDataPlanes: fills one in, neither of which the
 // type encoding (unsigned char **) describes. The planes live in guest memory, so the guest can write

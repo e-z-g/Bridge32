@@ -312,10 +312,33 @@ static bool namesDouble(std::string_view keyword) {
     return false;
 }
 
+#if defined(B32_GUEST_MAC)
+// The 10.6 frameworks' methods with doubles or CGFloats, which the name of -setMaxValue: or -incrementBy: does not tell apart: Vox gave its
+// volume slider a range of 1.0, and it was read as a float, 0.
+static const char *shapeOfDoubles(const char *selName) {
+    static const std::unordered_map<std::string_view, const char *> table = {
+#include "core/objc/double_methods.inc"
+    };
+    auto found = table.find(selName);
+    return found == table.end() ? nullptr : found->second;
+}
+#endif
+
 // The host encodes CGFloat as 'd' like double. Arguments and results that
 // the selector doesn't name as a double are CGFloats: a float in the guest.
 static void markCGFloats(Signature &sig, const char *selName) {
     std::string_view name(selName);
+#if defined(B32_GUEST_MAC)
+    if (const char *shape = shapeOfDoubles(selName); shape && std::strlen(shape) == sig.args.size() - 1) {
+        if (sig.ret.code == 'd') sig.ret.cgfloat = shape[0] != 'd';
+        for (size_t i = 2; i < sig.args.size(); i++) {
+            Type &arg = sig.args[i];
+            if (arg.code == 'd') arg.cgfloat = shape[i - 1] != 'd';
+            if (arg.code == '^' && arg.pointee && arg.pointee->code == 'd') arg.pointee->cgfloat = true;
+        }
+        return;
+    }
+#endif
     if (sig.ret.code == 'd' && !namesDouble(name)) sig.ret.cgfloat = true;
     // NSAffineTransformStruct is six CGFloats, which the host encodes as an anonymous struct ({?=dddddd}) that its
     // name can't mark. Read as six doubles, -setTransformStruct: took its translation from past the guest's 24 bytes,

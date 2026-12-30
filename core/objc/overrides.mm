@@ -843,6 +843,24 @@ B32_OVERRIDE_WHEN(isHostlessFileURL, "absoluteString") {
 }
 B32_OVERRIDE_WHEN(isHostlessFileURL, "host") { returnObject(o, @"localhost"); }
 
+#if defined(B32_GUEST_I386) && defined(B32_GUEST_MAC)
+// --- a search from past the end --------------------------------------------------------------------
+// -[NSString rangeOfString:options:range:] with a range whose end wraps in 32 bits to one inside the string, as a program makes by going on
+// from NSNotFound + 1 to the end. The old Foundation found the end in bounds and nothing there. Today's throws, and zonViewer never went on.
+namespace {
+bool isString(id receiver) { return [receiver isKindOfClass:[NSString class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isString, "rangeOfString:options:range:") {
+    NSString *string = o.receiver, *wanted = o.bridge.toHost(o.args.ptr());
+    const NSStringCompareOptions options = o.args.u32();
+    const uint32_t location = o.args.u32(), length = o.args.u32();
+    NSRange found = NSMakeRange(NSNotFound, 0);
+    if (!(location > string.length && uint32_t(location + length) <= string.length))
+        found = [string rangeOfString:wanted options:options range:NSMakeRange(location, length)];
+    o.c.ret64(uint64_t(found.length) << 32 | (found.location == NSNotFound ? 0x7fffffffu : uint32_t(found.location)));
+}
+#endif
+
 // --- sorting with a guest comparison function -------------------------------------------------------
 // -sortedArrayUsingFunction:context: and friends take an NSInteger (*)(id, id, void *), which here is
 // guest code: it's called on the guest's CPU with the two objects and the context as they are.
