@@ -582,6 +582,10 @@ struct SendPlan {
     GuestAddr guestImp = 0;
     HostCall *call = nullptr;
     std::string types;
+    // The selector's overrides (the table is complete before the guest starts), and whether one is for a guest category's method.
+    using Overrides = std::pair<std::unordered_multimap<std::string, Override>::iterator, std::unordered_multimap<std::string, Override>::iterator>;
+    Overrides range;
+    bool overCategories = false;
 };
 SendPlan *sendPlan(Bridge &bridge, Class cls, GuestAddr sel) {
     static thread_local std::vector<SendPlan> plans(1024);
@@ -591,7 +595,9 @@ SendPlan *sendPlan(Bridge &bridge, Class cls, GuestAddr sel) {
     if (!name || !cls) return nullptr;
     SEL hsel = sel_registerName(name);
     IMP imp = class_getMethodImplementation(cls, hsel);
-    plan = SendPlan{cls, sel, name, hsel, imp, overrides().count(name) != 0, trampolineGuestImp(imp), nullptr, {}};
+    const SendPlan::Overrides range = overrides().equal_range(name);
+    plan = SendPlan{cls, sel, name, hsel, imp, range.first != range.second, trampolineGuestImp(imp), nullptr, {}, range, false};
+    for (auto it = range.first; it != range.second; ++it) plan.overCategories |= it->second.overGuestCategories;
     return &plan;
 }
 }  // namespace
@@ -614,7 +620,7 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
     // runs here in the guest, as the guest's own runtime would run it, rather
     // than through the host and back: that would hand it host pointers for
     // its out-parameters (NSError **).
-    if (recv && (direct || (plan && !plan->overridden) || !overridesGuestCategory(name, recv))) {
+    if (recv && (direct || (plan && !plan->overCategories) || !overridesGuestCategory(name, recv))) {
         GuestAddr guestImp = plan ? plan->guestImp
                                   : trampolineGuestImp(direct ? direct : class_getMethodImplementation(superInfo ? superInfo->host : object_getClass(recv), hsel));
         if (guestImp) {
@@ -630,7 +636,8 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
     args.u32();  // _cmd
 
     bool overridden = !direct && (!plan || plan->overridden);
-    for (auto [it, end] = overridden ? overrides().equal_range(name) : std::pair(overrides().end(), overrides().end()); it != end; ++it) {
+    for (auto [it, end] = !overridden ? SendPlan::Overrides(overrides().end(), overrides().end()) : plan ? plan->range : overrides().equal_range(name);
+         it != end; ++it) {
         if (it->second.when && !it->second.when(recv)) continue;
         if (superInfo && !overrideAcceptsSuper(it->second.fn))
             fatal("super send of overridden selector %s is not supported yet", name);

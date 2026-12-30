@@ -1026,6 +1026,15 @@ B32_OVERRIDE_WHEN_SUPER(isView, "addCursorRect:cursor:") {
     Class lookup = o.superClass ? o.superClass : object_getClass(o.receiver);
     ((void (*)(id, SEL, NSRect, NSCursor *))class_getMethodImplementation(lookup, o.sel))(o.receiver, o.sel, rect, cursor);
 }
+// -[NSView setFrame:] with a negative width or height: an empty view at the origin asked for. Today's AppKit turns the rectangle
+// over instead, which moves the view. iconCompo gives a list the height of the pane around it less its toolbar's, -20 when the
+// pane is small, each time the list's frame changes, and never came to an end.
+B32_OVERRIDE_WHEN(isView, "setFrame:") {
+    NSRect r;
+    r.origin.x = o.args.f32(), r.origin.y = o.args.f32();
+    r.size.width = std::max(0.f, o.args.f32()), r.size.height = std::max(0.f, o.args.f32());
+    [(NSView *)o.receiver setFrame:r];
+}
 B32_OVERRIDE_WHEN(isView, "getRectsBeingDrawn:count:") {
     GuestAddr rectsOut = o.args.ptr(), countOut = o.args.ptr();
     const NSRect *rects = nullptr;
@@ -1223,6 +1232,20 @@ bool launchWrapped(NSString *path) {
     return rc == 0;
 }
 }  // namespace
+// -[NSWorkspace iconForFile:] and its like: the icon in the sizes Mac OS X 10.5 had, 512 pixels at the most. Today's have up
+// to 2048, and iconCompo makes its pictures in the largest size of an icon.
+namespace {
+void giveIconUpTo512(OverrideCall &o, NSImage *icon) {
+    if (icon) {
+        icon = [[icon copy] autorelease];
+        for (NSImageRep *rep in icon.representations)
+            if (rep.pixelsWide > 512) [icon removeRepresentation:rep];
+    }
+    o.c.ret(o.bridge.toGuest(icon));
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isWorkspace, "iconForFile:") { giveIconUpTo512(o, [(NSWorkspace *)o.receiver iconForFile:o.bridge.toHost(o.args.ptr())]); }
+B32_OVERRIDE_WHEN(isWorkspace, "iconForFileType:") { giveIconUpTo512(o, [(NSWorkspace *)o.receiver iconForFileType:o.bridge.toHost(o.args.ptr())]); }
 // -[NSWorkspace launchedApplications]: a wrapped app started here runs as a Bridge32 process, which the host lists
 // under Bridge32's name and path. The list gives it the guest app's name, path and identifier, as Mac OS X gave the
 // app itself: Freeverse's Locksmith launcher (Sim Stapler Arena) starts the game inside its Resources, then looks
@@ -2062,6 +2085,49 @@ namespace {
 char lockedFocusKey;
 bool isImage(id receiver) { return [receiver isKindOfClass:[NSImage class]]; }
 }  // namespace
+// -[NSImage TIFFRepresentation] of a picture drawn between -lockFocus and -unlockFocus: one pixel a point, 8 bits a sample with the
+// alpha last, as before Retina screens. Today's is the screen's own form, two pixels a point in 16-bit floats, which a program that
+// reads or copies the pixels takes for bytes. iconCompo draws a picture again from its pixels three times over, which came to 4096
+// pixels a side for one of 512, half a minute each, and then to no picture at all.
+namespace {
+NSData *drawnImageTIFF(NSImage *image, NSTIFFCompression compression, float factor) {
+    static Class snapshot = objc_getClass("NSCGImageSnapshotRep");
+    NSMutableArray<NSImageRep *> *reps = [NSMutableArray array];
+    bool drawn = false;
+    for (NSImageRep *rep in image.representations) {
+        const NSInteger w = std::lround(rep.size.width), h = std::lround(rep.size.height);
+        if (!snapshot || ![rep isKindOfClass:snapshot] || w < 1 || h < 1) {
+            if ([rep isKindOfClass:NSBitmapImageRep.class]) [reps addObject:rep];
+            continue;
+        }
+        NSBitmapImageRep *plain = [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:w pixelsHigh:h bitsPerSample:8 samplesPerPixel:4
+                                                                             hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+                                                                          bytesPerRow:w * 4 bitsPerPixel:32] autorelease];
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext *context = [NSGraphicsContext graphicsContextWithBitmapImageRep:plain];
+        NSGraphicsContext.currentContext = context;
+        context.imageInterpolation = NSImageInterpolationHigh;
+        [rep drawInRect:NSMakeRect(0, 0, w, h) fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1 respectFlipped:NO hints:nil];
+        [context flushGraphics];
+        [NSGraphicsContext restoreGraphicsState];
+        plain.size = rep.size;
+        [reps addObject:plain];
+        drawn = true;
+    }
+    if (!drawn) return nil;
+    return [NSBitmapImageRep TIFFRepresentationOfImageRepsInArray:reps usingCompression:compression factor:factor];
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isImage, "TIFFRepresentation") {
+    auto *image = (NSImage *)o.receiver;
+    o.c.ret(o.bridge.toGuest(drawnImageTIFF(image, NSTIFFCompressionNone, 0) ?: image.TIFFRepresentation));
+}
+B32_OVERRIDE_WHEN(isImage, "TIFFRepresentationUsingCompression:factor:") {
+    auto *image = (NSImage *)o.receiver;
+    const auto compression = NSTIFFCompression(o.args.u32());
+    const float factor = o.args.f32();
+    o.c.ret(o.bridge.toGuest(drawnImageTIFF(image, compression, factor) ?: [image TIFFRepresentationUsingCompression:compression factor:factor]));
+}
 B32_OVERRIDE_WHEN(isImage, "lockFocus") {
     NSImage *image = o.receiver;
     @try {
@@ -2440,6 +2506,44 @@ B32_OVERRIDE_WHEN(isBitmapRep, "getBitmapDataPlanes:") {
     for (int i = 0; i < 5 && out; i++) o.c.mem.write<uint32_t>(out + 4 * i, g->planes[i]);
 }
 B32_OVERRIDE_WHEN(isBitmapRep, "bitmapData") { o.c.ret(planesFor(o)->planes[0]); }
+// -[NSBitmapImageRep getPixel:atX:y:] and -setPixel:atX:y: of the plain 8-bit formats, read and written here. A program that goes
+// over a picture one pixel at a time sends millions of these (iconCompo), and the usual way to a host method is much slower.
+namespace {
+uint8_t *plainPixel(NSBitmapImageRep *rep, NSInteger x, NSInteger y) {
+    if (rep.bitsPerSample != 8 || rep.isPlanar || (rep.bitmapFormat & ~NSBitmapFormatAlphaNonpremultiplied) || rep.bitsPerPixel != rep.samplesPerPixel * 8 ||
+        x < 0 || y < 0 || x >= rep.pixelsWide || y >= rep.pixelsHigh)
+        return nullptr;
+    uint8_t *data = rep.bitmapData;
+    return data ? data + y * rep.bytesPerRow + x * rep.samplesPerPixel : nullptr;
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isBitmapRep, "getPixel:atX:y:") {
+    auto *rep = (NSBitmapImageRep *)o.receiver;
+    const GuestAddr out = o.args.ptr();
+    const NSInteger x = o.args.i32(), y = o.args.i32();
+    if (!out) return;
+    if (const uint8_t *at = plainPixel(rep, x, y)) {
+        for (NSInteger i = 0; i < rep.samplesPerPixel; i++) o.c.mem.write<uint32_t>(out + 4 * uint32_t(i), at[i]);
+        return;
+    }
+    NSUInteger samples[8] = {};
+    [rep getPixel:samples atX:x y:y];
+    for (NSInteger i = 0; i < std::min<NSInteger>(8, rep.samplesPerPixel); i++) o.c.mem.write<uint32_t>(out + 4 * uint32_t(i), uint32_t(samples[i]));
+}
+B32_OVERRIDE_WHEN(isBitmapRep, "setPixel:atX:y:") {
+    auto *rep = (NSBitmapImageRep *)o.receiver;
+    const GuestAddr from = o.args.ptr();
+    const NSInteger x = o.args.i32(), y = o.args.i32();
+    // A NULL pixel (iconCompo clears its new picture with one) leaves the picture as it is.
+    if (!from) return;
+    if (uint8_t *at = plainPixel(rep, x, y)) {
+        for (NSInteger i = 0; i < rep.samplesPerPixel; i++) at[i] = uint8_t(o.c.mem.read<uint32_t>(from + 4 * uint32_t(i)));
+        return;
+    }
+    NSUInteger samples[8] = {};
+    for (NSInteger i = 0; i < std::min<NSInteger>(8, rep.samplesPerPixel); i++) samples[i] = o.c.mem.read<uint32_t>(from + 4 * uint32_t(i));
+    [rep setPixel:samples atX:x y:y];
+}
 // -[NSBitmapImageRep initWithFocusedViewRect:]: what the focused view or image holds in the rect, as the AppKit
 // of 10.6 gave it: one pixel a point, 8-bit RGBA with the alpha last. Today's is the backing's own (two pixels
 // a point on a Retina screen, 16-bit floats), which a program reading bytes itself takes apart wrongly

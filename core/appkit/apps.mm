@@ -326,12 +326,6 @@ B32_THUNK(_ReadIconFile) {
     if (out) c.mem.write<uint32_t>(out, err == noErr ? takeHandle(c, reinterpret_cast<Handle>(family)) : 0);
     c.ret(status(err));
 }
-// OSErr IconRefToIconFamily(IconRef, IconSelectorValue, IconFamilyHandle *): noIconDataAvailableErr (-2582).
-B32_THUNK(_IconRefToIconFamily) {
-    c.args.ptr(), c.args.u32();
-    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
-    c.ret(status(-2582));
-}
 // OSStatus FSNewAliasFromPath(const char *from, const char *target, OptionBits, AliasHandle *, Boolean *isDirectory).
 B32_THUNK(_FSNewAliasFromPath) {
     GuestAddr from = c.args.ptr(), target = c.args.ptr();

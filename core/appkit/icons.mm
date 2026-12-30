@@ -298,3 +298,65 @@ B32_THUNK(_SetIconFamilyData) {
     if (GuestAddr to = c.mem.read<uint32_t>(handle)) c.mem.copyIn(to, made.data(), total);
     c.ret(0);
 }
+
+// OSErr IconRefToIconFamily(IconRef, IconSelectorValue, IconFamilyHandle *): the icon in the sizes of an .icns file of Mac OS X 10.5,
+// 16 to 128 points as 24-bit color with an 8-bit mask, and 256 and 512 as pictures. The selector is not read: all sizes are given.
+// iconCompo makes its folder and document pictures from it, and without it from pictures of 2048 pixels, one pixel at a time.
+namespace {
+void familyWord(std::vector<uint8_t> &to, uint32_t v) { to.insert(to.end(), {uint8_t(v >> 24), uint8_t(v >> 16), uint8_t(v >> 8), uint8_t(v)}); }
+void familyElement(std::vector<uint8_t> &to, uint32_t type, const std::vector<uint8_t> &data) {
+    familyWord(to, type), familyWord(to, uint32_t(data.size() + 8));
+    to.insert(to.end(), data.begin(), data.end());
+}
+NSBitmapImageRep *drawnIcon(NSImage *image, int size) {
+    NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:size pixelsHigh:size bitsPerSample:8 samplesPerPixel:4
+                                                                       hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+                                                                    bytesPerRow:size * 4 bitsPerPixel:32] autorelease];
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+    [image drawInRect:NSMakeRect(0, 0, size, size) fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1];
+    [NSGraphicsContext restoreGraphicsState];
+    return rep;
+}
+std::vector<uint8_t> iconFamily(NSImage *image) {
+    std::vector<uint8_t> family;
+    familyWord(family, 'icns'), familyWord(family, 0);
+    const struct { int size; uint32_t color, mask; } small[] = {{16, 'is32', 's8mk'}, {32, 'il32', 'l8mk'}, {48, 'ih32', 'h8mk'}, {128, 'it32', 't8mk'}};
+    for (auto &kind : small) {
+        const size_t count = size_t(kind.size) * size_t(kind.size);
+        const uint8_t *p = drawnIcon(image, kind.size).bitmapData;
+        std::vector<uint8_t> color, mask(count);
+        if (kind.size == 128) color.assign(4, 0);
+        for (size_t channel = 0; channel < 3; channel++)
+            for (size_t at = 0; at < count;) {  // runs of up to 128 bytes, stored as they are
+                const size_t run = std::min<size_t>(128, count - at);
+                color.push_back(uint8_t(run - 1));
+                for (size_t i = 0; i < run; i++, at++) {
+                    const unsigned alpha = p[at * 4 + 3], value = p[at * 4 + channel];
+                    color.push_back(alpha ? uint8_t(std::min(255u, value * 255 / alpha)) : 0);
+                }
+            }
+        for (size_t at = 0; at < count; at++) mask[at] = p[at * 4 + 3];
+        familyElement(family, kind.color, color), familyElement(family, kind.mask, mask);
+    }
+    for (auto [size, type] : {std::pair<int, uint32_t>{256, 'ic08'}, {512, 'ic09'}}) {
+        NSData *data = [drawnIcon(image, size) representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        const auto *bytes = static_cast<const uint8_t *>(data.bytes);
+        familyElement(family, type, std::vector<uint8_t>(bytes, bytes + data.length));
+    }
+    for (int i = 0; i < 4; i++) family[size_t(4 + i)] = uint8_t(family.size() >> (24 - 8 * i));
+    return family;
+}
+}  // namespace
+B32_THUNK(_IconRefToIconFamily) {
+    NSImage *image = b32::appkit::iconImage(c.args.ptr());
+    c.args.u32();
+    GuestAddr out = c.args.ptr(), handle = 0;
+    if (image) {
+        const std::vector<uint8_t> family = iconFamily(image);
+        handle = b32::appkit::newHandleOfSize(c, uint32_t(family.size()));
+        if (GuestAddr to = handle ? c.mem.read<uint32_t>(handle) : 0) c.mem.copyIn(to, family.data(), uint32_t(family.size()));
+    }
+    if (out) c.mem.write<uint32_t>(out, handle);
+    c.ret(handle ? 0u : uint32_t(-2582));  // noIconDataAvailableErr
+}
