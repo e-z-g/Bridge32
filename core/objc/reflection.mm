@@ -177,6 +177,21 @@ namespace {
 uint32_t fieldOf(Call &c, GuestAddr p, uint32_t offset) { return p ? c.mem.read<uint32_t>(p + offset) : 0; }
 }  // namespace
 
+// unsigned method_getSizeOfArguments(Method): the bytes of all the arguments in the encoding, self and _cmd among them, each a whole number
+// of words.
+B32_THUNK(_method_getSizeOfArguments) {
+    const GuestAddr types = fieldOf(c, c.args.ptr(), kMethodTypes);
+    if (!types) return c.ret(0);
+    const char *p = c.mem.cstr(types);
+    uint32_t size = 0;
+    parseType(p);  // the result
+    while (*p >= '0' && *p <= '9') p++;
+    while (*p) {
+        size += (parseType(p).guestSize() + 3) & ~3u;
+        while (*p == '-' || *p == '+' || (*p >= '0' && *p <= '9')) p++;
+    }
+    c.ret(size);
+}
 B32_THUNK(_method_getName) { c.ret(fieldOf(c, c.args.ptr(), kMethodSel)); }
 B32_THUNK(_method_getTypeEncoding) { c.ret(fieldOf(c, c.args.ptr(), kMethodTypes)); }
 B32_THUNK(_method_getImplementation) {

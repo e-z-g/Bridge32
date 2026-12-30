@@ -3,6 +3,7 @@
 #include "X86Cpu.h"
 
 #include "core/Log.h"
+#include "core/Runtime.h"
 #include "core/arch/Arch.h"
 #include "core/mem/GuestHeap.h"
 #include "core/mem/Layout.h"
@@ -500,6 +501,37 @@ void X86Cpu::longjmpTo(GuestAddr buf, uint32_t value) {
     setReg(ESP, mem().read<uint32_t>(buf + kJbEsp));
     setReg(EAX, value ? value : 1);
     jump(mem().read<uint32_t>(buf + kJbEip));
+}
+
+// The caller's ebx and return address are kept under the thunk's return address, and ebx, which every function preserves, points at them.
+void X86Cpu::callInPlace(GuestAddr target, const std::vector<uint32_t> &args, GuestAddr landing) {
+    const GuestAddr kept = reg(ESP) - 8;
+    mem().write<uint32_t>(kept, reg(EBX));
+    const uint32_t back = returnAddress();
+    mem().write<uint32_t>(kept + 4, back);
+    GuestAddr at = (kept - uint32_t(args.size()) * 4) & ~15u;
+    for (size_t i = 0; i < args.size(); i++) mem().write<uint32_t>(at + uint32_t(i) * 4, args[i]);
+    mem().write<uint32_t>(at - 4, landing);
+    setReg(EBX, kept);
+    setReg(ESP, at - 4);
+    jump(target);
+}
+B32_THUNK(_b32_calledInPlace) {
+    X86Cpu &cpu = x86(c);
+    const GuestAddr kept = cpu.reg(X86Cpu::EBX);
+    cpu.setReg(X86Cpu::EBX, c.mem.read<uint32_t>(kept));
+    cpu.setReg(X86Cpu::ESP, kept + 12);
+    cpu.jump(c.mem.read<uint32_t>(kept + 4));
+}
+// id objc_msgSendv(id self, SEL op, size_t arg_size, marg_list arg_frame): the message with the arguments of a frame, self and op in place of
+// the frame's first two words. arg_size counts those two.
+B32_THUNK(_objc_msgSendv) {
+    const GuestAddr self = c.args.ptr(), op = c.args.ptr();
+    const uint32_t size = c.args.u32();
+    const GuestAddr frame = c.args.ptr();
+    std::vector<uint32_t> words = {self, op};
+    for (uint32_t i = 8; i + 4 <= size && frame; i += 4) words.push_back(c.mem.read<uint32_t>(frame + i));
+    x86(c).callInPlace(c.rt.thunks().stubFor("_objc_msgSend"), words, c.rt.thunks().stubFor("_b32_calledInPlace"));
 }
 
 // pid_t fork(void) and vfork(void): both as vfork (spawn.cpp). The child is this thread from here

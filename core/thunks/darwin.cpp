@@ -1794,6 +1794,27 @@ B32_THUNK(_getxattr) {
     c.ret(uint32_t(-1));
 }
 B32_THUNK(_removexattr) { c.ret(0); }
+// ssize_t fgetxattr(int, const char *name, void *value, size_t, u_int32_t position, int options), fsetxattr: an open file's, the Mac's.
+B32_THUNK(_fgetxattr) {
+    const int fd = c.args.i32();
+    const std::string name = c.mem.cstr(c.args.ptr());
+    const GuestAddr value = c.args.ptr();
+    const uint32_t size = c.args.u32(), position = c.args.u32();
+    const int options = c.args.i32();
+    const ssize_t n = ::fgetxattr(fd, name.c_str(), value ? c.mem.ptr<void>(value) : nullptr, size, position, options);
+    if (n < 0) setGuestErrno(c, errno);
+    c.ret(uint32_t(int32_t(n)));
+}
+B32_THUNK(_fsetxattr) {
+    const int fd = c.args.i32();
+    const std::string name = c.mem.cstr(c.args.ptr());
+    const GuestAddr value = c.args.ptr();
+    const uint32_t size = c.args.u32(), position = c.args.u32();
+    const int options = c.args.i32();
+    const int result = ::fsetxattr(fd, name.c_str(), value ? c.mem.ptr<void>(value) : nullptr, size, position, options);
+    if (result < 0) setGuestErrno(c, errno);
+    c.ret(uint32_t(result));
+}
 
 // kern_return_t host_info(host_t, host_flavor_t flavor, host_info_t out, mach_msg_type_number_t *count)
 // HOST_BASIC_INFO: the Mac's processors and memory, with the guest's processor type. Alawar's engine reads the number of

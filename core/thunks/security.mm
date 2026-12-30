@@ -605,6 +605,27 @@ namespace {
 template <typename T> T *opaque(Call &c, GuestAddr p) { return static_cast<T *>(c.mem.ptr<void>(p)); }
 }  // namespace
 
+// OpenSSL's SHA-1, by CommonCrypto's, whose context has the same 96 bytes. SHA1 with no place for the digest uses one of its own.
+B32_THUNK(_SHA1_Init) { c.ret(uint32_t(CC_SHA1_Init(opaque<CC_SHA1_CTX>(c, c.args.ptr())))); }
+B32_THUNK(_SHA1_Update) {
+    auto *context = opaque<CC_SHA1_CTX>(c, c.args.ptr());
+    const GuestAddr data = c.args.ptr();
+    const uint32_t size = c.args.u32();
+    c.ret(uint32_t(CC_SHA1_Update(context, data ? c.mem.ptr<void>(data) : nullptr, size)));
+}
+B32_THUNK(_SHA1_Final) {
+    auto *digest = c.mem.ptr<uint8_t>(c.args.ptr());
+    c.ret(uint32_t(CC_SHA1_Final(digest, opaque<CC_SHA1_CTX>(c, c.args.ptr()))));
+}
+B32_THUNK(_SHA1) {
+    const GuestAddr data = c.args.ptr();
+    const uint32_t size = c.args.u32();
+    GuestAddr digest = c.args.ptr();
+    static const GuestAddr own = c.heap.calloc(1, CC_SHA1_DIGEST_LENGTH);
+    if (!digest) digest = own;
+    CC_SHA1(data ? c.mem.ptr<void>(data) : nullptr, size, c.mem.ptr<uint8_t>(digest));
+    c.ret(digest);
+}
 B32_THUNK(_CC_SHA1_Init) { c.ret(uint32_t(CC_SHA1_Init(opaque<CC_SHA1_CTX>(c, c.args.ptr())))); }
 B32_THUNK(_CC_SHA1_Update) {
     auto *ctx = opaque<CC_SHA1_CTX>(c, c.args.ptr());

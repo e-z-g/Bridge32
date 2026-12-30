@@ -2575,7 +2575,12 @@ void initBitmapRep(OverrideCall &o, bool withFormat) {
 }
 GuestPlanes *planesFor(OverrideCall &o) {
     NSBitmapImageRep *rep = o.receiver;
-    if (GuestPlanes *g = guestPlanes(rep)) return g;
+    if (GuestPlanes *g = guestPlanes(rep)) {
+        // Asked for again, the planes are about to be written: the rep drops the picture it made of them for drawing. Virtual ][ writes each
+        // frame of its screen so, and showed the first for ever.
+        [rep bitmapData];
+        return g;
+    }
     auto *g = new GuestPlanes;
     unsigned char *host[5] = {};
     [rep getBitmapDataPlanes:host];

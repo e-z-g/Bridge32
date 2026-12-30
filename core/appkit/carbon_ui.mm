@@ -2042,6 +2042,9 @@ void deliverKey(NSView *view, NSEvent *event, uint32_t kind) {
 - (BOOL)applicationShouldOpenUntitledFile:(NSApplication *)application { return NO; }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)application hasVisibleWindows:(BOOL)visible { return NO; }
 @end
+namespace {
+void eraseWindowPixels(CWindow *w, NSRect part = NSZeroRect);
+}
 namespace b32::appkit {
 void onMainThread(void (^work)(void)) { runOnMainThread(work); }
 
@@ -2079,6 +2082,22 @@ GuestAddr windowRefForCocoaWindow(Runtime &rt, NSWindow *ns) {
     window->content = ns.contentView;
     windows[window->handle] = window;
     b32::appkit::syncWindowPort(rt, window->handle);
+    // Its place in the screen's pixels starts as the window's own background, there and wherever it is put before it shows. REALbasic
+    // draws only its controls' labels in the port, and Xport's windows were black under them.
+    if (NSColor *colour = [ns.backgroundColor colorUsingColorSpace:NSColorSpace.sRGBColorSpace]; colour && colour.alphaComponent > 0.5)
+        window->contentColor = uint32_t(lround(colour.redComponent * 255)) << 16 | uint32_t(lround(colour.greenComponent * 255)) << 8 |
+                               uint32_t(lround(colour.blueComponent * 255));
+    void (^erase)(void) = ^{
+        b32::appkit::syncWindowPort(runtime(), window->handle);
+        eraseWindowPixels(window);
+    };
+    if (!ns.visible) {
+        erase();
+        for (NSNotificationName name in @[NSWindowDidMoveNotification, NSWindowDidResizeNotification])
+            [NSNotificationCenter.defaultCenter addObserverForName:name object:ns queue:nil usingBlock:^(NSNotification *) {
+                if (!ns.visible) erase();
+            }];
+    }
     return window->handle;
 }
 namespace {
@@ -3038,7 +3057,6 @@ void drawUserPanes(CWindow *w) {
 // A window coming into view has its content erased to white and all of it to be updated, as the Window Manager did
 // (REALbasic draws its windows only on the update events that follow).
 namespace {
-void eraseWindowPixels(CWindow *w, NSRect part = NSZeroRect);
 }
 // A guest window the size of the whole screen a full-screen picture stands for (Peggle Deluxe sizes its event window to
 // the 800 x 600 mode after CGLSetFullScreen and shows it) was under that picture on a real Mac, which took over the

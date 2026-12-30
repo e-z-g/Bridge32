@@ -7,6 +7,9 @@
 // Host -> guest: guest methods are installed on shadow classes as libffi
 // closures that convert the arguments back and run the guest IMP.
 
+#if defined(B32_GUEST_I386)
+#include "core/arch/i386/X86Cpu.h"
+#endif
 #include "Bridge.h"
 #include "Blocks.h"
 #include "Dispatch.h"
@@ -18,6 +21,7 @@
 #include "core/appkit/Carbon.h"
 #include "core/thunks/CTable.h"
 #import <Foundation/Foundation.h>
+#include <mach/message.h>
 #include <objc/message.h>
 #include <pthread.h>
 #include <cstring>
@@ -39,12 +43,24 @@ bool refusedOffMainThread(id thrown) {
                    [e.reason rangeOfString:@"main thread" options:NSCaseInsensitiveSearch].location != NSNotFound;
     return refused;
 }
+// By its class alone, with no message: a program's -isKindOfClass: would come back here (iClip).
+[[maybe_unused]] bool isOfClass(id host, Class cls) {
+    for (Class k = object_getClass(host); k && cls; k = class_getSuperclass(k))
+        if (k == cls) return true;
+    return false;
+}
+// An NSProxy sends on every message, -isKindOfClass: too, so the overrides' conditions are not asked of one: Xee's coroutines are proxies
+// that start at the first message forwarded, and each question started one again.
+bool isProxy(id host) {
+    static Class proxy = objc_getClass("NSProxy");
+    return isOfClass(host, proxy);
+}
 // Made again on the main thread, a window's geometry call finds the frame already at the size asked for and does
 // nothing, and the window goes on showing its old size: its frame is set a point smaller there and back, which lays
 // the window out again.
 void relayoutAfterRefusal(id recv) {
     static Class windowClass = objc_getClass("NSWindow");
-    if (!windowClass || object_isClass(recv) || ![recv isKindOfClass:windowClass]) return;
+    if (!windowClass || object_isClass(recv) || !isOfClass(recv, windowClass)) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         NSRect frame = reinterpret_cast<NSRect (*)(id, SEL)>(objc_msgSend)(recv, sel_registerName("frame"));
         NSRect smaller = frame;
@@ -58,13 +74,13 @@ bool hostCallOnMainThread(id recv, const char *name) {
     // NSApplication's event queue, which today's AppKit serves only on the main thread ("nextEventMatchingMask should
     // only be called from the Main Thread!"): Mark of the Ninja reads its events from its game thread, and got none.
     static Class applicationClass = objc_getClass("NSApplication");
-    if (!pthread_main_np() && applicationClass && !object_isClass(recv) && [recv isKindOfClass:applicationClass] &&
+    if (!pthread_main_np() && applicationClass && !object_isClass(recv) && isOfClass(recv, applicationClass) &&
         (!strcmp(name, "nextEventMatchingMask:untilDate:inMode:dequeue:") || !strcmp(name, "sendEvent:") ||
          !strcmp(name, "discardEventsMatchingMask:beforeEvent:") || !strcmp(name, "postEvent:atStart:")))
         return true;
     // An alert, which today's AppKit refuses on another thread with an exception (arRsync's at the end of a sync).
     static Class alertClass = objc_getClass("NSAlert");
-    if (!pthread_main_np() && alertClass && !object_isClass(recv) && [recv isKindOfClass:alertClass] &&
+    if (!pthread_main_np() && alertClass && !object_isClass(recv) && isOfClass(recv, alertClass) &&
         (!strcmp(name, "runModal") || !strncmp(name, "beginSheetModalForWindow:", 25)))
         return true;
 #if !defined(B32_GUEST_PPC)
@@ -81,11 +97,11 @@ bool hostCallOnMainThread(id recv, const char *name) {
     // make again (ImageShow reloads its list of pictures from the thread that finds them).
     static Class tableClass = objc_getClass("NSTableView");
     if (!wanted && !allegro && !mainThreadAfterRefusal.load())
-        return !pthread_main_np() && tableClass && !object_isClass(recv) && [recv isKindOfClass:tableClass];
+        return !pthread_main_np() && tableClass && !object_isClass(recv) && isOfClass(recv, tableClass);
 #endif
     static Class windowClass = objc_getClass("NSWindow"), viewClass = objc_getClass("NSView");
     return !pthread_main_np() && windowClass && !object_isClass(recv) &&
-           ([recv isKindOfClass:windowClass] || [recv isKindOfClass:viewClass]);
+           (isOfClass(recv, windowClass) || isOfClass(recv, viewClass));
 }
 // Runs work there, an exception it throws thrown again on this thread.
 void onMainThreadRethrowing(void (^work)(void)) {
@@ -136,12 +152,6 @@ uint32_t wordsFor(uint32_t bytes) { return (bytes + 3) / 4; }
 //   layout): Apple's sample OpenGL view, as Clandestiny's MyOpenGLView has it, sizes itself in -reshape with
 //   [self setFrame:[_superview frame]], which read nil and made it 0 x 0, its OpenGL drawing never seen.
 // Whether `host` (the guest object `guest`) has host ivars to mirror. Asked while it's surely alive.
-// By its class alone, with no message: a program's -isKindOfClass: would come back here (iClip).
-[[maybe_unused]] bool isOfClass(id host, Class cls) {
-    for (Class k = object_getClass(host); k && cls; k = class_getSuperclass(k))
-        if (k == cls) return true;
-    return false;
-}
 bool mirrorsHostIvars([[maybe_unused]] Bridge &bridge, [[maybe_unused]] id host, [[maybe_unused]] GuestAddr guest) {
 #if defined(B32_GUEST_MAC)
     static Class textStorage = objc_getClass("NSTextStorage"), view = objc_getClass("NSView");
@@ -255,7 +265,7 @@ std::unordered_multimap<std::string, Override> &overrides() {
 // Whether an override takes the place of a guest category's method for this receiver.
 bool overridesGuestCategory(const char *name, id receiver) {
     for (auto [it, end] = overrides().equal_range(name); it != end; ++it)
-        if (it->second.overGuestCategories && (!it->second.when || it->second.when(receiver))) return true;
+        if (it->second.overGuestCategories && (!it->second.when || (!isProxy(receiver) && it->second.when(receiver)))) return true;
     return false;
 }
 
@@ -558,6 +568,19 @@ void Bridge::msgSend(Call &c, bool stret, SuperKind kind, bool fpret) {
         return;
     }
     if (!info) fatal("guest class %s has no host ancestor for -%s", start->name.c_str(), selName(sel));
+#if defined(B32_GUEST_MAC) && defined(B32_GUEST_I386)
+    // An NSProxy subclass with the old runtime's -forward:: (its selector and the frame of arguments), for a message it has no method for:
+    // called in place. Its -forwardInvocation: would run under a host frame, and Xee's coroutines switch stacks in there.
+    if (kind == SuperKind::None && start->isGuest && !start->isMeta && !stret && start->host && isProxy((id)start->host)) {
+        static const GuestAddr forward = guestSel("forward::");
+        SEL hostSel = sel_registerName(selName(sel));
+        if (!class_respondsToSelector(start->host, hostSel))
+            for (ClassInfo *k = start; k && k->isGuest; k = k->super)
+                if (auto it = k->methods.find(forward); it != k->methods.end())
+                    return static_cast<X86Cpu &>(cpu).callInPlace(it->second.imp, {receiver, forward, sel, cpu.sp() + 4},
+                                                                  rt_.thunks().stubFor("_b32_calledInPlace"));
+    }
+#endif
     // Ordinary sends to guest-class instances also land here when no guest
     // method matched; the shadow class has nothing else of its own, so a
     // plain host send finds the inherited host method.
@@ -704,7 +727,7 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
     bool overridden = !direct && (!plan || plan->overridden);
     for (auto [it, end] = !overridden ? SendPlan::Overrides(overrides().end(), overrides().end()) : plan ? plan->range : overrides().equal_range(name);
          it != end; ++it) {
-        if (it->second.when && !it->second.when(recv)) continue;
+        if (it->second.when && (isProxy(recv) || !it->second.when(recv))) continue;
         if (superInfo && !overrideAcceptsSuper(it->second.fn)) {  // the host's method as it is, below
             static std::set<std::string> said;
             static std::mutex saidLock;
@@ -1241,6 +1264,24 @@ void trampolineEntry(ffi_cif *cif, void *ret, void **args, void *user) {
     }
     if (t->members) return fillMembers(*t->bridge, t, args);
     Bridge &bridge = *t->bridge;
+    // A Mach port's delegate has the raw message, -handleMachMessage:(void *): its header is the same six words for a 32-bit program, so it is
+    // copied into the program's memory for the call (Virtual ]['s timer).
+    if (std::strcmp(bridge.selName(t->sel), "handleMachMessage:") == 0) {
+        GuestMemory &memory = bridge.runtime().mem();
+        const auto *message = *static_cast<const mach_msg_header_t **>(args[2]);
+        const auto *at = reinterpret_cast<const uint8_t *>(message);
+        if (message && !(at >= memory.base() && at < memory.base() + GuestMemory::kSize)) {
+            const uint32_t size = std::max<uint32_t>(message->msgh_size, sizeof *message);
+            const GuestAddr copy = bridge.runtime().heap().calloc(1, size + 64);  // the trailer's place too
+            memory.copyIn(copy, message, size);
+            for (uint32_t i = 0; i < 6; i++) memory.write<uint32_t>(copy + i * 4, reinterpret_cast<const uint32_t *>(message)[i]);
+            void *given = memory.ptr<uint8_t>(copy);
+            void *copied[3] = {args[0], args[1], &given};
+            trampolineEntry(cif, ret, copied, user);
+            bridge.runtime().heap().free(copy);
+            return;
+        }
+    }
     // A guest NSDictionary subclass of the time can count more pairs than it enumerates (Xcode 2's
     // XCAttributeDictionary counts the pairs it was given, and two keys can share a slot). The Foundation
     // of the time copied a dictionary by enumerating it; today's trusts -count and leaves the copy a slot of

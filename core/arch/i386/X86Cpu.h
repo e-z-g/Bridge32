@@ -48,6 +48,10 @@ public:
     using Cpu::call;
     uint64_t call(GuestAddr fn, const std::vector<uint32_t> &args) override;
 
+    // From inside a thunk, a guest function called in the thunk's place, in the same run of the processor: its return goes to the thunk's
+    // caller, with the stack as the caller expects it. A nested call() would put a host frame between, which a stack switch cannot cross.
+    // `landing` is the stub of _b32_calledInPlace.
+    void callInPlace(GuestAddr target, const std::vector<uint32_t> &args, GuestAddr landing);
     // What longjmp does to a buffer our setjmp filled (see X86Cpu.cpp).
     void longjmpTo(GuestAddr buf, uint32_t value) override;
 

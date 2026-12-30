@@ -1164,6 +1164,13 @@ void readOptions(Call &c, int kind) {
     c.ret(uint32_t(result));
 }
 }  // namespace
+// int mkfifo(const char *, mode_t)
+B32_THUNK(_mkfifo) {
+    const std::string path = c.mem.cstr(c.args.ptr());
+    const int result = ::mkfifo(path.c_str(), mode_t(c.args.u32()));
+    if (result < 0) setGuestErrno(c, errno);
+    c.ret(uint32_t(result));
+}
 B32_THUNK(_getopt) { readOptions(c, 0); }
 B32_THUNK(_getopt_long) { readOptions(c, 1); }
 B32_THUNK(_getopt_long_only) { readOptions(c, 2); }
