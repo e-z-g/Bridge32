@@ -85,6 +85,8 @@
     id movie_;
     AVPlayerLayer *playerLayer_;
     BOOL preservesAspectRatio_;
+    id delegate_;
+    NSColor *fillColor_;
 }
 @end
 @implementation QTMovieView
@@ -92,6 +94,7 @@
     [playerLayer_ removeFromSuperlayer];
     [playerLayer_ release];
     [movie_ release];
+    [fillColor_ release];
     [super dealloc];
 }
 - (id)movie { return movie_; }
@@ -121,7 +124,7 @@
 - (NSRect)movieBounds { return self.bounds; }
 - (NSRect)movieControllerBounds { return NSZeroRect; }
 - (float)controllerBarHeight { return 0; }
-- (NSColor *)fillColor { return NSColor.blackColor; }
+- (NSColor *)fillColor { return fillColor_ ?: NSColor.blackColor; }
 - (BOOL)preservesAspectRatio { return preservesAspectRatio_; }
 - (void)setPreservesAspectRatio:(BOOL)preserves {
     preservesAspectRatio_ = preserves;
@@ -131,8 +134,28 @@
 - (void)setControllerVisible:(BOOL)visible {}
 - (BOOL)isEditable { return NO; }
 - (void)setEditable:(BOOL)editable {}
-- (void)setFillColor:(NSColor *)color {}
+- (void)setFillColor:(NSColor *)color {
+    [color retain];
+    [fillColor_ release];
+    fillColor_ = color;
+}
 - (void)setShowsResizeIndicator:(BOOL)shows {}
+- (id)delegate { return delegate_; }
+- (void)setDelegate:(id)delegate { delegate_ = delegate; }
+// The movie's selection and its editing, which the movie here does not have. Annotation Transcriber sends -selectNone: to each new one.
+- (void)gotoNextSelectionPoint:(id)sender { [self gotoEnd:sender]; }
+- (void)gotoPreviousSelectionPoint:(id)sender { [self gotoBeginning:sender]; }
+- (void)gotoPosterFrame:(id)sender { [self gotoBeginning:sender]; }
+- (void)cut:(id)sender {}
+- (void)copy:(id)sender {}
+- (void)paste:(id)sender {}
+- (void)selectAll:(id)sender {}
+- (void)selectNone:(id)sender {}
+- (void)delete:(id)sender {}
+- (void)add:(id)sender {}
+- (void)addScaled:(id)sender {}
+- (void)replace:(id)sender {}
+- (void)trim:(id)sender {}
 // The controller bar's buttons, with no bar here.
 - (void)setBackButtonVisible:(BOOL)visible {}
 - (void)setCustomButtonVisible:(BOOL)visible {}

@@ -581,6 +581,15 @@ bool endsWith(const std::string &s, const char *suffix) {
     size_t n = std::strlen(suffix);
     return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
 }
+// QTKit's string constants (its headers' QTKIT_EXTERN NSString * const) apart from the ones ending in Attribute, Key and Notification.
+// Taken for functions, their variables were a stub's code: Annotation Transcriber's aperture mode was the object 0x9090c3f4.
+bool isQTKitString(const std::string &symbol) {
+    for (const char *start : {"_QTMovieApertureMode", "_QTMovieChapter", "_QTMovieExport", "_QTMovieFlatten", "_QTMovieFrameImage", "_QTMediaType",
+                              "_QTMediaCharacteristic", "_QTMoviePasteboardType", "_QTKitErrorDomain", "_QTAddImageCodec"})
+        if (symbol.rfind(start, 0) == 0) return true;
+    return symbol.compare(0, 8, "_QTMovie") == 0 &&
+           (endsWith(symbol, "NotificationParameter") || endsWith(symbol, "Binding") || endsWith(symbol, "Exception") || endsWith(symbol, "Attribute"));
+}
 }  // namespace
 
 GuestAddr Bridge::resolveHostConstant(const std::string &symbol) {
@@ -594,7 +603,7 @@ GuestAddr Bridge::resolveHostConstant(const std::string &symbol) {
         value = *static_cast<void **>(address);
         if (!looksLikeObject(value)) return 0;
     } else if (!address && (endsWith(symbol, "Notification") || endsWith(symbol, "Key") ||
-                            (symbol.compare(0, 3, "_QT") == 0 && endsWith(symbol, "Attribute")))) {
+                            (symbol.compare(0, 3, "_QT") == 0 && endsWith(symbol, "Attribute")) || isQTKitString(symbol))) {
         // Gone from the host (MPMoviePlayerContentPreloadDidFinishNotification):
         // such names have always been strings equal to the symbol's name.
         value = [[NSString alloc] initWithUTF8String:symbol.c_str() + 1];

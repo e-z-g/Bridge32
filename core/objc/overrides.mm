@@ -556,18 +556,20 @@ B32_OVERRIDE("conformsToProtocol:") {
 // Run as an ordinary guest message send: the result comes back as the
 // guest's raw r0, as on iOS, where callers cast performSelector: results
 // that aren't objects (the host would try to bridge them as objects).
+// A method with more arguments than were given has zeros for the rest. On a Mac it had the stack's leftovers, which a method like
+// -selectNone: does not read, but every argument of a host method is converted here (Annotation Transcriber).
 
 B32_OVERRIDE("performSelector:") {
     GuestAddr sel = o.args.u32();
-    o.c.ret(uint32_t(o.bridge.send(o.guestReceiver, o.bridge.selName(sel))));
+    o.c.ret(uint32_t(o.bridge.send(o.guestReceiver, o.bridge.selName(sel), {0, 0, 0, 0})));
 }
 B32_OVERRIDE("performSelector:withObject:") {
     GuestAddr sel = o.args.u32(), a = o.args.ptr();
-    o.c.ret(uint32_t(o.bridge.send(o.guestReceiver, o.bridge.selName(sel), {a})));
+    o.c.ret(uint32_t(o.bridge.send(o.guestReceiver, o.bridge.selName(sel), {a, 0, 0, 0})));
 }
 B32_OVERRIDE("performSelector:withObject:withObject:") {
     GuestAddr sel = o.args.u32(), a = o.args.ptr(), b = o.args.ptr();
-    o.c.ret(uint32_t(o.bridge.send(o.guestReceiver, o.bridge.selName(sel), {a, b})));
+    o.c.ret(uint32_t(o.bridge.send(o.guestReceiver, o.bridge.selName(sel), {a, b, 0, 0})));
 }
 
 // --- buffers the guest hands over (bytesNoCopy) ------------------------------------------------------
@@ -821,6 +823,34 @@ namespace {
 bool isBundle(id receiver) { return [receiver isKindOfClass:[NSBundle class]]; }
 }  // namespace
 B32_OVERRIDE_WHEN(isBundle, "release") {}
+
+// --- URL strings that are no URL -------------------------------------------------------------------
+// Before macOS 14's SDK (NSURL.h), +URLWithString: and -initWithString: answered nil for a string with a space or another character that no
+// URL has. For Bridge32, linked against today's, NSURL escapes them and answers a URL. Annotation Transcriber makes one from its own path,
+// which has a space in it, and keeps the URL without a retain. The characters are RFC 1738's unsafe ones, less those with a use in a URL.
+namespace {
+bool isURLOrItsClass(id receiver) {
+    return object_isClass(receiver) ? [static_cast<Class>(receiver) isSubclassOfClass:[NSURL class]] : [receiver isKindOfClass:[NSURL class]];
+}
+bool noURL(NSString *string) {
+    static NSCharacterSet *unsafe = [] {
+        NSMutableCharacterSet *set = [[NSCharacterSet characterSetWithRange:NSMakeRange(0x21, 0x5E)] mutableCopy];
+        [set removeCharactersInString:@"<>\"{}|\\^`"];
+        [set invert];
+        return set;
+    }();
+    return string && [string rangeOfCharacterFromSet:unsafe].location != NSNotFound;
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isURLOrItsClass, "URLWithString:", "URLWithString:relativeToURL:", "initWithString:", "initWithString:relativeToURL:") {
+    NSString *string = o.bridge.toHost(o.args.ptr());
+    if (noURL(string)) return o.c.ret(0);
+    if (std::strstr(o.name, "relativeToURL:")) {
+        NSURL *base = o.bridge.toHost(o.args.ptr());
+        return returnObject(o, sendSel(o, sel_registerName(o.name), string, base));
+    }
+    returnObject(o, sendSel(o, sel_registerName(o.name), string));
+}
 
 // --- file URLs' "localhost" ------------------------------------------------------------------------
 // Foundation's release notes for OS X v10.9 (reference/apple-docs/type7/TP40016592.txt): file URLs made from paths

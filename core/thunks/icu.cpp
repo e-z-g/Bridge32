@@ -11,6 +11,8 @@
 
 #include <unicode/uregex.h>
 
+#include <algorithm>
+#include <cmath>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -146,6 +148,146 @@ B32_THUNK(_uregex_groupCount) {
     GuestRegex *r = regexAt(c.args.ptr());
     Status status(c, c.args.ptr());
     c.ret(uint32_t(r ? uregex_groupCount(r->host, &status.code) : 0));
+}
+
+namespace {
+void putUChars(Call &c, GuestAddr out, const UChar *text, int32_t count) {
+    for (int32_t i = 0; i < count && out; i++) c.mem.write<uint16_t>(out + uint32_t(i) * 2, uint16_t(text[i]));
+}
+// A result put in the program's buffer of `capacity` units, by a call that has it from a host one of that size.
+template <typename Make> void textResult(Call &c, GuestAddr out, int32_t capacity, UErrorCode &code, Make make) {
+    std::u16string buffer(size_t(std::max(capacity, 0)) + 1, 0);
+    const int32_t needed = make(capacity > 0 ? reinterpret_cast<UChar *>(buffer.data()) : nullptr, std::max(capacity, 0), &code);
+    putUChars(c, out, reinterpret_cast<const UChar *>(buffer.data()), std::min(needed + 1, std::max(capacity, 0)));
+    c.ret(uint32_t(needed));
+}
+}  // namespace
+
+// UBool uregex_findNext(URegularExpression *, UErrorCode *), uregex_matches and uregex_lookingAt(…, int32_t startIndex, UErrorCode *)
+B32_THUNK(_uregex_findNext) {
+    GuestRegex *r = regexAt(c.args.ptr());
+    Status status(c, c.args.ptr());
+    c.ret(r ? uregex_findNext(r->host, &status.code) : 0);
+}
+B32_THUNK(_uregex_matches) {
+    GuestRegex *r = regexAt(c.args.ptr());
+    int32_t start = c.args.i32();
+    Status status(c, c.args.ptr());
+    c.ret(r ? uregex_matches(r->host, start, &status.code) : 0);
+}
+B32_THUNK(_uregex_lookingAt) {
+    GuestRegex *r = regexAt(c.args.ptr());
+    int32_t start = c.args.i32();
+    Status status(c, c.args.ptr());
+    c.ret(r ? uregex_lookingAt(r->host, start, &status.code) : 0);
+}
+// URegularExpression *uregex_clone(const URegularExpression *, UErrorCode *): the same pattern, with no text of its own yet.
+B32_THUNK(_uregex_clone) {
+    GuestRegex *r = regexAt(c.args.ptr());
+    Status status(c, c.args.ptr());
+    URegularExpression *copy = r ? uregex_clone(r->host, &status.code) : nullptr;
+    if (!copy) return c.ret(0);
+    GuestAddr handle = c.heap.calloc(1, 4);
+    std::lock_guard guard(regexesLock);
+    regexes[handle] = new GuestRegex{copy, {}};
+    c.ret(handle);
+}
+// int32_t uregex_flags(const URegularExpression *, UErrorCode *)
+B32_THUNK(_uregex_flags) {
+    GuestRegex *r = regexAt(c.args.ptr());
+    Status status(c, c.args.ptr());
+    c.ret(uint32_t(r ? uregex_flags(r->host, &status.code) : 0));
+}
+// int32_t uregex_group(URegularExpression *, int32_t group, UChar *dest, int32_t capacity, UErrorCode *)
+B32_THUNK(_uregex_group) {
+    GuestRegex *r = regexAt(c.args.ptr());
+    int32_t group = c.args.i32();
+    GuestAddr out = c.args.ptr();
+    int32_t capacity = c.args.i32();
+    Status status(c, c.args.ptr());
+    if (!r) return c.ret(0);
+    textResult(c, out, capacity, status.code, [&](UChar *to, int32_t room, UErrorCode *code) { return uregex_group(r->host, group, to, room, code); });
+}
+// int32_t uregex_replaceAll / uregex_replaceFirst(URegularExpression *, const UChar *replacement, int32_t length, UChar *dest,
+//     int32_t capacity, UErrorCode *)
+namespace {
+void replaceIn(Call &c, bool all) {
+    GuestRegex *r = regexAt(c.args.ptr());
+    GuestAddr text = c.args.ptr();
+    const std::u16string replacement = guestUChars(c, text, c.args.i32());
+    GuestAddr out = c.args.ptr();
+    int32_t capacity = c.args.i32();
+    Status status(c, c.args.ptr());
+    if (!r) return c.ret(0);
+    textResult(c, out, capacity, status.code, [&](UChar *to, int32_t room, UErrorCode *code) {
+        return (all ? uregex_replaceAll : uregex_replaceFirst)(r->host, reinterpret_cast<const UChar *>(replacement.data()),
+                                                               int32_t(replacement.size()), to, room, code);
+    });
+}
+// The rest of an append: its place and room are the program's variables, moved on by what was written.
+template <typename Make> void append(Call &c, GuestAddr place, GuestAddr room, GuestAddr statusAt, Make make) {
+    Status status(c, statusAt);
+    const GuestAddr out = place ? c.mem.read<uint32_t>(place) : 0;
+    const int32_t capacity = room ? std::max(c.mem.read<int32_t>(room), 0) : 0;
+    std::u16string buffer(size_t(capacity) + 1, 0);
+    UChar *start = reinterpret_cast<UChar *>(buffer.data()), *at = start;
+    int32_t left = capacity;
+    const int32_t needed = make(&at, &left, &status.code);
+    putUChars(c, out, start, std::min(int32_t(at - start) + (left > 0 ? 1 : 0), capacity));
+    if (place && out) c.mem.write<uint32_t>(place, out + uint32_t(at - start) * 2);
+    if (room) c.mem.write<int32_t>(room, left);
+    c.ret(uint32_t(needed));
+}
+}  // namespace
+B32_THUNK(_uregex_replaceAll) { replaceIn(c, true); }
+B32_THUNK(_uregex_replaceFirst) { replaceIn(c, false); }
+// int32_t uregex_appendReplacement(URegularExpression *, const UChar *replacement, int32_t length, UChar **dest, int32_t *capacity,
+//     UErrorCode *), and uregex_appendTail(URegularExpression *, UChar **dest, int32_t *capacity, UErrorCode *)
+B32_THUNK(_uregex_appendReplacement) {
+    GuestRegex *r = regexAt(c.args.ptr());
+    GuestAddr text = c.args.ptr();
+    const std::u16string replacement = guestUChars(c, text, c.args.i32());
+    GuestAddr place = c.args.ptr(), room = c.args.ptr(), status = c.args.ptr();
+    if (!r) return c.ret(0);
+    append(c, place, room, status, [&](UChar **to, int32_t *left, UErrorCode *code) {
+        return uregex_appendReplacement(r->host, reinterpret_cast<const UChar *>(replacement.data()), int32_t(replacement.size()), to, left, code);
+    });
+}
+B32_THUNK(_uregex_appendTail) {
+    GuestRegex *r = regexAt(c.args.ptr());
+    GuestAddr place = c.args.ptr(), room = c.args.ptr(), status = c.args.ptr();
+    if (!r) return c.ret(0);
+    append(c, place, room, status, [&](UChar **to, int32_t *left, UErrorCode *code) { return uregex_appendTail(r->host, to, left, code); });
+}
+// int32_t u_strlen(const UChar *)
+B32_THUNK(_u_strlen) {
+    const GuestAddr text = c.args.ptr();
+    uint32_t n = 0;
+    while (text && c.mem.read<uint16_t>(text + n * 2)) n++;
+    c.ret(n);
+}
+
+// vDSP_meanv(const float *A, vDSP_Stride, float *mean, vDSP_Length), vDSP_zvabs(const DSPSplitComplex *A, stride, float *C, stride, length)
+B32_THUNK(_vDSP_meanv) {
+    const GuestAddr a = c.args.ptr();
+    const int32_t stride = c.args.i32();
+    const GuestAddr out = c.args.ptr();
+    const uint32_t count = c.args.u32();
+    double sum = 0;
+    for (uint32_t i = 0; i < count; i++) sum += double(c.mem.read<float>(a + int32_t(i) * stride * 4));
+    if (out) c.mem.write<float>(out, float(sum / count));
+}
+B32_THUNK(_vDSP_zvabs) {
+    const GuestAddr a = c.args.ptr();
+    const int32_t from = c.args.i32();
+    const GuestAddr out = c.args.ptr();
+    const int32_t to = c.args.i32();
+    const uint32_t count = c.args.u32();
+    const GuestAddr real = c.mem.read<uint32_t>(a), imaginary = c.mem.read<uint32_t>(a + 4);
+    for (uint32_t i = 0; i < count; i++) {
+        const int32_t at = int32_t(i) * from * 4;
+        c.mem.write<float>(out + int32_t(i) * to * 4, std::hypot(c.mem.read<float>(real + at), c.mem.read<float>(imaginary + at)));
+    }
 }
 
 // const char *u_errorName(UErrorCode)

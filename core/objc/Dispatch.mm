@@ -386,7 +386,17 @@ HostCall &hostCall(const std::string &types, const char *selName, const std::str
     // its application descriptor with -seekToEndOfFile, and with half of it lost read nothing ("Application
     // descriptor could not be found").
     static const std::unordered_set<std::string> wideSelectors = {
-        "seekToEndOfFile", "offsetInFile", "seekToFileOffset:", "truncateFileAtOffset:", "fileSize", "physicalMemory"};
+        "seekToEndOfFile", "offsetInFile", "seekToFileOffset:", "truncateFileAtOffset:", "fileSize", "physicalMemory",
+        "expectedContentLength", "expectedResourceDataSize",
+#if defined(B32_GUEST_MAC)
+        // The rest of the 10.6 headers' with an unsigned long long or uint64_t: NSEventMask and NSTextCheckingTypes are ones. A monitor's
+        // handler was read from the mask's upper half, 0, and the first event it was for ended Annotation Transcriber.
+        "addLocalMonitorForEventsMatchingMask:handler:", "addGlobalMonitorForEventsMatchingMask:handler:", "uniqueID",
+        "initWithMantissa:exponent:isNegative:", "decimalNumberWithMantissa:exponent:isNegative:", "resultType", "enabledTextCheckingTypes",
+        "setEnabledTextCheckingTypes:", "checkTextInRange:types:options:", "estimateLength", "estimateLengthOfTrack:",
+        "calculateSizeOfFile:fork:estimating:",
+#endif
+    };
     bool wide = std::strstr(selName, "LongLong") != nullptr || std::strstr(selName, "Int64") != nullptr ||
                 wideSelectors.count(selName);
     // Methods that answer a CF object as a plain pointer (NSFont's -ctFontRef: a CTFontRef as const void *).

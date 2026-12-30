@@ -2805,6 +2805,11 @@ B32_THUNK(_IOBluetoothLocalDeviceAvailable) { c.ret(0); }
 @end
 B32_DATA(_QTMediaTypeVideo, 4) { rt.mem().write<uint32_t>(addr, rt.bridge().toGuest(@"vide")); }
 B32_DATA(_QTMediaTypeSound, 4) { rt.mem().write<uint32_t>(addr, rt.bridge().toGuest(@"soun")); }
+// The others that AVFoundation has too, with its values, by which a movie's tracks are found.
+B32_DATA(_QTMediaTypeText, 4) { rt.mem().write<uint32_t>(addr, rt.bridge().toGuest(@"text")); }
+B32_DATA(_QTMediaTypeTimeCode, 4) { rt.mem().write<uint32_t>(addr, rt.bridge().toGuest(@"tmcd")); }
+B32_DATA(_QTMediaTypeSubtitle, 4) { rt.mem().write<uint32_t>(addr, rt.bridge().toGuest(@"sbtl")); }
+B32_DATA(_QTMediaTypeClosedCaption, 4) { rt.mem().write<uint32_t>(addr, rt.bridge().toGuest(@"clcp")); }
 B32_DATA(_QTMediaTypeMuxed, 4) { rt.mem().write<uint32_t>(addr, rt.bridge().toGuest(@"muxx")); }
 
 // --- Speech Recognition Manager -------------------------------------------------------------------------------------

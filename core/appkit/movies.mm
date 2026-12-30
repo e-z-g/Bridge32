@@ -651,6 +651,45 @@ B32_THUNK(_LoadMovieIntoRam) { c.ret(0); }
 B32_THUNK(_PrerollMovie) { c.ret(0); }
 B32_THUNK(_PrePrerollMovie) { c.ret(0); }
 B32_THUNK(_SetMoviePlayHints) {}
+// void SetMediaPlayHints(Media, long, long), SetTrackLoadSettings(Track, ...), SetTrackDimensions(Track, Fixed, Fixed): AVFoundation plays
+// at full quality from its own buffers, and the view gives the picture its size.
+B32_THUNK(_SetMediaPlayHints) {}
+B32_THUNK(_SetTrackLoadSettings) {}
+B32_THUNK(_SetTrackDimensions) {}
+// TimeValue GetTrackDuration(Track): the movie's. A track here is its movie's address and 8 (GetMovieIndTrackType).
+B32_THUNK(_GetTrackDuration) {
+    const GuestAddr track = c.args.ptr();
+    c.ret(track > 8 ? uint32_t(c.cpu.call(c.rt.thunks().stubFor("_GetMovieDuration"), {track - 8})) : 0);
+}
+// What a track's media holds beyond its picture and sound: no sample descriptions, no user data, no time code. MediaHandler
+// GetMediaHandler(Media), long GetMediaSampleDescriptionCount(Media), UserData GetTrackUserData(Track), OSErr GetUserDataText(UserData, Handle,
+// OSType, long, short), HandlerError TCGetCurrentTimeCode, TCGetCurrentFrameAndTimeCodeDef, TCTimeCodeToString (MediaHandler first), and
+// OSErr GetCodecInfo(CodecInfo *, CodecType, CodecComponent). The codes are MacErrors.h's.
+B32_THUNK(_GetMediaHandler) { c.ret(0); }
+B32_THUNK(_GetMediaSampleDescriptionCount) { c.ret(0); }
+B32_THUNK(_GetTrackUserData) { c.ret(0); }
+B32_THUNK(_GetUserDataText) { c.ret(uint32_t(-2026)); }               // userDataItemNotFound
+B32_THUNK(_TCGetCurrentTimeCode) { c.ret(0x80008001); }                // badComponentInstance
+B32_THUNK(_TCGetCurrentFrameAndTimeCodeDef) { c.ret(0x80008001); }
+B32_THUNK(_TCTimeCodeToString) { c.ret(0x80008001); }
+B32_THUNK(_GetCodecInfo) { c.ret(uint32_t(-8961)); }                   // noCodecErr
+// OSStatus MovieAudioExtractionBegin(Movie, UInt32, MovieAudioExtractionRef *) and its calls: a movie's sound is not read out here.
+B32_THUNK(_MovieAudioExtractionBegin) {
+    c.args.u32(), c.args.u32();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(-2008));  // invalidMedia
+}
+B32_THUNK(_MovieAudioExtractionEnd) { c.ret(0); }
+B32_THUNK(_MovieAudioExtractionGetProperty) { c.ret(uint32_t(-2195)); }  // kQTPropertyNotSupportedErr
+B32_THUNK(_MovieAudioExtractionGetPropertyInfo) { c.ret(uint32_t(-2195)); }
+B32_THUNK(_MovieAudioExtractionSetProperty) { c.ret(uint32_t(-2195)); }
+B32_THUNK(_MovieAudioExtractionFillBuffer) {
+    c.args.u32();
+    if (GuestAddr frames = c.args.ptr()) c.mem.write<uint32_t>(frames, 0);
+    c.args.u32();
+    if (GuestAddr flags = c.args.ptr()) c.mem.write<uint32_t>(flags, 1);  // kQTMovieAudioExtractionComplete
+    c.ret(0);
+}
 // void SetMovieActive(Movie, Boolean): a movie plays when started whether or not it is active (Phoenix Ball sets it).
 B32_THUNK(_SetMovieActive) {}
 // void MoviesTask(Movie, long maxMilliSecs): a movie's picture drawn as its clock stands; 0 for every movie. The stop
@@ -1503,11 +1542,13 @@ extern "C" Boolean CFLocaleGetLanguageRegionEncodingForLocaleIdentifier(CFString
 @interface B32Compat_QTTrack : NSObject {
     AVPlayerItemTrack *track_;
     BOOL enabled_;
+    float volume_;
 }
 @end
 @implementation B32Compat_QTTrack
 - (id)initWithTrack:(AVPlayerItemTrack *)track {
     if ((self = [super init])) {
+        volume_ = 1;
         track_ = [track retain];
         enabled_ = track ? track.enabled : YES;
     }
@@ -1539,8 +1580,38 @@ extern "C" Boolean CFLocaleGetLanguageRegionEncodingForLocaleIdentifier(CFString
         return [track_.assetTrack.mediaType isEqualToString:AVMediaTypeVideo] ? @"Video Track" : @"Sound Track";
     if ([key isEqualToString:@"QTTrackMediaTypeAttribute"]) return track_.assetTrack.mediaType ?: AVMediaTypeAudio;
     if ([key isEqualToString:@"QTTrackEnabledAttribute"]) return @(enabled_);
+    if ([key isEqualToString:@"QTTrackVolumeAttribute"]) return @(volume_);
+    if ([key isEqualToString:@"QTTrackDimensionsAttribute"]) return [NSValue valueWithSize:[self apertureModeDimensionsForMode:nil]];
+    if ([key isEqualToString:@"QTMediaTypeAttribute"]) return track_.assetTrack.mediaType ?: AVMediaTypeAudio;
+    if ([key isEqualToString:@"QTMediaTimeScaleAttribute"]) return @(track_ ? long(track_.assetTrack.naturalTimeScale) : 600L);
     return nil;
 }
+- (void)setAttribute:(id)value forKey:(NSString *)key {
+    if ([key isEqualToString:@"QTTrackEnabledAttribute"]) [self setEnabled:[value boolValue]];
+    if ([key isEqualToString:@"QTTrackVolumeAttribute"]) volume_ = [value floatValue];
+}
+- (void)setTrackAttributes:(NSDictionary *)attributes {
+    for (NSString *key in attributes) [self setAttribute:attributes[key] forKey:key];
+}
+- (void)setMediaAttributes:(NSDictionary *)attributes {}
+- (float)volume { return volume_; }
+- (void)setVolume:(float)volume { volume_ = volume; }
+- (id)movie { return nil; }
+- (uint32_t)quickTimeTrack { return 0; }
+- (BOOL)hasCharacteristic:(NSString *)characteristic {
+    const BOOL video = [track_.assetTrack.mediaType isEqualToString:AVMediaTypeVideo];
+    if ([characteristic isEqualToString:@"QTMediaCharacteristicVisual"]) return video;
+    if ([characteristic isEqualToString:@"QTMediaCharacteristicAudio"]) return !video;
+    return NO;
+}
+// The size of the picture in an aperture mode: the track's, in each, since the picture here has no clean aperture of its own.
+- (NSSize)apertureModeDimensionsForMode:(NSString *)mode {
+    const CGSize size = track_ ? CGSizeApplyAffineTransform(track_.assetTrack.naturalSize, track_.assetTrack.preferredTransform) : CGSizeZero;
+    return NSMakeSize(std::fabs(size.width), std::fabs(size.height));
+}
+- (void)setApertureModeDimensions:(NSSize)dimensions forMode:(NSString *)mode {}
+- (void)generateApertureModeDimensions {}
+- (void)removeApertureModeDimensions {}
 - (NSDictionary *)trackAttributes {
     NSMutableDictionary *all = [NSMutableDictionary dictionary];
     for (NSString *key in @[@"QTTrackDisplayNameAttribute", @"QTTrackMediaTypeAttribute", @"QTTrackEnabledAttribute"]) all[key] = [self attributeForKey:key];
@@ -1620,6 +1691,22 @@ B32_THUNK(_GetMediaLanguage) {
 + (void)enterQTKitOnThread {}
 + (void)enterQTKitOnThreadDisablingThreadSafetyProtection {}
 + (void)exitQTKitOnThread {}
++ (NSArray *)movieUnfilteredFileTypes { return [self movieFileTypes:0]; }
+// The extensions, then the classic file types as an open panel takes them, 'MooV' with its quotes. QTIncludeStillImageTypes (1) adds pictures.
++ (NSArray *)movieFileTypes:(NSUInteger)options {
+    NSMutableArray *types = [NSMutableArray arrayWithObjects:@"mov", @"qt", @"mp4", @"m4v", @"m4a", @"m4b", @"mp3", @"aif", @"aiff", @"aifc", @"wav", @"au",
+                                                             @"caf", @"aac", @"ac3", @"3gp", @"3g2", @"mpg", @"mpeg", @"avi", @"'MooV'", @"'mpg4'",
+                                                             @"'M4V '", @"'M4A '", @"'AIFF'", @"'WAVE'", nil];
+    if (options & 1) [types addObjectsFromArray:@[ @"png", @"jpg", @"jpeg", @"gif", @"tif", @"tiff", @"bmp", @"pict", @"psd" ]];
+    return types;
+}
+// The same as uniform type identifiers.
++ (NSArray *)movieTypesWithOptions:(NSUInteger)options {
+    NSMutableArray *types = [NSMutableArray arrayWithObjects:@"public.movie", @"public.audio", @"com.apple.quicktime-movie", @"public.mpeg-4", @"public.mp3", nil];
+    if (options & 1) [types addObject:@"public.image"];
+    return types;
+}
++ (NSArray *)movieUnfilteredPasteboardTypes { return @[]; }
 + (BOOL)canInitWithFile:(NSString *)path { return [[NSFileManager defaultManager] isReadableFileAtPath:path]; }
 + (BOOL)canInitWithURL:(NSURL *)url { return url.isFileURL ? [self canInitWithFile:url.path] : url != nil; }
 + (BOOL)canInitWithPasteboard:(id)pasteboard { return NO; }
