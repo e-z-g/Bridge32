@@ -691,6 +691,100 @@ B32_THUNK(_ExtAudioFileTell) {
     c.ret(uint32_t(status));
 }
 
+// OSStatus ExtAudioFileCreateNew(const FSRef *folder, CFStringRef name, AudioFileTypeID, const AudioStreamBasicDescription *, const
+// AudioChannelLayout *, ExtAudioFileRef *), OSStatus ExtAudioFileWrite(ExtAudioFileRef, UInt32 frames, const AudioBufferList *), and
+// OSStatus AudioFileInitialize(const FSRef *, AudioFileTypeID, const AudioStreamBasicDescription *, UInt32 flags, AudioFileID *):
+// sound files written (Max).
+B32_THUNK(_ExtAudioFileCreateNew) {
+    GuestAddr folder = c.args.ptr();
+    NSString *name = c.rt.bridge().toHost(c.args.ptr());
+    const AudioFileTypeID type = c.args.u32();
+    std::vector<uint8_t> format = ga::copyIn(c.mem, c.args.ptr(), sizeof(AudioStreamBasicDescription), ga::Layout::StreamFormats);
+    const GuestAddr layoutAt = c.args.ptr(), out = c.args.ptr();
+    std::vector<uint8_t> layout;
+    if (layoutAt) layout = ga::copyIn(c.mem, layoutAt, 12 + 20 * std::min(c.mem.read<uint32_t>(layoutAt + 8), 64u), ga::Layout::Words);
+    layout.resize(std::max<size_t>(layout.size(), layout.empty() ? 0 : sizeof(AudioChannelLayout)));
+    NSURL *parent = folder ? [(NSURL *)CFURLCreateFromFSRef(nullptr, reinterpret_cast<const FSRef *>(c.mem.ptr<uint8_t>(folder))) autorelease] : nil;
+    ExtAudioFileRef file = nullptr;
+    OSStatus status = kAudio_ParamError;
+    if (parent && name)
+        status = ExtAudioFileCreateWithURL((CFURLRef)[parent URLByAppendingPathComponent:name], type,
+                                           reinterpret_cast<const AudioStreamBasicDescription *>(format.data()),
+                                           layout.empty() ? nullptr : reinterpret_cast<const AudioChannelLayout *>(layout.data()), 0, &file);
+    if (out) c.mem.write<uint32_t>(out, file ? hostHandle(file) : 0);
+    c.ret(uint32_t(status));
+}
+B32_THUNK(_ExtAudioFileWrite) {
+    ExtAudioFileRef file = extAudioFile(c.args.u32());
+    const uint32_t frames = c.args.u32();
+    const GuestAddr list = c.args.ptr();
+    const uint32_t count = list ? c.mem.read<uint32_t>(list) : 0;
+    std::vector<uint8_t> storage(offsetof(AudioBufferList, mBuffers) + sizeof(AudioBuffer) * std::max(count, 1u));
+    auto *host = reinterpret_cast<AudioBufferList *>(storage.data());
+    host->mNumberBuffers = count;
+    for (uint32_t i = 0; i < count; i++) {
+        const GuestAddr b = list + 4 + i * 12, samples = c.mem.read<uint32_t>(b + 8);
+        host->mBuffers[i] = {c.mem.read<uint32_t>(b), c.mem.read<uint32_t>(b + 4), samples ? c.mem.ptr<void>(samples) : nullptr};
+    }
+    c.ret(uint32_t(ExtAudioFileWrite(file, frames, host)));
+}
+B32_THUNK(_AudioFileInitialize) {
+    GuestAddr ref = c.args.ptr();
+    const AudioFileTypeID type = c.args.u32();
+    std::vector<uint8_t> format = ga::copyIn(c.mem, c.args.ptr(), sizeof(AudioStreamBasicDescription), ga::Layout::StreamFormats);
+    c.args.u32();
+    const GuestAddr out = c.args.ptr();
+    NSURL *url = ref ? [(NSURL *)CFURLCreateFromFSRef(nullptr, reinterpret_cast<const FSRef *>(c.mem.ptr<uint8_t>(ref))) autorelease] : nil;
+    AudioFileID file = nullptr;
+    const OSStatus status = url ? AudioFileCreateWithURL((CFURLRef)url, type, reinterpret_cast<const AudioStreamBasicDescription *>(format.data()),
+                                                         kAudioFileFlags_EraseFile, &file)
+                                : OSStatus(kAudio_ParamError);
+    if (out) c.mem.write<uint32_t>(out, file ? hostHandle(file) : 0);
+    c.ret(uint32_t(status));
+}
+// OSStatus AudioFileGetGlobalInfoSize(property, UInt32 specifierSize, void *specifier, UInt32 *size), AudioFileGetGlobalInfo(property,
+// UInt32 specifierSize, void *specifier, UInt32 *size, void *data): the kinds of sound file the Mac has, with their formats, and a
+// kind's name and its extensions, which are objects, 4 bytes each here.
+namespace {
+bool globalInfoObject(AudioFilePropertyID property) {
+    return property == kAudioFileGlobalInfo_FileTypeName || property == kAudioFileGlobalInfo_AllExtensions || property == kAudioFileGlobalInfo_ExtensionsForType;
+}
+}  // namespace
+B32_THUNK(_AudioFileGetGlobalInfoSize) {
+    const AudioFilePropertyID property = c.args.u32();
+    const uint32_t specifierSize = c.args.u32();
+    std::vector<uint8_t> specifier = ga::copyIn(c.mem, c.args.ptr(), specifierSize, ga::Layout::Words);
+    const GuestAddr out = c.args.ptr();
+    UInt32 size = 0;
+    const OSStatus status = AudioFileGetGlobalInfoSize(property, specifierSize, specifierSize ? specifier.data() : nullptr, &size);
+    if (out) c.mem.write<uint32_t>(out, globalInfoObject(property) ? 4 : size);
+    c.ret(uint32_t(status));
+}
+B32_THUNK(_AudioFileGetGlobalInfo) {
+    const AudioFilePropertyID property = c.args.u32();
+    const uint32_t specifierSize = c.args.u32();
+    std::vector<uint8_t> specifier = ga::copyIn(c.mem, c.args.ptr(), specifierSize, ga::Layout::Words);
+    const GuestAddr sizeAt = c.args.ptr(), data = c.args.ptr();
+    void *with = specifierSize ? specifier.data() : nullptr;
+    if (!sizeAt || !data) return c.ret(uint32_t(kAudio_ParamError));
+    if (globalInfoObject(property)) {
+        id object = nil;
+        UInt32 size = sizeof object;
+        const OSStatus status = AudioFileGetGlobalInfo(property, specifierSize, with, &size, &object);
+        c.mem.write<uint32_t>(data, status == noErr && object ? c.rt.bridge().toGuest(object) : 0);
+        c.mem.write<uint32_t>(sizeAt, 4);
+        return c.ret(uint32_t(status));
+    }
+    UInt32 size = c.mem.read<uint32_t>(sizeAt);
+    std::vector<uint8_t> value(size);
+    const OSStatus status = AudioFileGetGlobalInfo(property, specifierSize, with, &size, value.data());
+    if (status == noErr)
+        ga::copyOut(c.mem, data, value, std::min<UInt32>(size, UInt32(value.size())),
+                    property == kAudioFileGlobalInfo_AvailableStreamDescriptionsForFormat ? ga::Layout::StreamFormats : ga::Layout::Words);
+    c.mem.write<uint32_t>(sizeAt, size);
+    c.ret(uint32_t(status));
+}
+
 // --- AudioConverter ---------------------------------------------------------------------------
 // Converters are guest handles. FillComplexBuffer's input callback is the
 // guest's: it fills a guest AudioBufferList { count, { channels, size, data }... }
@@ -839,6 +933,19 @@ B32_THUNK(_AudioConverterSetProperty) {
     c.ret(uint32_t(AudioConverterSetProperty(conv->host, property, size, data ? value.data() : nullptr)));
 }
 
+// OSStatus AudioConverterGetPropertyInfo(AudioConverterRef, AudioConverterPropertyID, UInt32 *size, Boolean *writable)
+B32_THUNK(_AudioConverterGetPropertyInfo) {
+    const uint32_t handle = c.args.u32();
+    const AudioConverterPropertyID property = c.args.u32();
+    const GuestAddr sizeOut = c.args.ptr(), writableOut = c.args.ptr();
+    if (!handle) return c.ret(uint32_t(kAudio_ParamError));
+    UInt32 size = 0;
+    Boolean writable = false;
+    const OSStatus status = AudioConverterGetPropertyInfo(converterFor(handle)->host, property, &size, &writable);
+    if (sizeOut) c.mem.write<uint32_t>(sizeOut, size);
+    if (writableOut) c.mem.write<uint8_t>(writableOut, writable);
+    c.ret(uint32_t(status));
+}
 // OSStatus AudioConverterGetProperty(AudioConverterRef, AudioConverterPropertyID, UInt32 *ioSize, void *)
 B32_THUNK(_AudioConverterGetProperty) {
     uint32_t handle = c.args.u32();

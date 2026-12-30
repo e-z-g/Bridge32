@@ -122,3 +122,51 @@ B32_THUNK(_ctoz) { pairsToSplit(c); }
 B32_THUNK(_vDSP_ctoz) { pairsToSplit(c); }
 B32_THUNK(_ztoc) { splitToPairs(c); }
 B32_THUNK(_vDSP_ztoc) { splitToPairs(c); }
+
+// void vsmul(const float *a, int strideA, const float *scalar, float *out, int strideOut, size_t n), void vadd and vmul(const float *a,
+// int strideA, const float *b, int strideB, float *out, int strideOut, size_t n), void dotpr(const float *a, int strideA,
+// const float *b, int strideB, float *sum, size_t n), under their old names and their vDSP_ ones (vDSP.h).
+namespace {
+float element(Call &c, GuestAddr base, int32_t stride, uint32_t k) { return c.mem.read<float>(base + uint32_t(int32_t(k) * stride * 4)); }
+void scale(Call &c) {
+    const GuestAddr a = c.args.ptr();
+    const int32_t strideA = c.args.i32();
+    const float by = c.mem.read<float>(c.args.ptr());
+    const GuestAddr out = c.args.ptr();
+    const int32_t strideOut = c.args.i32();
+    const uint32_t n = c.args.u32();
+    for (uint32_t k = 0; k < n; k++) c.mem.write<float>(out + uint32_t(int32_t(k) * strideOut * 4), element(c, a, strideA, k) * by);
+}
+void combine(Call &c, bool multiply) {
+    const GuestAddr a = c.args.ptr();
+    const int32_t strideA = c.args.i32();
+    const GuestAddr b = c.args.ptr();
+    const int32_t strideB = c.args.i32();
+    const GuestAddr out = c.args.ptr();
+    const int32_t strideOut = c.args.i32();
+    const uint32_t n = c.args.u32();
+    for (uint32_t k = 0; k < n; k++) {
+        const float x = element(c, a, strideA, k), y = element(c, b, strideB, k);
+        c.mem.write<float>(out + uint32_t(int32_t(k) * strideOut * 4), multiply ? x * y : x + y);
+    }
+}
+void dotProduct(Call &c) {
+    const GuestAddr a = c.args.ptr();
+    const int32_t strideA = c.args.i32();
+    const GuestAddr b = c.args.ptr();
+    const int32_t strideB = c.args.i32();
+    const GuestAddr out = c.args.ptr();
+    const uint32_t n = c.args.u32();
+    float sum = 0;
+    for (uint32_t k = 0; k < n; k++) sum += element(c, a, strideA, k) * element(c, b, strideB, k);
+    c.mem.write<float>(out, sum);
+}
+}  // namespace
+B32_THUNK(_vsmul) { scale(c); }
+B32_THUNK(_vDSP_vsmul) { scale(c); }
+B32_THUNK(_vadd) { combine(c, false); }
+B32_THUNK(_vDSP_vadd) { combine(c, false); }
+B32_THUNK(_vmul) { combine(c, true); }
+B32_THUNK(_vDSP_vmul) { combine(c, true); }
+B32_THUNK(_dotpr) { dotProduct(c); }
+B32_THUNK(_vDSP_dotpr) { dotProduct(c); }

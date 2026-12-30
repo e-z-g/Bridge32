@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <complex>
 #include <csignal>
 #include <cstring>
 #include <ctime>
@@ -642,6 +643,82 @@ B32_MATH1(log2) B32_MATH1(exp2) B32_MATH1(cbrt) B32_MATH1(sinh) B32_MATH1(cosh) 
 B32_MATH1(log1p) B32_MATH1(expm1) B32_MATH1(rint) B32_MATH1(nearbyint)
 B32_MATH2(hypot) B32_MATH2(fmax) B32_MATH2(fmin) B32_MATH2(copysign)
 
+// complex.h, on i386: a double complex comes back through a hidden pointer, a float complex in edx:eax (as clang compiles them for
+// i386 Mac OS X). __mulsc3, __muldc3, __divsc3 and __divdc3 are the compiler's own multiplication and division (SpaghettiMazeMaker).
+#if defined(B32_GUEST_I386)
+namespace {
+using Complex = std::complex<double>;
+Complex complexArgument(Call &c) {
+    const double real = c.args.f64();
+    return {real, c.args.f64()};
+}
+Complex complexArgumentF(Call &c) {
+    const float real = c.args.f32();
+    return {real, c.args.f32()};
+}
+void complexResultF(Call &c, Complex z) {
+    const float parts[2] = {float(z.real()), float(z.imag())};
+    uint32_t words[2];
+    std::memcpy(words, parts, 8);
+    c.ret64(uint64_t(words[1]) << 32 | words[0]);
+}
+void writeComplex(Call &c, GuestAddr out, Complex z) {
+    c.mem.write<double>(out, z.real());
+    c.mem.write<double>(out + 8, z.imag());
+}
+}  // namespace
+#define B32_COMPLEX(name, work)                                                   \
+    B32_THUNK(_##name) {                                                          \
+        StructResult out(c, 16);                                                  \
+        const Complex z = complexArgument(c);                                     \
+        writeComplex(c, out, work);                                               \
+    }                                                                             \
+    B32_THUNK(_##name##f) {                                                       \
+        const Complex z = complexArgumentF(c);                                    \
+        complexResultF(c, work);                                                  \
+    }
+B32_COMPLEX(cexp, std::exp(z)) B32_COMPLEX(clog, std::log(z)) B32_COMPLEX(csqrt, std::sqrt(z)) B32_COMPLEX(conj, std::conj(z))
+B32_COMPLEX(cproj, std::proj(z)) B32_COMPLEX(csin, std::sin(z)) B32_COMPLEX(ccos, std::cos(z)) B32_COMPLEX(ctan, std::tan(z))
+B32_COMPLEX(csinh, std::sinh(z)) B32_COMPLEX(ccosh, std::cosh(z)) B32_COMPLEX(ctanh, std::tanh(z)) B32_COMPLEX(casin, std::asin(z))
+B32_COMPLEX(cacos, std::acos(z)) B32_COMPLEX(catan, std::atan(z))
+#undef B32_COMPLEX
+#define B32_COMPLEX_REAL(name, work)                                              \
+    B32_THUNK(_##name) {                                                          \
+        const Complex z = complexArgument(c);                                     \
+        c.retF64(work);                                                           \
+    }                                                                             \
+    B32_THUNK(_##name##f) {                                                       \
+        const Complex z = complexArgumentF(c);                                    \
+        c.retF32(float(work));                                                    \
+    }
+B32_COMPLEX_REAL(cabs, std::abs(z)) B32_COMPLEX_REAL(carg, std::arg(z)) B32_COMPLEX_REAL(creal, z.real()) B32_COMPLEX_REAL(cimag, z.imag())
+#undef B32_COMPLEX_REAL
+#define B32_COMPLEX_TWO(plain, single, work)                                      \
+    B32_THUNK(plain) {                                                            \
+        StructResult out(c, 16);                                                  \
+        const Complex z = complexArgument(c), w = complexArgument(c);             \
+        writeComplex(c, out, work);                                               \
+    }                                                                             \
+    B32_THUNK(single) {                                                           \
+        const Complex z = complexArgumentF(c), w = complexArgumentF(c);           \
+        complexResultF(c, work);                                                  \
+    }
+B32_COMPLEX_TWO(_cpow, _cpowf, std::pow(z, w))
+B32_COMPLEX_TWO(___muldc3, ___mulsc3, z * w)
+B32_COMPLEX_TWO(___divdc3, ___divsc3, z / w)
+#undef B32_COMPLEX_TWO
+#endif
+
+// void swab(const void *from, void *to, ssize_t length): each pair of bytes the other way round.
+B32_THUNK(_swab) {
+    const GuestAddr from = c.args.ptr(), to = c.args.ptr();
+    const int32_t length = c.args.i32();
+    for (int32_t at = 0; at + 1 < length; at += 2) {
+        const uint8_t first = c.mem.read<uint8_t>(from + uint32_t(at)), second = c.mem.read<uint8_t>(from + uint32_t(at) + 1);
+        c.mem.write<uint8_t>(to + uint32_t(at), second);
+        c.mem.write<uint8_t>(to + uint32_t(at) + 1, first);
+    }
+}
 B32_THUNK(_lroundf) { c.ret(uint32_t(int32_t(std::lround(c.args.f32())))); }
 B32_THUNK(_lround) { c.ret(uint32_t(int32_t(std::lround(c.args.f64())))); }
 B32_THUNK(_llround) { c.ret64(uint64_t(std::llround(c.args.f64()))); }

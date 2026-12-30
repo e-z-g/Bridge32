@@ -1045,6 +1045,23 @@ B32_OVERRIDE_WHEN_SUPER(isView, "addCursorRect:cursor:") {
     Class lookup = o.superClass ? o.superClass : object_getClass(o.receiver);
     ((void (*)(id, SEL, NSRect, NSCursor *))class_getMethodImplementation(lookup, o.sel))(o.receiver, o.sel, rect, cursor);
 }
+// -[NSAffineTransform set] while a view draws: the transform put in place of the current one, over the window's coordinates as when a
+// window's views all drew on the window. Today a view draws on a layer, its own or that of a view around it, and the transform is
+// taken over that. SpaghettiMazeMaker puts its maze where the view is in the window, and it came up and to the right by as much.
+namespace {
+bool isAffineTransform(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSAffineTransform class]]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isAffineTransform, "set") {
+    auto *transform = (NSAffineTransform *)o.receiver;
+    NSView *drawn = NSView.focusView;
+    while (drawn && !drawn.layer && drawn.superview) drawn = drawn.superview;
+    if (!drawn.window || !NSGraphicsContext.currentContextDrawingToScreen) return [transform set];
+    const NSPoint corner = [drawn convertRect:drawn.bounds toView:nil].origin;
+    NSAffineTransform *moved = [[transform copy] autorelease], *back = [NSAffineTransform transform];
+    [back translateXBy:-corner.x yBy:-corner.y];
+    [moved appendTransform:back];
+    [moved set];
+}
 // -[NSView setFrame:] with a negative width or height: an empty view at the origin asked for. Today's AppKit turns the rectangle
 // over instead, which moves the view. iconCompo gives a list the height of the pane around it less its toolbar's, -20 when the
 // pane is small, each time the list's frame changes, and never came to an end.

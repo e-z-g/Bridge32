@@ -850,6 +850,14 @@ B32_THUNK(_AUGraphRemoveRenderNotify) {
 // The specifiers and answers games ask about (an AudioStreamBasicDescription, a format ID, a list of them)
 // have the same layout in both ABIs.
 
+namespace {
+// A name, which comes as a CFString: 4 bytes in the guest and 8 here (Max's list of data formats).
+bool formatName(AudioFormatPropertyID property) {
+    return property == kAudioFormatProperty_FormatName || property == kAudioFormatProperty_ChannelLayoutName ||
+           property == kAudioFormatProperty_ChannelLayoutSimpleName || property == kAudioFormatProperty_ChannelName ||
+           property == kAudioFormatProperty_ChannelShortName;
+}
+}  // namespace
 // OSStatus AudioFormatGetPropertyInfo(AudioFormatPropertyID, UInt32 specifierSize, const void *specifier,
 //                                     UInt32 *size)
 B32_THUNK(_AudioFormatGetPropertyInfo) {
@@ -861,7 +869,7 @@ B32_THUNK(_AudioFormatGetPropertyInfo) {
     if (specifier && (property == kAudioFormatProperty_FormatList || property == kAudioFormatProperty_FirstPlayableFormatFromList))
         ga::toggleOrder(spec.data(), spec.size(), property == kAudioFormatProperty_FormatList ? ga::Layout::StreamFormats : ga::Layout::FormatListItems);
     OSStatus status = AudioFormatGetPropertyInfo(property, specifierSize, specifier ? spec.data() : nullptr, &size);
-    if (sizeOut) c.mem.write<uint32_t>(sizeOut, size);
+    if (sizeOut) c.mem.write<uint32_t>(sizeOut, formatName(property) ? 4 : size);
     c.ret(uint32_t(status));
 }
 // OSStatus AudioFormatGetProperty(AudioFormatPropertyID, UInt32 specifierSize, const void *specifier,
@@ -875,6 +883,14 @@ B32_THUNK(_AudioFormatGetProperty) {
     // FirstPlayableFormatFromList's is a list of AudioFormatListItems.
     if (specifier && (property == kAudioFormatProperty_FormatList || property == kAudioFormatProperty_FirstPlayableFormatFromList))
         ga::toggleOrder(spec.data(), spec.size(), property == kAudioFormatProperty_FormatList ? ga::Layout::StreamFormats : ga::Layout::FormatListItems);
+    if (formatName(property) && size && data) {
+        id name = nil;
+        UInt32 nameSize = sizeof name;
+        const OSStatus status = AudioFormatGetProperty(property, specifierSize, specifier ? spec.data() : nullptr, &nameSize, &name);
+        c.mem.write<uint32_t>(data, status == noErr && name ? c.rt.bridge().toGuest(name) : 0);
+        c.mem.write<uint32_t>(size, 4);
+        return c.ret(uint32_t(status));
+    }
     UInt32 hostSize = size ? c.mem.read<uint32_t>(size) : 0;
     ga::Layout layout = ga::formatDataLayout(property);
     std::vector<uint8_t> value = ga::copyIn(c.mem, data, data ? hostSize : 0, layout);
