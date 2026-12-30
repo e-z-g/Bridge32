@@ -262,8 +262,10 @@ B32_THUNK(_aglRecordString) {
     const GLubyte *string = glGetString(name);
     c.ret(string ? c.rt.internString((const char *)string) : 0);
 }
+static void forgetSurface(uint32_t handle);
 B32_THUNK(_aglDestroyContext) {
     uint32_t handle = c.args.u32();
+    forgetSurface(handle);
     if (auto it = aglContexts.find(handle); it != aglContexts.end()) {
         [it->second clearDrawable];
         [it->second release];
@@ -304,6 +306,16 @@ struct BufferRect {
     NSView *view = nil;  // the view made for it
 };
 std::unordered_map<uint32_t, BufferRect> bufferRects;
+// AGL_BUFFER_NAME (231): contexts with one name in one window have one surface. wxWidgets' canvas has a context that only holds the rectangle, and draws with others
+// of its name (Aria Maestosa, whose picture was at the wrong place and black without it). The context whose rectangle another draws in, or the context itself.
+std::unordered_map<uint32_t, int32_t> bufferNames;
+uint32_t surfaceOf(uint32_t handle) {
+    auto name = bufferNames.find(handle);
+    if (name == bufferNames.end() || !name->second || bufferRects[handle].set) return handle;
+    for (auto &[other, its] : bufferNames)
+        if (other != handle && its == name->second && bufferRects[other].set && drawables.count(other) && drawables.count(handle) && drawables[other] == drawables[handle]) return other;
+    return handle;
+}
 // The context's view from its drawable and buffer rectangle.
 // A context's drawable followed its window: AGL on a Mac kept the surface the size of the window's content (Bitworld
 // draws through aglSetWindowRef, then makes its window 800x600 with -setContentSize: and never calls aglUpdateContext;
@@ -328,7 +340,11 @@ void placeContext(uint32_t handle) {
     if (!context || port == drawables.end()) return;
     NSView *content = b32::appkit::carbonViewForPort(port->second);
     if (!content) return;
-    BufferRect &b = bufferRects[handle];
+    const uint32_t surface = surfaceOf(handle);
+    BufferRect &b = bufferRects[surface];
+    // A context that others draw in the rectangle of only moves it: attached again, it would take the surface from them.
+    bool holdsOnly = false;
+    for (auto &[other, port] : drawables) holdsOnly = holdsOnly || (other != handle && surfaceOf(other) == handle);
     bool own = b.set && b.enabled && b.rect[2] > 0 && b.rect[3] > 0;
     NSRect r = NSMakeRect(b.rect[0], b.rect[1], b.rect[2], b.rect[3]);
     __block NSView *target = content;
@@ -347,6 +363,7 @@ void placeContext(uint32_t handle) {
         } else if (existing) {
             [existing removeFromSuperview];
         }
+        if (holdsOnly) return;
         if (context.view != target) {
             b32::appkit::markOpenGLView(context.view, false);
             context.view = target;
@@ -356,7 +373,11 @@ void placeContext(uint32_t handle) {
     });
     b.view = own ? target : nil;
     b32::appkit::markOpenGLView(target, true);
+    if (holdsOnly)
+        for (auto &[other, port] : std::unordered_map<uint32_t, GuestAddr>(drawables))
+            if (other != handle && surfaceOf(other) == handle) placeContext(other);
 }
+static void forgetSurface(uint32_t handle) { bufferNames.erase(handle); }
 B32_THUNK(_aglSetDrawable) {
     uint32_t handle = c.args.u32();
     NSOpenGLContext *context = contextOf(handle);
@@ -384,7 +405,7 @@ B32_THUNK(_aglSetDrawable) {
         static std::unordered_set<uint32_t> attached;
         if (attached.insert(handle).second) {
             __block NSSize size = NSZeroSize;
-            NSView *target = bufferRects[handle].view ?: content;
+            NSView *target = bufferRects[surfaceOf(handle)].view ?: content;
             b32::appkit::onMainThread(^{ size = target.bounds.size; });
             if (size.width > 0 && size.height > 0) {
                 NSOpenGLContext *previous = [NSOpenGLContext currentContext];
@@ -501,10 +522,15 @@ B32_THUNK(_aglSetInteger) {
         GLint interval = c.mem.read<int32_t>(params);
         [context setValues:&interval forParameter:NSOpenGLContextParameterSwapInterval];
     }
+    if (name == 231 && params) {
+        bufferNames[handle] = c.mem.read<int32_t>(params);
+        placeContext(handle);
+    }
     if (name == kBufferRect && params) {
         BufferRect &b = bufferRects[handle];
         for (int i = 0; i < 4; i++) b.rect[i] = c.mem.read<int32_t>(params + uint32_t(i) * 4);
         b.set = true;
+        if (getenv("B32_TRACE_AGL")) log("  its buffer rectangle: %d,%d %dx%d", b.rect[0], b.rect[1], b.rect[2], b.rect[3]);
         placeContext(handle);
     }
     (void)kSwapRect;

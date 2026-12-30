@@ -52,7 +52,12 @@ using namespace b32;
     float volume_;
     NSInteger loops_;
     NSUInteger generation_;  // counted on each stop and pause, so a finished play's loop does not start again
+    NSURL *url_;
 }
+@property(nonatomic, assign) id<AVAudioPlayerDelegate> delegate;
+@property(nonatomic, readonly) NSURL *url;
+@property(nonatomic) float rate;
+@property(nonatomic) BOOL enableRate;
 - (instancetype)initWithURL:(NSURL *)url;
 - (instancetype)initWithData:(NSData *)data;
 @property(nonatomic) NSTimeInterval currentTime;
@@ -67,7 +72,14 @@ using namespace b32;
 @end
 
 @implementation B32MIDIMoviePlayer
-- (instancetype)initWithURL:(NSURL *)url { return [self initWithData:[NSData dataWithContentsOfURL:url]]; }
+@synthesize delegate = delegate_, enableRate = enableRate_;
+- (instancetype)initWithURL:(NSURL *)url {
+    if ((self = [self initWithData:[NSData dataWithContentsOfURL:url]])) url_ = [url retain];
+    return self;
+}
+- (NSURL *)url { return url_; }
+- (float)rate { return midi_.rate; }
+- (void)setRate:(float)rate { midi_.rate = rate; }
 - (instancetype)initWithData:(NSData *)data {
     if (!(self = [super init])) return nil;
     NSError *error = nil;
@@ -82,6 +94,7 @@ using namespace b32;
 - (void)dealloc {
     [midi_ stop];
     [midi_ release];
+    [url_ release];
     [super dealloc];
 }
 - (NSTimeInterval)currentTime { return midi_.currentPosition; }
@@ -105,6 +118,8 @@ using namespace b32;
                 if (player->loops_ > 0) player->loops_--;
                 player->midi_.currentPosition = 0;
                 [player play];
+            } else if (player->generation_ == generation && !player->midi_.playing) {
+                [player.delegate audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:YES];
             }
             [player release];
         });
@@ -2096,6 +2111,7 @@ B32_THUNK(_GetMediaLanguage) {
     if (!(self = [super init])) return nil;
     NSError *failure = nil;
     player_ = [[AVAudioPlayer alloc] initWithData:reference.referenceData error:&failure];
+    if (!player_) player_ = (AVAudioPlayer *)[[B32MIDIMoviePlayer alloc] initWithData:reference.referenceData];
     player_.delegate = self;
     [player_ prepareToPlay];
     log("QTMovie from %lu bytes (%s): %s", (unsigned long)reference.referenceData.length, reference.name.UTF8String ?: "", player_ ? "sound" : "not playable");
@@ -2123,6 +2139,8 @@ B32_THUNK(_GetMediaLanguage) {
     } else if (url) {
         NSError *failure = nil;
         player_ = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&failure];
+        // A MIDI file, which QuickTime played with its synthesizer (Aria Maestosa plays its songs so).
+        if (!player_) player_ = (AVAudioPlayer *)[[B32MIDIMoviePlayer alloc] initWithURL:url];
         player_.delegate = self;
         if (player_) [player_ prepareToPlay];
         log("QTMovie %s: %s", url.path.UTF8String ?: "", player_ ? "sound" : "not playable");
@@ -2419,6 +2437,23 @@ B32_THUNK(_QTGetTimeInterval) {
     bool known = scale && !(flags & 1);
     if (out) c.mem.write<double>(out, known ? double(value) / scale : 0);
     c.ret(known ? 1 : 0);
+}
+// BOOL QTGetTimeRecord(QTTime, TimeRecord *), QTTime QTMakeTimeWithTimeRecord(TimeRecord): the same time as { wide value (high, low), long scale, TimeBase }.
+B32_THUNK(_QTGetTimeRecord) {
+    const uint64_t value = c.args.u64();
+    const int32_t scale = c.args.i32();
+    c.args.u32();
+    const GuestAddr out = c.args.ptr();
+    if (!out) return c.ret(0);
+    const uint32_t high = uint32_t(value >> 32), low = uint32_t(value);
+#if defined(B32_GUEST_BIG_ENDIAN)
+    c.mem.write<uint32_t>(out, high), c.mem.write<uint32_t>(out + 4, low);
+#else
+    c.mem.write<uint32_t>(out, low), c.mem.write<uint32_t>(out + 4, high);
+#endif
+    c.mem.write<int32_t>(out + 8, scale);
+    c.mem.write<uint32_t>(out + 12, 0);
+    c.ret(1);
 }
 // QTTime QTMakeTime(long long timeValue, long timeScale)
 B32_THUNK(_QTMakeTime) {

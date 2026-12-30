@@ -24,6 +24,9 @@ typedef struct _CGLContextObject *CGLContextObj;
 @class NSImage;
 #endif
 
+#ifdef __OBJC__
+@class NSTextView;
+#endif
 namespace b32 {
 
 class Runtime;
@@ -106,6 +109,7 @@ std::string movieDataRefPath(GuestAddr dataRef);
 // A Memory Manager handle resized to `size` bytes, its contents kept and any new bytes zeroed (carbon_files.mm).
 void setHandleSize(Call &c, GuestAddr master, uint32_t size);
 #ifdef __OBJC__
+NSTextView *hiTextView(GuestAddr object);  // the text view of an HITextView's TXNObject, or nil (carbon_ui.mm)
 NSImage *iconPicture(Call &c, GuestAddr cicon);  // a CIconHandle's picture (qddraw.mm)
 NSImage *iconImage(GuestAddr iconRef);  // an IconRef's picture, or nil (icons.mm)
 NSImage *iconImageSized(GuestAddr iconRef, double size);  // a copy of it that many points wide

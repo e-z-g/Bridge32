@@ -1222,9 +1222,10 @@ B32_THUNK(_NewControl) {
 B32_THUNK(_CreateScrollBarControl) {
     GuestAddr window = c.args.ptr(), rect = c.args.ptr();
     int32_t value = c.args.i32(), min = c.args.i32(), max = c.args.i32();
-    c.args.i32();  // view size
+    const int32_t shows = c.args.i32();
     c.args.u32();  // live tracking
     GuestAddr action = c.args.ptr(), out = c.args.ptr();
+    if (const R at = readR(c.mem, rect); b32::appkit::createViewScrollBar(c, window, at.top, at.left, at.bottom, at.right, value, min, max, shows, action, out)) return;
     GuestAddr h = newControl(c, window, readR(c.mem, rect), "", true, value, min, max, 16, 0);
     c.mem.write<uint32_t>(ctlRec(c, h) + kAction, action);
     if (out) c.mem.write<uint32_t>(out, h);
@@ -1937,11 +1938,15 @@ B32_THUNK(_TXNGetSleepTicks) {
 // void TXNAdjustCursor(TXNObject, RgnHandle), TXNShowSelection(TXNObject, Boolean), TXNZoomWindow(TXNObject, SInt16):
 // the text is always in view and the cursor the window's.
 B32_THUNK(_TXNAdjustCursor) {}
-B32_THUNK(_TXNShowSelection) {}
+B32_THUNK(_TXNShowSelection) {
+    if (NSTextView *view = b32::appkit::hiTextView(c.args.ptr())) b32::appkit::onMainThread(^{ [view scrollRangeToVisible:view.selectedRange]; });
+}
 B32_THUNK(_TXNZoomWindow) {}
 // void TXNSelectAll(TXNObject); Boolean TXNIsSelectionEmpty(TXNObject)
 B32_THUNK(_TXNSelectAll) {
     GuestAddr object = c.args.ptr();
+    // An HITextView's object has an NSTextView (carbon_ui.mm), in the calls below too. wxWidgets selects all and then sets the text in place of the selection.
+    if (NSTextView *view = b32::appkit::hiTextView(object)) return b32::appkit::onMainThread(^{ view.selectedRange = NSMakeRange(0, view.string.length); });
     if (!txnOf(c, object)) return;
     GuestAddr p = teRec(c, object);
     c.mem.write<int16_t>(p + kSelStart, 0);
@@ -1950,6 +1955,11 @@ B32_THUNK(_TXNSelectAll) {
 }
 B32_THUNK(_TXNIsSelectionEmpty) {
     GuestAddr object = c.args.ptr();
+    if (NSTextView *view = b32::appkit::hiTextView(object)) {
+        __block bool empty = true;
+        b32::appkit::onMainThread(^{ empty = view.selectedRange.length == 0; });
+        return c.ret(empty ? 1 : 0);
+    }
     GuestAddr p = txnOf(c, object) ? teRec(c, object) : 0;
     c.ret(!p || c.mem.read<int16_t>(p + kSelStart) == c.mem.read<int16_t>(p + kSelEnd) ? 1 : 0);
 }
@@ -1972,21 +1982,37 @@ void replaceSelection(Call &c, GuestAddr object, const std::string &with) {
 }  // namespace
 B32_THUNK(_TXNClear) {
     GuestAddr object = c.args.ptr();
+    if (NSTextView *view = b32::appkit::hiTextView(object)) {
+        b32::appkit::onMainThread(^{ [view delete:nil]; });
+        return c.ret(0);
+    }
     if (txnOf(c, object)) replaceSelection(c, object, "");
     c.ret(0);
 }
 B32_THUNK(_TXNCut) {
     GuestAddr object = c.args.ptr();
+    if (NSTextView *view = b32::appkit::hiTextView(object)) {
+        b32::appkit::onMainThread(^{ [view cut:nil]; });
+        return c.ret(0);
+    }
     if (txnOf(c, object)) copySelection(c, object), replaceSelection(c, object, "");
     c.ret(0);
 }
 B32_THUNK(_TXNCopy) {
     GuestAddr object = c.args.ptr();
+    if (NSTextView *view = b32::appkit::hiTextView(object)) {
+        b32::appkit::onMainThread(^{ [view copy:nil]; });
+        return c.ret(0);
+    }
     if (txnOf(c, object)) copySelection(c, object);
     c.ret(0);
 }
 B32_THUNK(_TXNPaste) {
     GuestAddr object = c.args.ptr();
+    if (NSTextView *view = b32::appkit::hiTextView(object)) {
+        b32::appkit::onMainThread(^{ [view pasteAsPlainText:nil]; });
+        return c.ret(0);
+    }
     NSString *string = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
     NSData *bytes = [[string stringByReplacingOccurrencesOfString:@"\n" withString:@"\r"] dataUsingEncoding:NSMacOSRomanStringEncoding
                                                                                        allowLossyConversion:YES];
@@ -2020,8 +2046,25 @@ B32_THUNK(_TXNGetViewRect) {
     if (txnOf(c, object) && out) writeR(c.mem, out, readR(c.mem, teRec(c, object) + kView));
 }
 // OSStatus TXNSetTXNObjectControls(TXNObject, Boolean clearAll, ItemCount, const TXNControlTag[], const TXNControlData[]):
-// none of the controls (word wrap, tabs, read-only and the rest) is kept.
-B32_THUNK(_TXNSetTXNObjectControls) { c.ret(0); }
+// for an HITextView's object whether the lines wrap (kTXNWordWrapStateTag 'wwrs', 1 for no) and whether the user may type (kTXNNoUserIOTag 'nuio', 1 for no). The others are not kept.
+B32_THUNK(_TXNSetTXNObjectControls) {
+    NSTextView *view = b32::appkit::hiTextView(c.args.ptr());
+    c.args.u32();
+    const uint32_t count = c.args.u32();
+    const GuestAddr tags = c.args.ptr(), data = c.args.ptr();
+    for (uint32_t i = 0; view && tags && data && i < std::min<uint32_t>(count, 64); i++) {
+        const uint32_t tag = c.mem.read<uint32_t>(tags + i * 4), value = c.mem.read<uint32_t>(data + i * 4);
+        b32::appkit::onMainThread(^{
+            if (tag == 'nuio') view.editable = !(value & 0xff);
+            if (tag != 'wwrs') return;
+            const bool wraps = !(value & 0xff);
+            view.textContainer.widthTracksTextView = wraps;
+            view.horizontallyResizable = !wraps;
+            view.textContainer.size = NSMakeSize(wraps ? view.bounds.size.width : 1e6, 1e7);
+        });
+    }
+    c.ret(0);
+}
 // OSStatus TXNGetTXNObjectControls(TXNObject, ItemCount, const TXNControlTag[], TXNControlData[]): each 0, as
 // TXNSetTXNObjectControls keeps none (AlterAeon). void TXNRecalcTextLayout(TXNObject): the text view lays itself out.
 B32_THUNK(_TXNGetTXNObjectControls) {

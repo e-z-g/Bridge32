@@ -18,6 +18,7 @@
 
 #import <AppKit/AppKit.h>
 #include <dlfcn.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 
 #include <atomic>
@@ -69,7 +70,7 @@ constexpr uint32_t kClassAppleEvent = fourCC("eppc");  // kEventClassAppleEvent 
 constexpr uint32_t kClassHIObject = fourCC("hiob"), kHIObjectConstruct = 1, kHIObjectInitialize = 2,
                    kHIObjectInstanceParam = fourCC("hioi");
 
-enum class Kind { Button, CheckBox, StaticText, EditText, Popup, Box, Separator, Bar, Arrows, Pane, Image, RadioGroup, Slider, Tabs };
+enum class Kind { Button, CheckBox, StaticText, EditText, Popup, Box, Separator, Bar, Arrows, Pane, Image, RadioGroup, Slider, Tabs, ScrollBar };
 
 struct Handler {
     GuestAddr function, user, ref;
@@ -608,6 +609,12 @@ static bool hasField(NSView *view) {
 // HIViews have; mouse events go on to the content view, which hands them to the handlers.
 @interface B32HIObjectView : NSView
 @end
+// CreateScrollBarControl in a compositing window (classicui.mm has the one drawn with QuickDraw, which such a window never shows): an NSScroller. Its action routine
+// has the part pressed (Controls.h): kControlIndicatorPart 129 as the thumb moves, with the value already new, and kControlPageUpPart 22 or kControlPageDownPart 23,
+// for which the program changes the value. Without a routine the bar changes it itself.
+@interface B32CarbonScroller : NSScroller
++ (B32CarbonScroller *)scrollerWithFrame:(NSRect)frame;
+@end
 // The views in a view laid out after its size changed, by the settings of HIViewSetLayoutInfo.
 void layoutAfterResize(NSView *holder, NSSize old);
 @implementation B32HIObjectView
@@ -998,7 +1005,7 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
     control->value = [childText(e, @"initialValue") intValue];
     control->minimum = [childText(e, @"minimumValue") intValue];
     // A maximum left out is Interface Builder's default: 100 for a control with a range (MovieDek's scale, from 1 at 100 percent).
-    const bool ranged = [@[@"IBCarbonSlider", @"IBCarbonProgressBar", @"IBCarbonRelevanceBar", @"IBCarbonLittleArrows"] containsObject:cls];
+    const bool ranged = [@[@"IBCarbonSlider", @"IBCarbonScrollBar", @"IBCarbonProgressBar", @"IBCarbonRelevanceBar", @"IBCarbonLittleArrows"] containsObject:cls];
     control->maximum = childText(e, @"maximumValue") ? [childText(e, @"maximumValue") intValue] : ranged ? 100 : 1;
     bool isSmall = [[childText(e, @"small") uppercaseString] isEqualToString:@"TRUE"];
 
@@ -1181,6 +1188,9 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
         slider.continuous = [[childText(e, @"isLive") uppercaseString] isEqualToString:@"TRUE"];
         if (int ticks = [childText(e, @"numTickMarks") intValue]; ticks > 1) slider.numberOfTickMarks = ticks;
         view = slider;
+    } else if ([cls isEqualToString:@"IBCarbonScrollBar"]) {
+        control->kind = Kind::ScrollBar;
+        view = [B32CarbonScroller scrollerWithFrame:frame];
     } else if ([cls isEqualToString:@"IBCarbonLittleArrows"]) {
         control->kind = Kind::Arrows;
         NSStepper *stepper = [[NSStepper alloc] initWithFrame:frame];
@@ -3132,6 +3142,7 @@ bool clearIfUnderFullScreen(CWindow *w) {
 }
 }  // namespace
 namespace {
+void drawWindowRect(Call &c, CWindow *w, NSRect r);
 void showWindowNow(Call &c, CWindow *w) {
     __block bool wasVisible = true;
     if (w) runOnMainThread(^{
@@ -3164,6 +3175,12 @@ void showWindowNow(Call &c, CWindow *w) {
     // A dialog that the program shows and runs itself, with no ModalDialog to erase it: SuperCard's was black once its port was flushed.
     if (w && !wasVisible && w->dialog) eraseWindowPixels(w);
     if (w) drawUserPanes(w);
+    // A compositing window's views are drawn as it is shown, before ShowWindow returns. Aria Maestosa makes its OpenGL context current in that drawing and sends its
+    // textures right after. The first update draws them once more.
+    if (w && !wasVisible && w->compositing && !w->dialog && windows.count(w->handle)) {
+        drawWindowRect(c, w, w->content.bounds);
+        showWindowPixels(c.rt, w);
+    }
 }
 // The window that was active has gone: the program's front window is active now, as the Window Manager had it. AppKit does this only for the application in front.
 void activateNext(bool wasKey) {
@@ -4591,7 +4608,7 @@ int b32::appkit::viewControlPart(Call &c, GuestAddr handle) {
         case Kind::CheckBox: part = 11; break;  // kControlCheckBoxPart
         case Kind::EditText: [view.window makeFirstResponder:view], part = 5; break;
         case Kind::Popup: [(NSPopUpButton *)view performClick:nil], part = -1; break;
-        case Kind::Slider: case Kind::Arrows: case Kind::Tabs:
+        case Kind::Slider: case Kind::Arrows: case Kind::Tabs: case Kind::ScrollBar:
             if (press.type == NSEventTypeLeftMouseDown) [view mouseDown:press];  // returns as the button comes up
             part = -1;
             break;
@@ -5342,6 +5359,20 @@ void refreshValue(CControl *control) {
     default: break;
     }
 }
+// A scroll bar's thumb by its value, its range and how much of the range shows (SetControlViewSize).
+std::unordered_map<GuestAddr, int32_t> controlViewSizes;
+void placeThumb(CControl *control) {
+    NSScroller *bar = (NSScroller *)control->view;
+    control->value = std::clamp(control->value, control->minimum, std::max(control->minimum, control->maximum));  // as the Control Manager keeps it
+    auto size = controlViewSizes.find(control->handle);
+    const double range = double(control->maximum) - control->minimum, shows = size == controlViewSizes.end() ? 0 : std::max(size->second, 0);
+    const double at = range > 0 ? std::clamp((double(control->value) - control->minimum) / range, 0.0, 1.0) : 0;
+    runOnMainThread(^{
+        bar.enabled = range > 0;
+        bar.knobProportion = range > 0 ? std::clamp(shows > 0 ? shows / (range + shows) : 0.1, 0.05, 1.0) : 1;
+        bar.doubleValue = at;
+    });
+}
 void applyValue(CControl *control) {
     switch (control->kind) {
     case Kind::CheckBox: ((NSButton *)control->view).state = control->value ? NSControlStateValueOn : NSControlStateValueOff; break;
@@ -5356,6 +5387,7 @@ void applyValue(CControl *control) {
         showTabPane(control);
         break;
     case Kind::Slider: ((NSSlider *)control->view).intValue = control->value; break;
+    case Kind::ScrollBar: placeThumb(control); break;
     case Kind::Bar: ((NSProgressIndicator *)control->view).doubleValue = control->value; break;
     case Kind::RadioGroup: {
         NSArray<NSView *> *buttons = ((NSView *)control->view).subviews;
@@ -5393,6 +5425,7 @@ void setMinimum(Call &c) {
         control->minimum = value;
         if (control->kind == Kind::Arrows) ((NSStepper *)control->view).minValue = value;
         if (control->kind == Kind::Slider) ((NSSlider *)control->view).minValue = value;
+        if (control->kind == Kind::ScrollBar) placeThumb(control);
         if (control->kind == Kind::Bar) ((NSProgressIndicator *)control->view).minValue = value;
     }
 }
@@ -5428,6 +5461,7 @@ void setMaximum(Call &c) {
         control->maximum = value;
         if (control->kind == Kind::Arrows) ((NSStepper *)control->view).maxValue = value;
         if (control->kind == Kind::Slider) ((NSSlider *)control->view).maxValue = value;
+        if (control->kind == Kind::ScrollBar) placeThumb(control);
         if (control->kind == Kind::Bar) ((NSProgressIndicator *)control->view).maxValue = value;
     }
 }
@@ -6140,14 +6174,13 @@ B32_THUNK(_GetControlOwner) {
     c.ret(control ? (control->window ? control->window->handle : 0) : b32::appkit::classicControlOwner(c, handle));
 }
 // void SetControlViewSize(ControlRef, SInt32) and SInt32 GetControlViewSize(ControlRef): a scroll bar's visible
-// span, kept for the getter; AppKit's scrollers size their own knobs (AlterAeon).
-namespace {
-std::unordered_map<GuestAddr, int32_t> controlViewSizes;
-}  // namespace
+// span, for the length of its thumb.
 B32_THUNK(_SetControlViewSize) {
     GuestAddr handle = c.args.ptr();
     const int32_t size = controlViewSizes[handle] = c.args.i32();
-    if (!controlOf(handle)) b32::appkit::classicSetControlViewSize(c, handle, size);
+    CControl *control = controlOf(handle);
+    if (!control) b32::appkit::classicSetControlViewSize(c, handle, size);
+    else if (control->kind == Kind::ScrollBar) placeThumb(control);
 }
 B32_THUNK(_GetControlViewSize) {
     auto it = controlViewSizes.find(c.args.ptr());
@@ -12484,6 +12517,7 @@ NSRange txnRange(NSTextView *view, uint32_t start, uint32_t end) {
 }
 constexpr int32_t kTXNInvalidTXNObjectErr = -22009;  // MacTextEditor.h
 }  // namespace
+NSTextView *b32::appkit::hiTextView(GuestAddr object) { return hiText(object); }
 
 // OSStatus HICocoaViewCreate(NSView *, OptionBits, HIViewRef *out) (HICocoaView.h, 10.5): an HIView that holds a
 // Cocoa view, here a container view with the program's view in it, sized with it. HICocoaViewSetView(HIViewRef,
@@ -12719,11 +12753,32 @@ B32_THUNK(_TXNGetSelection) {
 }
 // OSStatus TXNEchoMode(TXNObject, UniChar, TextEncoding, Boolean): password echo isn't drawn; the text is kept.
 B32_THUNK(_TXNEchoMode) { c.ret(0); }
+// An HIScrollView. A text view in it fills it, as HIToolbox laid one out (wxWidgets' text fields, 0 points wide in Aria Maestosa's toolbar without this). Another view
+// keeps the size the program gives it.
+@interface B32CarbonScrollView : B32HIObjectView
+@end
+@implementation B32CarbonScrollView
+- (void)fill {
+    for (NSView *view in self.subviews)
+        if ([view isKindOfClass:NSTextView.class] && !NSEqualRects(view.frame, self.bounds) && self.bounds.size.width > 0) {
+            ((NSTextView *)view).minSize = self.bounds.size;
+            view.frame = self.bounds;
+        }
+}
+- (void)setFrameSize:(NSSize)size {
+    [super setFrameSize:size];
+    [self fill];
+}
+- (void)didAddSubview:(NSView *)view {
+    [super didAddSubview:view];
+    [self fill];
+}
+@end
 // OSStatus HIScrollViewCreate(OptionBits, HIViewRef *out): a plain container (its content view scrolls itself).
 B32_THUNK(_HIScrollViewCreate) {
     c.args.u32();
     GuestAddr out = c.args.ptr();
-    CControl *control = newLooseControl(c, ^NSView * { return [[B32HIObjectView alloc] initWithFrame:NSZeroRect]; });
+    CControl *control = newLooseControl(c, ^NSView * { return [[B32CarbonScrollView alloc] initWithFrame:NSZeroRect]; });
     if (out) c.mem.write<uint32_t>(out, control->handle);
     c.ret(0);
 }
@@ -13273,6 +13328,50 @@ B32_THUNK(_CreateSliderControl) {
     });
     control->value = value, control->minimum = minimum, control->maximum = maximum;
     giveControl(c, out, control);
+}
+@implementation B32CarbonScroller
++ (BOOL)isCompatibleWithOverlayScrollers { return NO; }
+- (void)setFrameSize:(NSSize)size {  // NSScroller takes its direction from the size it is made with, and a program may size it later
+    [super setFrameSize:size];
+    if (SEL set = NSSelectorFromString(@"_setIsHorizontal:"); [self respondsToSelector:set])
+        reinterpret_cast<void (*)(id, SEL, BOOL)>(objc_msgSend)(self, set, size.width > size.height);
+}
++ (B32CarbonScroller *)scrollerWithFrame:(NSRect)frame {
+    B32CarbonScroller *bar = [[[self alloc] initWithFrame:frame] autorelease];
+    bar.scrollerStyle = NSScrollerStyleLegacy;
+    bar.target = bar;
+    bar.action = @selector(scrolled:);
+    return bar;
+}
+- (void)scrolled:(id)sender {
+    auto it = controlByView.find(self);
+    if (it == controlByView.end()) return;
+    CControl *control = it->second;
+    const NSScrollerPart hit = self.hitPart;
+    const int part = hit == NSScrollerDecrementPage ? 22 : hit == NSScrollerIncrementPage ? 23 : 129;
+    const int32_t range = control->maximum - control->minimum;
+    if (part == 129) control->value = control->minimum + int32_t(std::lround(self.doubleValue * range));
+    else if (!control->action) {
+        auto shows = controlViewSizes.find(control->handle);
+        const int32_t page = shows != controlViewSizes.end() && shows->second > 0 ? shows->second : std::max(range / 10, 1);
+        control->value = std::clamp(control->value + (part == 22 ? -page : page), control->minimum, control->maximum);
+        placeThumb(control);
+    }
+    if (control->action) Runtime::threadCpu().call(control->action, {control->handle, uint32_t(part)});
+}
+@end
+bool b32::appkit::createViewScrollBar(Call &c, GuestAddr window, int top, int left, int bottom, int right, int32_t value, int32_t minimum, int32_t maximum, int32_t shows, GuestAddr action,
+                                      GuestAddr out) {
+    CWindow *w = windowOf(window);
+    if (!w || !w->compositing) return false;
+    CControl *control = madeControl(c, w, Kind::ScrollBar, ^NSView *{
+        return [B32CarbonScroller scrollerWithFrame:NSMakeRect(left, top, std::max(right - left, 1), std::max(bottom - top, 1))];
+    });
+    control->value = value, control->minimum = minimum, control->maximum = maximum, control->action = action;
+    controlViewSizes[control->handle] = shows;
+    placeThumb(control);
+    giveControl(c, out, control);
+    return true;
 }
 // OSStatus CreateLittleArrowsControl(WindowRef, const Rect *, SInt32 value, SInt32 minimum, SInt32 maximum,
 // SInt32 increment, ControlRef *)

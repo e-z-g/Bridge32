@@ -47,6 +47,9 @@ void classicDisposeControl(Call &c, GuestAddr control);
 // carbon_ui.mm's, for classicui.mm.
 // A menu by its id (the one known by it, else its 'MENU' resource's), its number of items, and an item's title (from 1).
 GuestAddr menuWithID(Call &c, int16_t id);
+// A scroll bar as a view, for a compositing window: false for another, and the call is not answered then (carbon_ui.mm).
+bool createViewScrollBar(Call &c, GuestAddr window, int top, int left, int bottom, int right, int32_t value, int32_t minimum, int32_t maximum, int32_t shows, GuestAddr action,
+                         GuestAddr out);
 int menuItemCount(GuestAddr menu);
 std::string menuItemTitle(GuestAddr menu, int item);
 // A menu shown at a point of the program's screen with an item there (0: the menu's top), until one is chosen: that item, or 0.

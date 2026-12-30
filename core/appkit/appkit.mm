@@ -701,7 +701,8 @@ void scheduleInput(NSString *spec) {
             after(when, ^{
                 NSWindow *w = inputWindow();
                 SEL describe = NSSelectorFromString(@"_subtreeDescription");
-                if ([w.contentView respondsToSelector:describe]) log("views of '%s':\n%s", w.title.UTF8String, [[w.contentView performSelector:describe] UTF8String]);
+                NSView *all = w.contentView.superview ?: w.contentView;  // the title bar and toolbar too
+                if ([all respondsToSelector:describe]) log("views of '%s':\n%s", w.title.UTF8String, [[all performSelector:describe] UTF8String]);
             });
             continue;
         }
