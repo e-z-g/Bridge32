@@ -144,6 +144,80 @@ bool isThreadClass(id receiver) {
 }  // namespace
 B32_OVERRIDE_WHEN(isThreadClass, "callStackReturnAddresses", "callStackSymbols") { returnObject(o, @[]); }
 
+// +[NSAlert alertWithMessageText:defaultButton:alternateButton:otherButton:informativeTextWithFormat:], ...
+B32_OVERRIDE("alertWithMessageText:defaultButton:alternateButton:otherButton:informativeTextWithFormat:") {
+    NSString *texts[4];
+    for (NSString *&text : texts) text = o.bridge.toHost(o.args.ptr());
+    NSString *format = o.bridge.toHost(o.args.ptr());
+    const std::string s = format ? formatGuest(o.c, format.UTF8String, o.args, describeObject) : "";
+    returnObject(o, reinterpret_cast<id (*)(id, SEL, NSString *, NSString *, NSString *, NSString *, NSString *, ...)>(objc_msgSend)(
+                        o.receiver, o.sel, texts[0], texts[1], texts[2], texts[3], @"%@", [NSString stringWithUTF8String:s.c_str()] ?: @""));
+}
+// -[NSAssertionHandler handleFailureInMethod:object:file:lineNumber:description:], ... and handleFailureInFunction:file:lineNumber:
+// description:, ...: NSAssert's and NSCAssert's. Each raises NSInternalInconsistencyException.
+B32_OVERRIDE("handleFailureInMethod:object:file:lineNumber:description:") {
+    const SEL method = o.bridge.hostSel(o.args.ptr());
+    id object = o.bridge.toHost(o.args.ptr());
+    NSString *file = o.bridge.toHost(o.args.ptr());
+    const NSInteger line = o.args.i32();
+    NSString *format = o.bridge.toHost(o.args.ptr());
+    const std::string s = format ? formatGuest(o.c, format.UTF8String, o.args, describeObject) : "";
+    reinterpret_cast<void (*)(id, SEL, SEL, id, NSString *, NSInteger, NSString *, ...)>(objc_msgSend)(o.receiver, o.sel, method, object, file, line, @"%@",
+                                                                                                        [NSString stringWithUTF8String:s.c_str()] ?: @"");
+}
+B32_OVERRIDE("handleFailureInFunction:file:lineNumber:description:") {
+    NSString *function = o.bridge.toHost(o.args.ptr()), *file = o.bridge.toHost(o.args.ptr());
+    const NSInteger line = o.args.i32();
+    NSString *format = o.bridge.toHost(o.args.ptr());
+    const std::string s = format ? formatGuest(o.c, format.UTF8String, o.args, describeObject) : "";
+    reinterpret_cast<void (*)(id, SEL, NSString *, NSString *, NSInteger, NSString *, ...)>(objc_msgSend)(o.receiver, o.sel, function, file, line, @"%@",
+                                                                                                           [NSString stringWithUTF8String:s.c_str()] ?: @"");
+}
+// -[NSGradient initWithColorsAndLocations:], ...: a colour and a CGFloat (a double among variable arguments) for each stop, to nil, in
+// the generic RGB space (NSGradient.h).
+B32_OVERRIDE("initWithColorsAndLocations:") {
+    NSMutableArray *colors = [NSMutableArray array];
+    std::vector<CGFloat> locations;
+    for (GuestAddr color = o.args.ptr(); color; color = o.args.ptr()) {
+        [colors addObject:o.bridge.toHost(color)];
+        locations.push_back(CGFloat(o.args.f64()));
+    }
+    id space = [objc_getClass("NSColorSpace") performSelector:sel_registerName("genericRGBColorSpace")];
+    returnObject(o, sendSel(o, sel_registerName("initWithColors:atLocations:colorSpace:"), colors, locations.data(), space));
+}
+// Core Image's lists of keys and values, to nil: +[CIFilter filterWithName:keysAndValues:], +[CISampler samplerWithImage:keysAndValues:],
+// -[CISampler initWithImage:keysAndValues:]. Passed on without them each gave a filter with no input, and nil for its output (Rawker).
+namespace {
+NSDictionary *keysAndValues(OverrideCall &o) {
+    NSMutableDictionary *all = [NSMutableDictionary dictionary];
+    for (GuestAddr key = o.args.ptr(); key; key = o.args.ptr())
+        if (id value = o.bridge.toHost(o.args.ptr())) all[o.bridge.toHost(key)] = value;
+    return all;
+}
+bool isFilter(id r) { return !object_isClass(r) && objc_getClass("CIFilter") && [r isKindOfClass:objc_getClass("CIFilter")]; }
+}  // namespace
+B32_OVERRIDE("filterWithName:keysAndValues:") {
+    NSString *name = o.bridge.toHost(o.args.ptr());
+    returnObject(o, sendSel(o, sel_registerName("filterWithName:withInputParameters:"), name, keysAndValues(o)));
+}
+B32_OVERRIDE("samplerWithImage:keysAndValues:", "initWithImage:keysAndValues:") {
+    id image = o.bridge.toHost(o.args.ptr());
+    const char *sel = std::strncmp(o.name, "init", 4) == 0 ? "initWithImage:options:" : "samplerWithImage:options:";
+    returnObject(o, sendSel(o, sel_registerName(sel), image, keysAndValues(o)));
+}
+// -[CIFilter apply:(CIKernel *), ...]: the kernel's arguments, then options as a key (a string, which is never an argument) and value each.
+B32_OVERRIDE_WHEN(isFilter, "apply:") {
+    id kernel = o.bridge.toHost(o.args.ptr());
+    NSMutableArray *arguments = [NSMutableArray array];
+    NSMutableDictionary *options = [NSMutableDictionary dictionary];
+    for (GuestAddr next = o.args.ptr(); next; next = o.args.ptr()) {
+        id value = o.bridge.toHost(next);
+        if (![value isKindOfClass:[NSString class]]) [arguments addObject:value];
+        else if (id option = o.bridge.toHost(o.args.ptr())) options[value] = option;
+    }
+    returnObject(o, sendSel(o, sel_registerName("apply:arguments:options:"), kernel, arguments, options));
+}
+
 B32_OVERRIDE("appendFormat:") {
     NSString *text = formatted(o);
     reinterpret_cast<void (*)(id, SEL, NSString *, ...)>(objc_msgSend)(o.receiver, o.sel, @"%@", text);

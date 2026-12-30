@@ -17,6 +17,7 @@
 #include "core/thunks/CTable.h"
 
 #import <AppKit/AppKit.h>
+#import <CoreImage/CoreImage.h>
 #import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
 #include <vector>
@@ -2338,8 +2339,14 @@ void superSend(NSView *view, SEL sel) {
 }  // namespace
 // The guest's own -lockFocus calling [super lockFocus] (an NSView subclass that attaches its OpenGL context after it,
 // as Apple's samples do: Fortress Under Siege's MyOpenGLView) gets this too: for a guest view, this is NSView's.
-B32_OVERRIDE_WHEN_SUPER(isGuestView, "lockFocus") {
+// -lockFocusIfCanDraw is this with an answer, YES for a view in a window and not hidden (Rawker's histogram was empty).
+B32_OVERRIDE_WHEN_SUPER(isGuestView, "lockFocus", "lockFocusIfCanDraw") {
     NSView *view = o.receiver;
+    if (std::strcmp(o.name, "lockFocusIfCanDraw") == 0) {
+        const bool can = view.window && !view.hiddenOrHasHiddenAncestor;
+        o.c.ret(can ? 1 : 0);
+        if (!can) return;
+    }
     std::vector<char> &held = locks[view];
     // In the view's own drawing: on in the context it draws in.
     if (std::find(drawingViews.begin(), drawingViews.end(), view) != drawingViews.end()) {
@@ -2483,6 +2490,34 @@ B32_OVERRIDE_WHEN(isGraphicsContextClass, "graphicsContextWithGraphicsPort:flipp
     auto ctx = (CGContextRef)o.bridge.toHost(o.args.ptr());
     bool flipped = o.args.u32() & 0xff;
     o.c.ret(ctx ? o.bridge.toGuest([NSGraphicsContext graphicsContextWithCGContext:ctx flipped:flipped]) : 0);
+}
+// +[CIPlugIn loadPlugIn:allowNonExecutable:], +loadPlugIn: with an image unit of the program's (i386 code, which the host's loader does
+// not open): its principal class is loaded as a bundle's, and each filter in its Description.plist (CIPlugInFilterList) is registered
+// under its name, made from the class of that name (Rawker's grayscale filter).
+@interface B32FilterMaker : NSObject <CIFilterConstructor>
+@end
+@implementation B32FilterMaker
+- (CIFilter *)filterWithName:(NSString *)name { return [[[NSClassFromString(name) alloc] init] autorelease]; }
+@end
+namespace {
+bool isPlugInClass(id r) { return r == objc_getClass("CIPlugIn"); }
+}  // namespace
+B32_OVERRIDE_WHEN(isPlugInClass, "loadPlugIn:allowNonExecutable:", "loadPlugIn:") {
+    NSURL *url = o.bridge.toHost(o.args.ptr());
+    NSBundle *bundle = [url isKindOfClass:NSURL.class] ? [NSBundle bundleWithURL:url] : nil;
+    if (!bundle) return;
+    if (!bundle.executablePath) {  // kernels only
+        reinterpret_cast<void (*)(id, SEL, NSURL *, BOOL)>(objc_msgSend)(o.receiver, sel_registerName("loadPlugIn:allowNonExecutable:"), url, YES);
+        return;
+    }
+    id plugIn = [[bundle.principalClass alloc] init];
+    if ([plugIn respondsToSelector:@selector(load:)]) reinterpret_cast<BOOL (*)(id, SEL, void *)>(objc_msgSend)(plugIn, @selector(load:), nullptr);
+    NSDictionary *description = [NSDictionary dictionaryWithContentsOfFile:[bundle pathForResource:@"Description" ofType:@"plist"]];
+    static B32FilterMaker *maker = [[B32FilterMaker alloc] init];
+    for (NSString *name in description[@"CIPlugInFilterList"])
+        if (NSClassFromString(name)) [CIFilter registerFilterName:name constructor:maker classAttributes:@{kCIAttributeFilterDisplayName: name}];
+    log("image unit %s: its class %s, %lu filters", bundle.bundlePath.lastPathComponent.UTF8String, class_getName(bundle.principalClass),
+        (unsigned long)[description[@"CIPlugInFilterList"] count]);
 }
 B32_OVERRIDE_WHEN(isGraphicsContext, "graphicsPort") {
     o.c.ret(o.bridge.toGuest((id)static_cast<NSGraphicsContext *>(o.receiver).CGContext));
