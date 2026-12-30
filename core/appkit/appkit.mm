@@ -507,12 +507,12 @@ void scheduleInput(NSString *spec) {
                 NSMenu *menu = [NSApp.mainMenu itemAtIndex:menuIndex].submenu;
                 // mN,I,J: item J of the submenu of item I.
                 for (NSUInteger i = 1; menu && i + 1 < at.count; i++) {
-                    [menu.delegate menuNeedsUpdate:menu];
+                    if ([menu.delegate respondsToSelector:@selector(menuNeedsUpdate:)]) [menu.delegate menuNeedsUpdate:menu];
                     const NSInteger inner = at[i].integerValue;
                     menu = inner >= 1 && inner <= menu.numberOfItems ? [menu itemAtIndex:inner - 1].submenu : nil;
                 }
                 if (!menu) return;
-                [menu.delegate menuNeedsUpdate:menu];
+                if ([menu.delegate respondsToSelector:@selector(menuNeedsUpdate:)]) [menu.delegate menuNeedsUpdate:menu];
                 if (itemIndex < 1 || itemIndex > menu.numberOfItems) {
                     // An item it doesn't have: the menu's items listed, to number the next run's choice.
                     NSMutableString *items = [NSMutableString string];
@@ -1200,7 +1200,9 @@ std::atomic<bool> guestAppMarkedRunning{false};
 bool isGuestApplication(id receiver) {
     if (object_isClass(receiver) || ![receiver isKindOfClass:[NSApplication class]]) return false;
     if (guestAppMarkedRunning) return true;
-    const char *name = object_getClassName(receiver);  // AppKit's own classes are NS... or _...
+    // AppKit's own classes are NS... or _.... An object that something observes has a class NSKVONotifying_..., and -class gives the one
+    // before: with an open panel shown, Qt's application was taken for AppKit's, and not running (MXF Converter's Add File).
+    const char *name = class_getName([receiver class]);
     return std::strncmp(name, "NS", 2) != 0 && name[0] != '_';
 }
 bool isApplicationInstance(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSApplication class]]; }

@@ -975,7 +975,16 @@ B32_THUNK(_getdomainname) {
     c.ret(0);
 }
 B32_THUNK(_atexit) { c.ret(0); }     // the process exits without running guest atexit handlers
-B32_THUNK(_signal) { c.ret(0); }     // SIG_DFL: guest signal handlers aren't installed
+// void (*signal(int, void (*)(int)))(int): only a handler for the end of a child is kept (spawn.cpp); others answer SIG_DFL.
+namespace b32 { void watchChildEnds(Runtime &rt); }
+B32_THUNK(_signal) {
+    const int sig = c.args.i32();
+    const GuestAddr handler = c.args.ptr();
+    if (sig != SIGCHLD) return c.ret(0);
+    const auto old = Cpu::setSignalAction(sig, {handler, 0, 0});
+    if (handler > 1) b32::watchChildEnds(c.rt);
+    c.ret(old.handler);
+}
 // int siginterrupt(int sig, int flag): whether the signal interrupts a system call. No guest signal arrives during a
 // host call here, so either way holds (GHC's runtime, Endless Cavern).
 B32_THUNK(_siginterrupt) { c.ret(0); }
@@ -1464,6 +1473,22 @@ B32_THUNK(_writev) {
     }
     c.ret(uint32_t(::writev(fd, host.data(), count)));
 }
+B32_THUNK(_readv) {
+    int fd = c.args.i32();
+    GuestAddr iov = c.args.ptr();
+    int count = c.args.i32();
+    std::vector<struct iovec> host(size_t(std::max(count, 0)));
+    for (int i = 0; i < count; i++) {
+        GuestAddr base = c.mem.read<uint32_t>(iov + i * 8);
+        host[size_t(i)] = {base ? c.mem.ptr<void>(base) : nullptr, c.mem.read<uint32_t>(iov + i * 8 + 4)};
+    }
+    retErrno(c, ::readv(fd, host.data(), count));
+}
+B32_THUNK(_ffs) {
+    const int32_t value = c.args.i32();
+    c.ret(uint32_t(__builtin_ffs(value)));
+}
+B32_THUNK(_issetugid) { c.ret(0); }
 
 // --- Mach-O ------------------------------------------------------------------------------------
 
@@ -1812,6 +1837,11 @@ B32_THUNK(_fchdir) { retErrno(c, ::fchdir(c.args.i32())); }
 B32_THUNK(_fchmod) {
     int fd = c.args.i32();
     c.ret(uint32_t(::fchmod(fd, mode_t(c.args.u32()))));
+}
+B32_THUNK(_fchown) {
+    int fd = c.args.i32();
+    uid_t owner = c.args.u32();
+    retErrno(c, ::fchown(fd, owner, c.args.u32()));
 }
 B32_THUNK(_flock) {
     int fd = c.args.i32();

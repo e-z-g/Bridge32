@@ -398,8 +398,9 @@ B32_THUNK(_setxattr) { c.ret(0); }
 
 // int sigaction(int sig, const struct sigaction *act, struct sigaction *oact):
 // the guest's struct is { handler, sa_mask, sa_flags }. Handlers are only
-// recorded; Cpu calls the SIGSEGV/SIGBUS one for guest faults, and no other
-// signal is ever delivered.
+// recorded; Cpu calls the SIGSEGV/SIGBUS one for guest faults, and SIGCHLD's is
+// called as a child ends (spawn.cpp). No other signal is delivered.
+namespace b32 { void watchChildEnds(Runtime &rt); }
 B32_THUNK(_sigaction) {
     int sig = c.args.i32();
     GuestAddr act = c.args.ptr(), oact = c.args.ptr();
@@ -409,6 +410,7 @@ B32_THUNK(_sigaction) {
         Cpu::setSignalAction(sig, action);
         if ((sig == SIGSEGV || sig == SIGBUS) && action.handler > 1)
             log("guest handles signal %d at 0x%08x", sig, action.handler);
+        if (sig == SIGCHLD && action.handler > 1) b32::watchChildEnds(c.rt);
     }
     if (oact) {
         c.mem.write<uint32_t>(oact, old.handler);

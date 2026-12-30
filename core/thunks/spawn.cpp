@@ -19,9 +19,12 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach-o/dyld.h>
 
+#include <csignal>
 #include <fcntl.h>
 #include <spawn.h>
+#include <sys/event.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 #include <cerrno>
@@ -695,6 +698,63 @@ B32_THUNK(_wait4) {
     GuestAddr status = c.args.ptr();
     retErrno(c, waitFor(c, pid, status, c.args.i32()));
 }
+
+// int waitid(idtype_t, id_t, siginfo_t *, int options): siginfo_t is six ints here (si_signo, si_errno, si_code, si_pid, si_uid,
+// si_status) and si_addr, si_value, si_band and padding, 64 bytes in all (sys/signal.h). A child reported by waitFor's list comes first,
+// and stays on it with WNOWAIT. Qt 5 waits for a QProcess so (MXF Converter's conversion).
+B32_THUNK(_waitid) {
+    const auto type = idtype_t(c.args.u32());
+    const auto id = id_t(c.args.u32());
+    const GuestAddr out = c.args.ptr();
+    const int options = c.args.i32();
+    siginfo_t info = {};
+    {
+        std::lock_guard guard(exitedLock);
+        auto it = type == P_PID ? exited.find(pid_t(id)) : exited.begin();
+        if (it != exited.end()) {
+            info.si_signo = SIGCHLD, info.si_code = CLD_EXITED, info.si_pid = it->first, info.si_uid = getuid(), info.si_status = it->second & 0xff;
+            if (!(options & WNOWAIT)) exited.erase(it);
+        }
+    }
+    const int result = info.si_pid ? 0 : ::waitid(type, id, &info, options);
+    if (result == 0 && out) {
+        const int32_t fields[6] = {info.si_signo, info.si_errno, info.si_code, info.si_pid, int32_t(info.si_uid), info.si_status};
+        c.mem.writeArray<int32_t>(out, fields, 6);
+        for (uint32_t at = 24; at < 64; at += 4) c.mem.write<uint32_t>(out + at, 0);
+    }
+    retErrno(c, result);
+}
+
+// SIGCHLD, which a program's handler has for the end of a child process: called on a thread of its own, as each child ends, with the
+// signal's number, a siginfo_t (si_signo and si_code) and no context. Qt 5 learns so that a QProcess is done, and MXF Converter's
+// conversions stayed at 99 percent without it. A handler that jumps out (siglongjmp) is not provided for.
+namespace b32 {
+void watchChildEnds(Runtime &rt) {
+    static std::once_flag once;
+    std::call_once(once, [&rt] {
+        std::thread([&rt] {
+            const int queue = ::kqueue();
+            struct kevent want, got;
+            EV_SET(&want, SIGCHLD, EVFILT_SIGNAL, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+            if (queue < 0 || ::kevent(queue, &want, 1, nullptr, 0, nullptr) < 0) return;
+            GuestAddr info = 0;
+            for (;;) {
+                if (::kevent(queue, nullptr, 0, &got, 1, nullptr) < 1) {
+                    if (errno == EINTR) continue;
+                    return;
+                }
+                const GuestAddr handler = Cpu::signalAction(SIGCHLD).handler;
+                if (handler <= 1) continue;
+                Cpu &cpu = Runtime::threadCpu();
+                if (!info) info = rt.heap().calloc(1, 64);
+                cpu.mem().write<int32_t>(info, SIGCHLD);
+                cpu.mem().write<int32_t>(info + 8, CLD_EXITED);
+                cpu.call(handler, {uint32_t(SIGCHLD), info, 0});
+            }
+        }).detach();
+    });
+}
+}  // namespace b32
 
 // int posix_spawn(pid_t *, const char *path, const posix_spawn_file_actions_t *, const posix_spawnattr_t *,
 //     char *const argv[], char *const envp[]) and posix_spawnp, which searches PATH.
