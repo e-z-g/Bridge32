@@ -339,3 +339,6 @@ B32_THUNK(_GetAvailableWindowPositioningRegion) {
 // ItemCount GetWindowGroupRetainCount(WindowGroupRef): 1.
 B32_THUNK(_IsMenuKeyEvent) { c.ret(0); }
 B32_THUNK(_GetWindowGroupRetainCount) { c.ret(1); }
+// OSErr WakeUpProcess(const ProcessSerialNumber *): a program here wakes for each event. OSStatus HIViewFlashDirtyArea(WindowRef), a debugging aid.
+B32_THUNK(_WakeUpProcess) { c.ret(0); }
+B32_THUNK(_HIViewFlashDirtyArea) { c.ret(0); }

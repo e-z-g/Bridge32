@@ -267,10 +267,7 @@ B32_THUNK(_PlotIconRef) {
 // OSErr SetIconFamilyData(IconFamilyHandle, OSType, Handle): the element put in the family, or in place of the one of its type. The
 // data is as an .icns file has it, big-endian lengths included. The data handle's size is not known here, so a mask or a raw
 // picture has its type's size (IconsCore.h).
-B32_THUNK(_SetIconFamilyData) {
-    GuestAddr handle = c.args.ptr();
-    const uint32_t type = c.args.u32();
-    GuestAddr data = c.args.ptr();
+static void setFamilyData(Call &c, GuestAddr handle, uint32_t type, GuestAddr data) {
     static const std::map<uint32_t, uint32_t> sizes = {{'is32', 256 * 4}, {'s8mk', 256}, {'il32', 1024 * 4}, {'l8mk', 1024}, {'ih32', 2304 * 4},
                                                        {'h8mk', 2304}, {'it32', 16384 * 4}, {'t8mk', 16384}, {'ics#', 64}, {'ICN#', 256}};
     auto size = sizes.find(type);
@@ -298,6 +295,33 @@ B32_THUNK(_SetIconFamilyData) {
     for (int i = 0; i < 4; i++) made[size_t(4 + i)] = uint8_t(total >> (24 - 8 * i));
     b32::appkit::setHandleSize(c, handle, total);
     if (GuestAddr to = c.mem.read<uint32_t>(handle)) c.mem.copyIn(to, made.data(), total);
+    c.ret(0);
+}
+// The types of 10.5 with ARGB pixels, the color not premultiplied (IconStorage.h: 'ic04' 16 by 16, 'ic05' 32, 'ic06' 48, 'ic07' 128), go in as the older pair of a picture and its
+// mask. wxWidgets 2.8.10 makes its toolbar icons with them (pgAdmin).
+B32_THUNK(_SetIconFamilyData) {
+    const GuestAddr handle = c.args.ptr();
+    const uint32_t type = c.args.u32();
+    const GuestAddr data = c.args.ptr(), from = data ? c.mem.read<uint32_t>(data) : 0;
+    struct Pair {
+        uint32_t side, picture, mask;
+    };
+    static const std::map<uint32_t, Pair> argb = {{'ic04', {16, 'is32', 's8mk'}}, {'ic05', {32, 'il32', 'l8mk'}}, {'ic06', {48, 'ih32', 'h8mk'}}, {'ic07', {128, 'it32', 't8mk'}}};
+    const auto pair = argb.find(type);
+    if (pair == argb.end() || !from) return setFamilyData(c, handle, type, data);
+    const uint32_t count = pair->second.side * pair->second.side;
+    const GuestAddr picture = c.heap.calloc(1, count * 4), mask = c.heap.calloc(1, count), holder = c.heap.calloc(1, 4);
+    const uint8_t *in = c.mem.ptr<uint8_t>(from);
+    uint8_t *color = c.mem.ptr<uint8_t>(picture), *alpha = c.mem.ptr<uint8_t>(mask);
+    for (uint32_t i = 0; i < count; i++) {
+        alpha[i] = in[4 * i];
+        for (uint32_t k = 1; k < 4; k++) color[4 * i + k] = in[4 * i + k];
+    }
+    c.mem.write<uint32_t>(holder, picture);
+    setFamilyData(c, handle, pair->second.picture, holder);
+    c.mem.write<uint32_t>(holder, mask);
+    setFamilyData(c, handle, pair->second.mask, holder);
+    c.heap.free(picture), c.heap.free(mask), c.heap.free(holder);
     c.ret(0);
 }
 

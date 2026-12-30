@@ -415,6 +415,7 @@ void clickContent(NSView *view, NSEvent *event, GuestAddr target);
 NSView *deepestControlView(NSView *v, NSPoint p);
 void deliverKey(NSView *view, NSEvent *event, uint32_t kind);
 void showTabPane(CControl *control);
+NSSegmentedControl *tabsOf(CControl *control);
 }  // namespace
 
 bool postGoAwayClick(NSWindow *window);
@@ -442,7 +443,7 @@ static void userRaised(NSWindow *ns);
     if (it == controlByView.end()) return;
     CControl *control = it->second;
     if (control->kind == Kind::Tabs) {
-        control->value = int32_t(((NSSegmentedControl *)control->view).selectedSegment) + 1;
+        control->value = int32_t(tabsOf(control).selectedSegment) + 1;
         showTabPane(control);
     }
     if (control->action) Runtime::threadCpu().call(control->action, {control->handle, 0});
@@ -674,6 +675,38 @@ void layoutAfterResize(NSView *holder, NSSize old);
     layoutAfterResize(self, old);
 }
 @end
+namespace {
+B32CarbonResponder *responder();
+}  // namespace
+// A tab control of CreateTabsControl's in a compositing window: a view of the control's size with the row of tabs across its top and a box from the row's middle down. The
+// program puts the pages in it (wxWidgets' notebooks). In pgAdmin the row had the whole size, and it was drawn half way down.
+@interface B32CarbonTabs : B32CarbonPane {
+@public
+    NSSegmentedControl *tabs;
+    NSBox *box;
+}
+- (void)place;
+@end
+@implementation B32CarbonTabs
+- (BOOL)isFlipped { return YES; }
+- (void)place {
+    [tabs sizeToFit];
+    const NSSize whole = self.bounds.size, size = tabs.frame.size;
+    tabs.frame = NSMakeRect((whole.width - size.width) / 2, 0, size.width, size.height);
+    box.frame = NSMakeRect(0, 11, whole.width, std::max<CGFloat>(whole.height - 11, 0));
+}
+- (void)setFrameSize:(NSSize)size {
+    [super setFrameSize:size];
+    [self place];
+}
+- (void)chosen:(id)sender { [(id)responder() performSelector:@selector(fire:) withObject:self]; }
+@end
+namespace {
+NSSegmentedControl *tabsOf(CControl *control) {
+    id view = control->view;
+    return [view isKindOfClass:B32CarbonTabs.class] ? ((B32CarbonTabs *)view)->tabs : [view isKindOfClass:NSSegmentedControl.class] ? (NSSegmentedControl *)view : nil;
+}
+}  // namespace
 namespace b32::appkit {
 NSView *carbonPane(NSRect frame) { return [[B32CarbonPane alloc] initWithFrame:frame]; }
 }  // namespace b32::appkit
@@ -3874,7 +3907,7 @@ NSRect contentRectOf(CControl *control) {
 void queueOwnDraw(CControl *control) {
     if (control->drawQueued || !(control->ownClass || hasOwnDrawHandler(control))) return;
     control->drawQueued = true;
-    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+    void (^work)(void) = ^{
         control->drawQueued = false;
         if (!control->window || [(NSView *)control->view isHidden]) return;
         if (![(NSView *)control->view isDescendantOf:control->window->content]) return;  // a toolbar item's, which AppKit draws
@@ -3887,7 +3920,10 @@ void queueOwnDraw(CControl *control) {
         if (control->window->compositing && !NSIsEmptyRect(place)) eraseWindowPixels(control->window, place);
         drawWindowRect(c, control->window, place);
         showWindowPixels(rt, control->window);
-    });
+    };
+    // Marked from inside a draw handler, the view waits for the screen's next refresh. pgAdmin's SQL pane does so at each draw, and it was drawn 500 times a second.
+    if (drawingView) return dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 60), dispatch_get_main_queue(), work);
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, work);
     CFRunLoopWakeUp(CFRunLoopGetMain());
 }
 // Part of a compositing window drawn again when the main run loop next comes round, all the parts named before that in one. HIView marks the places a view leaves and comes to
@@ -3917,9 +3953,16 @@ void queueRectDraw(CWindow *window, NSRect place) {
     });
     CFRunLoopWakeUp(CFRunLoopGetMain());
 }
+// Whether the program draws the view or one inside it: its pixels are the window's then, and they stay there when the view goes.
+bool drawnByProgram(CControl *control) {
+    if (control->ownClass || hasOwnDrawHandler(control)) return true;
+    for (NSView *sub in ((NSView *)control->view).subviews)
+        if (auto it = controlByView.find((void *)sub); it != controlByView.end() && drawnByProgram(it->second)) return true;
+    return false;
+}
 // `change` moves, shows or hides the view, and what it covered before and after is drawn again, when the program draws it. Main thread.
 void changeAndDraw(CControl *control, void (^change)(void)) {
-    const bool own = control->window && (control->ownClass || hasOwnDrawHandler(control));
+    const bool own = control->window && control->window->compositing && drawnByProgram(control);
     NSView *view = (NSView *)control->view;
     const NSRect before = own && !view.hiddenOrHasHiddenAncestor ? contentRectOf(control) : NSZeroRect;
     change();
@@ -4061,6 +4104,11 @@ B32_THUNK(_GetTabContentRect) {
     GuestAddr out = c.args.ptr();
     NSView *box = control ? control->label ?: (NSView *)control->view : nil;
     if (!box) return c.ret(uint32_t(kControlNotFound));
+    if (out && [box isKindOfClass:B32CarbonTabs.class]) {
+        const NSRect whole = box.frame;
+        writeRect(c, out, NSInsetRect(NSMakeRect(whole.origin.x, whole.origin.y + 22, whole.size.width, std::max<CGFloat>(whole.size.height - 22, 0)), 4, 4));
+        return c.ret(0);
+    }
     if (out) writeRect(c, out, NSInsetRect(NSMakeRect(box.frame.origin.x, box.frame.origin.y + 11, box.frame.size.width, box.frame.size.height - 11), 4, 4));
     c.ret(0);
 }
@@ -5417,7 +5465,7 @@ void refreshValue(CControl *control) {
     switch (control->kind) {
     case Kind::CheckBox: control->value = ((NSButton *)control->view).state == NSControlStateValueOn; break;
     case Kind::Popup: control->value = int32_t(((NSPopUpButton *)control->view).indexOfSelectedItem) + 1; break;
-    case Kind::Tabs: control->value = int32_t(((NSSegmentedControl *)control->view).selectedSegment) + 1; break;
+    case Kind::Tabs: control->value = int32_t(tabsOf(control).selectedSegment) + 1; break;
     case Kind::Arrows: control->value = ((NSStepper *)control->view).intValue; break;
     case Kind::Slider: control->value = ((NSSlider *)control->view).intValue; break;
     case Kind::RadioGroup: {
@@ -5453,8 +5501,8 @@ void applyValue(CControl *control) {
         break;
     case Kind::Arrows: ((NSStepper *)control->view).intValue = control->value; break;
     case Kind::Tabs:
-        if (control->value >= 1 && control->value <= NSInteger(((NSSegmentedControl *)control->view).segmentCount))
-            ((NSSegmentedControl *)control->view).selectedSegment = control->value - 1;
+        if (control->value >= 1 && control->value <= NSInteger(tabsOf(control).segmentCount))
+            tabsOf(control).selectedSegment = control->value - 1;
         showTabPane(control);
         break;
     case Kind::Slider: ((NSSlider *)control->view).intValue = control->value; break;
@@ -5502,8 +5550,9 @@ void setMinimum(Call &c) {
 }
 // A tabs control's tabs centred across its box's width, just above it (CreateTabsControl's layout).
 void layoutTabs(CControl *control) {
-    NSSegmentedControl *tabs = (NSSegmentedControl *)control->view;
+    NSSegmentedControl *tabs = tabsOf(control);
     NSView *box = control->label;
+    if ([control->view isKindOfClass:B32CarbonTabs.class]) return runOnMainThread(^{ [(B32CarbonTabs *)control->view place]; });
     runOnMainThread(^{
         [tabs sizeToFit];
         NSRect under = box ? box.frame : tabs.frame;
@@ -5520,7 +5569,7 @@ void setMaximum(Call &c) {
     // (HITabbedView.h); the first is chosen when there was none. REALbasic makes its tab panels' tabs so, and with none
     // the value was 0 and no page of Motor Pants!'s manager window was drawn.
     if (control && control->kind == Kind::Tabs) {
-        NSSegmentedControl *tabs = (NSSegmentedControl *)control->view;
+        NSSegmentedControl *tabs = tabsOf(control);
         NSInteger count = std::max(value, 0);
         runOnMainThread(^{
             tabs.segmentCount = count;
@@ -6247,14 +6296,17 @@ B32_THUNK(_SetControlCommandID) {
 // compositing window the rect is in the view's coordinates, its top left at 0,0; elsewhere it is the frame in
 // the port. Qt 4 adds the view's place in the window to the region and subtracts it again when it clips to it, so a
 // frame there clipped every view by its offset in its parent (Kakuro Nichiyou's logo).
+// The content (kControlContentMetaPart, -2) of a tab control is the part under its tabs, where wxWidgets puts a notebook's page.
 B32_THUNK(_GetControlRegion) {
     GuestAddr handle = c.args.ptr();
-    c.args.u32();
+    const int part = int16_t(c.args.u32());
     GuestAddr region = c.args.ptr();
     int top = 0, left = 0, bottom = 0, right = 0;
     if (CControl *control = controlOf(handle)) {
         NSRect f = ((NSView *)control->view).frame;
         if (control->window && control->window->compositing) f.origin = NSZeroPoint;
+        if (part == -2 && [control->view isKindOfClass:B32CarbonTabs.class] && f.size.height > 30)
+            f = NSMakeRect(f.origin.x + 4, f.origin.y + 26, f.size.width - 8, f.size.height - 30);
         top = int(f.origin.y), left = int(f.origin.x), bottom = int(NSMaxY(f)), right = int(NSMaxX(f));
     } else if (!b32::appkit::classicControlRect(c, handle, top, left, bottom, right)) {
         return c.ret(uint32_t(-30599));  // controlHandleInvalidErr
@@ -6343,17 +6395,29 @@ B32_THUNK(_IsControlActive) {
 }
 // OSStatus EnableControl(ControlRef), DisableControl(ControlRef); Boolean IsControlEnabled(ControlRef): as
 // Activate, Deactivate and IsControlActive here.
+// OSErr SetTabEnabled(ControlRef, SInt16 tab, Boolean): one tab of a tab control, numbered from 1 (wxWidgets' notebooks: pgAdmin's server dialog).
+B32_THUNK(_SetTabEnabled) {
+    CControl *control = controlOf(c.args.ptr());
+    const int tab = int16_t(c.args.u32());
+    const bool enabled = c.args.u32() & 0xFF;
+    NSSegmentedControl *tabs = control && control->kind == Kind::Tabs ? tabsOf(control) : nil;
+    if (!tabs) return c.ret(uint32_t(-50));
+    runOnMainThread(^{
+        if (tab >= 1 && tab <= tabs.segmentCount) [tabs setEnabled:enabled forSegment:tab - 1];
+    });
+    c.ret(0);
+}
 B32_THUNK(_EnableControl) { thunk__ActivateControl(c); }
 B32_THUNK(_DisableControl) { thunk__DeactivateControl(c); }
 B32_THUNK(_IsControlEnabled) { thunk__IsControlActive(c); }
 B32_THUNK(_ShowControl) {
     GuestAddr handle = c.args.ptr();
-    if (CControl *control = controlOf(handle)) ((NSView *)control->view).hidden = NO, control->label.hidden = NO;
+    if (CControl *control = controlOf(handle)) runOnMainThread(^{ changeAndDraw(control, ^{ ((NSView *)control->view).hidden = NO, control->label.hidden = NO; }); });
     else b32::appkit::classicSetControlVisible(c, handle, true);
 }
 B32_THUNK(_HideControl) {
     GuestAddr handle = c.args.ptr();
-    if (CControl *control = controlOf(handle)) ((NSView *)control->view).hidden = YES, control->label.hidden = YES;
+    if (CControl *control = controlOf(handle)) runOnMainThread(^{ changeAndDraw(control, ^{ ((NSView *)control->view).hidden = YES, control->label.hidden = YES; }); });
     else b32::appkit::classicSetControlVisible(c, handle, false);
 }
 // Boolean IsControlVisible(ControlRef)
@@ -6539,8 +6603,8 @@ void applyFontStyle(Call &c, CControl *control, GuestAddr rec) {
 // its ID (kControlContentCIconRes, 2) or handle (130), or a CGImage (134). Others leave its title alone. Audio Overload's
 // Play, Stop and the rest are six 'cicn' buttons with no titles.
 namespace {
-void setButtonContent(Call &c, CControl *control, GuestAddr info) {
-    if (!control || !info || ![control->view isKindOfClass:NSButton.class]) return;
+NSImage *contentPicture(Call &c, GuestAddr info, NSSize room) {
+    if (!info) return nil;
     const int type = c.mem.read<int16_t>(info);
     NSImage *picture = nil;
     if (type == 2 || type == 130) {
@@ -6553,12 +6617,15 @@ void setButtonContent(Call &c, CControl *control, GuestAddr info) {
         if (image && CFGetTypeID((__bridge CFTypeRef)image) == CGImageGetTypeID())
             picture = [[[NSImage alloc] initWithCGImage:(__bridge CGImageRef)image size:NSZeroSize] autorelease];
     }
-    if (type == 132) {  // kControlContentIconRef: as large as the button lets it be, up to the size the icon has
-        const NSSize room = ((NSButton *)control->view).frame.size;
+    if (type == 132)  // kControlContentIconRef: as large as the button lets it be, up to the size the icon has
         picture = b32::appkit::iconImageSized(c.mem.read<uint32_t>(info + 2), std::clamp<double>(std::min(room.width, room.height) - 6, 12, 48));
-    }
-    if (!picture) return;
+    return picture;
+}
+void setButtonContent(Call &c, CControl *control, GuestAddr info) {
+    if (!control || !info || ![control->view isKindOfClass:NSButton.class]) return;
     NSButton *button = (NSButton *)control->view;
+    NSImage *picture = contentPicture(c, info, button.frame.size);
+    if (!picture) return;
     runOnMainThread(^{
         button.image = picture;
         button.imageScaling = NSImageScaleProportionallyDown;
@@ -6611,7 +6678,7 @@ B32_THUNK(_SetControlData) {
     // A tab's name (kControlTabInfoTag, 'tabi'), the tab the part code: a ControlTabInfoRec (version 0, a Str255 at
     // 4) or ControlTabInfoRecV1 (version 1, a CFStringRef at 4).
     if (control && control->kind == Kind::Tabs && tag == fourCC("tabi") && data && size >= 8) {
-        NSSegmentedControl *tabs = (NSSegmentedControl *)control->view;
+        NSSegmentedControl *tabs = tabsOf(control);
         NSString *name = nil;
         if (c.mem.read<int16_t>(data) == 1) name = (NSString *)bridge(c).toHost(c.mem.read<uint32_t>(data + 4));
         else name = [[[NSString alloc] initWithBytes:c.mem.ptr<char>(data + 5) length:c.mem.read<uint8_t>(data + 4)
@@ -6741,7 +6808,7 @@ B32_THUNK(_SetControlTitleWithCFString) {
     if (CControl *control = controlOf(handle)) {
         id view = control->view;
         if ([view respondsToSelector:@selector(setTitle:)]) runOnMainThread(^{ [view setTitle:title]; });
-        else if ([view respondsToSelector:@selector(setStringValue:)]) runOnMainThread(^{ [view setStringValue:title]; });
+        else if ([view respondsToSelector:@selector(setStringValue:)] && ![view isKindOfClass:NSImageView.class]) runOnMainThread(^{ [view setStringValue:title]; });  // AppKit raises for an image's
     } else if (b32::appkit::classicIsControl(handle)) {
         NSData *bytes = [title dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES] ?: [NSData data];
         size_t length = std::min<size_t>(bytes.length, 255);
@@ -8982,6 +9049,12 @@ B32_THUNK(_SendEventToEventTarget) {
         }
     }
     c.ret(uint32_t(result));
+}
+// OSStatus SendEventToEventTargetWithOptions(EventRef, EventTargetRef, OptionBits): the target's chain as without the options (kEventTargetDontPropagate, 1, stops at the target).
+B32_THUNK(_SendEventToEventTargetWithOptions) {
+    const GuestAddr event = c.args.ptr(), target = c.args.ptr();
+    if (!(c.args.u32() & 1)) return c.ret(uint32_t(c.cpu.call(c.rt.thunks().stubFor("_SendEventToEventTarget"), {event, target})));
+    c.ret(events.count(event) ? uint32_t(dispatchTo(event, target, false)) : uint32_t(kEventNotHandled));
 }
 B32_THUNK(_ReleaseEvent) {
     GuestAddr event = c.args.ptr();
@@ -11419,7 +11492,7 @@ B32_THUNK(_SetDialogItem) {
 bool b32::appkit::carbonSetControlHidden(GuestAddr handle, bool hidden) {
     CControl *control = controlOf(handle);
     if (!control) return false;
-    ((NSView *)control->view).hidden = hidden, control->label.hidden = hidden;
+    runOnMainThread(^{ changeAndDraw(control, ^{ ((NSView *)control->view).hidden = hidden, control->label.hidden = hidden; }); });
     return true;
 }
 bool b32::appkit::carbonHiliteControl(GuestAddr handle, int part) {
@@ -13540,6 +13613,17 @@ B32_THUNK(_CreateTabsControl) {
     }
     __block NSBox *box = nil;
     CControl *control = madeControl(c, w, Kind::Tabs, ^NSView *{
+        if (w && w->compositing) {
+            auto *view = [[[B32CarbonTabs alloc] initWithFrame:frame] autorelease];
+            view->box = [[NSBox alloc] initWithFrame:NSZeroRect];
+            view->box.titlePosition = NSNoTitle;
+            view->tabs = [[NSSegmentedControl segmentedControlWithLabels:names trackingMode:NSSegmentSwitchTrackingSelectOne target:view action:@selector(chosen:)] retain];
+            if (names.count) view->tabs.selectedSegment = 0;
+            [view addSubview:view->box];
+            [view addSubview:view->tabs];
+            [view place];
+            return view;
+        }
         box = [[[NSBox alloc] initWithFrame:NSMakeRect(frame.origin.x, frame.origin.y + 11, frame.size.width,
                                                        std::max<CGFloat>(frame.size.height - 11, 0))] autorelease];
         box.titlePosition = NSNoTitle;
@@ -13571,21 +13655,58 @@ void createImage(Call &c) {
 }
 }  // namespace
 B32_THUNK(_CreatePictureControl) { createImage(c); }
+// An icon control's view (CreateIconControl without dontTrack). Its presses go to the window's content view, as a pane's do, and one released inside it is a control hit too when
+// the control has a handler for that: the Control Manager tracked an icon like a button. wxWidgets' toolbars act on the hit alone (pgAdmin).
+static bool handlesHit(GuestAddr target) {
+    auto found = targets.find(target);
+    if (found == targets.end()) return false;
+    for (Handler *h : found->second->handlers)
+        for (auto [cls, kind] : h->types)
+            if (cls == kClassControl && kind == 1) return true;
+    return false;
+}
+@interface B32CarbonIconView : NSImageView {
+    BOOL pressed_;
+}
+@end
+@implementation B32CarbonIconView
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (void)mouseDown:(NSEvent *)event {
+    pressed_ = self.enabled;
+    [self.nextResponder mouseDown:event];
+}
+- (void)mouseDragged:(NSEvent *)event { [self.nextResponder mouseDragged:event]; }
+- (void)mouseUp:(NSEvent *)event {
+    const BOOL hit = pressed_ && self.enabled && NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], self.bounds);
+    pressed_ = NO;
+    [self.nextResponder mouseUp:event];
+    auto it = controlByView.find(self);
+    if (!hit || it == controlByView.end() || !handlesHit(it->second->target)) return;
+    B32CarbonIconView *view = [self retain];
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+        [responder() fire:view];
+        [view release];
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+@end
 // OSStatus CreateIconControl(WindowRef, const Rect *, const ControlButtonContentInfo *, Boolean dontTrack, ControlRef *): an icon by
-// its IconRef (132), else an empty place.
+// its IconRef (132), or a picture of another kind as on a button (wxWidgets' toolbars have CGImages: pgAdmin), else an empty place.
 B32_THUNK(_CreateIconControl) {
     CWindow *w = windowOf(c.args.ptr());
     GuestAddr rect = c.args.ptr();
     NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
     GuestAddr info = c.args.ptr();
-    c.args.u32();
+    const bool dontTrack = c.args.u32() & 0xFF;
     GuestAddr out = c.args.ptr();
-    NSImage *picture = info && c.mem.read<int16_t>(info) == 132 ? b32::appkit::iconImage(c.mem.read<uint32_t>(info + 2)) : nil;
+    NSImage *picture = info && c.mem.read<int16_t>(info) == 132 ? b32::appkit::iconImage(c.mem.read<uint32_t>(info + 2)) : contentPicture(c, info, frame.size);
+    if (getenv("B32_TRACE_WINDOWS"))
+        log("CreateIconControl: content type %d, 0x%08x, picture %s", info ? c.mem.read<int16_t>(info) : 0, info ? c.mem.read<uint32_t>(info + 2) : 0, picture ? NSStringFromSize(picture.size).UTF8String : "none");
     giveControl(c, out, madeControl(c, w, Kind::Image, ^NSView *{
         if (!picture) return [[[B32CarbonPane alloc] initWithFrame:frame] autorelease];
-        NSImageView *view = [[[NSImageView alloc] initWithFrame:frame] autorelease];
+        NSImageView *view = [[[(dontTrack ? NSImageView.class : B32CarbonIconView.class) alloc] initWithFrame:frame] autorelease];
         view.image = picture;
-        view.imageScaling = NSImageScaleProportionallyUpOrDown;
+        view.imageScaling = c.mem.read<int16_t>(info) == 132 ? NSImageScaleProportionallyUpOrDown : NSImageScaleProportionallyDown;
         return view;
     }));
 }
