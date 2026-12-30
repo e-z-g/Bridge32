@@ -511,6 +511,67 @@ B32_THUNK(_CGBitmapContextGetData) {
     c.ret(inGuest ? GuestAddr(data - base) : 0);
 }
 
+// --- PDF files --------------------------------------------------------------------------------------
+//
+// CGContextRef CGPDFContextCreateWithURL(CFURLRef, const CGRect *mediaBox, CFDictionaryRef info) and CGPDFContextCreate(
+// CGDataConsumerRef, ...). A page's dictionary has each of its boxes as a CFData with a CGRect in it, 16 bytes of floats in an i386
+// program and 32 bytes here (Mellel's PDF export).
+namespace {
+const CGRect *mediaBox(Call &c, GuestAddr at, CGRect &box) {
+    if (!at) return nullptr;
+    box = CGRectMake(c.mem.read<float>(at), c.mem.read<float>(at + 4), c.mem.read<float>(at + 8), c.mem.read<float>(at + 12));
+    return &box;
+}
+NSDictionary *withWideBoxes(CFDictionaryRef given) {
+    if (!given) return nil;
+    NSMutableDictionary *made = [NSMutableDictionary dictionaryWithDictionary:(NSDictionary *)given];
+    for (CFStringRef key : {kCGPDFContextMediaBox, kCGPDFContextCropBox, kCGPDFContextBleedBox, kCGPDFContextTrimBox, kCGPDFContextArtBox}) {
+        NSData *data = made[(NSString *)key];
+        if (![data isKindOfClass:[NSData class]] || data.length != 16) continue;
+        float f[4];
+        [data getBytes:f length:sizeof f];
+        CGRect box = CGRectMake(f[0], f[1], f[2], f[3]);
+        made[(NSString *)key] = [NSData dataWithBytes:&box length:sizeof box];
+    }
+    return made;
+}
+}  // namespace
+B32_THUNK(_CGPDFContextCreateWithURL) {
+    auto url = ref<CFURLRef>(c);
+    CGRect box;
+    const CGRect *given = mediaBox(c, c.args.ptr(), box);
+    auto info = ref<CFDictionaryRef>(c);
+    CGContextRef made = CGPDFContextCreateWithURL(url, given, (CFDictionaryRef)withWideBoxes(info));
+    c.ret(made ? c.rt.bridge().toGuest((id)made) : 0);
+}
+B32_THUNK(_CGPDFContextCreate) {
+    auto consumer = ref<CGDataConsumerRef>(c);
+    CGRect box;
+    const CGRect *given = mediaBox(c, c.args.ptr(), box);
+    auto info = ref<CFDictionaryRef>(c);
+    CGContextRef made = consumer ? CGPDFContextCreate(consumer, given, (CFDictionaryRef)withWideBoxes(info)) : nullptr;
+    c.ret(made ? c.rt.bridge().toGuest((id)made) : 0);
+}
+B32_THUNK(_CGPDFContextBeginPage) {
+    auto context = ref<CGContextRef>(c);
+    CGPDFContextBeginPage(context, (CFDictionaryRef)withWideBoxes(ref<CFDictionaryRef>(c)));
+}
+B32_THUNK(_CGPDFContextAddDestinationAtPoint) {
+    auto context = ref<CGContextRef>(c);
+    auto name = ref<CFStringRef>(c);
+    CGPDFContextAddDestinationAtPoint(context, name, point(c));
+}
+B32_THUNK(_CGPDFContextSetDestinationForRect) {
+    auto context = ref<CGContextRef>(c);
+    auto name = ref<CFStringRef>(c);
+    CGPDFContextSetDestinationForRect(context, name, rect(c));
+}
+B32_THUNK(_CGPDFContextSetURLForRect) {
+    auto context = ref<CGContextRef>(c);
+    auto url = ref<CFURLRef>(c);
+    CGPDFContextSetURLForRect(context, url, rect(c));
+}
+
 // --- colors -----------------------------------------------------------------------------------------
 
 // CGColorRef CGColorCreate(CGColorSpaceRef, const CGFloat *components): one per

@@ -974,6 +974,7 @@ struct Trampoline {
     // host's an NSInteger), and the guest method owns the argument area its encoding declares.
     std::vector<uint32_t> guestArgWords;
     bool fastEnumeration = false;  // -countByEnumeratingWithState:objects:count:
+    int members = 0;               // which method that fills a buffer with members (membersKind)
     IMP hostOriginal = nullptr;    // what host callers get instead (see hostCallersKeepHostMethod)
 };
 
@@ -1115,6 +1116,38 @@ NSUInteger fastEnumerate(Bridge &bridge, Trampoline *t, void **args) {
     return n;
 }
 
+// A program's collection class with a method that fills a buffer with members, called by the host: the buffer the guest method
+// fills has 4-byte guest objects, and the host's is filled from it. Foundation's -indexOfObject: reads a program's array so. Mellel's
+// array of objects to call when idle never found the one to remove, and its next idle call went to an object already freed.
+int membersKind(const char *sel) {
+    if (!std::strcmp(sel, "getObjects:range:")) return 1;
+    if (!std::strcmp(sel, "getObjects:count:")) return 2;
+    if (!std::strcmp(sel, "getObjects:andKeys:count:")) return 3;
+    return 0;
+}
+void fillMembers(Bridge &bridge, Trampoline *t, void **args) {
+    GuestMemory &mem = bridge.runtime().mem();
+    GuestHeap &heap = bridge.runtime().heap();
+    const GuestAddr self = bridge.toGuest(*static_cast<id *>(args[0]));
+    auto *first = *static_cast<__unsafe_unretained id **>(args[2]);
+    auto *second = t->members == 3 ? *static_cast<__unsafe_unretained id **>(args[3]) : nullptr;
+    const NSRange range = t->members == 1 ? *static_cast<NSRange *>(args[3])
+                                          : NSMakeRange(0, *static_cast<NSUInteger *>(args[t->members == 3 ? 4 : 3]));
+    const uint32_t count = uint32_t(range.length);
+    const GuestAddr one = first ? heap.calloc(count + 1, 4) : 0, two = second ? heap.calloc(count + 1, 4) : 0;
+    std::vector<uint32_t> words = {self, t->sel, one};
+    if (t->members == 1) words.push_back(uint32_t(range.location));
+    if (t->members == 3) words.push_back(two);
+    words.push_back(count);
+    Runtime::threadCpu().call(t->imp, words, {});
+    for (uint32_t i = 0; i < count; i++) {
+        if (first) first[i] = bridge.toHost(mem.read<uint32_t>(one + i * 4));
+        if (second) second[i] = bridge.toHost(mem.read<uint32_t>(two + i * 4));
+    }
+    if (one) heap.free(one);
+    if (two) heap.free(two);
+}
+
 // Today's NSOpenGLView is backed by a layer whose -display calls -[NSOpenGLContext setView:], which holds the
 // context's lock while it calls the view's -update and -reshape. A guest's -reshape that waits for its own render
 // thread (Funky Smugglers' GameThreadInterface::Resize) then waits for ever: that thread is in -flushBuffer,
@@ -1144,6 +1177,7 @@ void trampolineEntry(ffi_cif *cif, void *ret, void **args, void *user) {
         *static_cast<ffi_arg *>(ret) = fastEnumerate(*t->bridge, t, args);
         return;
     }
+    if (t->members) return fillMembers(*t->bridge, t, args);
     Bridge &bridge = *t->bridge;
     // A guest NSDictionary subclass of the time can count more pairs than it enumerates (Xcode 2's
     // XCAttributeDictionary counts the pairs it was given, and two keys can share a slot). The Foundation
@@ -1378,6 +1412,9 @@ void Bridge::installTrampoline(Class target, GuestAddr sel, const GuestMethod &g
         for (size_t i = 2; i < guest.args.size(); i++) t->guestArgWords.push_back(wordsFor(guest.args[i].guestSize()));
     }
     t->fastEnumeration = std::strcmp(selName(sel), "countByEnumeratingWithState:objects:count:") == 0;
+    if (Class kind = owner->isMeta ? nullptr : objc_getClass(membersKind(selName(sel)) == 1 ? "NSArray" : membersKind(selName(sel)) == 2 ? "NSSet" : "NSDictionary");
+        kind && [target isSubclassOfClass:kind])
+        t->members = membersKind(selName(sel));
     if (!closure || ffi_prep_closure_loc(closure, &hc.cif, trampolineEntry, t, code) != FFI_OK)
         fatal("could not create a trampoline for %s", sel_getName(hsel));
     {

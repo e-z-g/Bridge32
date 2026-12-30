@@ -214,6 +214,12 @@ B32_THUNK(_CFAbsoluteTimeGetGregorianDate) {
 // --- AppKit's functions -------------------------------------------------------------------------
 
 B32_THUNK(_NSUpdateDynamicServices) {}
+// BOOL NSPerformService(NSString *item, NSPasteboard *)
+B32_THUNK(_NSPerformService) {
+    NSString *item = (NSString *)c.rt.bridge().toHost(c.args.ptr());
+    NSPasteboard *board = (NSPasteboard *)c.rt.bridge().toHost(c.args.ptr());
+    c.ret(NSPerformService(item, board) ? 1 : 0);
+}
 B32_THUNK(_NSAccessibilityPostNotification) {}
 // void NSDrawThreePartImage(NSRect, NSImage *start, NSImage *center, NSImage *end, BOOL vertical,
 // NSCompositingOperation, CGFloat alpha, BOOL flipped) and NSDrawNinePartImage(NSRect, nine images by rows, the same).

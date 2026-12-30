@@ -152,6 +152,24 @@ private:
 };
 
 // The path of a descriptor that names a file, or "".
+// The POSIX path (tag 18) in a version 2 alias record, which is all that NewAlias's here has to find its file by. The host's own
+// conversion fails for it (MovieDek sends itself a dropped file so).
+std::string aliasRecordPath(const AEDesc &desc) {
+    if (desc.descriptorType != 'alis') return "";
+    const std::vector<uint8_t> bytes = descData(desc);
+    auto half = [&](size_t at) { return at + 2 <= bytes.size() ? size_t(bytes[at] << 8 | bytes[at + 1]) : size_t(0xFFFF); };
+    if (half(6) != 2) return "";
+    for (size_t at = 150; half(at) != 0xFFFF;) {
+        const size_t tag = half(at), length = half(at + 2);
+        if (at + 4 + length > bytes.size()) break;
+        if (tag == 18) {
+            std::string path(bytes.begin() + ptrdiff_t(at) + 4, bytes.begin() + ptrdiff_t(at + 4 + length));
+            return path.empty() || path[0] == '/' ? path : "/" + path;
+        }
+        at += 4 + length + (length & 1);
+    }
+    return "";
+}
 std::string pathOf(Call &c, const AEDesc &desc) {
     if (desc.descriptorType == 'fss ') {
         std::vector<uint8_t> bytes = descData(desc);
@@ -164,7 +182,7 @@ std::string pathOf(Call &c, const AEDesc &desc) {
         return path;
     }
     AEDesc file = {typeNull, nullptr};
-    if (AECoerceDesc(&desc, typeFileURL, &file) != noErr) return "";
+    if (AECoerceDesc(&desc, typeFileURL, &file) != noErr) return aliasRecordPath(desc);
     std::vector<uint8_t> text = descData(file);
     AEDisposeDesc(&file);
     NSString *string = [[[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSUTF8StringEncoding] autorelease];
@@ -175,7 +193,16 @@ std::string pathOf(Call &c, const AEDesc &desc) {
 // AECoerceDesc, with FSSpec ('fss '), which the 64-bit host no longer knows.
 OSErr coerce(Call &c, const AEDesc &in, DescType type, AEDesc *out) {
     if (type == typeWildCard || type == in.descriptorType) return AEDuplicateDesc(&in, out);
-    if (type != 'fss ' && in.descriptorType != 'fss ') return AECoerceDesc(&in, type, out);
+    if (type != 'fss ' && in.descriptorType != 'fss ') {
+        OSErr err = AECoerceDesc(&in, type, out);
+        if (err == noErr || in.descriptorType != 'alis') return err;
+        const std::string named = aliasRecordPath(in);
+        if (named.empty()) return err;
+        AEDesc file = Borrowed::fileDesc(named);
+        err = AECoerceDesc(&file, type, out);
+        AEDisposeDesc(&file);
+        return err;
+    }
     std::string path = pathOf(c, in);
     if (path.empty()) return kCoercionFail;
     if (type == 'fss ') {

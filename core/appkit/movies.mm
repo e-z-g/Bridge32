@@ -1158,6 +1158,71 @@ B32_THUNK(_QTVisualContextRetain) {
     c.ret(handle);
 }
 // TimeScale GetMovieTimeScale(Movie): QuickTime's default, as every time here is given in.
+// void GetMovieNextInterestingTime(Movie, short flags, short typeCount, const OSType *types, TimeValue time, Fixed rate, TimeValue
+// *interesting, TimeValue *duration): the start of the next sample after a time (or the last before it, with a negative rate)
+// and how long it lasts, -1 for no more. nextTimeEdgeOK (1 << 14) counts one that starts at the time itself.
+// The times are the video track's own, else the sound's, read once from the file. MovieDek counts a movie's frames so, with a rate of 0.
+namespace {
+struct SampleTimes {
+    std::vector<int32_t> starts;
+    int32_t end = 0;
+};
+const SampleTimes &sampleTimes(AVAsset *asset) {
+    static std::mutex lock;
+    static std::map<const void *, SampleTimes> known;  // the assets are retained with it
+    std::lock_guard guard(lock);
+    auto it = known.find((__bridge const void *)asset);
+    if (it != known.end()) return it->second;
+    SampleTimes made;
+    AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject ?: [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+    AVAssetReader *reader = track ? [AVAssetReader assetReaderWithAsset:asset error:nil] : nil;
+    if (reader) {
+        AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:track outputSettings:nil];
+        [reader addOutput:output];
+        if ([reader startReading])
+            while (CMSampleBufferRef buffer = [output copyNextSampleBuffer]) {
+                for (CMItemCount i = 0, count = CMSampleBufferGetNumSamples(buffer); i < count; i++) {
+                    CMSampleTimingInfo timing;
+                    if (CMSampleBufferGetSampleTimingInfo(buffer, i, &timing) == noErr && CMTIME_IS_NUMERIC(timing.presentationTimeStamp))
+                        made.starts.push_back(int32_t(CMTimeConvertScale(timing.presentationTimeStamp, kTimeScale, kCMTimeRoundingMethod_RoundHalfAwayFromZero).value));
+                }
+                CFRelease(buffer);
+            }
+        std::sort(made.starts.begin(), made.starts.end());
+        made.starts.erase(std::unique(made.starts.begin(), made.starts.end()), made.starts.end());
+    }
+    made.end = int32_t(CMTimeConvertScale(asset.duration, kTimeScale, kCMTimeRoundingMethod_RoundHalfAwayFromZero).value);
+    return known[(__bridge const void *)[asset retain]] = std::move(made);
+}
+}  // namespace
+B32_THUNK(_GetMovieNextInterestingTime) {
+    const GuestAddr movie = c.args.ptr();
+    const uint32_t flags = c.args.u32() & 0xffff;
+    c.args.u32(), c.args.ptr();
+    const int32_t time = c.args.i32(), rate = c.args.i32();
+    const GuestAddr timeOut = c.args.ptr(), durationOut = c.args.ptr();
+    AVAsset *asset = nil;
+    if (MoviePicture *picture = pictureOf(movie)) asset = picture->asset;
+    if (!asset) {
+        std::lock_guard guard(moviesLock);
+        if (auto it = qtMoviePlayers.find(movie); it != qtMoviePlayers.end()) asset = it->second.currentItem.asset;
+    }
+    int32_t found = -1, lasts = 0;
+    if (asset) {
+        const SampleTimes &times = sampleTimes(asset);
+        const bool edge = flags & 0x4000;
+        auto &starts = times.starts;
+        auto at = starts.end();
+        if (rate >= 0) at = edge ? std::lower_bound(starts.begin(), starts.end(), time) : std::upper_bound(starts.begin(), starts.end(), time);
+        else {
+            at = edge ? std::upper_bound(starts.begin(), starts.end(), time) : std::lower_bound(starts.begin(), starts.end(), time);
+            at = at == starts.begin() ? starts.end() : at - 1;
+        }
+        if (at != starts.end()) found = *at, lasts = (at + 1 == starts.end() ? std::max(times.end, found) : *(at + 1)) - found;
+    }
+    if (timeOut) c.mem.write<int32_t>(timeOut, found);
+    if (durationOut) c.mem.write<int32_t>(durationOut, lasts);
+}
 B32_THUNK(_GetMovieTimeScale) {
     c.args.ptr();
     c.ret(uint32_t(kTimeScale));
@@ -1369,9 +1434,11 @@ struct B32QTTime {
 static B32QTTime b32QTTime(long long value, int32_t scale, int32_t flags = 0) {
     return B32QTTime{uint32_t(uint64_t(value)), uint32_t(uint64_t(value) >> 32), scale, flags};
 }
+// In the movie's scale, which GetMovieTimeScale and the Movie Toolbox's times have: MovieDek takes the scale from -duration for a time
+// from GetMovieNextInterestingTime.
 static B32QTTime b32QTTime(CMTime t) {
-    if (CMTIME_IS_INDEFINITE(t) || !CMTIME_IS_VALID(t)) return b32QTTime(0, 600, 1);  // kQTTimeIsIndefinite
-    return b32QTTime(t.value, t.timescale);
+    if (!CMTIME_IS_NUMERIC(t)) return b32QTTime(0, int32_t(kTimeScale), 1);  // kQTTimeIsIndefinite
+    return b32QTTime(CMTimeConvertScale(t, int32_t(kTimeScale), kCMTimeRoundingMethod_RoundHalfAwayFromZero).value, int32_t(kTimeScale));
 }
 // QTKit's QTTrack, one of a movie's tracks as tracksOfMediaType: and tracks give them: whether it is enabled, which
 // for a movie with a picture switches the AVPlayerItemTrack. The track stands for its QTMedia too, and its

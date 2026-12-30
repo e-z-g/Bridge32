@@ -497,14 +497,20 @@ void scheduleInput(NSString *spec) {
         }
         if ([what hasPrefix:@"m"]) {
             NSArray<NSString *> *at = [[what substringFromIndex:1] componentsSeparatedByString:@","];
-            if (at.count != 2) continue;
-            NSInteger menuIndex = at[0].integerValue, itemIndex = at[1].integerValue;
+            if (at.count < 2) continue;
+            NSInteger menuIndex = at[0].integerValue, itemIndex = at.lastObject.integerValue;
             after(when, ^{
                 NSMutableString *titles = [NSMutableString string];
                 for (NSMenuItem *top in NSApp.mainMenu.itemArray) [titles appendFormat:@" '%@'", top.submenu.title ?: top.title];
                 log("scripted menu choice %ld,%ld; the menu bar:%s", long(menuIndex), long(itemIndex), titles.UTF8String);
                 if (menuIndex < 0 || menuIndex >= NSApp.mainMenu.numberOfItems) return;
                 NSMenu *menu = [NSApp.mainMenu itemAtIndex:menuIndex].submenu;
+                // mN,I,J: item J of the submenu of item I.
+                for (NSUInteger i = 1; menu && i + 1 < at.count; i++) {
+                    [menu.delegate menuNeedsUpdate:menu];
+                    const NSInteger inner = at[i].integerValue;
+                    menu = inner >= 1 && inner <= menu.numberOfItems ? [menu itemAtIndex:inner - 1].submenu : nil;
+                }
                 if (!menu) return;
                 [menu.delegate menuNeedsUpdate:menu];
                 if (itemIndex < 1 || itemIndex > menu.numberOfItems) {

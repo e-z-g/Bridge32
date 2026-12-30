@@ -827,6 +827,25 @@ B32_THUNK(_ATSFontGetTable) {
     c.ret(kNoErr);
 }
 
+// OSStatus ATSFontGetFileReference(ATSFontRef, FSRef *): the file the face comes from (Mellel).
+B32_THUNK(_ATSFontGetFileReference) {
+    const uint32_t id = c.args.u32();
+    const GuestAddr out = c.args.ptr();
+    NSURL *url = nil;
+    {
+        std::lock_guard guard(fontsLock);
+        if (const Font *font = fontOf(id)) url = [(NSURL *)CTFontDescriptorCopyAttribute(font->descriptor, kCTFontURLAttribute) autorelease];
+    }
+    FSRef file;
+    if (!out || !url.isFileURL || FSPathMakeRef(reinterpret_cast<const UInt8 *>(url.fileSystemRepresentation), &file, nullptr) != noErr)
+        return c.ret(uint32_t(kInvalidFontStatus));
+    c.mem.copyIn(out, &file, sizeof file);
+    c.ret(0);
+}
+// OSStatus ATSFontGetFontFamilyResource(ATSFontRef, ByteCount, void *, ByteCount *): the classic 'FOND' resource, which today's font
+// files have none of.
+B32_THUNK(_ATSFontGetFontFamilyResource) { c.ret(uint32_t(kInvalidFontStatus)); }
+
 // OSStatus ATSFontGetHorizontalMetrics(ATSFontRef, ATSOptionFlags, ATSFontMetrics *): in ems, a 32-bit
 // program's record being a version and fourteen floats (ascent, descent below zero, leading, the average
 // and widest advances, the least side bearings, stem width and height, cap and x heights, the italic angle,

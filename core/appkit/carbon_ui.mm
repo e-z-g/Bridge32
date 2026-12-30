@@ -96,6 +96,8 @@ struct CControl {
     CMenu *menu;
     GuestAddr drawProc;  // a user pane's drawing procedure (SetControlData's kControlUserPaneDrawProcTag)
     NSView *label = nil;  // a dialog's popup's title, or its tab control's frame: hidden and shown with the control
+    std::vector<CControl *> panes = {};  // a nib's tab control's panes, one for each tab, of which the chosen one shows
+    bool holdsControls = false;          // a pane with controls in it, which shows no pixels of its own
     bool ownClass = false;    // made by HIObjectCreate from the program's own class: drawn by its handlers
     std::string hiClass;      // that class's ID
     bool drawQueued = false;  // marked to be drawn (HIViewSetNeedsDisplay), its draw waiting on the main run loop
@@ -399,6 +401,7 @@ GuestAddr mouseEvent(NSView *view, NSEvent *event, uint32_t kind);
 void clickContent(NSView *view, NSEvent *event, GuestAddr target);
 NSView *deepestControlView(NSView *v, NSPoint p);
 void deliverKey(NSView *view, NSEvent *event, uint32_t kind);
+void showTabPane(CControl *control);
 }  // namespace
 
 bool postGoAwayClick(NSWindow *window);
@@ -413,6 +416,10 @@ static void userRaised(NSWindow *ns);
     auto it = controlByView.find(sender);
     if (it == controlByView.end()) return;
     CControl *control = it->second;
+    if (control->kind == Kind::Tabs) {
+        control->value = int32_t(((NSSegmentedControl *)control->view).selectedSegment) + 1;
+        showTabPane(control);
+    }
     if (control->action) Runtime::threadCpu().call(control->action, {control->handle, 0});
     // kEventControlHit to the control (and on to its window and the application), as the Control Manager sends it when a
     // click ends on a control, the part a push button's (10, kControlButtonPart), a check box's (11) or 1; then the
@@ -695,6 +702,35 @@ NSRect rectOf(NSString *text) {
     return NSMakeRect(l, t, r - l, b - t);
 }
 
+CMenu *appMenu(Runtime &rt);
+void readyMenu(NSMenu *menu);
+void runOnMainThread(void (^work)(void));
+// A nib's Apple menu is the application menu: its items come first, and after them the standard ones it has none of (Preferences, Hide,
+// Quit), as Carbon added them. DiskCatalogMaker's and MovieDek's menus ended after About.
+void joinAppleMenu(Call &c, CMenu *apple) {
+    CMenu *standard = appMenu(c.rt);
+    if (standard->menu == apple->menu) return;
+    NSMenu *into = standard->menu;
+    runOnMainThread(^{
+        if (NSMenu *bar = into.supermenu)
+            for (NSMenuItem *item in bar.itemArray)
+                if (item.submenu == into) item.submenu = nil;
+        NSArray<NSMenuItem *> *items = [[apple->menu.itemArray copy] autorelease];
+        for (NSMenuItem *item in items)
+            for (NSMenuItem *old in [[into.itemArray copy] autorelease])
+                if (item.tag && old.tag == item.tag) [into removeItem:old];
+        if (items.lastObject.isSeparatorItem && into.numberOfItems && [into itemAtIndex:0].isSeparatorItem) [into removeItemAtIndex:0];
+        NSInteger at = 0;
+        for (NSMenuItem *item in items) {
+            [[item retain] autorelease];
+            [apple->menu removeItem:item];
+            [into insertItem:item atIndex:at++];
+        }
+        into.title = apple->menu.title;
+        readyMenu(into);
+    });
+    apple->menu = into;
+}
 CMenu *buildMenu(Call &c, NSXMLDocument *doc, NSXMLElement *e) {
     auto *menu = new CMenu;
     menu->handle = newHandle(c);
@@ -725,30 +761,194 @@ CMenu *buildMenu(Call &c, NSXMLDocument *doc, NSXMLElement *e) {
         }
         [menu->menu addItem:item];
     }
+    if ([childText(e, @"name") isEqualToString:@"_NSAppleMenu"]) joinAppleMenu(c, menu);
     return menu;
 }
 
-void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, NSPoint origin, bool compositing);
+void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, NSPoint origin, bool compositing, NSView *into);
+// The control made for each of a nib's objects, by its number in the file, while a window is made from it.
+std::map<std::string, CControl *> nibControls;
 
-void addSubviews(Call &c, NSXMLDocument *doc, NSXMLElement *parent, CWindow *window, NSPoint origin, bool compositing) {
+void addSubviews(Call &c, NSXMLDocument *doc, NSXMLElement *parent, CWindow *window, NSPoint origin, bool compositing, NSView *into) {
     NSXMLElement *subviews = child(parent, @"subviews");
     if (!subviews) return;
     for (NSXMLElement *raw in subviews.children)
-        if ([raw isKindOfClass:[NSXMLElement class]]) addControl(c, doc, resolve(doc, raw), window, origin, compositing);
+        if ([raw isKindOfClass:[NSXMLElement class]]) addControl(c, doc, resolve(doc, raw), window, origin, compositing, into);
+}
+NSArray<NSXMLElement *> *elementsOf(NSXMLElement *e) {
+    NSMutableArray<NSXMLElement *> *found = [NSMutableArray array];
+    for (NSXMLNode *node in e.children)
+        if ([node isKindOfClass:[NSXMLElement class]]) [found addObject:(NSXMLElement *)node];
+    return found;
+}
+bool isTrue(NSXMLElement *e, NSString *key) { return [[childText(e, key) uppercaseString] isEqualToString:@"TRUE"]; }
+// A tab control's pane for the tab chosen, and the others hidden.
+void showTabPane(CControl *control) {
+    for (size_t i = 0; i < control->panes.size(); i++)
+        if (control->panes[i]) ((NSView *)control->panes[i]->view).hidden = int32_t(i + 1) != control->value;
+}
+NSView *pictureItemView(Call &c, const uint8_t *data, NSRect rect);
+void setButtonContent(Call &c, CControl *control, GuestAddr info);
+// The picture a nib gives a control (contentType, as ControlDefinitions.h's ControlContentType, with contentResID): an icon by its
+// creator and type (132), or the resource 'icns' (1), 'cicn' (2) or 'PICT' (3).
+NSImage *nibPicture(Call &c, NSXMLElement *e, int type, NSRect frame) {
+    const int resource = [childText(e, @"contentResID") intValue];
+    if (type == 132) {
+        const uint32_t creator = uint32_t([childText(e, @"creator") ?: childText(e, @"iconCreator") longLongValue]);
+        const uint32_t kind = uint32_t([childText(e, @"iconType") ?: childText(e, @"contentResID") longLongValue]);
+        if (!kind) return nil;
+        const GuestAddr out = c.heap.calloc(1, 4);
+        c.cpu.call(c.rt.thunks().stubFor("_GetIconRef"), {uint32_t(-32768), creator, kind, out});
+        const GuestAddr icon = c.mem.read<uint32_t>(out);
+        c.heap.free(out);
+        return b32::appkit::iconImageSized(icon, std::clamp<double>(std::min(frame.size.width, frame.size.height), 12, 128));
+    }
+    if (type == 1) {
+        std::vector<uint8_t> bytes;
+        if (b32::appkit::resourceBytes('icns', int16_t(resource), bytes))
+            return [[[NSImage alloc] initWithData:[NSData dataWithBytes:bytes.data() length:bytes.size()]] autorelease];
+    }
+    if (type == 2) {
+        const GuestAddr icon = GuestAddr(c.cpu.call(c.rt.thunks().stubFor("_GetCIcon"), {uint32_t(resource & 0xffff)}));
+        NSImage *picture = icon ? b32::appkit::iconPicture(c, icon) : nil;
+        if (icon) c.cpu.call(c.rt.thunks().stubFor("_DisposeCIcon"), {icon});
+        return picture;
+    }
+    if (type == 3) {
+        const uint8_t data[2] = {uint8_t(resource >> 8), uint8_t(resource)};
+        NSView *view = pictureItemView(c, data, frame);
+        return [view isKindOfClass:NSImageView.class] ? ((NSImageView *)view).image : nil;
+    }
+    return nil;
+}
+// A clock control's date as the LongDateRec (DateTimeUtils.h) that its data tag 'date' has: fourteen shorts, the era, the year, month,
+// day, hour, minute and second, the day of the week (Sunday 1), the day and week of the year, and after noon.
+void writeLongDate(Call &c, GuestAddr out, NSDate *date) {
+    NSCalendar *calendar = NSCalendar.currentCalendar;
+    NSDateComponents *d = [calendar components:NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay | NSCalendarUnitHour | NSCalendarUnitMinute |
+                                               NSCalendarUnitSecond | NSCalendarUnitWeekday | NSCalendarUnitWeekOfYear fromDate:date];
+    const int16_t dayOfYear = int16_t([calendar ordinalityOfUnit:NSCalendarUnitDay inUnit:NSCalendarUnitYear forDate:date]);
+    const int16_t fields[14] = {0, int16_t(d.year), int16_t(d.month), int16_t(d.day), int16_t(d.hour), int16_t(d.minute), int16_t(d.second), int16_t(d.weekday),
+                                dayOfYear, int16_t(d.weekOfYear), int16_t(d.hour >= 12), 0, 0, 0};
+    c.mem.writeArray<int16_t>(out, fields, 14);
+}
+NSDate *readLongDate(Call &c, GuestAddr from) {
+    NSDateComponents *d = [[[NSDateComponents alloc] init] autorelease];
+    auto field = [&](uint32_t i) { return NSInteger(c.mem.read<int16_t>(from + i * 2)); };
+    d.year = field(1), d.month = field(2), d.day = field(3), d.hour = field(4), d.minute = field(5), d.second = field(6);
+    return [NSCalendar.currentCalendar dateFromComponents:d];
+}
+// The controls below are those addControl has no longer code for: a view for the class, or nil. MovieDek's Preferences button and its
+// arrows were black places, and its hidden ones showed.
+NSView *simpleNibView(Call &c, NSXMLElement *e, NSString *cls, NSRect frame, NSString *title, CControl *control) {
+    const int type = [childText(e, @"contentType") intValue];
+    if ([cls isEqualToString:@"IBCarbonBevelButton"] || [cls isEqualToString:@"IBCarbonRoundButton"]) {
+        control->kind = Kind::Button;
+        const bool round = [cls isEqualToString:@"IBCarbonRoundButton"];
+        NSButton *button = [NSButton buttonWithTitle:round ? @"" : title ?: @"" target:responder() action:@selector(fire:)];
+        button.bezelStyle = round ? NSBezelStyleCircular : isTrue(e, @"rounded") ? NSBezelStyleFlexiblePush : NSBezelStyleSmallSquare;
+        button.frame = frame;
+        if (NSImage *picture = type ? nibPicture(c, e, type, NSInsetRect(frame, 4, 4)) : nil) {
+            button.image = picture;
+            button.imageScaling = NSImageScaleProportionallyDown;
+            button.imagePosition = button.title.length ? NSImageLeft : NSImageOnly;
+        }
+        return button;
+    }
+    if ([cls isEqualToString:@"IBCarbonPicture"] || [cls isEqualToString:@"IBCarbonIcon"]) {
+        control->kind = Kind::Image;
+        NSImageView *view = [[[NSImageView alloc] initWithFrame:frame] autorelease];
+        view.image = nibPicture(c, e, [cls isEqualToString:@"IBCarbonPicture"] ? 3 : type, frame);
+        view.imageScaling = [cls isEqualToString:@"IBCarbonPicture"] ? NSImageScaleAxesIndependently : NSImageScaleProportionallyUpOrDown;
+        return view;
+    }
+    if ([cls isEqualToString:@"IBCarbonImageWell"]) {
+        control->kind = Kind::Image;
+        NSImageView *view = [[[NSImageView alloc] initWithFrame:frame] autorelease];
+        view.imageFrameStyle = NSImageFrameGrayBezel;
+        view.imageScaling = NSImageScaleProportionallyDown;
+        if (type) view.image = nibPicture(c, e, type, frame);
+        return view;
+    }
+    if ([cls isEqualToString:@"IBCarbonRadioButton"] || [cls isEqualToString:@"IBCarbonTriangle"]) {
+        control->kind = Kind::CheckBox;
+        const bool triangle = [cls isEqualToString:@"IBCarbonTriangle"];
+        if (childText(e, @"initialState")) control->value = [childText(e, @"initialState") intValue] != 0;
+        if (childText(e, @"collapsed")) control->value = !isTrue(e, @"collapsed");
+        NSButton *button = triangle ? [NSButton buttonWithTitle:@"" target:responder() action:@selector(fire:)]
+                                    : [NSButton radioButtonWithTitle:title ?: @"" target:responder() action:@selector(fire:)];
+        if (triangle) {
+            button.bezelStyle = NSBezelStyleDisclosure;
+            [button setButtonType:NSButtonTypePushOnPushOff];
+        }
+        button.frame = frame;
+        button.state = control->value ? NSControlStateValueOn : NSControlStateValueOff;
+        return button;
+    }
+    if ([cls isEqualToString:@"IBCarbonChasingArrows"]) {
+        control->kind = Kind::Bar;
+        NSProgressIndicator *arrows = [[[NSProgressIndicator alloc] initWithFrame:frame] autorelease];
+        arrows.style = NSProgressIndicatorStyleSpinning;
+        if (frame.size.height < 24) arrows.controlSize = NSControlSizeSmall;
+        arrows.indeterminate = YES;
+        [arrows startAnimation:nil];
+        return arrows;
+    }
+    if ([cls isEqualToString:@"IBCarbonClockDate"]) {  // clockType: the time (0), with seconds (1), the date (2), the month and year (3)
+        control->kind = Kind::Image;
+        const int kind = [childText(e, @"clockType") intValue];
+        NSDatePicker *picker = [[[NSDatePicker alloc] initWithFrame:frame] autorelease];
+        picker.datePickerElements = kind == 0 ? NSDatePickerElementFlagHourMinute : kind == 1 ? NSDatePickerElementFlagHourMinuteSecond
+                                    : kind == 3 ? NSDatePickerElementFlagYearMonth : NSDatePickerElementFlagYearMonthDay;
+        picker.dateValue = NSDate.date;
+        picker.target = responder();
+        picker.action = @selector(fire:);
+        return picker;
+    }
+    if ([cls isEqualToString:@"IBCarbonComboBox"] || [cls isEqualToString:@"IBCarbonSearchField"]) {
+        control->kind = Kind::EditText;
+        if ([cls isEqualToString:@"IBCarbonSearchField"]) {
+            NSSearchField *field = [[[NSSearchField alloc] initWithFrame:frame] autorelease];
+            field.placeholderString = childText(e, @"descriptiveText");
+            field.target = responder();
+            field.action = @selector(fire:);
+            return field;
+        }
+        NSComboBox *box = [[[NSComboBox alloc] initWithFrame:frame] autorelease];
+        for (NSXMLElement *entry in child(e, @"list").children)
+            if ([entry isKindOfClass:[NSXMLElement class]]) [box addItemWithObjectValue:entry.stringValue ?: @""];
+        box.stringValue = title ?: @"";
+        return box;
+    }
+    return nil;
 }
 
 NSTextField *makeLabel(NSString *text, NSRect frame, BOOL small) {
     NSTextField *label = [NSTextField wrappingLabelWithString:text ?: @""];
-    label.frame = frame;
     if (small) label.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    // One line's room: as wide as the text needs, where a word that does not fit would go to a second line, unseen.
+    if (frame.size.height < 2 * (label.font.ascender - label.font.descender)) {
+        label.usesSingleLineMode = YES;
+        const CGFloat needed = std::ceil([label.stringValue sizeWithAttributes:@{NSFontAttributeName : label.font}].width) + 4;
+        if (needed > frame.size.width && needed < frame.size.width + 12) frame.size.width = needed;
+    }
+    label.frame = frame;
     return label;
 }
 
-void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, NSPoint origin, bool compositing) {
+// into: the view that holds this one, the window's content or a pane with controls in it, which hides them with itself.
+void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, NSPoint origin, bool compositing, NSView *into) {
     NSString *cls = [e attributeForName:@"class"].stringValue;
     NSRect bounds = rectOf(childText(e, @"bounds"));
     NSRect frame = bounds;
     if (compositing) frame = NSOffsetRect(bounds, origin.x, origin.y);
+    // viewFrame (x, y, width, height) is from the holding view's corner, and bounds in the same file from the window's (Fetch).
+    if (NSString *own = compositing ? childText(e, @"viewFrame") : nil) {
+        double x = 0, y = 0, width = 0, height = 0;
+        if (sscanf(own.UTF8String, "%lf %lf %lf %lf", &x, &y, &width, &height) == 4) frame = NSMakeRect(origin.x + x, origin.y + y, width, height);
+    }
+    const NSRect inWindow = frame;
+    if (into != window->content) frame = [into convertRect:frame fromView:window->content];
     NSString *title = childText(e, @"title");
 
     auto *control = new CControl{};
@@ -760,11 +960,41 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
     control->command = childText(e, @"command") ? fourCC(childText(e, @"command")) : 0;
     control->value = [childText(e, @"initialValue") intValue];
     control->minimum = [childText(e, @"minimumValue") intValue];
-    control->maximum = childText(e, @"maximumValue") ? [childText(e, @"maximumValue") intValue] : 1;
+    // A maximum left out is Interface Builder's default: 100 for a control with a range (MovieDek's scale, from 1 at 100 percent).
+    const bool ranged = [@[@"IBCarbonSlider", @"IBCarbonProgressBar", @"IBCarbonRelevanceBar", @"IBCarbonLittleArrows"] containsObject:cls];
+    control->maximum = childText(e, @"maximumValue") ? [childText(e, @"maximumValue") intValue] : ranged ? 100 : 1;
     bool isSmall = [[childText(e, @"small") uppercaseString] isEqualToString:@"TRUE"];
 
-    NSView *view = nil;
-    if ([cls isEqualToString:@"IBCarbonButton"]) {
+    NSView *view = simpleNibView(c, e, cls, frame, title, control);
+    if (view) {
+    } else if ([cls isEqualToString:@"IBCarbonTab"]) {
+        // The tabs across the top and a box under them, as CreateTabsControl's. tabItems has a dictionary for each tab, a flat list of
+        // names and values.
+        control->kind = Kind::Tabs;
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        for (NSXMLElement *item in child(e, @"tabItems").children) {
+            if (![item isKindOfClass:[NSXMLElement class]]) continue;
+            NSString *name = @"";
+            NSArray<NSXMLElement *> *parts = elementsOf(item);
+            for (NSUInteger i = 0; i + 1 < parts.count; i++)
+                if ([parts[i].stringValue isEqualToString:@"tabName"]) name = parts[i + 1].stringValue ?: @"";
+            [names addObject:name];
+        }
+        NSBox *box = [[[NSBox alloc] initWithFrame:NSMakeRect(frame.origin.x, frame.origin.y + 11, frame.size.width,
+                                                              std::max<CGFloat>(frame.size.height - 11, 0))] autorelease];
+        box.titlePosition = NSNoTitle;
+        [into addSubview:box];
+        NSSegmentedControl *tabs = [NSSegmentedControl segmentedControlWithLabels:names trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                           target:responder() action:@selector(fire:)];
+        [tabs sizeToFit];
+        const NSSize size = tabs.frame.size;
+        tabs.frame = NSMakeRect(NSMidX(frame) - size.width / 2, frame.origin.y, size.width, size.height);
+        if (names.count) tabs.selectedSegment = 0;
+        control->label = box;
+        control->value = control->minimum = 1;
+        control->maximum = int32_t(names.count);
+        view = tabs;
+    } else if ([cls isEqualToString:@"IBCarbonButton"]) {
         control->kind = Kind::Button;
         NSButton *button = [NSButton buttonWithTitle:title ?: @"" target:responder() action:@selector(fire:)];
         button.frame = NSInsetRect(frame, -6, -5);
@@ -772,17 +1002,21 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
         view = button;
     } else if ([cls isEqualToString:@"IBCarbonCheckBox"]) {
         control->kind = Kind::CheckBox;
+        if (childText(e, @"initialState")) control->value = [childText(e, @"initialState") intValue] != 0;
         NSButton *box = [NSButton checkboxWithTitle:title ?: @"" target:responder() action:@selector(fire:)];
         box.frame = frame;
         box.state = control->value ? NSControlStateValueOn : NSControlStateValueOff;
         view = box;
     } else if ([cls isEqualToString:@"IBCarbonStaticText"]) {
+        // AppKit keeps 2 points clear at each side of a label's text, and Carbon none: "KB" in 16 points was "K".
         control->kind = Kind::StaticText;
-        view = makeLabel(title, frame, isSmall);
+        view = makeLabel(title, NSInsetRect(frame, -2, 0), isSmall || [childText(e, @"controlSize") intValue] == 1);
+        if (const int side = [childText(e, @"justification") intValue]) ((NSTextField *)view).alignment = side == 1 ? NSTextAlignmentCenter : NSTextAlignmentRight;
     } else if ([cls isEqualToString:@"IBCarbonEditText"]) {
         control->kind = Kind::EditText;
+        // The bounds are the text's, and Carbon draws the frame 3 points outside them.
         NSTextField *field = [NSTextField textFieldWithString:title ?: @""];
-        field.frame = frame;
+        field.frame = NSInsetRect(frame, -3, -3);
         view = field;
     } else if ([cls isEqualToString:@"IBCarbonPopupButton"]) {
         control->kind = Kind::Popup;
@@ -791,7 +1025,7 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
         if (title.length) {
             CGFloat width = [title sizeWithAttributes:@{NSFontAttributeName : [NSFont systemFontOfSize:NSFont.systemFontSize]}].width + 8;
             NSTextField *label = makeLabel(title, NSMakeRect(frame.origin.x, frame.origin.y + 2, width, frame.size.height), NO);
-            [window->content addSubview:label];
+            [into addSubview:label];
             popupFrame.origin.x += width;
             popupFrame.size.width -= width;
         }
@@ -807,6 +1041,9 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
             popup.target = responder();
             popup.action = @selector(fire:);
             for (NSMenuItem *item in menu->menu.itemArray) { item.action = @selector(fire:); item.target = popup; item.action = nil; }
+            // Numbered from 1, and left out for the first.
+            const NSInteger chosen = [childText(e, @"selectedItem") integerValue];
+            if (chosen >= 1 && chosen <= popup.numberOfItems) [popup selectItemAtIndex:chosen - 1];
         }
         view = popup;
     } else if ([cls isEqualToString:@"IBCarbonRadioGroup"]) {
@@ -922,15 +1159,44 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
         image.imageScaling = NSImageScaleAxesIndependently;
         view = image;
     } else {
-        control->kind = [cls isEqualToString:@"IBCarbonIcon"] ? Kind::Image : Kind::Pane;
-        view = [[B32CarbonPane alloc] initWithFrame:frame];
+        // The program draws in a user pane, a custom control and an HIView of its own. Another class (a scroll bar, a clock) is an empty
+        // place: as a pane it showed the screen's pixels, black.
+        const bool drawn = [cls isEqualToString:@"IBCarbonUserPane"] || [cls isEqualToString:@"IBCarbonCustom"] || [cls isEqualToString:@"IBCarbonHIView"];
+        control->kind = drawn ? Kind::Pane : Kind::Image;
+        if (!drawn) log("nib: a control of class %s is left empty", cls.UTF8String);
+        control->holdsControls = [cls isEqualToString:@"IBCarbonUserPane"] && child(e, @"subviews").childCount > 0;
+        view = control->holdsControls ? [[B32CarbonUserPane alloc] initWithFrame:frame] : [[B32CarbonPane alloc] initWithFrame:frame];
     }
     control->view = view;
-    [window->content addSubview:view];
+    if ([view isKindOfClass:NSControl.class]) {
+        if ([childText(e, @"controlSize") intValue] == 1) {
+            ((NSControl *)view).controlSize = NSControlSizeSmall;
+            ((NSControl *)view).font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+        }
+        if ([[childText(e, @"enabled") uppercaseString] isEqualToString:@"FALSE"]) ((NSControl *)view).enabled = NO;
+    }
+    if (isTrue(e, @"hidden")) view.hidden = YES, control->label.hidden = YES;
+    [into addSubview:view];
     controlByView[view] = control;
     controls[control->handle] = control;
     window->controls.push_back(control);
-    addSubviews(c, doc, e, window, compositing ? frame.origin : origin, compositing);
+    if (NSString *number = [e attributeForName:@"id"].stringValue) nibControls[number.UTF8String] = control;
+    addSubviews(c, doc, e, window, compositing ? inWindow.origin : origin, compositing, control->holdsControls ? view : into);
+    if (control->kind == Kind::Tabs) {
+        for (NSXMLElement *item in child(e, @"tabItems").children) {
+            if (![item isKindOfClass:[NSXMLElement class]]) continue;
+            CControl *pane = nullptr;
+            NSArray<NSXMLElement *> *parts = elementsOf(item);
+            for (NSUInteger i = 0; i + 1 < parts.count; i++) {
+                if (![parts[i].stringValue isEqualToString:@"userPane"]) continue;
+                NSXMLElement *named = parts[i + 1];
+                NSString *number = [named attributeForName:@"idRef"].stringValue ?: [named attributeForName:@"id"].stringValue;
+                if (auto it = nibControls.find(number.UTF8String ?: ""); it != nibControls.end()) pane = it->second;
+            }
+            control->panes.push_back(pane);
+        }
+        showTabPane(control);
+    }
 }
 
 // The window's buttons as its class allows them (the Window Manager reference, Window Attributes): a close and a
@@ -1160,8 +1426,9 @@ void showWindowPixels(Runtime &rt, CWindow *w) {
             // Each user pane shows its part of the pixels (its frame is in the content view's flipped coordinates,
             // the picture's start at the content's place on the screen less what the screen's edge cut off).
             for (CControl *control : w->controls) {
-                if (control->kind != Kind::Pane) continue;
-                NSRect f = NSOffsetRect(((NSView *)control->view).frame, -(l - wl), -(t - wt));
+                if (control->kind != Kind::Pane || (control->holdsControls && !control->drawProc)) continue;
+                NSView *pane = (NSView *)control->view;
+                NSRect f = NSOffsetRect(pane.superview ? [pane.superview convertRect:pane.frame toView:w->content] : pane.frame, -(l - wl), -(t - wt));
                 CGImageRef part = CGImageCreateWithImageInRect(image, NSRectToCGRect(f));
                 if (part) showIn((NSView *)control->view, part);
                 CGImageRelease(part);
@@ -1318,6 +1585,9 @@ bool isPictureWindow(NSSize size) {
 void moveAllWindowsBy(CGFloat dx, CGFloat dy, NSWindow *except);
 // A sheet is part of its parent's window: it neither places the desk nor gets a title bar.
 NSWindow *makeNSWindow(NSRect contentRect, NSWindowStyleMask style, bool sheet = false) {
+    // A window made small and then sized is one too, once it shows: the desk moved under DiskCatalogMaker's catalog as its Find window came.
+    if (windowedMode() && !deskPlaced)
+        for (auto &[handle, w] : windows) deskPlaced = deskPlaced || (w->window.visible && isPictureWindow(w->content.bounds.size));
     if (windowedMode() && !deskPlaced && !sheet && isPictureWindow(contentRect.size)) {
         // The desk so that this window's content is in the middle of the screen's room for windows, its title bar
         // included.
@@ -2179,10 +2449,13 @@ B32_THUNK(_CreateWindowFromNib) {
     // A nib's window has the standard handler: Xcode's Carbon template shows one and runs the event loop with no more,
     // and a nib has no setting for it. Pac the Man X's window draws in kEventWindowDrawContent alone.
     window->standardHandler = true;
-    if (NSXMLElement *root = child(e, @"rootControl")) addSubviews(c, doc, resolve(doc, root), window, NSZeroPoint, compositing);
+    nibControls.clear();
+    if (NSXMLElement *root = child(e, @"rootControl")) addSubviews(c, doc, resolve(doc, root), window, NSZeroPoint, compositing, window->content);
     for (CControl *control : window->controls)
         if (control->kind != Kind::Pane && control->kind != Kind::Image) window->panesOnly = true;
+    programMoving = true;  // not a drag, which takes the desk and the other windows along (B32_WINDOWED)
     [ns center];
+    programMoving = false;
     c.mem.write<uint32_t>(out, window->handle);
     c.ret(0);
 }
@@ -4553,6 +4826,13 @@ B32_THUNK(_PMSessionGetGraphicsContext) {
     if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
     c.ret(128);
 }
+B32_THUNK(_PMSessionGetCGGraphicsContext) {
+    c.args.ptr();
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(128);
+}
+B32_THUNK(_PMSessionBeginCGDocument) { c.ret(128); }
+B32_THUNK(_PMCopyPageFormat) { c.ret(0); }
 B32_THUNK(_PMSessionBeginDocumentNoDialog) { c.ret(128); }
 B32_THUNK(_PMSessionBeginPageNoDialog) { c.ret(128); }
 B32_THUNK(_PMSessionEndPageNoDialog) { c.ret(0); }
@@ -4801,6 +5081,7 @@ void applyValue(CControl *control) {
     case Kind::Tabs:
         if (control->value >= 1 && control->value <= NSInteger(((NSSegmentedControl *)control->view).segmentCount))
             ((NSSegmentedControl *)control->view).selectedSegment = control->value - 1;
+        showTabPane(control);
         break;
     case Kind::Slider: ((NSSlider *)control->view).intValue = control->value; break;
     case Kind::Bar: ((NSProgressIndicator *)control->view).doubleValue = control->value; break;
@@ -5708,7 +5989,13 @@ B32_THUNK(_GetControlBounds) {
     CControl *control = controlOf(handle);
     GuestAddr out = c.args.ptr();
     int top, left, bottom, right;
-    if (control) writeRect(c, out, ((NSView *)control->view).frame);
+    if (control) {
+        // From the window's corner, unless the window is compositing: then from the holding view's.
+        NSView *view = (NSView *)control->view;
+        const bool within = control->window && !control->window->compositing && view.superview && view.superview != control->window->content &&
+                            [view isDescendantOf:control->window->content];
+        writeRect(c, out, within ? [view.superview convertRect:view.frame toView:control->window->content] : view.frame);
+    }
     else if (out && b32::appkit::classicControlRect(c, handle, top, left, bottom, right)) {
         const int16_t fields[4] = {int16_t(top), int16_t(left), int16_t(bottom), int16_t(right)};
         c.mem.writeArray<int16_t>(out, fields, 4);
@@ -5917,6 +6204,8 @@ B32_THUNK(_SetControlData) {
         else if (tag == kTextTag) text = [[[NSString alloc] initWithBytes:c.mem.ptr<char>(data) length:size encoding:NSMacOSRomanStringEncoding] autorelease];
         if (text) ((NSTextField *)control->view).stringValue = text;
     }
+    if (control && data && tag == fourCC("date") && size >= 28 && [control->view isKindOfClass:NSDatePicker.class])
+        if (NSDate *date = readLongDate(c, data)) runOnMainThread(^{ ((NSDatePicker *)control->view).dateValue = date; });
     // kControlFontStyleTag (Addition's box for the player's name).
     if (tag == fourCC("font") && data && size >= 24) applyFontStyle(c, control, data);
     // A user pane's drawing procedure, called as the window is shown (DrawUserPanes).
@@ -6074,6 +6363,13 @@ B32_THUNK(_GetControlData) {
     if (control && control->kind == Kind::Popup && (tag == fourCC("mhan") || tag == fourCC("omrf"))) {
         if (out && size >= 4) c.mem.write<uint32_t>(out, control->menu ? control->menu->handle : 0);
         if (actual) c.mem.write<uint32_t>(actual, 4);
+        return c.ret(0);
+    }
+    if (control && tag == fourCC("date") && [control->view isKindOfClass:NSDatePicker.class]) {
+        __block NSDate *date = nil;
+        runOnMainThread(^{ date = [((NSDatePicker *)control->view).dateValue retain]; });
+        if (out && size >= 28) writeLongDate(c, out, [date autorelease]);
+        if (actual) c.mem.write<uint32_t>(actual, 28);
         return c.ret(0);
     }
     // A text field's text, or an HITextView's (Lazarus's memo asks its HITextView for kControlEditTextCFStringTag).
@@ -6523,7 +6819,8 @@ int16_t menuIdOf(GuestAddr handle) {
 CMenu *applicationMenu = nullptr;
 CMenu *appMenu(Runtime &rt) {
     if (applicationMenu) return applicationMenu;
-    NSString *name = NSProcessInfo.processInfo.processName;
+    id bundleName = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"];
+    NSString *name = [bundleName isKindOfClass:NSString.class] && [bundleName length] ? bundleName : NSProcessInfo.processInfo.processName;
     auto *menu = new CMenu;
     __block NSMenu *built = nil;
     runOnMainThread(^{
@@ -6623,6 +6920,7 @@ B32MenuBarTarget *menuBarTarget() {
     static B32MenuBarTarget *target = [[B32MenuBarTarget alloc] init];
     return target;
 }
+void readyMenu(NSMenu *menu) { [menuBarTarget() menuNeedsUpdate:menu]; }
 void showMenuBar() {
     appMenu(runtime());
     std::vector<CMenu *> shown;
@@ -6646,7 +6944,7 @@ void showMenuBar() {
             // A menu is one item's submenu at a time: one inserted twice goes in once, and one that is still another
             // menu's submenu (REALbasic's, Turing Time) is taken from there ("Menu to be set as submenu is already a
             // submenu of some menu").
-            if ([placed containsObject:menu->menu]) continue;
+            if ([placed containsObject:menu->menu] || menu->menu == application) continue;
             [placed addObject:menu->menu];
             if (NSMenu *owner = menu->menu.supermenu)
                 for (NSMenuItem *item in owner.itemArray)
