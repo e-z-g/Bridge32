@@ -209,6 +209,12 @@ uint32_t carbonControlFromResource(Call &c, uint32_t window, int top, int left, 
 bool resourceFlipper(uint32_t type, uint32_t &proc, uint32_t &refcon);
 // After TrackControl's click in a classic control ends on a part: kEventControlHit to the control's event target, and
 // when nothing handles it and the control has a command ID, kEventCommandProcess (carbon_ui.mm).
+// A control that is an AppKit view, for HandleControlClick and TrackControl: the part a press in it has (0 for no such control, -1
+// when AppKit has already followed the press), whether a point of its window's content is in it, and its look while pressed.
+int viewControlPart(Call &c, GuestAddr control);
+bool viewControlContains(GuestAddr control, int v, int h);
+void viewControlPressed(GuestAddr control, bool pressed);
+void viewControlReleased(GuestAddr control);  // inside: a control made with autoToggle changes its value
 void classicControlHit(Call &c, GuestAddr control, int part);
 // A Carbon control's reference (GetControlReference, SetControlReference): false when the handle is not one, which
 // leaves a classic control's record to classicui.mm. A Carbon control has no record behind its handle (carbon_ui.mm).

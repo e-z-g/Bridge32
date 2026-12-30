@@ -1900,6 +1900,41 @@ B32_THUNK(_QTMakeTime) {
     c.mem.write<uint32_t>(out + 8, scale);
     c.mem.write<uint32_t>(out + 12, 0);
 }
+// QTTime QTTimeDecrement(QTTime, QTTime), QTTimeIncrement: in the first's scale. QTTimeRange QTMakeTimeRange(QTTime, QTTime): the two,
+// one after the other. NSString *QTStringForOSType(OSType), OSType QTOSTypeForString(NSString *) (Poser).
+namespace {
+void addTimes(Call &c, int sign) {
+    StructResult out(c, 16);
+    int64_t value[2];
+    int32_t scale[2];
+    uint32_t flags[2];
+    for (int i = 0; i < 2; i++) value[i] = int64_t(c.args.u64()), scale[i] = c.args.i32(), flags[i] = c.args.u32();
+    const int64_t second = scale[1] ? llround(double(value[1]) * scale[0] / scale[1]) : 0;
+    c.mem.write<uint64_t>(out, uint64_t(value[0] + sign * second));
+    c.mem.write<int32_t>(out + 8, scale[0]);
+    c.mem.write<uint32_t>(out + 12, flags[0]);
+}
+}  // namespace
+B32_THUNK(_QTTimeDecrement) { addTimes(c, -1); }
+B32_THUNK(_QTTimeIncrement) { addTimes(c, 1); }
+B32_THUNK(_QTMakeTimeRange) {
+    StructResult out(c, 32);
+    for (uint32_t i = 0; i < 32; i += 4) c.mem.write<uint32_t>(out + i, c.args.u32());
+}
+B32_THUNK(_QTStringForOSType) {
+    const uint32_t type = c.args.u32();
+    const char text[5] = {char(type >> 24), char(type >> 16), char(type >> 8), char(type), 0};
+    c.ret(c.rt.bridge().toGuest([[[NSString alloc] initWithBytes:text length:4 encoding:NSMacOSRomanStringEncoding] autorelease]));
+}
+B32_THUNK(_QTOSTypeForString) {
+    NSString *text = c.rt.bridge().toHost(c.args.ptr());
+    NSData *bytes = [text isKindOfClass:NSString.class] ? [text dataUsingEncoding:NSMacOSRomanStringEncoding] : nil;
+    const auto *b = static_cast<const uint8_t *>(bytes.bytes);
+    c.ret(bytes.length >= 4 ? uint32_t(b[0]) << 24 | uint32_t(b[1]) << 16 | uint32_t(b[2]) << 8 | b[3] : 0);
+}
+B32_DATA(_QTZeroTime, 16) {
+    for (uint32_t i = 0; i < 16; i += 4) rt.mem().write<uint32_t>(addr + i, i == 8 ? 600 : 0);
+}
 // NSComparisonResult QTTimeCompare(QTTime, QTTime): both by value, 16 bytes each; compared as seconds, an
 // indefinite time (flags bit 0) after every other.
 B32_THUNK(_QTTimeCompare) {

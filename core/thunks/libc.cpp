@@ -169,6 +169,9 @@ B32_THUNK(_strtol) {
     if (endptr) c.mem.write<uint32_t>(endptr, str + GuestAddr(end - s));
     c.ret(uint32_t(int32_t(std::clamp<long long>(value, INT32_MIN, INT32_MAX))));
 }
+B32_THUNK(_strtol_l) { thunk__strtol(c); }  // with a locale_t after the base, which changes nothing for the digits
+static void thunk__strtoul(Call &c);
+B32_THUNK(_strtoul_l) { thunk__strtoul(c); }
 B32_THUNK(_strtoul) {
     GuestAddr str = c.args.ptr(), endptr = c.args.ptr();
     int base = c.args.i32();
@@ -370,6 +373,25 @@ B32_THUNK(_strcasestr) {
     c.ret(guestPtr(c, s, hostPtr(c, s), ::strcasestr(hostPtr(c, s), find)));
 }
 // char *strtok_r(char *str, const char *sep, char **last): *last is a guest pointer.
+// wchar_t *wcstok(wchar_t *, const wchar_t *separators, wchar_t **last): a wchar_t is 4 bytes in both.
+B32_THUNK(_wcstok) {
+    GuestAddr str = c.args.ptr(), separators = c.args.ptr(), last = c.args.ptr();
+    GuestAddr at = str ? str : last ? c.mem.read<uint32_t>(last) : 0;
+    if (!at || !last) return c.ret(0);
+    auto isSeparator = [&](uint32_t ch) {
+        for (GuestAddr s = separators; uint32_t one = c.mem.read<uint32_t>(s); s += 4)
+            if (one == ch) return true;
+        return false;
+    };
+    while (c.mem.read<uint32_t>(at) && isSeparator(c.mem.read<uint32_t>(at))) at += 4;
+    if (!c.mem.read<uint32_t>(at)) return c.mem.write<uint32_t>(last, 0), c.ret(0);
+    const GuestAddr token = at;
+    while (c.mem.read<uint32_t>(at) && !isSeparator(c.mem.read<uint32_t>(at))) at += 4;
+    if (c.mem.read<uint32_t>(at)) c.mem.write<uint32_t>(at, 0), at += 4;
+    else at = 0;
+    c.mem.write<uint32_t>(last, at);
+    c.ret(token);
+}
 B32_THUNK(_strtok_r) {
     GuestAddr str = c.args.ptr();
     const char *sep = c.mem.cstr(c.args.ptr());

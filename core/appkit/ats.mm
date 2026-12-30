@@ -1205,6 +1205,18 @@ B32_THUNK(_ATSUCopyLayoutControls) {
     c.ret(kNoErr);
 }
 B32_THUNK(_ATSUSetTransientFontMatching) { c.ret(kNoErr); }
+// OSStatus ATSUCreateFontFallbacks(ATSUFontFallbacks *), ATSUSetObjFontFallbacks(ATSUFontFallbacks, ItemCount, const ATSUFontID *,
+// ATSUFontFallbackMethod), ATSUDisposeFontFallbacks(ATSUFontFallbacks): CoreText finds the font for a character the style's font has
+// not, whatever order a program gives (Praat).
+B32_THUNK(_ATSUCreateFontFallbacks) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, c.heap.calloc(1, 16));
+    c.ret(kNoErr);
+}
+B32_THUNK(_ATSUSetObjFontFallbacks) { c.ret(kNoErr); }
+B32_THUNK(_ATSUDisposeFontFallbacks) {
+    if (GuestAddr made = c.args.ptr()) c.heap.free(made);
+    c.ret(kNoErr);
+}
 // OSStatus ATSUCreateAndCopyStyle(ATSUStyle, ATSUStyle *)
 B32_THUNK(_ATSUCreateAndCopyStyle) {
     uint32_t from = c.args.u32();

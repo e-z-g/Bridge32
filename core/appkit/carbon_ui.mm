@@ -96,6 +96,7 @@ struct CControl {
     CMenu *menu;
     GuestAddr drawProc;  // a user pane's drawing procedure (SetControlData's kControlUserPaneDrawProcTag)
     NSView *label = nil;  // a dialog's popup's title, or its tab control's frame: hidden and shown with the control
+    bool autoToggles = true;             // a check box's value changes with a press (CreateCheckBoxControl's autoToggle)
     std::vector<CControl *> panes = {};  // a nib's tab control's panes, one for each tab, of which the chosen one shows
     bool holdsControls = false;          // a pane with controls in it, which shows no pixels of its own
     bool ownClass = false;    // made by HIObjectCreate from the program's own class: drawn by its handlers
@@ -3288,6 +3289,13 @@ B32_THUNK(_FrontWindow) {
     }
 #endif
     CWindow *front = nullptr;
+    // With no key window, as while another program is the active one, the first shown in the program's order (Praat selects the window a
+    // press is in until it is the front one).
+    if (!NSApp.keyWindow) {
+        std::lock_guard guard(windowOrderLock);
+        for (CWindow *w : windowOrder)
+            if (w->window.visible && !w->overlay) return c.ret(w->handle);
+    }
     for (auto &[handle, window] : windows) {
         if (!window->window.visible) continue;
         if (!front || window->window == NSApp.keyWindow || (!NSApp.keyWindow && window->window == NSApp.mainWindow)) front = window;
@@ -4372,9 +4380,53 @@ void b32::appkit::drawCarbonControls(Call &c, GuestAddr window) {
     drawWindowRect(c, w, all);
     showWindowPixels(c.rt, w);
 }
+namespace { void applyValue(CControl *control); }
+int b32::appkit::viewControlPart(Call &c, GuestAddr handle) {
+    CControl *control = controlOf(handle);
+    if (!control) return 0;
+    NSView *view = control->view;
+    __block int part = 0;
+    runOnMainThread(^{
+        if (!view.window || ([view respondsToSelector:@selector(isEnabled)] && ![(NSControl *)view isEnabled])) return;
+        NSEvent *press = NSApp.currentEvent;
+        switch (control->kind) {
+        case Kind::Button: part = 10; break;    // kControlButtonPart
+        case Kind::CheckBox: part = 11; break;  // kControlCheckBoxPart
+        case Kind::EditText: [view.window makeFirstResponder:view], part = 5; break;
+        case Kind::Popup: [(NSPopUpButton *)view performClick:nil], part = -1; break;
+        case Kind::Slider: case Kind::Arrows: case Kind::Tabs:
+            if (press.type == NSEventTypeLeftMouseDown) [view mouseDown:press];  // returns as the button comes up
+            part = -1;
+            break;
+        default: break;
+        }
+    });
+    return part;
+}
+bool b32::appkit::viewControlContains(GuestAddr handle, int v, int h) {
+    CControl *control = controlOf(handle);
+    if (!control || !control->window) return false;
+    __block bool inside = false;
+    runOnMainThread(^{
+        NSView *view = control->view;
+        inside = view.superview && NSPointInRect([control->window->content convertPoint:NSMakePoint(h, v) toView:view.superview], view.frame);
+    });
+    return inside;
+}
+void b32::appkit::viewControlPressed(GuestAddr handle, bool pressed) {
+    CControl *control = controlOf(handle);
+    if (control && [control->view isKindOfClass:NSButton.class]) runOnMainThread(^{ [(NSButton *)control->view highlight:pressed]; });
+}
+void b32::appkit::viewControlReleased(GuestAddr handle) {
+    CControl *control = controlOf(handle);
+    if (!control || control->kind != Kind::CheckBox || !control->autoToggles) return;
+    control->value = [control->view isKindOfClass:NSButton.class] && ((NSButton *)control->view).state == NSControlStateValueOn ? 0 : 1;
+    applyValue(control);
+}
 void b32::appkit::classicControlHit(Call &c, GuestAddr control, int part) {
     auto it = definedControlTargets.find(control);
-    GuestAddr target = it == definedControlTargets.end() ? 0 : it->second;
+    CControl *view = controlOf(control);
+    GuestAddr target = view ? view->target : it == definedControlTargets.end() ? 0 : it->second;
     int32_t result = kEventNotHandled;
     if (target) {
         GuestAddr event = makeEvent(c.rt, kClassControl, 1);  // kEventControlHit
@@ -4384,7 +4436,7 @@ void b32::appkit::classicControlHit(Call &c, GuestAddr control, int part) {
         result = dispatchTo(event, target);
         releaseEvent(c.rt, event);
     }
-    uint32_t command = b32::appkit::classicControlCommand(control);
+    uint32_t command = view ? view->command : b32::appkit::classicControlCommand(control);
     if (result != kEventNotHandled || !command) return;
     if (!target) {
         CWindow *w = windowOf(b32::appkit::classicControlOwner(c, control));
@@ -9393,6 +9445,7 @@ B32_THUNK(_SetWindowResizeLimits) { c.ret(0); }
 B32_THUNK(_CollapseWindow) { c.ret(0); }
 B32_THUNK(_IsWindowInStandardState) { c.ret(0); }
 B32_THUNK(_ZoomWindowIdeal) { c.ret(0); }
+B32_THUNK(_ZoomWindow) {}
 B32_THUNK(_ChangeMouseTrackingRegion) { c.ret(0); }
 B32_THUNK(_SetApplicationDockTileImage) { c.ret(0); }
 B32_THUNK(_HiliteMenu) {}
@@ -12424,7 +12477,7 @@ void createToggle(Call &c, bool radio) {
     NSRect frame = rect ? readRect(c, rect) : NSZeroRect;
     NSString *title = titleArg(c);
     int32_t value = c.args.i32();
-    c.args.u32();
+    const bool autoToggle = c.args.u32() & 0xff;
     GuestAddr out = c.args.ptr();
     CControl *control = madeControl(c, w, Kind::CheckBox, ^NSView *{
         NSButton *button = radio ? [NSButton radioButtonWithTitle:title target:responder() action:@selector(fire:)]
@@ -12434,6 +12487,7 @@ void createToggle(Call &c, bool radio) {
         return button;
     });
     control->value = value ? 1 : 0;
+    control->autoToggles = autoToggle;
     giveControl(c, out, control);
 }
 }  // namespace

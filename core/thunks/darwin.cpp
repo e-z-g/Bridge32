@@ -1400,6 +1400,15 @@ B32_THUNK(_strnstr) {
 }
 
 // void *bsearch(const void *key, const void *base, size_t n, size_t size, int (*compare)(const void *, const void *))
+// void *lfind(const void *key, const void *base, size_t *count, size_t width, int (*compare)(const void *, const void *))
+B32_THUNK(_lfind) {
+    GuestAddr key = c.args.ptr(), base = c.args.ptr(), count = c.args.ptr();
+    const uint32_t width = c.args.u32();
+    GuestAddr compare = c.args.ptr();
+    for (uint32_t i = 0, n = count ? c.mem.read<uint32_t>(count) : 0; i < n; i++)
+        if (int32_t(c.cpu.call(compare, {key, base + i * width})) == 0) return c.ret(base + i * width);
+    c.ret(0);
+}
 B32_THUNK(_bsearch) {
     GuestAddr key = c.args.ptr(), base = c.args.ptr();
     uint32_t n = c.args.u32(), size = c.args.u32();

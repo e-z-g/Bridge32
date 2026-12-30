@@ -637,6 +637,20 @@ void scheduleInput(NSString *spec) {
             });
             continue;
         }
+        // WTITLE: the window with that title (an underscore for a space) brought to the front, for the presses after it.
+        if ([what hasPrefix:@"W"]) {
+            NSString *title = [[what substringFromIndex:1] stringByReplacingOccurrencesOfString:@"_" withString:@" "];
+            after(when, ^{
+                NSWindow *found = nil;
+                for (NSWindow *w in NSApp.windows)
+                    if (!found && w.visible && [w.title hasPrefix:title]) found = w;
+                log("scripted window '%s'%s", title.UTF8String, found ? "" : ": none by that title");
+                [found makeKeyAndOrderFront:nil];
+                // While another program is the active one no window becomes key, and the notice is posted all the same.
+                if (found && !found.keyWindow) [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:found];
+            });
+            continue;
+        }
         // bTITLE: the button with that title in the input window, an underscore for a space (bRun_Sync), pressed directly.
         if ([what hasPrefix:@"b"]) {
             NSString *title = [[what substringFromIndex:1] stringByReplacingOccurrencesOfString:@"_" withString:@" "];

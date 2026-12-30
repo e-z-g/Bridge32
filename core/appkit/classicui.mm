@@ -1210,12 +1210,32 @@ B32_THUNK(_TestControl) {
     controlPoint(c, ctl, c.args.u32(), v, h);
     c.ret(uint32_t(testControl(c, ctl, v, h)));
 }
+// The press followed in a control that is an AppKit view, until the button comes up: its part when that is inside it. A program that
+// reads events itself is given the press, not the view (Praat's buttons did nothing).
+static int trackView(Call &c, GuestAddr ctl, GuestAddr action) {
+    const int part = b32::appkit::viewControlPart(c, ctl);
+    if (part <= 0) return part < 0 ? 1 : 0;
+    bool inside = true;
+    b32::appkit::viewControlPressed(ctl, true);
+    for (int guard = 0; guard < 1000000 && b32_buttonDown(c); guard++) {
+        int v, h;
+        mouseLocal(c, v, h);
+        if (const bool now = b32::appkit::viewControlContains(ctl, v, h); now != inside) b32::appkit::viewControlPressed(ctl, inside = now);
+        if (pthread_main_np()) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+        else usleep(10000);
+    }
+    b32::appkit::viewControlPressed(ctl, false);
+    if (!inside) return 0;
+    b32::appkit::viewControlReleased(ctl);
+    if (action && action != 0xFFFFFFFFu) c.cpu.call(action, {ctl, uint32_t(part)});
+    return part;
+}
 B32_THUNK(_TrackControl) {
     GuestAddr ctl = c.args.ptr();
     int16_t v, h;
     controlPoint(c, ctl, c.args.u32(), v, h);
     GuestAddr action = c.args.ptr();
-    int part = trackControl(c, ctl, v, h, action);
+    int part = controls.count(ctl) ? trackControl(c, ctl, v, h, action) : trackView(c, ctl, action);
     if (part) b32::appkit::classicControlHit(c, ctl, part);
     if (getenv("B32_TRACE_WINDOWS")) {
         GuestAddr p = controls.count(ctl) ? ctlRec(c, ctl) : 0;
@@ -1232,7 +1252,7 @@ B32_THUNK(_HandleControlClick) {
     controlPoint(c, ctl, c.args.u32(), v, h);
     c.args.u32();  // modifiers
     GuestAddr action = c.args.ptr();
-    int part = controls.count(ctl) ? trackControl(c, ctl, v, h, action) : 0;
+    int part = controls.count(ctl) ? trackControl(c, ctl, v, h, action) : trackView(c, ctl, action);
     if (part) b32::appkit::classicControlHit(c, ctl, part);
     c.ret(uint32_t(part));
 }

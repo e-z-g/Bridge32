@@ -454,6 +454,20 @@ struct PatternInk {
     int mode;
     bool solid;           // every bit on
 };
+// UInt8 LMGetHiliteMode(void), void LMSetHiliteMode(UInt8): with bit 7 (hiliteBit) clear, the next inversion changes the background
+// colour to the highlight colour and back and leaves other pixels alone, and QuickDraw sets the bit again (Imaging With QuickDraw,
+// "The Hilite Mode"). Praat's lists select a row so.
+std::atomic<uint8_t> hiliteMode{0x80};
+constexpr uint32_t kHiliteRGB = 0xB5D5FF;  // LMGetHiliteRGB's
+bool takeHiliteMode() { return !(hiliteMode.fetch_or(0x80) & 0x80); }
+void hiliteSpan(const Surface &s, const PortState &st, int y, int x0, int x1) {
+    const uint32_t back = valueOf(s, rgbOf(st.back)), hilite = valueOf(s, kHiliteRGB);
+    for (int x = x0; x < x1; x++) {
+        const uint32_t rgb = rgbOfValue(s, getRaw(s, x, y)) & 0xFFFFFF;
+        if (rgb == (rgbOfValue(s, back) & 0xFFFFFF)) putRaw(s, x, y, hilite);
+        else if (rgb == (rgbOfValue(s, hilite) & 0xFFFFFF)) putRaw(s, x, y, back);
+    }
+}
 PatternInk inkFor(const Surface &s, const PortState &st, const uint8_t *pattern, int mode) {
     PatternInk ink{pattern, valueOf(s, rgbOf(st.fore)), valueOf(s, rgbOf(st.back)), mode, true};
     for (int i = 0; i < 8; i++) ink.solid = ink.solid && pattern[i] == 0xFF;
@@ -622,6 +636,7 @@ void drawShape(Call &c, Verb verb, Shape shape, Rect16 r, int ow = 0, int oh = 0
     case Verb::Fill: ink = inkFor(s, st, fillPattern ? fillPattern : black, kPatCopy); break;
     }
     // A pixel pattern as the pen paints its pixels in patCopy (other modes take its one-bit form).
+    const bool hilite = verb == Verb::Invert && takeHiliteMode();
     bool penTiles = (verb == Verb::Paint || verb == Verb::Frame) && st.penPixPat && st.penMode == kPatCopy;
     int pw = std::max(1, int(st.penWidth)), ph = std::max(1, int(st.penHeight));
     Rect16 inner{r.top + ph, r.left + pw, r.bottom - ph, r.right - pw};
@@ -634,6 +649,7 @@ void drawShape(Call &c, Verb verb, Shape shape, Rect16 r, int ow = 0, int oh = 0
             forClippedSpans(s, y + s.dy, a + s.dx, y + 1 + s.dy, b + s.dx, [&](int py, int px0, int px1) {
                 if (verb == Verb::Erase && st.backPixPat && tilePixPat(s, st.backPixPat, py, px0, px1)) return;
                 if (penTiles && tilePixPat(s, st.penPixPat, py, px0, px1)) return;
+                if (hilite) return hiliteSpan(s, st, py, px0, px1);
                 inkSpan(s, ink, py, px0, px1);
             });
         };
@@ -669,6 +685,7 @@ void drawRegion(Call &c, Verb verb, const Region &rgn, const uint8_t *fillPatter
     } else {
         ink = inkFor(s, st, st.penPattern, st.penMode);
     }
+    const bool hilite = verb == Verb::Invert && takeHiliteMode();
     auto spansOf = [&](int y, std::vector<int> &out, RegionWalker &walk) {
         out.clear();
         if (rgn.rect) {
@@ -687,6 +704,7 @@ void drawRegion(Call &c, Verb verb, const Region &rgn, const uint8_t *fillPatter
                 forClippedSpans(s, y + s.dy, x0 + s.dx, y + 1 + s.dy, x1 + s.dx, [&](int py, int a, int b) {
                     if (verb == Verb::Erase && st.backPixPat && tilePixPat(s, st.backPixPat, py, a, b)) return;
                     if (verb == Verb::Paint && st.penPixPat && st.penMode == kPatCopy && tilePixPat(s, st.penPixPat, py, a, b)) return;
+                    if (hilite) return hiliteSpan(s, st, py, a, b);
                     inkSpan(s, ink, py, a, b);
                 });
                 continue;
@@ -1425,9 +1443,40 @@ B32_THUNK(_GetCPixel) {
     c.mem.write<uint16_t>(color + 2, uint16_t(((rgb >> 8) & 0xFF) * 0x101));
     c.mem.write<uint16_t>(color + 4, uint16_t((rgb & 0xFF) * 0x101));
 }
+// Boolean GetPixel(short h, short v): whether the current port's pixel is black.
+B32_THUNK(_GetPixel) {
+    int h = int16_t(c.args.u32()), v = int16_t(c.args.u32());
+    Surface s;
+    GuestAddr port = b32::appkit::currentQuickDrawPort();
+    if (!surfaceForPort(c.rt, port, s) || v < s.top || v >= s.bottom || h < s.left || h >= s.right) return c.ret(0);
+    c.ret((rgbOfValue(s, getRaw(s, h, v)) & 0xFFFFFF) == 0 ? 1 : 0);
+}
+// void FrameArc(const Rect *, short startAngle, short arcAngle): the part of the oval in the rect from an angle, clockwise from the
+// top in degrees of the rect, as lines with the pen, which is left where it was (Praat).
+B32_THUNK(_FrameArc) {
+    const Rect16 r = readRect(c.mem, c.args.ptr());
+    const int start = int16_t(c.args.i32()), arc = int16_t(c.args.i32());
+    if (!arc || r.right <= r.left || r.bottom <= r.top) return;
+    const GuestAddr at = c.heap.calloc(1, 4);
+    auto send = [&](const char *name, std::vector<uint32_t> args) { c.cpu.call(c.rt.thunks().stubFor(name), args); };
+    send("_GetPen", {at});
+    const int16_t penV = c.mem.read<int16_t>(at), penH = c.mem.read<int16_t>(at + 2);
+    c.heap.free(at);
+    const double midH = (r.left + r.right - 1) / 2.0, midV = (r.top + r.bottom - 1) / 2.0;
+    const double wide = (r.right - r.left - 1) / 2.0, high = (r.bottom - r.top - 1) / 2.0;
+    const int steps = std::max(1, std::min(360, std::abs(arc)) / 4);
+    for (int i = 0; i <= steps; i++) {
+        const double angle = (start + double(std::clamp(arc, -360, 360)) * i / steps) * M_PI / 180;
+        const int h = int(std::lround(midH + wide * std::sin(angle))), v = int(std::lround(midV - high * std::cos(angle)));
+        send(i ? "_LineTo" : "_MoveTo", {uint32_t(h), uint32_t(v)});
+    }
+    send("_MoveTo", {uint32_t(penH), uint32_t(penV)});
+}
 B32_THUNK(_PaintRect) { drawShape(c, Verb::Paint, Shape::Rect, readRect(c.mem, c.args.ptr())); }
 B32_THUNK(_FrameRect) { drawShape(c, Verb::Frame, Shape::Rect, readRect(c.mem, c.args.ptr())); }
 B32_THUNK(_EraseRect) { drawShape(c, Verb::Erase, Shape::Rect, readRect(c.mem, c.args.ptr())); }
+B32_THUNK(_LMGetHiliteMode) { c.ret(hiliteMode.load()); }
+B32_THUNK(_LMSetHiliteMode) { hiliteMode = uint8_t(c.args.u32()); }
 B32_THUNK(_InvertRect) { drawShape(c, Verb::Invert, Shape::Rect, readRect(c.mem, c.args.ptr())); }
 B32_THUNK(_FillRect) {
     Rect16 r = readRect(c.mem, c.args.ptr());

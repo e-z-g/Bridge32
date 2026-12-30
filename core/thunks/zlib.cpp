@@ -107,6 +107,39 @@ B32_THUNK(_deflateReset) {
     store(c, g, z);
     c.ret(uint32_t(rc));
 }
+// int deflateParams(z_streamp, int level, int strategy), deflateSetDictionary(z_streamp, const Bytef *, uInt), inflateSetDictionary (the
+// same) and inflateSync(z_streamp) (Poser).
+B32_THUNK(_deflateParams) {
+    GuestAddr g = c.args.ptr();
+    const int level = c.args.i32(), strategy = c.args.i32();
+    z_stream *z = hostStream(g);
+    if (!z) return c.ret(uint32_t(Z_STREAM_ERROR));
+    load(c, g, z);
+    int rc = ::deflateParams(z, level, strategy);
+    store(c, g, z);
+    c.ret(uint32_t(rc));
+}
+static void setDictionary(Call &c, int (*set)(z_streamp, const Bytef *, uInt)) {
+    GuestAddr g = c.args.ptr(), dictionary = c.args.ptr();
+    const uInt length = c.args.u32();
+    z_stream *z = hostStream(g);
+    if (!z || !dictionary) return c.ret(uint32_t(Z_STREAM_ERROR));
+    load(c, g, z);
+    int rc = set(z, c.mem.ptr<Bytef>(dictionary), length);
+    store(c, g, z);
+    c.ret(uint32_t(rc));
+}
+B32_THUNK(_deflateSetDictionary) { setDictionary(c, ::deflateSetDictionary); }
+B32_THUNK(_inflateSetDictionary) { setDictionary(c, ::inflateSetDictionary); }
+B32_THUNK(_inflateSync) {
+    GuestAddr g = c.args.ptr();
+    z_stream *z = hostStream(g);
+    if (!z) return c.ret(uint32_t(Z_STREAM_ERROR));
+    load(c, g, z);
+    int rc = ::inflateSync(z);
+    store(c, g, z);
+    c.ret(uint32_t(rc));
+}
 // const char *zError(int): the message, copied to guest memory once per code.
 B32_THUNK(_zError) {
     int code = c.args.i32();
@@ -215,6 +248,11 @@ B32_THUNK(_gzgets) {
     char *got = file && buf && len > 0 ? ::gzgets(file, c.mem.ptr<char>(buf), len) : nullptr;
     c.ret(got ? buf : 0);
 }
+// z_off_t gztell(gzFile)
+B32_THUNK(_gztell) {
+    auto file = (gzFile)b32::hostPointer(c.args.u32());
+    c.ret64(uint64_t(file ? int64_t(::gztell(file)) : -1));
+}
 // z_off_t gzseek(gzFile, z_off_t offset, int whence): the offsets are 64-bit (JEDict).
 B32_THUNK(_gzseek) {
     auto file = (gzFile)b32::hostPointer(c.args.u32());
@@ -233,6 +271,8 @@ const b32::CFunction kGzip[] = {
     {"gzclose", "i:h"},
     {"gzeof", "i:h"},
     {"gzrewind", "i:h"},
+    {"gzflush", "i:hi"},
+    {"gzclearerr", "v:h"},
     {"gzdirect", "i:h"},  // int gzdirect(gzFile): 1 when the file is read as it is, not gzip (libxml2: Bass Cat)
 };
 }  // namespace
