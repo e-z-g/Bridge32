@@ -77,7 +77,11 @@ bool hostCallOnMainThread(id recv, const char *name) {
         b32::Runtime &rt = b32::objc::Bridge::shared()->runtime();
         return rt.guestExports("_osx_bootstrap_ok") || rt.guestExports("_osx_event_mutex");
     }();
-    if (!wanted && !allegro && !mainThreadAfterRefusal.load()) return false;
+    // A list always. AppKit lays it out again as the thread ends, off the main thread, and stops the program with no call left to
+    // make again (ImageShow reloads its list of pictures from the thread that finds them).
+    static Class tableClass = objc_getClass("NSTableView");
+    if (!wanted && !allegro && !mainThreadAfterRefusal.load())
+        return !pthread_main_np() && tableClass && !object_isClass(recv) && [recv isKindOfClass:tableClass];
 #endif
     static Class windowClass = objc_getClass("NSWindow"), viewClass = objc_getClass("NSView");
     return !pthread_main_np() && windowClass && !object_isClass(recv) &&
@@ -132,11 +136,17 @@ uint32_t wordsFor(uint32_t bytes) { return (bytes + 3) / 4; }
 //   layout): Apple's sample OpenGL view, as Clandestiny's MyOpenGLView has it, sizes itself in -reshape with
 //   [self setFrame:[_superview frame]], which read nil and made it 0 x 0, its OpenGL drawing never seen.
 // Whether `host` (the guest object `guest`) has host ivars to mirror. Asked while it's surely alive.
+// By its class alone, with no message: a program's -isKindOfClass: would come back here (iClip).
+[[maybe_unused]] bool isOfClass(id host, Class cls) {
+    for (Class k = object_getClass(host); k && cls; k = class_getSuperclass(k))
+        if (k == cls) return true;
+    return false;
+}
 bool mirrorsHostIvars([[maybe_unused]] Bridge &bridge, [[maybe_unused]] id host, [[maybe_unused]] GuestAddr guest) {
 #if defined(B32_GUEST_MAC)
     static Class textStorage = objc_getClass("NSTextStorage"), view = objc_getClass("NSView");
     if (!host || !guest || object_isClass(host)) return false;
-    uint32_t needs = textStorage && [host isKindOfClass:textStorage] ? 20 : view && [host isKindOfClass:view] ? 52 : 0;
+    const uint32_t needs = isOfClass(host, textStorage) ? 20 : isOfClass(host, view) ? 52 : 0;
     if (!needs) return false;
     ClassInfo *cls = bridge.classOf(guest);
     return cls && cls->isGuest && cls->instanceSize >= needs;
@@ -151,7 +161,7 @@ void mirrorHostIvars([[maybe_unused]] Bridge &bridge, [[maybe_unused]] id host, 
     if (mirroring) return;
     mirroring = true;
     static Class view = objc_getClass("NSView");
-    if (view && [host isKindOfClass:view]) {
+    if (isOfClass(host, view)) {
         auto own = [](const char *name) { return method_getImplementation(class_getInstanceMethod(view, sel_registerName(name))); };
         static IMP frame = own("frame"), bounds = own("bounds"), superview = own("superview"), window = own("window");
         GuestMemory &mem = bridge.runtime().mem();

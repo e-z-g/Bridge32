@@ -392,6 +392,26 @@ B32_THUNK(_CTLineGetImageBounds) {
     const float f[4] = {float(r.origin.x), float(r.origin.y), float(r.size.width), float(r.size.height)};
     c.mem.writeArray<float>(out, f, 4);
 }
+// CFTypeID CTLineGetTypeID(void), CTTypesetterGetTypeID(void). CTLineRef CTLineCreateJustifiedLine(CTLineRef, CGFloat factor, double
+// width), double CTLineGetPenOffsetForFlush(CTLineRef, CGFloat factor, double width), double CTLineGetTrailingWhitespaceWidth(CTLineRef)
+// (iClip).
+B32_THUNK(_CTLineGetTypeID) { c.ret(uint32_t(CTLineGetTypeID())); }
+B32_THUNK(_CTTypesetterGetTypeID) { c.ret(uint32_t(CTTypesetterGetTypeID())); }
+B32_THUNK(_CTLineCreateJustifiedLine) {
+    auto line = ref<CTLineRef>(c);
+    const float factor = c.args.f32();
+    const double width = c.args.f64();
+    c.ret(guest(c, line ? CTLineCreateJustifiedLine(line, factor, width) : nullptr));
+}
+B32_THUNK(_CTLineGetPenOffsetForFlush) {
+    auto line = ref<CTLineRef>(c);
+    const float factor = c.args.f32();
+    c.retF64(line ? CTLineGetPenOffsetForFlush(line, factor, c.args.f64()) : 0);
+}
+B32_THUNK(_CTLineGetTrailingWhitespaceWidth) {
+    auto line = ref<CTLineRef>(c);
+    c.retF64(line ? CTLineGetTrailingWhitespaceWidth(line) : 0);
+}
 // double CTLineGetTypographicBounds(CTLineRef, CGFloat *ascent, CGFloat *descent, CGFloat *leading)
 B32_THUNK(_CTLineGetTypographicBounds) {
     auto line = ref<CTLineRef>(c);

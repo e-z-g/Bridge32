@@ -925,6 +925,16 @@ B32_THUNK(_LSCopyKindStringForTypeInfo) {
     if (out) c.mem.write<uint32_t>(out, kind ? c.rt.bridge().toGuest((__bridge id)kind) : 0);
     c.ret(uint32_t(status));
 }
+// OSStatus TECGetTextEncodingInternetName(TextEncoding, Str255), TextEncodingVariant GetTextEncodingVariant(TextEncoding): the host's.
+B32_THUNK(_TECGetTextEncodingInternetName) {
+    const TextEncoding encoding = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    Str255 name = {};
+    const OSStatus status = TECGetTextEncodingInternetName(encoding, name);
+    if (out) c.mem.copyIn(out, name, size_t(name[0]) + 1);
+    c.ret(uint32_t(status));
+}
+B32_THUNK(_GetTextEncodingVariant) { c.ret(GetTextEncodingVariant(c.args.u32())); }
 // OSStatus TECGetTextEncodingFromInternetName(TextEncoding *, ConstStr255Param), and OSStatus GetFontFamilyFromMenuSelection(menu,
 // item, FMFontFamily *, FMFontStyle *): no menu here is made of font families (paramErr).
 B32_THUNK(_TECGetTextEncodingFromInternetName) {
@@ -946,6 +956,22 @@ B32_THUNK(_QLThumbnailImageCreate) {
     static const auto create = reinterpret_cast<Create>(dlsym(dlopen("/System/Library/Frameworks/QuickLook.framework/QuickLook", RTLD_LAZY), "QLThumbnailImageCreate"));
     CGImageRef image = create && url ? create(kCFAllocatorDefault, url, most, options) : nullptr;
     c.ret(image ? c.rt.bridge().toGuest((__bridge id)image) : 0);
+}
+// LSSharedFileListItemRef LSSharedFileListInsertItemURL(list, after, CFStringRef name, IconRef, CFURLRef, CFDictionaryRef set,
+// CFArrayRef clear): a login item or a Favorite of the Finder's. Held back in a test run, where it would stay on the Mac afterwards.
+B32_THUNK(_LSSharedFileListInsertItemURL) {
+    auto &bridge = c.rt.bridge();
+    id list = bridge.toHost(c.args.ptr()), after = bridge.toHost(c.args.ptr()), name = bridge.toHost(c.args.ptr());
+    c.args.ptr();  // the icon, which the Mac has by the URL
+    id url = bridge.toHost(c.args.ptr()), set = bridge.toHost(c.args.ptr()), clear = bridge.toHost(c.args.ptr());
+    if (getenv("B32_MUTE") || getenv("B32_CLICKS")) {
+        log("a login item or Finder favorite not added in a test run: %s", [url description].UTF8String ?: "");
+        return c.ret(0);
+    }
+    if (!list || !url) return c.ret(0);
+    LSSharedFileListItemRef item = LSSharedFileListInsertItemURL((LSSharedFileListRef)list, (LSSharedFileListItemRef)after, (CFStringRef)name, nullptr,
+                                                                 (CFURLRef)url, (CFDictionaryRef)set, (CFArrayRef)clear);
+    c.ret(item ? bridge.toGuest((id)item) : 0);
 }
 // OSStatus ICGetSeed(ICInstance, long *): a number that changes with the Internet preferences, which do not change here. OSStatus
 // ICGetConfigName(ICInstance, Boolean, Str255). OSErr LaunchApplication(LaunchPBPtr): fnfErr, as `open` serves the newer calls.
@@ -2657,6 +2683,7 @@ B32_THUNK(_Gestalt) {
     // The Menu Manager's attributes, all seven of Gestalt.h's as on Mac OS X 10.3 and later. Programs look at bit 1 (menus
     // have the Aqua layout) to know Mac OS X from Mac OS 9 (Audio Overload).
     case 'menu': value = 0x7F; break;
+    case 'drag': value = 0xF; break;  // gestaltDragMgrPresent, floating windows, the PowerPC library and SetDragImage (drag.mm)
     case 'appr': value = 1 << 0; break;
     case 'apvr': value = 0x0110; break;
     case 'dplv': value = 0x00020000; break;

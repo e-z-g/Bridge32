@@ -765,6 +765,7 @@ bool isVolumeRoot(const std::string &path) {
 namespace {
 int32_t directoryOn(int16_t volume, int32_t dir);
 void writeCatalogInfo(Call &c, GuestAddr info, const std::string &path, const struct stat &st);
+NSArray<NSString *> *listing(const char *path);
 }
 
 namespace {
@@ -912,8 +913,11 @@ B32_THUNK(_FSGetCatalogInfo) {
     }
     struct stat st;
     ::stat(path, &st);
-    writeCatalogInfo(c, info, path, st);
-    (void)which;  // the fields it asked for are the ones filled; the rest are harmless
+    writeCatalogInfo(c, info, path, st);  // every field, whatever `which` asks for: the rest are harmless
+    // The valence when it is asked for (kFSCatInfoValence), from a listing, as an index into the folder counts its items. The file
+    // system's own count has the ._ files of a drive that is not a Mac's (exFAT), which no listing here shows: REALbasic counted
+    // three plug-ins and their ._ files as six and stopped at the fourth (Illumination Software Creator).
+    if (info && (which & 0x2000) && S_ISDIR(st.st_mode)) c.mem.write<uint32_t>(info + 136, uint32_t(listing(path).count));
     if (outName) {
         NSString *leaf = @(leafOf(path).c_str());
         NSUInteger length = MIN(leaf.length, NSUInteger(255));

@@ -4,6 +4,7 @@
 // ControlRef and so on is a small guest block whose address keys a host record.
 // Everything here runs on the main thread, as Carbon UI had to.
 
+#include "core/appkit/Drag.h"
 #include "core/appkit/Fonts.h"
 #include "Carbon.h"
 #include "QuickDraw.h"
@@ -1011,6 +1012,7 @@ CWindow *registerWindow(Call &c, NSWindow *ns) {
     windows[window->handle] = window;
     placeInOrder(window, true);
     b32::appkit::syncWindowPort(c.rt, window->handle);
+    b32::appkit::dragWindowMade(window->handle);
     return window;
 }
 
@@ -3505,35 +3507,6 @@ B32_THUNK(_IsUserCancelEventRef) {
     }
     c.ret(cancel ? 1 : 0);
 }
-// The Drag Manager's calls for what is dragged: a drag from another program does not reach a program's handlers here, so there is
-// nothing in one. badDragItemErr (-1852) and badDragFlavorErr (-1853), Drag.h.
-B32_THUNK(_CountDragItems) {
-    c.args.ptr();
-    if (GuestAddr out = c.args.ptr()) c.mem.write<uint16_t>(out, 0);
-    c.ret(0);
-}
-B32_THUNK(_GetDragItemReferenceNumber) { c.ret(uint32_t(-1852)); }
-B32_THUNK(_GetFlavorFlags) { c.ret(uint32_t(-1853)); }
-B32_THUNK(_GetFlavorData) { c.ret(uint32_t(-1853)); }
-B32_THUNK(_GetDragAttributes) {
-    c.args.ptr();
-    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
-    c.ret(0);
-}
-B32_THUNK(_AddDragItemFlavor) { c.ret(0); }
-B32_THUNK(_SetDragItemFlavorData) { c.ret(0); }
-B32_THUNK(_SetDragSendProc) { c.ret(0); }
-B32_THUNK(_GetFlavorDataSize) { c.ret(uint32_t(-1853)); }
-B32_THUNK(_HideDragHilite) { c.ret(0); }
-B32_THUNK(_ShowDragHilite) { c.ret(0); }
-B32_THUNK(_GetDragMouse) {  // OSErr GetDragMouse(DragRef, Point *mouse, Point *pinned)
-    c.args.ptr();
-    const NSPoint at = globalMouse();
-    for (int i = 0; i < 2; i++)
-        if (GuestAddr out = c.args.ptr()) c.mem.write<int16_t>(out, int16_t(at.y)), c.mem.write<int16_t>(out + 2, int16_t(at.x));
-    c.ret(0);
-}
-B32_THUNK(_PasteboardSetPromiseKeeper) { c.ret(0); }
 // Boolean HIViewIsValid(HIViewRef), OSStatus HIViewSetBoundsOrigin(HIViewRef, x, y): a view's contents stay from its top left.
 // OSStatus SetMouseTrackingRegionEnabled(MouseTrackingRef, Boolean). OSStatus CollapseAllWindows(Boolean): to the Dock or back.
 B32_THUNK(_HIViewIsValid) { c.ret(controlOf(c.args.ptr()) ? 1 : 0); }
@@ -4672,19 +4645,6 @@ B32_THUNK(_PMPrinterGetDescriptionURL) {
     if (out) c.mem.write<uint32_t>(out, 0);
     c.ret(uint32_t(int32_t(-30874)));
 }
-// OSErr InstallTrackingHandler / InstallReceiveHandler(UPP, WindowRef, void *): accepted; drags aren't delivered.
-B32_THUNK(_InstallTrackingHandler) {
-    c.args.ptr();
-    c.args.ptr();
-    c.args.ptr();
-    c.ret(0);
-}
-B32_THUNK(_InstallReceiveHandler) {
-    c.args.ptr();
-    c.args.ptr();
-    c.args.ptr();
-    c.ret(0);
-}
 // ColorSync's profile objects are gone from macOS; a profile here is a host colour space made from the profile's
 // ICC data, its CMProfileRef the colour space's handle, and CGColorSpaceCreateWithPlatformColorSpace gives the
 // colour space back. wxWidgets 2.8 (Gridlock) opens the generic RGB profile so and draws into bitmaps with
@@ -5567,19 +5527,6 @@ B32_THUNK(_SetControlID) {
     }
     c.ret(control ? 0 : uint32_t(-30584));  // errUnknownControl
 }
-// OSStatus SetControlDragTrackingEnabled(ControlRef, Boolean): accepted, as for the window.
-B32_THUNK(_SetControlDragTrackingEnabled) {
-    c.args.ptr();
-    c.args.u32();
-    c.ret(0);
-}
-// OSStatus SetAutomaticControlDragTrackingEnabledForWindow(WindowRef, Boolean): accepted; controls here take no
-// drags.
-B32_THUNK(_SetAutomaticControlDragTrackingEnabledForWindow) {
-    c.args.ptr();
-    c.args.u32();
-    c.ret(0);
-}
 B32_THUNK(_GetControlCommandID) {
     GuestAddr handle = c.args.ptr();
     CControl *control = controlOf(handle);
@@ -5817,6 +5764,9 @@ B32_IDENTITY_UPP(_NewDataBrowserDrawItemUPP)
 B32_IDENTITY_UPP(_NewDeviceLoopDrawingUPP)
 B32_IDENTITY_UPP(_NewDragReceiveHandlerUPP)
 B32_IDENTITY_UPP(_NewDragTrackingHandlerUPP)
+B32_IDENTITY_UPP(_NewDragSendDataUPP)
+B32_IDENTITY_UPP(_NewDragInputUPP)
+B32_IDENTITY_UPP(_NewDragDrawingUPP)
 B32_IDENTITY_UPP(_NewGrowZoneUPP)
 B32_IDENTITY_UPP(_NewIconActionUPP)
 B32_IDENTITY_UPP(_NewNavEventUPP)
@@ -5844,6 +5794,9 @@ B32_THUNK(_DisposeDataBrowserItemNotificationUPP) {}
 B32_THUNK(_DisposeDataBrowserDrawItemUPP) {}
 B32_THUNK(_DisposeDragReceiveHandlerUPP) {}
 B32_THUNK(_DisposeDragTrackingHandlerUPP) {}
+B32_THUNK(_DisposeDragSendDataUPP) {}
+B32_THUNK(_DisposeDragInputUPP) {}
+B32_THUNK(_DisposeDragDrawingUPP) {}
 B32_THUNK(_DisposeGrowZoneUPP) {}
 B32_THUNK(_DisposeIconActionUPP) {}
 B32_THUNK(_DisposeNavEventUPP) {}
@@ -12897,3 +12850,70 @@ B32_THUNK(_FlushSpecificEventsFromQueue) { c.ret(0); }
 // EventRef FindSpecificEventInQueue(EventQueueRef, EventComparatorUPP, void *): none, as above. Qt 4's Cocoa builds look
 // for the next key event so at each key press (3D Converter's name field).
 B32_THUNK(_FindSpecificEventInQueue) { c.ret(0); }
+
+// --- what the Drag Manager needs of the windows and controls (drag.mm) ---------------------------------------------
+GuestAddr b32::appkit::dragWindowAt(double h, double v) {
+    __block GuestAddr found = 0;
+    runOnMainThread(^{
+        const NSPoint at = guestToCocoa(h, v);
+        for (NSWindow *ns in NSApp.orderedWindows) {
+            if (!ns.visible || !NSPointInRect(at, ns.frame)) continue;
+            for (auto &[handle, w] : windows)
+                if (w->window == ns) found = handle;
+            if (found) return;
+        }
+    });
+    return found;
+}
+NSArray<NSWindow *> *b32::appkit::dragHostWindows(GuestAddr window) {
+    NSMutableArray<NSWindow *> *list = [NSMutableArray array];
+    for (auto &[handle, w] : windows)
+        if ((!window || handle == window) && w->window) [list addObject:w->window];
+    return list;
+}
+GuestAddr b32::appkit::dragControlAt(GuestAddr window, double h, double v, const std::set<GuestAddr> &among) {
+    CWindow *w = among.empty() ? nullptr : windowOf(window);
+    if (!w) return 0;
+    __block GuestAddr found = 0;
+    const std::set<GuestAddr> *wanted = &among;
+    runOnMainThread(^{
+        const NSPoint at = [w->window convertPointFromScreen:guestToCocoa(h, v)];
+        NSView *top = w->window.contentView.superview ?: w->window.contentView;
+        // The control in front whose view has the point, looked for from the views in front to the ones behind.
+        NSMutableArray<NSView *> *views = [NSMutableArray arrayWithObject:top];
+        while (views.count) {
+            NSView *view = [[views.lastObject retain] autorelease];
+            [views removeLastObject];
+            if (view.hidden || !NSPointInRect([view convertPoint:at fromView:nil], view.bounds)) continue;
+            if (auto it = controlByView.find(view); it != controlByView.end() && wanted->count(it->second->handle)) found = it->second->handle;
+            [views removeAllObjects];
+            [views addObjectsFromArray:view.subviews];  // the last is in front
+            if (!views.count) return;
+        }
+    });
+    return found;
+}
+GuestAddr b32::appkit::dragControlWindow(GuestAddr control) {
+    CControl *found = controlOf(control);
+    return found && found->window ? found->window->handle : 0;
+}
+int32_t b32::appkit::sendDragToControl(uint32_t kind, GuestAddr handle, GuestAddr drag, bool &accepts) {
+    CControl *control = controlOf(handle);
+    if (!control || !control->target) return kEventNotHandled;
+    Runtime &rt = runtime();
+    GuestAddr event = makeEvent(rt, kClassControl, kind);
+    setParam<uint32_t>(event, kDirectObject, handle);
+    setParam<uint32_t>(event, 'drag', drag);
+    const int32_t result = dispatchTo(event, control->target, false);
+    if (auto &bytes = events[event]->params['cldg']; kind == 18) accepts = result == 0 && !bytes.empty() && bytes[0];
+    releaseEvent(rt, event);
+    return result;
+}
+NSPoint b32::appkit::dragPointer() { return globalMouse(); }
+NSPoint b32::appkit::dragPoint(NSPoint cocoa) { return quartzToGuest(NSMakePoint(cocoa.x, screenTop() - cocoa.y)); }
+bool b32::appkit::dragButtonDown() {
+    double x, y;
+    bool down = false;
+    return b32::appkit::scriptedPointer(x, y, down) ? down : bool(NSEvent.pressedMouseButtons & 1);
+}
+uint32_t b32::appkit::dragModifiers() { return carbonModifiers(NSEvent.modifierFlags); }

@@ -1047,26 +1047,6 @@ B32_THUNK(_CopyCStringToPascal) {
     c.mem.write<uint8_t>(dst, uint8_t(s.size()));
     for (size_t i = 0; i < s.size(); i++) c.mem.write<uint8_t>(dst + 1 + uint32_t(i), uint8_t(s[i]));
 }
-// The Pasteboard Manager: no pasteboard is opened, so copy and paste do nothing and a program reading one finds
-// it empty. OSStatus PasteboardCreate(CFStringRef, PasteboardRef *)
-B32_THUNK(_PasteboardCreate) {
-    c.args.ptr();
-    GuestAddr out = c.args.ptr();
-    if (out) c.mem.write<uint32_t>(out, 0);
-    c.ret(uint32_t(-25130));  // badPasteboardSyncErr: no pasteboard
-}
-B32_THUNK(_PasteboardSynchronize) { c.ret(0); }
-B32_THUNK(_PasteboardClear) { c.ret(uint32_t(-25130)); }
-B32_THUNK(_PasteboardGetItemCount) {
-    c.args.ptr();
-    GuestAddr out = c.args.ptr();
-    if (out) c.mem.write<uint32_t>(out, 0);
-    c.ret(0);
-}
-B32_THUNK(_PasteboardGetItemIdentifier) { c.ret(uint32_t(-25133)); }  // badPasteboardIndexErr
-B32_THUNK(_PasteboardCopyItemFlavors) { c.ret(uint32_t(-25133)); }
-B32_THUNK(_PasteboardCopyItemFlavorData) { c.ret(uint32_t(-25133)); }
-B32_THUNK(_PasteboardPutItemFlavor) { c.ret(uint32_t(-25130)); }
 // CGEventRef CGEventCreate(CGEventSourceRef) and CGPoint CGEventGetLocation(CGEventRef): where the pointer is.
 // CGPoint CGEventGetLocation(CGEventRef): the event's place on the screen, from the top left; during a scripted
 // test run (B32_CLICKS) the scripted pointer's, which is where Unity 4 players read the pointer.

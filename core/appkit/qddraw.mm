@@ -3052,13 +3052,30 @@ B32_THUNK(_CreateCGContextForPort) {
     GuestAddr port = c.args.ptr();
     c.ret(makePortContext(c, port, c.args.ptr(), "CreateCGContextForPort"));
 }
+namespace {
+std::set<CGContextRef> syncedContexts;  // under portContextsLock
+bool onlyMoved(const CGAffineTransform &m) { return m.a == 1 && m.b == 0 && m.c == 0 && m.d == 1; }
+}  // namespace
 // OSStatus QDBeginCGContext(CGrafPtr, CGContextRef *): the same context over the port's pixels (Angband draws its
 // terminal so); QDEndCGContext(CGrafPtr, CGContextRef *) shows what was drawn, releases the context and clears the
 // variable. A port of fewer than 32 bits gets paramErr and a null context, as before: REALbasic's DrawPicture then
 // draws with QuickDraw.
+// The context's origin has the port's SetOrigin in it, as after SyncCGContextOriginWithPort. REALbasic draws each row of a list in a
+// small port whose origin is the row's place, and gives ATSUDrawText the port's height less the row's local y with no Sync, which
+// is right only so: Illumination Software Creator's lists and text fields were empty.
 B32_THUNK(_QDBeginCGContext) {
-    GuestAddr port = c.args.ptr();
-    c.ret(makePortContext(c, port, c.args.ptr(), "QDBeginCGContext", true));
+    GuestAddr port = c.args.ptr(), out = c.args.ptr();
+    const uint32_t result = makePortContext(c, port, out, "QDBeginCGContext", true);
+    if (auto ctx = result == 0 ? (CGContextRef)c.rt.bridge().toHost(c.mem.read<uint32_t>(out)) : nullptr) {
+        const int top = c.mem.read<int16_t>(port + b32::appkit::kPortRect), left = c.mem.read<int16_t>(port + b32::appkit::kPortRect + 2);
+        std::lock_guard guard(portContextsLock);
+        syncedContexts.erase(ctx);
+        if (top || left) {
+            CGContextTranslateCTM(ctx, -left, top);
+            syncedContexts.insert(ctx);
+        }
+    }
+    c.ret(result);
 }
 B32_THUNK(_QDEndCGContext) {
     c.args.ptr();
@@ -3075,10 +3092,6 @@ B32_THUNK(_QDEndCGContext) {
 // context not made over a port is left alone, with an error. The origin is set, not moved again by each call:
 // REALbasic's text fields keep one context and call this before every draw, and the text went a little further
 // from its field each time (Atomic Combat's country name).
-namespace {
-std::set<CGContextRef> syncedContexts;  // under portContextsLock
-bool onlyMoved(const CGAffineTransform &m) { return m.a == 1 && m.b == 0 && m.c == 0 && m.d == 1; }
-}  // namespace
 B32_THUNK(_SyncCGContextOriginWithPort) {
     auto ctx = (CGContextRef)c.rt.bridge().toHost(c.args.ptr());
     GuestAddr port = c.args.ptr();

@@ -1427,6 +1427,9 @@ bool isProtocolObject(id object) {
 }  // namespace
 
 GuestAddr Bridge::toGuest(id object) {
+    // A number below a page is no object. AppKit calls a method of iClip's own with a BOOL where it declares an object, and on a
+    // Mac the method sees the number.
+    if (uintptr_t((__bridge void *)object) < 4096) return GuestAddr(uintptr_t((__bridge void *)object));
     if (!object) return 0;
     // A void * the guest handed over as is (a +beginAnimations:context: context
     // that its did-stop method declares as an object) is already its own.

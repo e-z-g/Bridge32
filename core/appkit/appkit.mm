@@ -8,6 +8,7 @@
 
 #include "core/Log.h"
 #include "core/appkit/Carbon.h"
+#include "core/appkit/Drag.h"
 #include "core/appkit/ClassicUI.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
@@ -652,6 +653,24 @@ void scheduleInput(NSString *spec) {
                     }
                 }
                 log("scripted press: no button '%s' in the application's %lu windows", title.UTF8String, (unsigned long)windows.count - 1);
+            });
+            continue;
+        }
+        // fX,Y: the files of B32_DROP_FILE (more than one with a line break between) dropped there, as from the Finder. fX,Y*N: only
+        // the Nth of them.
+        if ([what hasPrefix:@"f"]) {
+            NSArray<NSString *> *xy = [[what substringFromIndex:1] componentsSeparatedByString:@","];
+            const char *files = getenv("B32_DROP_FILE");
+            if (xy.count != 2 || !files) continue;
+            NSArray<NSString *> *paths = [@(files) componentsSeparatedByString:@"\n"];
+            if (NSRange star = [what rangeOfString:@"*"]; star.location != NSNotFound) {
+                const NSInteger which = [what substringFromIndex:star.location + 1].integerValue;
+                if (which < 1 || which > NSInteger(paths.count)) continue;
+                paths = @[ paths[NSUInteger(which - 1)] ];
+            }
+            after(when, ^{
+                NSWindow *w = inputWindow();
+                b32::appkit::testFileDrop(w, NSMakePoint(xy[0].doubleValue, NSMaxY(w.contentLayoutRect) - xy[1].doubleValue), paths);
             });
             continue;
         }
