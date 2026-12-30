@@ -17,6 +17,7 @@
 #include <limits.h>
 #include <sys/mount.h>
 #include <sys/attr.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -89,6 +90,11 @@ std::string volumeRoot(const std::string &name);
 // A name relative to a directory; ':' separates components, and a leading one means "relative".
 std::string resolve(int32_t dir, const std::string &name) {
     std::string base = pathForId(dir), rest = name;
+    // A disk by its name under the parent of every disk's root (fsRtParID), as a REALbasic folder item has its own disk (JuhOS X).
+    if (dir == kRootParent && !name.empty() && name.find(':') == std::string::npos) {
+        if (name == "Macintosh HD") return "/";
+        if (const std::string root = volumeRoot(name); root != "/") return root;
+    }
     bool absolute = !rest.empty() && rest[0] != ':' && rest.find(':') != std::string::npos;
     if (absolute) {
         // "Volume:Folder:File" names from that volume's root (see volumeRoot).
@@ -766,9 +772,28 @@ namespace {
 int32_t directoryOn(int16_t volume, int32_t dir);
 void writeCatalogInfo(Call &c, GuestAddr info, const std::string &path, const struct stat &st);
 NSArray<NSString *> *listing(const char *path);
+NSArray<NSString *> *itemsOf(const char *path);
 }
 
 namespace {
+// The names in a folder that the File Manager can make an item of: not a link to something missing, and not /dev. REALbasic took no
+// item for the end of its program (JuhOS X, at the start-up disk's .VolumeIcon.icns).
+NSArray<NSString *> *itemsOf(const char *path) {
+    NSArray<NSString *> *names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:@(path) error:nil] ?: @[];
+    NSMutableSet<NSString *> *left = nil;
+    if (!std::strcmp(path, "/")) left = [NSMutableSet setWithObject:@"dev"];
+    if (DIR *folder = ::opendir(path)) {
+        while (const dirent *entry = ::readdir(folder)) {
+            struct stat st;
+            if (entry->d_type != DT_LNK || ::fstatat(::dirfd(folder), entry->d_name, &st, 0) == 0) continue;
+            if (!left) left = [NSMutableSet set];
+            if (NSString *name = @(entry->d_name)) [left addObject:name];
+        }
+        ::closedir(folder);
+    }
+    if (!left) return names;
+    return [names filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSString *name, NSDictionary *) { return ![left containsObject:name]; }]];
+}
 // A folder's entries as a walk by index sees them (1, 2, 3...): listed when a walk starts (index 1, or `fresh`) and
 // kept, so the order holds through the walk and the folder isn't listed again for every item. Kept for each folder,
 // not only the last: a walk that goes down into each subfolder and back (Subway Scramble's Xtras at start) listed
@@ -787,8 +812,7 @@ NSArray *folderListing(const std::string &path, bool fresh) {
         kept.splice(kept.begin(), kept, it);
         return [[it->second retain] autorelease];
     }
-    NSArray *entries = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:@(path.c_str()) error:nil] retain];
-    if (!entries) entries = [@[] retain];
+    NSArray *entries = [itemsOf(path.c_str()) retain];
     kept.emplace_front(path, entries);
     while (kept.size() > 64) {
         [kept.back().second release];
@@ -821,7 +845,7 @@ B32_THUNK(_PBGetCatInfoSync) {
         path = (path == "/" ? "" : path) + "/" + [entries[size_t(index) - 1] fileSystemRepresentation];
     }
     static const bool trace = getenv("B32_TRACE_FILES") != nullptr;
-    if (trace) log("PBGetCatInfoSync(%s, index %d)", path.c_str(), index);
+    if (trace) log("PBGetCatInfoSync(%s, index %d; volume %d, folder %d)", path.c_str(), index, c.mem.read<int16_t>(pb + 22), c.mem.read<int32_t>(pb + 48));
     if (!exists(path)) return finish(int16_t(kFnfErr));
     if (namePtr) writePascal(c, namePtr, path == "/" ? "Macintosh HD" : leafOf(path));
     c.mem.write<int16_t>(pb + 22, kVolume);
@@ -919,7 +943,7 @@ B32_THUNK(_FSGetCatalogInfo) {
     // three plug-ins and their ._ files as six and stopped at the fourth (Illumination Software Creator).
     if (info && (which & 0x2000) && S_ISDIR(st.st_mode)) c.mem.write<uint32_t>(info + 136, uint32_t(listing(path).count));
     if (outName) {
-        NSString *leaf = @(leafOf(path).c_str());
+        NSString *leaf = std::strcmp(path, "/") ? @(leafOf(path).c_str()) : @"Macintosh HD";
         NSUInteger length = MIN(leaf.length, NSUInteger(255));
         c.mem.write<uint16_t>(outName, uint16_t(length));
         std::vector<UniChar> characters(length);
@@ -961,7 +985,7 @@ constexpr uint32_t kCatalogInfoSize = 144;
 NSArray<NSString *> *listing(const char *path) {
     struct statfs fs;
     if (::statfs(path, &fs) == 0 && std::strcmp(fs.f_fstypename, "autofs") == 0) return @[];
-    return [NSFileManager.defaultManager contentsOfDirectoryAtPath:@(path) error:nil];
+    return itemsOf(path);
 }
 void writeCatalogInfo(Call &c, GuestAddr info, const std::string &path, const struct stat &st) {
     if (!info) return;
@@ -1259,7 +1283,9 @@ B32_THUNK(_LSCopyItemInfoForRef) {
     NSString *full = @(path);
     NSString *extension = full.pathExtension;
     bool directory = S_ISDIR(st.st_mode);
-    bool package = directory && [NSWorkspace.sharedWorkspace isFilePackageAtPath:full];
+    // A disk is no package, and to ask about one that can be taken out is access to it for macOS, which puts the question to the
+    // user and has the program wait (JuhOS X looks at each disk before its window shows).
+    bool package = directory && !isVolumeRoot(path) && [NSWorkspace.sharedWorkspace isFilePackageAtPath:full];
     bool application = package ? [extension caseInsensitiveCompare:@"app"] == NSOrderedSame : false;
     uint8_t finder[32] = {};
     finderInfoOf(path, finder);

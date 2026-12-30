@@ -167,7 +167,8 @@ inline void enterSandbox(NSString *bundlePath) {
     // those of B32_SANDBOX_READ.
     if (getenv("B32_SANDBOX_NO_ASKING")) {
         const struct passwd *account = getpwuid(getuid());
-        profile += "(deny file-read-data (require-all (require-any\n  (subpath \"/Volumes\")\n  (subpath \"/System/Volumes/Data/home\")"
+        // The extended attributes too: a disk's Finder info brings the question as well (JuhOS X).
+        profile += "(deny file-read-data file-read-xattr (require-all (require-any\n  (subpath \"/Volumes\")\n  (subpath \"/System/Volumes/Data/home\")"
                    "\n  (subpath \"/Network\")";
         if (account && account->pw_dir)
             for (NSString *folder in @[@"Desktop", @"Documents", @"Downloads", @"Pictures", @"Movies", @"Music", @".Trash",

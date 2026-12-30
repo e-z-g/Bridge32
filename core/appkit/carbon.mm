@@ -388,6 +388,14 @@ B32_THUNK(_FSMakeFSRefUnicode) {
         return c.ret(uint32_t(int32_t(error)));
     }
     OSErr error = FSMakeFSRefUnicode(fsRef(c, parent), length, text.data(), hint, fsRef(c, out));
+    // The start-up disk by its name, below the root that stands for the parent of all disks here.
+    if (error && length == 12) {
+        char path[PATH_MAX] = "";
+        NSString *wanted = [NSString stringWithCharacters:text.data() length:length];
+        if ([wanted isEqualToString:@"Macintosh HD"] && FSRefMakePath(fsRef(c, parent), reinterpret_cast<uint8_t *>(path), sizeof path) == noErr &&
+            !std::strcmp(path, "/"))
+            error = FSPathMakeRef(reinterpret_cast<const UInt8 *>("/"), fsRef(c, out), nullptr);
+    }
     if (error) {  // the name it wanted, and where: a missing resource named for the log
         char path[PATH_MAX] = "";
         FSRefMakePath(fsRef(c, parent), reinterpret_cast<uint8_t *>(path), sizeof path);
