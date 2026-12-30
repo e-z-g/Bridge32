@@ -16,6 +16,7 @@
 #include "core/Log.h"
 #include "core/Runtime.h"
 
+#include <sys/stat.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach-o/dyld.h>
 
@@ -611,12 +612,28 @@ std::string b32::hostShellCommand(const std::string &command) {
         }
     }
     if (word.empty()) return command;
+    // B32_TEST_PS=path: another ps for a sandboxed test run, where /bin/ps, a setuid program, may not start (bridge32_one.py).
+    if (const char *ps = getenv("B32_TEST_PS"); ps && (word == "ps" || word == "/bin/ps")) return command.substr(0, start) + shellQuoted(ps) + command.substr(i);
+    // openssl enc (or openssl des and the other ciphers by name) made its key from a password with MD5 until OpenSSL 1.1 and LibreSSL 2.7, and with SHA-256
+    // since then. Without the digest named, what a program encrypted then does not decrypt now (Video Ambush's texts, with des).
+    if (word == "openssl" || word.ends_with("/openssl")) {
+        const std::string cipher = next();
+        const bool ciphers = cipher == "enc" || cipher.starts_with("des") || cipher.starts_with("aes") || cipher.starts_with("bf") || cipher.starts_with("rc") ||
+                             cipher.starts_with("cast") || cipher.starts_with("base64");
+        if (ciphers && command.find("-md", i) == std::string::npos) return command.substr(0, i) + " -md md5" + command.substr(i);
+        return command;
+    }
     std::string path = findProgram(word);
     if (path.empty() || !runsAsGuest(path)) return command;
     if (traceSpawn) log("shell runs %s", path.c_str());
     // The original word stays, as the program's argv[0].
     // B32_QUIET: Bridge32's log lines stay out of the program's stderr, which the command may read (VideoSpec's ffprobe with 2>&1).
-    return command.substr(0, start) + "B32_QUIET=1 " + shellQuoted(launcher()) + " --b32-exec " + shellQuoted(path) + " " + command.substr(start);
+    // The launcher under the program's name, where make-app.sh put such a link, for a script that looks for the process with ps or killall.
+    std::string runner = launcher();
+    const std::string named = runner.substr(0, runner.rfind('/') + 1) + path.substr(path.rfind('/') + 1);
+    struct stat own{}, link{};
+    if (::stat(runner.c_str(), &own) == 0 && ::stat(named.c_str(), &link) == 0 && own.st_ino == link.st_ino && own.st_dev == link.st_dev) runner = named;
+    return command.substr(0, start) + "B32_QUIET=1 " + shellQuoted(runner) + " --b32-exec " + shellQuoted(path) + " " + command.substr(start);
 }
 
 // Each command of a shell script (parted by ; | & a new line or a bracket outside quotes) as hostShellCommand gives it.

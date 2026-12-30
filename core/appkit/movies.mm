@@ -1846,11 +1846,36 @@ B32_THUNK(_GetMediaLanguage) {
 - (NSString *)MIMEType { return type_; }
 @end
 
+// QTKit's QTMedia for a media of the Movie Toolbox's.
+@interface B32Compat_QTMedia : NSObject {
+    uint32_t media_;
+    NSMutableDictionary *attributes_;
+}
+@end
+@implementation B32Compat_QTMedia
++ (id)mediaWithQuickTimeMedia:(uint32_t)media error:(NSError **)error { return [[[self alloc] initWithQuickTimeMedia:media error:error] autorelease]; }
+- (id)initWithQuickTimeMedia:(uint32_t)media error:(NSError **)error {
+    if ((self = [super init])) media_ = media, attributes_ = [NSMutableDictionary new];
+    return self;
+}
+- (void)dealloc {
+    [attributes_ release];
+    [super dealloc];
+}
+- (uint32_t)quickTimeMedia { return media_; }
+- (NSDictionary *)mediaAttributes { return attributes_; }
+- (void)setMediaAttributes:(NSDictionary *)attributes { [attributes_ addEntriesFromDictionary:attributes]; }
+- (id)attributeForKey:(NSString *)key { return attributes_[key]; }
+- (void)setAttribute:(id)value forKey:(NSString *)key { attributes_[key] = value; }
+- (BOOL)hasCharacteristic:(NSString *)characteristic { return NO; }
+@end
+
 @interface B32Compat_QTMovie : NSObject <AVAudioPlayerDelegate> {
     AVAudioPlayer *player_;
     AVPlayer *video_;
     id endObserver_;
     GuestAddr quickTimeMovie_;  // quickTimeMovie's handle, made when first asked for
+    BOOL wraps_;                // it is the program's movie (movieWithQuickTimeMovie:), not one made here
     id delegate_;
     BOOL idling_;
 @public
@@ -1868,6 +1893,14 @@ B32_THUNK(_GetMediaLanguage) {
 }
 // Each thread that uses QuickTime says so. There is nothing to set up.
 + (void)enterQTKitOnThread {}
+// A QTMovie for a movie of the Movie Toolbox's that the program made. Its -quickTimeMovie is that movie.
++ (id)movieWithQuickTimeMovie:(uint32_t)movie disposeWhenDone:(BOOL)dispose error:(NSError **)error {
+    return [[[self alloc] initWithQuickTimeMovie:movie disposeWhenDone:dispose error:error] autorelease];
+}
+- (id)initWithQuickTimeMovie:(uint32_t)movie disposeWhenDone:(BOOL)dispose error:(NSError **)error {
+    if ((self = [self init])) quickTimeMovie_ = movie, wraps_ = YES;
+    return self;
+}
 + (void)enterQTKitOnThreadDisablingThreadSafetyProtection {}
 + (void)exitQTKitOnThread {}
 + (NSArray *)movieUnfilteredFileTypes { return [self movieFileTypes:0]; }
@@ -1992,7 +2025,7 @@ B32_THUNK(_GetMediaLanguage) {
     return self;
 }
 - (void)dealloc {
-    if (quickTimeMovie_) {
+    if (quickTimeMovie_ && !wraps_) {
         {
             std::lock_guard guard(moviesLock);
             qtMoviePlayers.erase(quickTimeMovie_);

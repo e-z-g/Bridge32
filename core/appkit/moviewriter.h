@@ -21,6 +21,10 @@ void writtenDimensions(GuestAddr track, int32_t &width, int32_t &height);  // Fi
 void setWrittenDimensions(GuestAddr track, int32_t width, int32_t height);
 GuestAddr newWrittenMovie(Call &c);  // NewMovie, with no file yet
 bool disposeWrittenMovie(Call &c, GuestAddr movie);
+// A sample for a written media: AddMediaSample2's. `when` is its decode time.
+int32_t addWrittenSample(Call &c, GuestAddr media, GuestAddr data, uint32_t size, uint32_t duration, int32_t shown, GuestAddr descriptionHandle, uint32_t count,
+                         bool sync, int64_t *when);
+void compressionSettings(GuestAddr component, uint32_t &quality, double &frameRate, int32_t &keyInterval);
 // movies.mm's: a reference number for a movie's file, the file of one, and a movie opened from a path.
 int16_t newMovieFileRef(const std::string &path);
 GuestAddr openMovieAt(Call &c, const std::string &path);

@@ -274,7 +274,7 @@ B32_THUNK(_AudioComponentInstanceDispose) {
 // OSErr OpenAComponent(Component, ComponentInstance *), OSErr CloseComponent(ComponentInstance).
 //
 // QuickTime's components come after the sound units: picture decoders ('imdc') for the formats this Mac plays through AVFoundation or that are drawn here,
-// movie importers ('eat ') for the files NewMovieFromFile opens, and graphics importers ('grip') for the ones ImageIO reads. They can be found and described,
+// compressors ('imco') as moviewriter.mm has them, movie importers ('eat ') for the files NewMovieFromFile opens, and graphics importers ('grip') for the ones ImageIO reads. They can be found and described,
 // and not opened by their Component. VideoSpec's analysis ends with an error when its list of components has none of a kind.
 namespace {
 struct QuickTimeComponent {
@@ -285,13 +285,15 @@ constexpr QuickTimeComponent kQuickTime[] = {
     {'imdc', 'avc1', 'appl', "H.264 Decoder"}, {'imdc', 'mp4v', 'appl', "MPEG-4 Video Decompressor"}, {'imdc', 'jpeg', 'appl', "Apple Photo - JPEG"},
     {'imdc', 'png ', 'appl', "Apple PNG"}, {'imdc', 'raw ', 'appl', "Apple None"}, {'imdc', 'apch', 'appl', "Apple ProRes 422 (HQ)"},
     {'imdc', 'apcn', 'appl', "Apple ProRes 422"}, {'imdc', 'apcs', 'appl', "Apple ProRes 422 (LT)"}, {'imdc', 'apco', 'appl', "Apple ProRes 422 (Proxy)"},
-    {'imdc', 'ap4h', 'appl', "Apple ProRes 4444"}, {'eat ', 'mpg4', 'vide', "MPEG-4"}, {'eat ', 'MPG3', 'soun', "MP3"}, {'eat ', 'WAVE', 'soun', "Wave"},
+    {'imdc', 'ap4h', 'appl', "Apple ProRes 4444"}, {'imco', 'jpeg', 'appl', "Apple Photo - JPEG"}, {'imco', 'png ', 'appl', "Apple PNG"},
+    {'imco', 'raw ', 'appl', "Apple None"}, {'imco', 'rle ', 'appl', "Apple Animation"}, {'imco', 'mp4v', 'appl', "Apple MPEG4 Compressor"},
+    {'imco', 'avc1', 'appl', "Apple H.264"}, {'eat ', 'mpg4', 'vide', "MPEG-4"}, {'eat ', 'MPG3', 'soun', "MP3"}, {'eat ', 'WAVE', 'soun', "Wave"},
     {'eat ', 'AIFF', 'soun', "AIFF"}, {'eat ', 'M4A ', 'soun', "AAC Audio"}, {'eat ', 'Midi', 'musi', "Standard MIDI"}, {'grip', 'JPEG', 'appl', "JPEG"},
     {'grip', 'PNGf', 'appl', "PNG"}, {'grip', 'TIFF', 'appl', "TIFF"}, {'grip', 'GIFf', 'appl', "GIF"}, {'grip', 'BMPf', 'appl', "BMP"},
     {'grip', '8BPS', 'appl', "Photoshop"}};
 constexpr uint32_t kFirstQuickTime = 0x7E000001, kQuickTimeCount = sizeof kQuickTime / sizeof *kQuickTime;
 bool isQuickTime(uint32_t component) { return component >= kFirstQuickTime && component < kFirstQuickTime + kQuickTimeCount; }
-bool quickTimeType(uint32_t type) { return type == 'imdc' || type == 'eat ' || type == 'grip'; }
+bool quickTimeType(uint32_t type) { return type == 'imdc' || type == 'imco' || type == 'eat ' || type == 'grip'; }
 uint32_t nextQuickTime(uint32_t after, const AudioComponentDescription &desc) {
     for (uint32_t i = isQuickTime(after) ? after - kFirstQuickTime + 1 : 0; i < kQuickTimeCount; i++) {
         const QuickTimeComponent &q = kQuickTime[i];
@@ -305,7 +307,8 @@ uint32_t nextQuickTime(uint32_t after, const AudioComponentDescription &desc) {
 B32_THUNK(_FindNextComponent) {
     AudioComponentDescription desc = ga::readDescription(c.mem, c.cpu.arg(1));
     if (isQuickTime(c.cpu.arg(0)) || quickTimeType(desc.componentType)) return c.ret(nextQuickTime(c.cpu.arg(0), desc));
-    auto after = static_cast<AudioComponent>(hostPointer(c.cpu.arg(0)));
+    // A component that is none of ours starts the search from the first: Video Ambush passes a variable it has not set.
+    auto after = static_cast<AudioComponent>(b32::isHostHandle(c.cpu.arg(0)) ? hostPointer(c.cpu.arg(0)) : nullptr);
     // The Component Manager's 'sdev' (kSoundOutputDeviceType) and an old default output subtype are today's
     // output units; a mask of zero bits means "any".
     // AudioUnit version 1's description of the default output ('aunt', 'out ', 'def ': SDL 1.2's) is today's

@@ -471,6 +471,16 @@ bool disposeWrittenMovie(Call &c, GuestAddr movie) {
     return true;
 }
 GuestAddr newWrittenMovie(Call &c) { return newMovie(c, ""); }
+int32_t addWrittenSample(Call &c, GuestAddr media, GuestAddr data, uint32_t size, uint32_t duration, int32_t shown, GuestAddr descriptionHandle, uint32_t count,
+                         bool sync, int64_t *when) {
+    return addSample(c, media, data, size, duration, shown, descriptionHandle, count, sync, when);
+}
+void compressionSettings(GuestAddr component, uint32_t &quality, double &frameRate, int32_t &keyInterval) {
+    std::lock_guard guard(lock);
+    auto it = compressors.find(component);
+    if (it == compressors.end()) return;
+    quality = it->second.settings.quality, frameRate = it->second.settings.frameRate / 65536.0, keyInterval = it->second.settings.keyRate;
+}
 bool endCompressSequence(uint32_t sequence) { std::lock_guard guard(lock); return compressing.erase(sequence) != 0; }
 GuestAddr newCompressionComponent(Call &c) {
     std::lock_guard guard(lock);
@@ -833,3 +843,19 @@ B32_THUNK(_SCCompressImage) {
     if (dataOut) c.mem.write<uint32_t>(dataOut, data);
     c.ret(0);
 }
+
+// TimeValue64 GetMediaDisplayDuration(Media), GetMediaDecodeDuration(Media), Track GetMediaTrack(Media), OSErr ExtendMediaDecodeDurationToDisplayEndTime(Media,
+// Boolean *changed): the last sample's time is as long as it shows here. short QTGetPixelFormatDepthForImageDescription(OSType).
+B32_THUNK(_GetMediaDisplayDuration) { c.ret64(uint64_t(b32::appkit::writtenMediaDuration(c.args.ptr()))); }
+B32_THUNK(_GetMediaDecodeDuration) { c.ret64(uint64_t(b32::appkit::writtenMediaDuration(c.args.ptr()))); }
+B32_THUNK(_GetMediaTrack) { c.ret(c.args.ptr()); }
+B32_THUNK(_ExtendMediaDecodeDurationToDisplayEndTime) {
+    c.args.ptr();
+    if (GuestAddr changed = c.args.ptr()) c.mem.write<uint8_t>(changed, 0);
+    c.ret(0);
+}
+B32_THUNK(_QTGetPixelFormatDepthForImageDescription) {
+    const uint32_t format = c.args.u32();
+    c.ret(format == 32 || format == 'BGRA' || format == 'RGBA' || format == 'ABGR' ? 32 : 24);
+}
+B32_THUNK(_SCSetSettingsFromAtomContainer) { c.ret(0); }

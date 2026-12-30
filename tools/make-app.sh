@@ -189,6 +189,15 @@ if [ -d "$input/Contents" ]; then
             { [ -e "$out/Contents/MacOS/$name" ] || [ -L "$out/Contents/MacOS/$name" ]; } && continue
             ln -s "../B32Guest/MacOS/$name" "$out/Contents/MacOS/$name"
         done
+        # An AppleScript Studio program starts its tools with shell commands, and Bridge32 runs them (hostShellCommand).
+        # A hard link to the shell's executable with the tool's name gives the process that name, which such scripts
+        # look for with ps and killall (Video Ambush's mplayer).
+        grep -qsa AppleScriptKit "$out/Contents/B32Guest/MacOS"/* || return 0
+        find -L "$out/Contents/Resources" -maxdepth 2 -type f -perm -u+x 2>/dev/null | while IFS= read -r file; do
+            case "$(file -b "$file")" in *Mach-O*executable*) ;; *) continue ;; esac
+            name=$(basename "$file")
+            [ -e "$out/Contents/MacOS/$name" ] || ln "$out/Contents/MacOS/$shell_exec" "$out/Contents/MacOS/$name" || true
+        done
     }
     # codesign refuses a bundle with extended attributes, which old apps have.
     xattr -crs "$out"  # -s: on links themselves (a Steam copy's dangling data link: DEFCON)

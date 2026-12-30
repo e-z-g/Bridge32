@@ -262,11 +262,57 @@ OSErr shellScriptEvent(const AppleEvent *event, AppleEvent *, SRefCon) {
     return errAEEventNotHandled;
 }
 }  // namespace
+// AppleScriptKit's call method gives no result for a method that returns a BOOL, and passes no BOOL argument: the type code is 'B' on Apple silicon, and it knows
+// 'c', BOOL's code before, which has the same size. While it runs, the method's signature has 'c'. MiJournal's scripts read `result` after readRTFDFromFile: and
+// ended with "The variable result is not defined".
+namespace {
+thread_local int callingMethod = 0;
+void letCallMethodUseBools() {
+    static bool done = false;
+    Class command = objc_getClass("ASKCallMethodScriptCommand");
+    Method perform = class_getInstanceMethod(command, @selector(performDefaultImplementation));
+    if (done || !perform) return;
+    done = true;
+    auto run = reinterpret_cast<id (*)(id, SEL)>(method_getImplementation(perform));
+    class_replaceMethod(command, @selector(performDefaultImplementation), imp_implementationWithBlock(^id(id me) {
+                            callingMethod++;
+                            @try {
+                                return run(me, @selector(performDefaultImplementation));
+                            } @finally {
+                                callingMethod--;
+                            }
+                        }),
+                        method_getTypeEncoding(perform));
+    auto old = [](const char *type) { return type && callingMethod && !std::strcmp(type, "B") ? "c" : type; };
+    Method result = class_getInstanceMethod([NSMethodSignature class], @selector(methodReturnType));
+    auto resultType = reinterpret_cast<const char *(*)(id, SEL)>(method_getImplementation(result));
+    method_setImplementation(result, imp_implementationWithBlock(^const char *(id me) { return old(resultType(me, @selector(methodReturnType))); }));
+    Method argument = class_getInstanceMethod([NSMethodSignature class], @selector(getArgumentTypeAtIndex:));
+    auto argumentType = reinterpret_cast<const char *(*)(id, SEL, NSUInteger)>(method_getImplementation(argument));
+    method_setImplementation(argument, imp_implementationWithBlock(^const char *(id me, NSUInteger i) { return old(argumentType(me, @selector(getArgumentTypeAtIndex:), i)); }));
+}
+// `set title of cell 1 to 1`: AppleScriptKit passes the number itself to setTitle:, and today's AppKit shows nothing for one (MiJournal's day numbers).
+void letTitlesBeNumbers() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    for (Class kind : {[NSButtonCell class], [NSMenuItem class], [NSWindow class], [NSBox class]}) {
+        Method m = class_getInstanceMethod(kind, @selector(setTitle:));
+        auto set = reinterpret_cast<void (*)(id, SEL, id)>(method_getImplementation(m));
+        class_replaceMethod(kind, @selector(setTitle:), imp_implementationWithBlock(^(id me, id title) {
+                                set(me, @selector(setTitle:), [title isKindOfClass:[NSNumber class]] ? [title stringValue] : title);
+                            }),
+                            method_getTypeEncoding(m));
+    }
+}
+}  // namespace
 B32_THUNK(_ASKInitialize) {
     void *kit = dlopen("/System/Library/Frameworks/AppleScriptKit.framework/AppleScriptKit", RTLD_NOW);
     auto initialize = reinterpret_cast<void (*)()>(kit ? dlsym(kit, "ASKInitialize") : nullptr);
     log("AppleScriptKit: %s", initialize ? "the system's" : "not in this macOS, so the program's scripts do not run");
     if (initialize) initialize();
+    letCallMethodUseBools();
+    letTitlesBeNumbers();
     AEInstallEventHandler('syso', 'exec', NewAEEventHandlerUPP(shellScriptEvent), 0, false);
     c.ret(0);
 }

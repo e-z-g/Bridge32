@@ -1295,7 +1295,20 @@ void routeTaskToLauncher(id task) {
     if (!path) return;
     std::string launcher;
     std::vector<std::string> leading;
-    if (!b32::guestProgramLaunch(path.UTF8String, launcher, leading)) return;
+    if (!b32::guestProgramLaunch(path.UTF8String, launcher, leading)) {
+        // A shell with -c and a script: each command as system() has it (Video Ambush's openssl).
+        NSArray *given = [task arguments];
+        if (![@[@"sh", @"bash", @"zsh", @"csh", @"tcsh"] containsObject:path.lastPathComponent]) return;
+        for (NSUInteger i = 0; i + 1 < given.count; i++) {
+            if (![given[i] isEqual:@"-c"] || ![given[i + 1] isKindOfClass:[NSString class]]) continue;
+            const std::string script = [given[i + 1] UTF8String], changed = b32::hostShellScript(script);
+            if (changed == script) return;
+            NSMutableArray *arguments = [[given mutableCopy] autorelease];
+            arguments[i + 1] = @(changed.c_str());
+            return [task setArguments:arguments];
+        }
+        return;
+    }
     NSMutableArray *arguments = [NSMutableArray array];
     for (const std::string &a : leading) [arguments addObject:@(a.c_str())];
     if (NSArray *given = [task arguments]) [arguments addObjectsFromArray:given];
