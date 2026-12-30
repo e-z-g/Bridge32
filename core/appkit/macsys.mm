@@ -1002,7 +1002,30 @@ B32_THUNK(_ICGetConfigName) {
 B32_THUNK(_LaunchApplication) { c.ret(uint32_t(int32_t(-43))); }
 B32_THUNK(_OSAScriptError) { c.ret(uint32_t(int32_t(-1750))); }
 B32_THUNK(_OverlayApplicationDockTileImage) { c.ret(0); }
-B32_THUNK(_RestoreApplicationDockTileImage) { c.ret(0); }
+B32_THUNK(_RestoreApplicationDockTileImage) {
+    dispatch_async(dispatch_get_main_queue(), ^{ NSApp.applicationIconImage = nil; });
+    c.ret(0);
+}
+// CGContextRef BeginCGContextForApplicationDockTile(void), void EndCGContextForApplicationDockTile(CGContextRef): a picture of 128 by 128 with the program's icon as it is,
+// drawn on by the program and then its icon in the Dock (HDRtist's progress).
+B32_THUNK(_BeginCGContextForApplicationDockTile) {
+    // On the thread that asks: the main one may be waiting for its turn among the Thread Manager's (HDRtist's saving thread).
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef tile = CGBitmapContextCreate(nullptr, 128, 128, 8, 0, space, kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(space);
+    NSRect whole = NSMakeRect(0, 0, 128, 128);
+    if (CGImageRef icon = [NSApp.applicationIconImage CGImageForProposedRect:&whole context:nil hints:nil]) CGContextDrawImage(tile, CGRectMake(0, 0, 128, 128), icon);
+    c.ret(tile ? c.rt.bridge().toGuest((__bridge id)tile) : 0);
+}
+B32_THUNK(_EndCGContextForApplicationDockTile) {
+    CGContextRef tile = (__bridge CGContextRef)c.rt.bridge().toHost(c.args.ptr());
+    if (!tile) return;
+    CGImageRef picture = CGBitmapContextCreateImage(tile);
+    if (!picture) return;
+    NSImage *icon = [[NSImage alloc] initWithCGImage:picture size:NSMakeSize(128, 128)];
+    CGImageRelease(picture);
+    dispatch_async(dispatch_get_main_queue(), ^{ NSApp.applicationIconImage = icon; });
+}
 B32_THUNK(_UTCreateStringForOSType) {
     CFStringRef text = UTCreateStringForOSType(c.args.u32());
     c.ret(text ? c.rt.bridge().toGuest((__bridge id)text) : 0);

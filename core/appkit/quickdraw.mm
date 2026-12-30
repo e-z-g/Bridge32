@@ -793,6 +793,16 @@ B32_THUNK(_GetPixBaseAddr) {
 }
 // long GetPixRowBytes(PixMapHandle)
 B32_THUNK(_GetPixRowBytes) { c.ret(c.mem.read<uint16_t>(c.mem.read<uint32_t>(c.args.ptr()) + 4) & 0x3fff); }
+// long QTGetPixMapHandleRowBytes(PixMapHandle), QTGetPixMapPtrRowBytes(PixMapPtr) and the calls that set it (ImageCompression.h): the row bytes, whose upper two bits are flags.
+// REALbasic's picture plug-ins read a picture's memory with them (HDRtist).
+B32_THUNK(_QTGetPixMapHandleRowBytes) { c.ret(c.mem.read<uint16_t>(c.mem.read<uint32_t>(c.args.ptr()) + 4) & 0x3fff); }
+B32_THUNK(_QTGetPixMapPtrRowBytes) { c.ret(c.mem.read<uint16_t>(c.args.ptr() + 4) & 0x3fff); }
+static void setRowBytes(Call &c, GuestAddr map) {
+    c.mem.write<uint16_t>(map + 4, uint16_t((c.mem.read<uint16_t>(map + 4) & 0xc000) | (c.args.u32() & 0x3fff)));
+    c.ret(0);
+}
+B32_THUNK(_QTSetPixMapHandleRowBytes) { setRowBytes(c, c.mem.read<uint32_t>(c.args.ptr())); }
+B32_THUNK(_QTSetPixMapPtrRowBytes) { setRowBytes(c, c.args.ptr()); }
 // void GetPixBounds(PixMapHandle, Rect *out)
 // Rect *GetPixBounds(PixMapHandle, Rect *bounds). The arguments are read one at a time: as arguments of one call
 // their order isn't fixed, and clang read the handle as the place to write, writing the bounds over its master pointer.

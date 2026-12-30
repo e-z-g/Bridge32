@@ -202,7 +202,8 @@ bool ciderWithoutOptions(const std::string &bundle) {
 
 // The words of a shell command that is one `open` and nothing more: quotes and backslashes taken as a shell takes them,
 // a last & dropped. Empty for any other command, one with a variable, a pattern, a pipe or a second command among them.
-std::vector<std::string> openWords(const std::string &command) {
+// `env NAME=VALUE ... open` gives the variables in `variables` (iScreensaver Designer's four helpers).
+std::vector<std::string> openWords(const std::string &command, std::vector<std::string> *variables = nullptr) {
     std::vector<std::string> words;
     std::string word;
     bool inWord = false;
@@ -233,6 +234,11 @@ std::vector<std::string> openWords(const std::string &command) {
     }
     if (quote) return {};
     if (inWord) words.push_back(word);
+    if (variables) {
+        size_t first = !words.empty() && (words[0] == "env" || words[0] == "/usr/bin/env") ? 1 : 0;
+        while (first < words.size() && words[first].find('=') != std::string::npos && words[first][0] != '=') variables->push_back(words[first++]);
+        words.erase(words.begin(), words.begin() + long(first));
+    }
     if (words.size() < 2 || (words[0] != "open" && words[0] != "/usr/bin/open")) return {};
     words[0] = "/usr/bin/open";
     return words;
@@ -296,9 +302,9 @@ pid_t start(const std::string &path, const std::vector<std::string> &argv, const
     std::vector<std::string> openedArgs;
     bool wrapped = false;
     // A shell started for the one command (Here Comes Launchman's launcher, REALbasic's Shell class).
-    std::vector<std::string> shellOpen;
+    std::vector<std::string> shellOpen, variables;
     if (argv.size() == 3 && argv[1] == "-c" && (path == "/bin/sh" || path == "/bin/bash" || path == "/bin/tcsh" || path == "/bin/csh" || path == "/bin/zsh"))
-        shellOpen = openWords(argv[2]);
+        shellOpen = openWords(argv[2], &variables);
     if (shellOpen.empty() ? openedGuestApp(path, argv, opened, openedArgs, wrapped)
                           : openedGuestApp(shellOpen[0], shellOpen, opened, openedArgs, wrapped)) {
         if (traceSpawn) log("open %s: run as the guest's%s", opened.c_str(), wrapped ? " (a wrapped app)" : "");
@@ -349,6 +355,10 @@ pid_t start(const std::string &path, const std::vector<std::string> &argv, const
             else if (!e.compare(0, 11, "B32_CLICKS=")) continue;
             else if (!e.compare(0, 17, "B32_CHILD_CLICKS=")) kept.push_back("B32_CLICKS=" + e.substr(17));
             else kept.push_back(e);
+        }
+        for (auto &v : variables) {
+            std::erase_if(kept, [&](const std::string &e) { return !e.compare(0, v.find('=') + 1, v, 0, v.find('=') + 1); });
+            kept.push_back(v);
         }
         env = std::move(kept);
         envp = &env;

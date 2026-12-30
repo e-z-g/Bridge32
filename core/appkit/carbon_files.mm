@@ -135,8 +135,9 @@ bool isDirectory(const std::string &path) {
 
 // FSSpec: vRefNum (2), parID (4), Str63 name, packed to 70 bytes.
 constexpr uint32_t kSpecParent = 2, kSpecName = 6;
+int16_t volumeOf(const std::string &path);
 void writeSpec(Call &c, GuestAddr spec, const std::string &path) {
-    c.mem.write<int16_t>(spec, kVolume);
+    c.mem.write<int16_t>(spec, volumeOf(path));
     c.mem.write<int32_t>(spec + kSpecParent, path == "/" ? kRootParent : idForPath(parentOf(path)));
     writePascal(c, spec + kSpecName, path == "/" ? "Macintosh HD" : leafOf(path), 63);
 }
@@ -398,6 +399,7 @@ struct NavDialog {
     uint32_t reason = 0;  // for a dialog about unsaved changes: closing the document (1), quitting (2) or another (0)
     std::vector<std::string> chosen;
     std::string location;  // the folder the panel starts in, from kNavCtlSetLocation
+    NSMutableArray<NSString *> *types = nil;  // NavDialogSetFilterTypeIdentifiers' kinds of file, nil for all
 };
 std::mutex navDialogsLock;
 std::unordered_map<GuestAddr, NavDialog *> navDialogs;
@@ -443,6 +445,10 @@ std::vector<std::string> runNavPanel(NavDialog *dialog) {
         if (!dialog->location.empty()) panel.directoryURL = [NSURL fileURLWithPath:@(dialog->location.c_str()) isDirectory:YES];
         if (!save) {
             auto *open = (NSOpenPanel *)panel;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            if (dialog->types.count) open.allowedFileTypes = dialog->types;  // extensions or type identifiers
+#pragma clang diagnostic pop
             open.canChooseFiles = dialog->kind != NavKind::chooseFolder;
             open.canChooseDirectories = dialog->kind == NavKind::chooseFolder || dialog->kind == NavKind::chooseObject;
             open.allowsMultipleSelection = (dialog->flags & 0x80) != 0;  // kNavAllowMultipleFiles
@@ -614,6 +620,18 @@ B32_THUNK(_NavDialogSetSaveFileName) {
     if (dialog && [text isKindOfClass:[NSString class]]) dialog->saveName = [text copy];
     c.ret(0);
 }
+// OSStatus NavDialogSetFilterTypeIdentifiers(NavDialogRef, CFArrayRef): the kinds of file an open dialog lets through, as uniform type identifiers (10.5's Navigation.h).
+// REALbasic 2010's programs look it up by its name and stop without it (HDRtist).
+B32_THUNK(_NavDialogSetFilterTypeIdentifiers) {
+    NavDialog *dialog = navDialogOf(c.args.ptr());
+    id list = c.rt.bridge().toHost(c.args.ptr());
+    if (!dialog) return c.ret(uint32_t(int32_t(-50)));
+    dialog->types = [NSMutableArray new];
+    if ([list isKindOfClass:NSArray.class])
+        for (id name in (NSArray *)list)
+            if ([name isKindOfClass:NSString.class]) [dialog->types addObject:name];
+    c.ret(0);
+}
 // void NavDialogDispose(NavDialogRef)
 B32_THUNK(_NavDialogDispose) {
     GuestAddr handle = c.args.ptr();
@@ -761,6 +779,17 @@ std::string volumeRoot(const std::string &name) {
     }
     return "/";
 }
+// The number of the disk a file is on, as PBHGetVInfo gives it: that of the longest mount point its path is under, -1 for the start-up disk.
+int16_t volumeOf(const std::string &path) {
+    const std::vector<Volume> volumes = mountedVolumes();
+    size_t best = 0;
+    for (size_t i = 1; i < volumes.size(); i++) {
+        const std::string &mount = volumes[i].mount;
+        const bool under = path.compare(0, mount.size(), mount) == 0 && (path.size() == mount.size() || path[mount.size()] == '/');
+        if (under && (best == 0 || mount.size() > volumes[best].mount.size())) best = i;
+    }
+    return int16_t(-int(best) - 1);
+}
 bool isVolumeRoot(const std::string &path) {
     if (path == "/") return true;
     for (const Volume &v : mountedVolumes())
@@ -849,7 +878,7 @@ B32_THUNK(_PBGetCatInfoSync) {
     if (trace) log("PBGetCatInfoSync(%s, index %d; volume %d, folder %d)", path.c_str(), index, c.mem.read<int16_t>(pb + 22), c.mem.read<int32_t>(pb + 48));
     if (!exists(path)) return finish(int16_t(kFnfErr));
     if (namePtr) writePascal(c, namePtr, path == "/" ? "Macintosh HD" : leafOf(path));
-    c.mem.write<int16_t>(pb + 22, kVolume);
+    c.mem.write<int16_t>(pb + 22, volumeOf(path));
     bool directory = isDirectory(path);
     c.mem.write<uint8_t>(pb + 30, directory ? 0x10 : 0);
     if (directory) c.mem.write<int32_t>(pb + 48, idForPath(path));
@@ -992,7 +1021,7 @@ void writeCatalogInfo(Call &c, GuestAddr info, const std::string &path, const st
     if (!info) return;
     bool directory = S_ISDIR(st.st_mode);
     c.mem.write<uint16_t>(info + 0, directory ? 0x10 : 0);  // kFSNodeIsDirectoryMask
-    c.mem.write<int16_t>(info + 2, kVolume);
+    c.mem.write<int16_t>(info + 2, volumeOf(path));  // HDRtist finds a photo's disk by it, among the disks from the last to the first
     c.mem.write<int32_t>(info + 4, isVolumeRoot(path) ? kRootParent : idForPath(parentOf(path)));
     c.mem.write<int32_t>(info + 8, idForPath(path));
     auto date = [&](uint32_t at, time_t when) {  // UTCDateTime: high then low half of seconds since 1904, then a fraction
@@ -3736,6 +3765,31 @@ B32_THUNK(_HRename) {
     const int32_t dir = directoryOn(volume, c.args.i32());
     const std::string path = resolve(dir, pascalString(c, c.args.ptr()));
     c.ret(uint32_t(renameTo(path, pascalString(c, c.args.ptr()))));
+}
+// OSErr FSpRename(const FSSpec *, ConstStr255Param), FSpSetFLock and FSpRstFLock(const FSSpec *), CatMove(volume, dirID, ConstStr255Param oldName, SInt32 newDirID,
+// ConstStr255Param newName): the same by their specifications.
+B32_THUNK(_FSpRename) {
+    const std::string path = specPath(c, c.args.ptr());
+    c.ret(uint32_t(renameTo(path, pascalString(c, c.args.ptr()))));
+}
+B32_THUNK(_FSpSetFLock) { c.ret(uint32_t(lockFile(specPath(c, c.args.ptr()), true))); }
+B32_THUNK(_FSpRstFLock) { c.ret(uint32_t(lockFile(specPath(c, c.args.ptr()), false))); }
+B32_THUNK(_CatMove) {
+    const int16_t volume = int16_t(c.args.u32());
+    const int32_t dir = directoryOn(volume, c.args.i32());
+    const std::string from = resolve(dir, pascalString(c, c.args.ptr()));
+    const int32_t into = directoryOn(volume, c.args.i32());
+    const GuestAddr name = c.args.ptr();
+    c.ret(uint32_t(moveInto(from, name ? resolve(into, pascalString(c, name)) : pathForId(into))));
+}
+// OSStatus LSOpenFSRef(const FSRef *, FSRef *outLaunched): LSOpenCFURLRef on the file's URL.
+B32_THUNK(_LSOpenFSRef) {
+    const GuestAddr ref = c.args.ptr(), launched = c.args.ptr();
+    char path[PATH_MAX] = "";
+    if (!ref || FSRefMakePath(fsRef(c, ref), reinterpret_cast<uint8_t *>(path), sizeof path) != noErr) return c.ret(uint32_t(kFnfErr));
+    const uint32_t status = uint32_t(c.cpu.call(c.rt.thunks().stubFor("_LSOpenCFURLRef"), {c.rt.bridge().toGuest([NSURL fileURLWithPath:@(path)]), 0}));
+    if (launched && !status) c.mem.copyIn(launched, c.mem.ptr<uint8_t>(ref), sizeof(FSRef));
+    c.ret(status);
 }
 B32_THUNK(_PBHRenameSync) {
     const GuestAddr pb = c.args.ptr();

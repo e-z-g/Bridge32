@@ -388,6 +388,27 @@ B32_DATA(_CGAffineTransformIdentity, 24) {
     rt.mem().writeArray<float>(addr, identity, 6);
 }
 
+// Inline functions in C, called by their names from REALbasic (HDRtist): CGPointMake, CGSizeMake, CGRectMake and CGAffineTransformMake return their arguments.
+template <int N> static void floatsMake(Call &c) {
+    StructResult out(c, N * 4);
+    float v[N];
+    for (float &one : v) one = c.args.f32();
+    c.mem.writeArray<float>(out, v, N);
+}
+B32_THUNK(_CGPointMake) { floatsMake<2>(c); }
+B32_THUNK(_CGSizeMake) { floatsMake<2>(c); }
+B32_THUNK(_CGRectMake) { floatsMake<4>(c); }
+B32_THUNK(_CFRangeMake) {
+    StructResult out(c, 8);
+    const uint32_t location = c.args.u32(), length = c.args.u32();
+    c.mem.write<uint32_t>(out, location), c.mem.write<uint32_t>(out + 4, length);
+}
+B32_THUNK(_CGAffineTransformMake) {
+    StructResult out(c, 24);
+    CGFloat v[6];
+    for (CGFloat &one : v) one = cgf(c);
+    writeTransform(c, out, CGAffineTransformMake(v[0], v[1], v[2], v[3], v[4], v[5]));
+}
 B32_THUNK(_CGAffineTransformMakeRotation) {
     StructResult out(c, 24);
     writeTransform(c, out, CGAffineTransformMakeRotation(cgf(c)));
@@ -853,6 +874,18 @@ bool optionalTransform(Call &c, GuestAddr p, CGAffineTransform &t) {
 }
 }  // namespace
 
+// void CGPathAddPath(CGMutablePathRef, const CGAffineTransform *, CGPathRef), CGContextDrawTiledImage(CGContextRef, CGRect, CGImageRef)
+B32_THUNK(_CGPathAddPath) {
+    auto path = ref<CGMutablePathRef>(c);
+    CGAffineTransform t;
+    bool has = optionalTransform(c, c.args.ptr(), t);
+    CGPathAddPath(path, has ? &t : nullptr, ref<CGPathRef>(c));
+}
+B32_THUNK(_CGContextDrawTiledImage) {
+    auto ctx = ref<CGContextRef>(c);
+    CGRect r = rect(c);
+    CGContextDrawTiledImage(ctx, r, ref<CGImageRef>(c));
+}
 B32_THUNK(_CGPathAddRect) {
     auto path = ref<CGMutablePathRef>(c);
     CGAffineTransform t;

@@ -622,6 +622,67 @@ void dumpTexture(GLsizei width, GLsizei height, GLenum format, GLenum type, cons
     if (![png writeToFile:path options:0 error:&error]) log("texture dump to %s failed: %s", path.UTF8String, error.localizedDescription.UTF8String ?: "no PNG");
 }
 }  // namespace
+// The pixels of a texture call: with a buffer bound for them (GL_PIXEL_UNPACK_BUFFER, or GL_PIXEL_PACK_BUFFER for a read) the number is an offset in that buffer. As addresses
+// the offsets of the smaller sizes of a texture gave an incomplete, white one (iScreensaver Designer's stage).
+static void *pixelsAt(Call &c, GuestAddr pixels, GLenum binding = GL_PIXEL_UNPACK_BUFFER_BINDING) {
+    GLint buffer = 0;
+    glGetIntegerv(binding, &buffer);
+    return buffer ? reinterpret_cast<void *>(uintptr_t(pixels)) : pixels ? c.mem.ptr<void>(pixels) : nullptr;
+}
+B32_THUNK(_glTexImage1D) {
+    GLenum target = c.args.u32();
+    GLint level = c.args.i32(), internal = c.args.i32(), width = c.args.i32(), border = c.args.i32();
+    GLenum format = c.args.u32(), type = c.args.u32();
+    glTexImage1D(target, level, internal, width, border, format, type, pixelsAt(c, c.args.ptr()));
+}
+B32_THUNK(_glTexImage3D) {
+    GLenum target = c.args.u32();
+    GLint level = c.args.i32(), internal = c.args.i32(), width = c.args.i32(), height = c.args.i32(), depth = c.args.i32(), border = c.args.i32();
+    GLenum format = c.args.u32(), type = c.args.u32();
+    glTexImage3D(target, level, internal, width, height, depth, border, format, type, pixelsAt(c, c.args.ptr()));
+}
+B32_THUNK(_glTexSubImage1D) {
+    GLenum target = c.args.u32();
+    GLint level = c.args.i32(), x = c.args.i32(), width = c.args.i32();
+    GLenum format = c.args.u32(), type = c.args.u32();
+    glTexSubImage1D(target, level, x, width, format, type, pixelsAt(c, c.args.ptr()));
+}
+B32_THUNK(_glTexSubImage2D) {
+    GLenum target = c.args.u32();
+    GLint level = c.args.i32(), x = c.args.i32(), y = c.args.i32(), width = c.args.i32(), height = c.args.i32();
+    GLenum format = c.args.u32(), type = c.args.u32();
+    glTexSubImage2D(target, level, x, y, width, height, format, type, pixelsAt(c, c.args.ptr()));
+}
+B32_THUNK(_glTexSubImage3D) {
+    GLenum target = c.args.u32();
+    GLint level = c.args.i32(), x = c.args.i32(), y = c.args.i32(), z = c.args.i32(), width = c.args.i32(), height = c.args.i32(), depth = c.args.i32();
+    GLenum format = c.args.u32(), type = c.args.u32();
+    glTexSubImage3D(target, level, x, y, z, width, height, depth, format, type, pixelsAt(c, c.args.ptr()));
+}
+static void compressedImage(Call &c) {
+    GLenum target = c.args.u32();
+    GLint level = c.args.i32();
+    GLenum internal = c.args.u32();
+    GLint width = c.args.i32(), height = c.args.i32(), border = c.args.i32(), size = c.args.i32();
+    glCompressedTexImage2D(target, level, internal, width, height, border, size, pixelsAt(c, c.args.ptr()));
+}
+static void compressedSubImage(Call &c) {
+    GLenum target = c.args.u32();
+    GLint level = c.args.i32(), x = c.args.i32(), y = c.args.i32(), width = c.args.i32(), height = c.args.i32();
+    GLenum format = c.args.u32();
+    GLint size = c.args.i32();
+    glCompressedTexSubImage2D(target, level, x, y, width, height, format, size, pixelsAt(c, c.args.ptr()));
+}
+B32_THUNK(_glCompressedTexImage2D) { compressedImage(c); }
+B32_THUNK(_glCompressedTexImage2DARB) { compressedImage(c); }
+B32_THUNK(_glCompressedTexSubImage2D) { compressedSubImage(c); }
+B32_THUNK(_glCompressedTexSubImage2DARB) { compressedSubImage(c); }
+B32_THUNK(_glGetTexImage) {
+    GLenum target = c.args.u32();
+    GLint level = c.args.i32();
+    GLenum format = c.args.u32(), type = c.args.u32();
+    glGetTexImage(target, level, format, type, pixelsAt(c, c.args.ptr(), GL_PIXEL_PACK_BUFFER_BINDING));
+}
 B32_THUNK(_glTexImage2D) {
     GLenum target = c.args.u32();
     GLint level = c.args.i32(), internal = c.args.i32();
@@ -629,10 +690,10 @@ B32_THUNK(_glTexImage2D) {
     GLint border = c.args.i32();
     GLenum format = c.args.u32(), type = c.args.u32();
     GuestAddr pixels = c.args.ptr();
-    const void *data = pixels ? c.mem.ptr<void>(pixels) : nullptr;
+    const void *data = pixelsAt(c, pixels);
     static const bool trace = getenv("B32_TRACE_TEXIMAGE") != nullptr;
     if (trace) log("glTexImage2D target 0x%x level %d internal 0x%x %dx%d format 0x%x type 0x%x pixels 0x%08x", target, level, internal, width, height, format, type, pixels);
-    if (level == 0) dumpTexture(width, height, format, type, data);
+    if (level == 0 && data && data == c.mem.ptr<void>(pixels)) dumpTexture(width, height, format, type, data);
     glTexImage2D(target, level, internal, width, height, border, format, type, data);
 }
 // const GLubyte *glGetString(GLenum): copied into guest memory once per name.

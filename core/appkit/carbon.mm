@@ -888,10 +888,10 @@ B32_THUNK(_LMGetMemErr) { c.ret(uint32_t(lastMemError)); }  // the same, as a lo
 
 B32_THUNK(_c2pstrcpy) {
     GuestAddr dst = c.args.ptr();
-    const char *src = c.mem.cstr(c.args.ptr());
-    size_t n = std::min<size_t>(std::strlen(src), 255);
+    const std::string src = c.mem.cstr(c.args.ptr());  // a copy: the two may be the same memory (SuperCard's error alerts)
+    size_t n = std::min<size_t>(src.size(), 255);
     c.mem.write<uint8_t>(dst, uint8_t(n));
-    c.mem.copyIn(dst + 1, src, n);
+    c.mem.copyIn(dst + 1, src.data(), n);
 }
 B32_THUNK(_p2cstrcpy) {
     GuestAddr dst = c.args.ptr(), src = c.args.ptr();
