@@ -1048,11 +1048,12 @@ B32_OVERRIDE_WHEN_SUPER(isView, "addCursorRect:cursor:") {
 // -[NSView setFrame:] with a negative width or height: an empty view at the origin asked for. Today's AppKit turns the rectangle
 // over instead, which moves the view. iconCompo gives a list the height of the pane around it less its toolbar's, -20 when the
 // pane is small, each time the list's frame changes, and never came to an end.
-B32_OVERRIDE_WHEN(isView, "setFrame:") {
+B32_OVERRIDE_WHEN_SUPER(isView, "setFrame:") {
     NSRect r;
     r.origin.x = o.args.f32(), r.origin.y = o.args.f32();
     r.size.width = std::max(0.f, o.args.f32()), r.size.height = std::max(0.f, o.args.f32());
-    [(NSView *)o.receiver setFrame:r];
+    if (Class superClass = o.superClass) reinterpret_cast<void (*)(id, SEL, NSRect)>(class_getMethodImplementation(superClass, o.sel))(o.receiver, o.sel, r);
+    else [(NSView *)o.receiver setFrame:r];
 }
 B32_OVERRIDE_WHEN(isView, "getRectsBeingDrawn:count:") {
     GuestAddr rectsOut = o.args.ptr(), countOut = o.args.ptr();

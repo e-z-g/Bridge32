@@ -649,8 +649,13 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
     for (auto [it, end] = !overridden ? SendPlan::Overrides(overrides().end(), overrides().end()) : plan ? plan->range : overrides().equal_range(name);
          it != end; ++it) {
         if (it->second.when && !it->second.when(recv)) continue;
-        if (superInfo && !overrideAcceptsSuper(it->second.fn))
-            fatal("super send of overridden selector %s is not supported yet", name);
+        if (superInfo && !overrideAcceptsSuper(it->second.fn)) {  // the host's method as it is, below
+            static std::set<std::string> said;
+            static std::mutex saidLock;
+            std::lock_guard guard(saidLock);
+            if (said.insert(name).second) log("a super send of %s goes to the host's method, past its override", name);
+            continue;
+        }
         OverrideCall oc{c, *this, recv, receiver, hsel, name, args, retPtr, superInfo ? superInfo->host : nil};
 #if defined(B32_GUEST_PPC) || defined(B32_GUEST_MAC)
         if (hostCallOnMainThread(recv, name)) {

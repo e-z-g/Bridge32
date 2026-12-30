@@ -2683,6 +2683,17 @@ B32_THUNK(_Gestalt) {
     // The Menu Manager's attributes, all seven of Gestalt.h's as on Mac OS X 10.3 and later. Programs look at bit 1 (menus
     // have the Aqua layout) to know Mac OS X from Mac OS 9 (Audio Overload).
     case 'menu': value = 0x7F; break;
+    case 'pclk': value = 2000000000; break;  // the processor's speed in hertz and in megahertz, a 2 GHz one's
+    case 'mclk': value = 2000; break;
+#if defined(B32_GUEST_BIG_ENDIAN)
+    case 'sysa': value = 2; break;       // gestaltPowerPC
+#else
+    case 'sysa': value = 10; break;      // gestaltIntel
+#endif
+    case 'alis': value = 0xC1; break;    // the Alias Manager, with its HFS+ calls, by path first
+    case 'cntl': value = 1; break;       // gestaltControlMgrPresent
+    case 'cmnu': value = 0xE; break;     // contextual menus: the calls, their attributes and modifier keys, and Unicode (Menus.h)
+    case 'tsmv': value = 0x0230; break;  // Text Services Manager 2.3, as Mac OS X 10.4 has
     case 'drag': value = 0xF; break;  // gestaltDragMgrPresent, floating windows, the PowerPC library and SetDragImage (drag.mm)
     case 'appr': value = 1 << 0; break;
     case 'apvr': value = 0x0110; break;
