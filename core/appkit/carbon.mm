@@ -2476,6 +2476,13 @@ B32_THUNK(_UseThemeFont) {
     b32::appkit::setCurrentPortText(0, id == 2 || id == 4 ? 1 : 0, int16_t(std::lround(themeFontSize(id))));
     c.ret(0);
 }
+// OSStatus GetThemeTextShadowOutset(ThemeFontID, ThemeDrawState, Rect *): how far the font's shadow reaches past its text, nothing here (Marten).
+B32_THUNK(_GetThemeTextShadowOutset) {
+    c.args.u32(), c.args.u32();
+    if (GuestAddr out = c.args.ptr())
+        for (uint32_t i = 0; i < 8; i += 2) c.mem.write<int16_t>(out + i, 0);
+    c.ret(0);
+}
 // void LMSetResErr(OSErr) (LowMem.h): the host's own, which ResError reads (Kill Monty's registration sets it).
 B32_THUNK(_LMSetResErr) { LMSetResErr(OSErr(int16_t(c.args.u32()))); }
 // OSStatus GetThemeTextDimensions(CFStringRef, ThemeFontID, ThemeDrawState, Boolean wrapToWidth, Point *ioBounds,

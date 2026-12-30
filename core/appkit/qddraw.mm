@@ -1838,6 +1838,48 @@ B32_THUNK(_KillPoly) { c.args.ptr(); }
 B32_THUNK(_PaintPoly) { drawRegion(c, Verb::Paint, polyRegion(readPoly(c.mem, c.args.ptr()))); }
 B32_THUNK(_ErasePoly) { drawRegion(c, Verb::Erase, polyRegion(readPoly(c.mem, c.args.ptr()))); }
 B32_THUNK(_InvertPoly) { drawRegion(c, Verb::Invert, polyRegion(readPoly(c.mem, c.args.ptr()))); }
+// void PaintArc, EraseArc and InvertArc(const Rect *, short startAngle, short arcAngle), FillArc with a Pattern: the wedge from the middle of the rect, FrameArc's angles.
+// void PtToAngle(const Rect *, Point, short *angle): the angle, 0 to 359, of a point from the middle of the rect, in the rect's proportions.
+namespace {
+Region arcRegion(const Rect16 &r, int start, int arc) {
+    std::vector<std::pair<int, int>> pts;
+    if (!arc || r.right <= r.left || r.bottom <= r.top) return Region{};
+    const double wide = (r.right - r.left) / 2.0, high = (r.bottom - r.top) / 2.0, midH = r.left + wide, midV = r.top + high;
+    const bool whole = std::abs(arc) >= 360;
+    if (!whole) pts.push_back({int(std::lround(midH)), int(std::lround(midV))});
+    const int steps = std::max(1, std::min(360, std::abs(arc)) / 3);
+    for (int i = 0; i <= steps; i++) {
+        const double angle = (start + double(std::clamp(arc, -360, 360)) * i / steps) * M_PI / 180;
+        pts.push_back({int(std::lround(midH + wide * std::sin(angle))), int(std::lround(midV - high * std::cos(angle)))});
+    }
+    pts.push_back(pts.front());
+    return polyRegion(pts);
+}
+void drawArc(Call &c, Verb verb, bool patterned = false) {
+    const Rect16 r = readRect(c.mem, c.args.ptr());
+    const int start = int16_t(c.args.i32()), arc = int16_t(c.args.i32());
+    uint8_t pattern[8];
+    if (patterned) readPattern(c, c.args.ptr(), pattern);
+    const Region wedge = arcRegion(r, start, arc);
+    if (wedge.empty()) return;
+    if (patterned) drawRegion(c, verb, wedge, pattern);
+    else drawRegion(c, verb, wedge);
+}
+}  // namespace
+B32_THUNK(_PaintArc) { drawArc(c, Verb::Paint); }
+B32_THUNK(_EraseArc) { drawArc(c, Verb::Erase); }
+B32_THUNK(_InvertArc) { drawArc(c, Verb::Invert); }
+B32_THUNK(_FillArc) { drawArc(c, Verb::Fill, true); }
+B32_THUNK(_PtToAngle) {
+    const Rect16 r = readRect(c.mem, c.args.ptr());
+    const uint32_t point = c.args.u32();
+    const GuestAddr out = c.args.ptr();
+    // A Point by value: v first in memory, so in the low half here on Intel and the high half on PowerPC.
+    const int v = int16_t(kGuestBigEndian ? point >> 16 : point), h = int16_t(kGuestBigEndian ? point : point >> 16);
+    const double wide = std::max(1, r.right - r.left), high = std::max(1, r.bottom - r.top);
+    const double angle = std::atan2((h - (r.left + r.right) / 2.0) / wide, ((r.top + r.bottom) / 2.0 - v) / high) * 180 / M_PI;
+    if (out) c.mem.write<int16_t>(out, int16_t(int(std::lround(angle) + 360) % 360));
+}
 // void FillPoly(PolyHandle, const Pattern *): as FillRgn over the polygon's region.
 B32_THUNK(_FillPoly) {
     Region r = polyRegion(readPoly(c.mem, c.args.ptr()));

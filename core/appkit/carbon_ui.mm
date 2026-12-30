@@ -884,6 +884,22 @@ NSDate *readLongDate(Call &c, GuestAddr from) {
     d.year = field(1), d.month = field(2), d.day = field(3), d.hour = field(4), d.minute = field(5), d.second = field(6);
     return [NSCalendar.currentCalendar dateFromComponents:d];
 }
+// A bevel button's title is in the small system font and goes on to more lines. One line cut the titles of the NCH programs' large buttons ("Encr...").
+void bevelTitle(NSButton *button) {
+    button.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    [button.cell setWraps:YES];
+    [button.cell setLineBreakMode:NSLineBreakByWordWrapping];
+}
+// The font a little smaller, down to 8.5 points, where the longest word is wider than the picture leaves room for ("Decrypt" in Meo broke after "Decry").
+void fitBevelTitle(NSButton *button) {
+    if (!button.title.length || ![button.cell wraps]) return;
+    const CGFloat room = button.frame.size.width - (button.image ? std::min(button.image.size.width, button.frame.size.height - 8) : 0) - 20;
+    CGFloat widest = 0;
+    for (NSString *word in [button.title componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet])
+        widest = std::max(widest, [word sizeWithAttributes:@{NSFontAttributeName : button.font}].width);
+    if (room <= 0 || widest <= room) return;
+    button.font = [NSFont fontWithDescriptor:button.font.fontDescriptor size:std::max(8.5, std::floor(button.font.pointSize * room / widest * 2) / 2)];
+}
 // The controls below are those addControl has no longer code for: a view for the class, or nil. MovieDek's Preferences button and its
 // arrows were black places, and its hidden ones showed.
 NSView *simpleNibView(Call &c, NSXMLElement *e, NSString *cls, NSRect frame, NSString *title, CControl *control) {
@@ -893,11 +909,13 @@ NSView *simpleNibView(Call &c, NSXMLElement *e, NSString *cls, NSRect frame, NSS
         const bool round = [cls isEqualToString:@"IBCarbonRoundButton"];
         NSButton *button = [NSButton buttonWithTitle:round ? @"" : title ?: @"" target:responder() action:@selector(fire:)];
         button.bezelStyle = round ? NSBezelStyleCircular : isTrue(e, @"rounded") ? NSBezelStyleFlexiblePush : NSBezelStyleSmallSquare;
+        if (!round) bevelTitle(button);
         button.frame = frame;
         if (NSImage *picture = type ? nibPicture(c, e, type, NSInsetRect(frame, 4, 4)) : nil) {
             button.image = picture;
             button.imageScaling = NSImageScaleProportionallyDown;
             button.imagePosition = button.title.length ? NSImageLeft : NSImageOnly;
+            fitBevelTitle(button);
         }
         return button;
     }
@@ -3584,11 +3602,24 @@ B32_THUNK(_SetWindowContentColor) {
     c.ret(0);
 }
 // OSStatus GetWindowBounds(window, region, Rect *out)
+// The height above the content that a compositing window's structure region (kWindowStructureRgn, 32) has and its content (33) has not: the title bar and toolbar, as
+// HIViewConvertPoint counts them. Qt 4.5 takes the structure's corner from a mouse position and converts the rest with a NULL view, and with the content's corner every
+// point came out a title bar too high: its buttons and tables took no press (Kid3).
+namespace {
+CGFloat structureBar(CWindow *w, uint32_t region) {
+    if (!w || region != 32 || !w->compositing) return 0;
+    __block CGFloat bar = 0;
+    NSWindow *ns = w->window;
+    runOnMainThread(^{ bar = ns.frame.size.height - [ns contentRectForFrameRect:ns.frame].size.height; });
+    return bar;
+}
+NSRect withBar(NSRect content, CGFloat bar) { return NSMakeRect(content.origin.x, content.origin.y - bar, content.size.width, content.size.height + bar); }
+}  // namespace
 B32_THUNK(_GetWindowBounds) {
     CWindow *w = windowOf(c.args.ptr());
-    c.args.u32();
+    const uint32_t region = c.args.u32() & 0xFFFF;
     GuestAddr out = c.args.ptr();
-    if (w) writeRect(c, out, globalBounds(w));
+    if (w) writeRect(c, out, withBar(globalBounds(w), structureBar(w, region)));
     c.ret(0);
 }
 // OSStatus ConstrainWindowToScreen(WindowRef, WindowRegionCode, WindowConstrainOptions, const Rect *screen, Rect
@@ -3858,6 +3889,44 @@ void queueOwnDraw(CControl *control) {
         showWindowPixels(rt, control->window);
     });
     CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+// Part of a compositing window drawn again when the main run loop next comes round, all the parts named before that in one. HIView marks the places a view leaves and comes to
+// by itself, and Qt 4 counts on it (Kid3's table of tags stayed undrawn after the part above it was closed).
+std::unordered_map<GuestAddr, NSRect> movedOver;  // main thread
+void queueRectDraw(CWindow *window, NSRect place) {
+    if (!window || !window->compositing || !window->window.isVisible || NSIsEmptyRect(place)) return;
+    const GuestAddr handle = window->handle;
+    auto [it, first] = movedOver.try_emplace(handle, place);
+    if (!first) {
+        it->second = NSUnionRect(it->second, place);
+        return;
+    }
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+        const NSRect all = movedOver[handle];
+        movedOver.erase(handle);
+        CWindow *w = windowOf(handle);
+        if (!w || !w->content) return;
+        const NSRect part = NSIntersectionRect(all, w->content.bounds);
+        if (NSIsEmptyRect(part)) return;
+        Runtime &rt = b32::objc::Bridge::shared()->runtime();
+        Cpu &cpu = Runtime::threadCpu();
+        Call c{rt, cpu, rt.mem(), rt.heap(), Args(cpu), "kEventControlDraw"};
+        eraseWindowPixels(w, part);
+        drawWindowRect(c, w, part);
+        showWindowPixels(rt, w);
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+// `change` moves, shows or hides the view, and what it covered before and after is drawn again, when the program draws it. Main thread.
+void changeAndDraw(CControl *control, void (^change)(void)) {
+    const bool own = control->window && (control->ownClass || hasOwnDrawHandler(control));
+    NSView *view = (NSView *)control->view;
+    const NSRect before = own && !view.hiddenOrHasHiddenAncestor ? contentRectOf(control) : NSZeroRect;
+    change();
+    const NSRect after = own && !view.hiddenOrHasHiddenAncestor ? contentRectOf(control) : NSZeroRect;
+    if (NSEqualRects(before, after)) return;
+    queueRectDraw(control->window, before);
+    queueRectDraw(control->window, after);
 }
 // The whole of a compositing window's content drawn again when the main run loop next comes round.
 void queueWindowDraw(GuestAddr handle) {
@@ -4338,17 +4407,17 @@ void noteWindowSized(NSWindow *ns) {
 // *) (10.5): SetWindowBounds and GetWindowBounds with floats.
 B32_THUNK(_HIWindowSetBounds) {
     CWindow *w = windowOf(c.args.ptr());
+    const uint32_t region = c.args.u32() & 0xFFFF;
     c.args.u32();
-    c.args.u32();
-    setWindowBoundsNow(c, w, readHIRect(c, c.args.ptr()));
+    setWindowBoundsNow(c, w, withBar(readHIRect(c, c.args.ptr()), -structureBar(w, region)));
 }
 B32_THUNK(_HIWindowGetBounds) {
     CWindow *w = windowOf(c.args.ptr());
-    c.args.u32();
+    const uint32_t region = c.args.u32() & 0xFFFF;
     c.args.u32();
     GuestAddr out = c.args.ptr();
     if (w && out) {
-        NSRect r = globalBounds(w);
+        NSRect r = withBar(globalBounds(w), structureBar(w, region));
         c.mem.write<float>(out, float(r.origin.x)), c.mem.write<float>(out + 4, float(r.origin.y));
         c.mem.write<float>(out + 8, float(r.size.width)), c.mem.write<float>(out + 12, float(r.size.height));
     }
@@ -4360,8 +4429,8 @@ B32_THUNK(_ShowFloatingWindows) { c.ret(0); }
 B32_THUNK(_HideFloatingWindows) { c.ret(0); }
 B32_THUNK(_SetWindowBounds) {
     CWindow *w = windowOf(c.args.ptr());
-    c.args.u32();
-    setWindowBoundsNow(c, w, readRect(c, c.args.ptr()));
+    const uint32_t region = c.args.u32() & 0xFFFF;
+    setWindowBoundsNow(c, w, withBar(readRect(c, c.args.ptr()), -structureBar(w, region)));
 }
 namespace {
 void setWindowBoundsNow(Call &c, CWindow *w, NSRect rect) {
@@ -5832,14 +5901,37 @@ B32_THUNK(_HIViewSetFrame) {
     if (!control || !control->view || !r) return c.ret(uint32_t(kControlNotFound));
     NSRect frame = NSMakeRect(c.mem.read<float>(r), c.mem.read<float>(r + 4), c.mem.read<float>(r + 8), c.mem.read<float>(r + 12));
     __block NSRect before = NSZeroRect;
-    runOnMainThread(^{ before = ((NSView *)control->view).frame, ((NSView *)control->view).frame = frame; });
+    runOnMainThread(^{ changeAndDraw(control, ^{ before = ((NSView *)control->view).frame, ((NSView *)control->view).frame = frame; }); });
     sendControlBoundsChanged(control, before, frame);
     c.ret(0);
 }
+// OSStatus HIViewMoveBy(HIViewRef, CGFloat dx, CGFloat dy), Boolean HIViewIsDrawingEnabled(HIViewRef), OSStatus HIViewGetAttributes(HIViewRef, OptionBits *) and
+// HIViewChangeAttributes(HIViewRef, OptionBits set, OptionBits clear): no attributes are kept.
+B32_THUNK(_HIViewMoveBy) {
+    CControl *control = controlOf(c.args.ptr());
+    const double dx = c.args.f32(), dy = c.args.f32();
+    if (!control || !control->view) return c.ret(uint32_t(kControlNotFound));
+    __block NSRect before = NSZeroRect, after = NSZeroRect;
+    runOnMainThread(^{
+        NSView *view = (NSView *)control->view;
+        before = view.frame;
+        after = NSOffsetRect(before, dx, !view.superview || view.superview.flipped ? dy : -dy);
+        changeAndDraw(control, ^{ view.frame = after; });
+    });
+    sendControlBoundsChanged(control, before, after);
+    c.ret(0);
+}
+B32_THUNK(_HIViewIsDrawingEnabled) { c.ret(controlOf(c.args.ptr()) ? 1 : 0); }
+B32_THUNK(_HIViewGetAttributes) {
+    CControl *control = controlOf(c.args.ptr());
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(control ? 0 : uint32_t(kControlNotFound));
+}
+B32_THUNK(_HIViewChangeAttributes) { c.ret(controlOf(c.args.ptr()) ? 0 : uint32_t(kControlNotFound)); }
 B32_THUNK(_HIViewSetVisible) {
     CControl *control = controlOf(c.args.ptr());
     bool visible = c.args.u32() & 0xFF;
-    if (control) runOnMainThread(^{ ((NSView *)control->view).hidden = !visible, control->label.hidden = !visible; });
+    if (control) runOnMainThread(^{ changeAndDraw(control, ^{ ((NSView *)control->view).hidden = !visible, control->label.hidden = !visible; }); });
     c.ret(control ? 0 : uint32_t(kControlNotFound));
 }
 B32_THUNK(_HIViewSetNeedsDisplay) {
@@ -6471,6 +6563,7 @@ void setButtonContent(Call &c, CControl *control, GuestAddr info) {
         button.image = picture;
         button.imageScaling = NSImageScaleProportionallyDown;
         button.imagePosition = button.title.length ? NSImageLeft : NSImageOnly;
+        fitBevelTitle(button);
     });
 }
 }  // namespace
@@ -6498,6 +6591,9 @@ bool controlDataEvent(Call &c, CControl *control, uint32_t kind, int16_t part, u
     releaseEvent(c.rt, event);
     return status != kEventNotHandled;
 }
+// A password field's text by its own tags, kControlEditTextPasswordTag ('pass') and kControlEditTextPasswordCFStringTag ('pwcf'), is the text of the field here. Without them
+// Meo found no password in the fields that had one.
+static uint32_t plainTextTag(uint32_t tag) { return tag == fourCC("pass") ? fourCC("text") : tag == fourCC("pwcf") ? fourCC("cfst") : tag; }
 }  // namespace
 B32_THUNK(_SetControlData) {
     const GuestAddr handle = c.args.ptr();
@@ -6530,8 +6626,8 @@ B32_THUNK(_SetControlData) {
     constexpr uint32_t kCFStringTag = fourCC("cfst"), kTextTag = fourCC("text"), kUserPaneDraw = fourCC("draw");
     if (control && [control->view isKindOfClass:[NSTextField class]]) {
         NSString *text = nil;
-        if (tag == kCFStringTag) text = bridge(c).toHost(c.mem.read<uint32_t>(data));
-        else if (tag == kTextTag) text = [[[NSString alloc] initWithBytes:c.mem.ptr<char>(data) length:size encoding:NSMacOSRomanStringEncoding] autorelease];
+        if (plainTextTag(tag) == kCFStringTag) text = bridge(c).toHost(c.mem.read<uint32_t>(data));
+        else if (plainTextTag(tag) == kTextTag) text = [[[NSString alloc] initWithBytes:c.mem.ptr<char>(data) length:size encoding:NSMacOSRomanStringEncoding] autorelease];
         if (text) ((NSTextField *)control->view).stringValue = text;
     }
     if (control && data && tag == fourCC("date") && size >= 28 && [control->view isKindOfClass:NSDatePicker.class])
@@ -6698,6 +6794,7 @@ B32_THUNK(_GetControlData) {
         return c.ret(uint32_t(status));
     }
     constexpr uint32_t kCFStringTag = fourCC("cfst"), kTextTag = fourCC("text");
+    tag = plainTextTag(tag);
     // A popup button's menu (kControlPopupButtonMenuHandleTag; SetControlData above).
     if (control && control->kind == Kind::Popup && (tag == fourCC("mhan") || tag == fourCC("omrf"))) {
         if (out && size >= 4) c.mem.write<uint32_t>(out, control->menu ? control->menu->handle : 0);
@@ -6743,7 +6840,7 @@ B32_THUNK(_GetControlData) {
 B32_THUNK(_GetControlDataSize) {
     CControl *control = controlOf(c.args.ptr());
     c.args.u32();
-    uint32_t tag = c.args.u32();
+    uint32_t tag = plainTextTag(c.args.u32());
     GuestAddr out = c.args.ptr();
     __block NSString *text = nil;
     id view = control ? control->view : nil;
@@ -12904,6 +13001,7 @@ B32_THUNK(_CreateBevelButtonControl) {
     runOnMainThread(^{
         button = [NSButton buttonWithTitle:label target:responder() action:@selector(fire:)];
         button.bezelStyle = NSBezelStyleSmallSquare;
+        bevelTitle(button);
         button.frame = bounds;
         if (w) [w->content addSubview:button];
     });
@@ -13935,7 +14033,7 @@ B32_THUNK(_HIViewPlaceInSuperviewAt) {
     if (control) runOnMainThread(^{
         NSView *view = (NSView *)control->view, *above = view.superview;
         double top = !above || above.flipped ? y : above.bounds.size.height - y - view.frame.size.height;
-        view.frameOrigin = NSMakePoint(x, top);
+        changeAndDraw(control, ^{ view.frameOrigin = NSMakePoint(x, top); });
     });
     c.ret(control ? 0 : uint32_t(kControlNotFound));
 }

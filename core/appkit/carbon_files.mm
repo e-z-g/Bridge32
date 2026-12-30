@@ -399,6 +399,7 @@ struct NavDialog {
     uint32_t reason = 0;  // for a dialog about unsaved changes: closing the document (1), quitting (2) or another (0)
     std::vector<std::string> chosen;
     std::string location;  // the folder the panel starts in, from kNavCtlSetLocation
+    bool started = false;  // NavDialogRun has sent kNavCBStart
     NSMutableArray<NSString *> *types = nil;  // NavDialogSetFilterTypeIdentifiers' kinds of file, nil for all
 };
 std::mutex navDialogsLock;
@@ -551,6 +552,20 @@ B32_THUNK(_NavDialogRun) {
     bool save = dialog->kind == NavKind::putFile;
     const char *autoOpen = getenv("B32_AUTO_OPEN");
     uint32_t action = 0;
+    // The program's event procedure, called as Navigation Services called it: kNavCBStart (2) before the panel, and after it kNavCBNewLocation (5) with the folder and
+    // kNavCBSelectEntry (7) with the files, each as an AEDesc, then kNavCBAccept (9) or kNavCBCancel (10), kNavCBUserAction (12) and kNavCBTerminate (3). Qt 4 has its
+    // files from 7 and closes its dialog on 9 (Kid3).
+    auto tell = [&](uint32_t message, GuestAddr parameter = 0) {
+        if (!dialog->eventProc) return;
+        GuestAddr record = c.heap.calloc(1, kNavCBRecSize);
+        c.mem.write<uint32_t>(record + 2, handle);
+        c.mem.write<uint32_t>(record + 26, parameter);
+        c.mem.write<uint32_t>(record + 32, message == 12 ? dialog->action : 0);
+        c.cpu.call(dialog->eventProc, {message, record, dialog->user});
+        c.heap.free(record);
+    };
+    dialog->started = true;
+    tell(2);
     if (dialog->kind == NavKind::askSave) {
         action = runSaveChangesAlert(dialog);
     } else if (autoOpen && *autoOpen && !save) {
@@ -571,15 +586,26 @@ B32_THUNK(_NavDialogRun) {
     if (save && !dialog->chosen.empty()) dialog->saveName = @(dialog->chosen[0].c_str()).lastPathComponent;
     if (dialog->kind == NavKind::askSave) log("NavDialogRun: unsaved changes, action %u", dialog->action);
     else log("NavDialogRun: %s", dialog->chosen.empty() ? "cancelled" : dialog->chosen[0].c_str());
-    if (GuestAddr proc = dialog->eventProc) {
-        GuestAddr record = c.heap.calloc(1, kNavCBRecSize);
-        c.mem.write<uint32_t>(record + 2, handle);
-        for (uint32_t message : {2u, 12u, 3u}) {  // kNavCBStart, kNavCBUserAction, kNavCBTerminate
-            c.mem.write<uint32_t>(record + 32, message == 12 ? dialog->action : 0);
-            c.cpu.call(proc, {message, record, dialog->user});
+    if (!dialog->chosen.empty() && dialog->kind != NavKind::askSave && dialog->eventProc) {
+        FSRef folder;
+        const std::string path = parentOf(dialog->chosen[0]);
+        if (FSPathMakeRef(reinterpret_cast<const uint8_t *>(path.c_str()), &folder, nullptr) == noErr) {
+            GuestAddr desc = c.heap.calloc(1, 8), ref = c.heap.calloc(1, sizeof folder);
+            c.mem.copyIn(ref, &folder, sizeof folder);
+            c.cpu.call(c.rt.thunks().stubFor("_AECreateDesc"), {uint32_t('fsrf'), ref, uint32_t(sizeof folder), desc});
+            tell(5, desc);
+            c.cpu.call(c.rt.thunks().stubFor("_AEDisposeDesc"), {desc});
+            c.heap.free(ref), c.heap.free(desc);
         }
-        c.heap.free(record);
+        if (!save) {
+            GuestAddr reply = c.heap.calloc(1, kNavReplySize);
+            finishNavReply(c, reply, dialog->chosen, false);
+            tell(7, reply + kNavSelection);  // the files stay in memory, as those of a reply do
+        }
     }
+    if (dialog->kind != NavKind::askSave) tell(dialog->chosen.empty() ? 10 : 9);
+    tell(12);
+    tell(3);
     c.ret(0);
 }
 // NavUserAction NavDialogGetUserAction(NavDialogRef)
@@ -647,8 +673,9 @@ B32_THUNK(_NavDialogDispose) {
 // WindowRef NavDialogGetWindow(NavDialogRef): no Carbon window stands for the panel.
 B32_THUNK(_NavDialogGetWindow) { c.ret(0); }
 // OSErr NavCustomControl(NavDialogRef, NavCustomControlMessage, void *): kNavCtlSetLocation (8) with an AEDesc of an
-// FSRef ('fsrf') sets the folder the panel starts in (Qt 4's file dialogs: Kakuro Nichiyou's Puzzles folder); the
-// other messages are accepted and ignored.
+// FSRef ('fsrf') sets the folder the panel starts in (Qt 4's file dialogs: Kakuro Nichiyou's Puzzles folder).
+// kNavCtlSelectCustomType (21) with a NavMenuItemSpec chooses an item of the dialog's menu of types, and the program is
+// sent kNavCBPopupMenuSelect (8) with it, as when the user does. The other messages are accepted and ignored.
 B32_THUNK(_NavCustomControl) {
     GuestAddr handle = c.args.ptr();
     uint32_t message = c.args.u32();
@@ -659,6 +686,13 @@ B32_THUNK(_NavCustomControl) {
         GuestAddr ref = data ? c.mem.read<uint32_t>(data) : 0;
         char path[PATH_MAX];
         if (ref && FSRefMakePath(fsRef(c, ref), reinterpret_cast<uint8_t *>(path), sizeof path) == noErr) dialog->location = path;
+    }
+    if (dialog && message == 21 && parms && dialog->eventProc && dialog->started) {
+        GuestAddr record = c.heap.calloc(1, kNavCBRecSize);
+        c.mem.write<uint32_t>(record + 2, handle);
+        c.mem.write<uint32_t>(record + 26, parms);
+        c.cpu.call(dialog->eventProc, {8, record, dialog->user});
+        c.heap.free(record);
     }
     c.ret(0);
 }
@@ -1020,6 +1054,20 @@ NSArray<NSString *> *listing(const char *path) {
 void writeCatalogInfo(Call &c, GuestAddr info, const std::string &path, const struct stat &st) {
     if (!info) return;
     bool directory = S_ISDIR(st.st_mode);
+    for (uint32_t i = 0; i < kCatalogInfoSize; i += 4) c.mem.write<uint32_t>(info + i, 0);
+    // The Finder info, in the program's byte order: a file's type and creator or a folder's window, then the flags and the rest. It was left as the memory was before 30
+    // December 2026, and Qt 4 took a file for a hidden one by the chance bit kIsInvisible (0x4000) of the flags (Kid3 listed no file).
+    uint8_t finder[32];
+    finderInfoOf(path, finder);
+    auto half = [&](int i) { return uint16_t(finder[i] << 8 | finder[i + 1]); };
+    if (st.st_flags & UF_HIDDEN) finder[8] |= 0x40;
+    if (directory) {
+        for (int i = 0; i < 8; i += 2) c.mem.write<uint16_t>(info + 72 + uint32_t(i), half(i));
+    } else {
+        for (int i = 0; i < 8; i += 4) c.mem.write<uint32_t>(info + 72 + uint32_t(i), uint32_t(half(i)) << 16 | half(i + 2));
+    }
+    for (int i = 8; i < 28; i += 2) c.mem.write<uint16_t>(info + 72 + uint32_t(i), half(i));
+    c.mem.write<uint32_t>(info + 72 + 28, uint32_t(half(28)) << 16 | half(30));
     c.mem.write<uint16_t>(info + 0, directory ? 0x10 : 0);  // kFSNodeIsDirectoryMask
     c.mem.write<int16_t>(info + 2, volumeOf(path));  // HDRtist finds a photo's disk by it, among the disks from the last to the first
     c.mem.write<int32_t>(info + 4, isVolumeRoot(path) ? kRootParent : idForPath(parentOf(path)));
