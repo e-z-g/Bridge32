@@ -416,6 +416,18 @@ void showTabPane(CControl *control);
 
 bool postGoAwayClick(NSWindow *window);
 extern double lastClassicPull;
+// A window that comes to the front or leaves it, for WaitNextEvent: an activate event (what 8, the window its message, activeFlag 1 in the modifiers when it is active),
+// unless a Carbon handler took kEventWindowActivated. PowerPlant makes the window its target from it, and VISE X's menus stayed dim with none. AppKit tells of
+// the new window first, and a Mac of the window before.
+std::deque<std::pair<GuestAddr, bool>> activations;
+std::map<GuestAddr, bool> activationTold;
+void queueActivation(GuestAddr window, bool active) {
+    std::erase_if(activations, [&](auto &a) { return a.first == window; });
+    if (activationTold[window] == active) return;
+    auto at = activations.end();
+    while (!active && at != activations.begin() && std::prev(at)->second) --at;
+    activations.insert(at, {window, active});
+}
 // AppKit sends a control's action and a window's close here.
 static bool isPictureWindow(NSWindow *window);
 @interface B32CarbonResponder : NSObject <NSWindowDelegate>
@@ -484,8 +496,9 @@ static void userRaised(NSWindow *ns);
         if (window->window == note.object) {
             GuestAddr event = makeEvent(runtime(), kClassWindow, kind);
             setParam<uint32_t>(event, kDirectObject, handle);
-            dispatchTo(event, window->target);
+            const int32_t result = dispatchTo(event, window->target);
             releaseEvent(runtime(), event);
+            if (result == kEventNotHandled && windows.count(handle) && !window->standardHandler) queueActivation(handle, kind == 5);
             return;
         }
 }
@@ -1771,6 +1784,14 @@ NSPoint globalMouse() { return quartzToGuest(quartzMouse()); }
 double lastGuestPull = 0;
 
 GuestAddr keyboardEvent(NSEvent *event, uint32_t kind);
+// A press on a toolbar's item, which the toolbar answers. The program has no event for it, as on a Mac: VISE X took one for a press in the title bar, and
+// dragged its window.
+bool onToolbarItem(NSEvent *event) {
+    if (!event.window.toolbar.visible) return false;
+    for (NSView *v = [event.window.contentView.superview hitTest:event.locationInWindow]; v; v = v.superview)
+        if (strstr(object_getClassName(v), "ToolbarItemViewer")) return true;
+    return false;
+}
 PumpedEvent pumpOne(double seconds, bool handedToGuest = true) {
     if (handedToGuest) b32::appkit::eventsRead = true;
     if (!NSThread.isMainThread) {
@@ -1836,6 +1857,10 @@ PumpedEvent pumpOne(double seconds, bool handedToGuest = true) {
             // kEventRawKeyModifiersChanged for it, in the same field: ClanLib's handler turns the modifiers into key
             // presses (MindWall's menu selects with "control").
             if (event.type == NSEventTypeFlagsChanged) out.mouse = keyboardEvent(event, kModifiersChanged);
+        }
+        if (event.type == NSEventTypeLeftMouseDown && onToolbarItem(event)) {
+            if (out.mouse) releaseEvent(runtime(), out.mouse);
+            out = {};
         }
         handingEventToGuest = handedToGuest;
         [NSApp sendEvent:event];
@@ -3140,9 +3165,23 @@ void showWindowNow(Call &c, CWindow *w) {
     if (w && !wasVisible && w->dialog) eraseWindowPixels(w);
     if (w) drawUserPanes(w);
 }
+// The window that was active has gone: the program's front window is active now, as the Window Manager had it. AppKit does this only for the application in front.
+void activateNext(bool wasKey) {
+    if (!wasKey || NSApp.keyWindow) return;
+    for (NSWindow *ns in NSApp.orderedWindows) {
+        if (!ns.visible || !ns.canBecomeKeyWindow) continue;
+        for (auto &[handle, w] : windows)
+            if (w->window == ns && !w->overlay) return [ns makeKeyWindow];
+    }
+}
 void hideWindowNow(Call &c, CWindow *w) {
     if (w && w->window.visible) exposeUnder(c, w);
-    if (w) runOnMainThread(^{ [w->window orderOut:nil]; });
+    if (w)
+        runOnMainThread(^{
+            const bool wasKey = w->window.keyWindow;
+            [w->window orderOut:nil];
+            activateNext(wasKey);
+        });
     linkWindows(c);
 }
 }  // namespace
@@ -4177,14 +4216,15 @@ B32_THUNK(_DragWindow) {
     for (int guard = 0; guard < 100000 && (pressedButtons() & 1); guard++) {
         if (pthread_main_np()) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
         else usleep(10000);
+        if (!(pressedButtons() & 1)) break;
         NSPoint now = globalMouse();
+        if (now.x == from.x && now.y == from.y) continue;
         int h = int(start.origin.x + now.x - from.x), v = int(std::max(22.0, start.origin.y + now.y - from.y));
-        runOnMainThread(^{
+        runOnMainThread(^{  // (h, v) is the content's top left: the title bar and a toolbar are above it
             NSRect frame = w->window.frame;
-            frame.origin = guestToCocoa(h, v + frame.size.height);
             NSRect content = [w->window contentRectForFrameRect:frame];
-            frame.origin.x += frame.origin.x - content.origin.x;
-            [w->window setFrameOrigin:frame.origin];
+            NSPoint at = guestToCocoa(h, v + content.size.height);
+            [w->window setFrameOrigin:NSMakePoint(at.x - (content.origin.x - frame.origin.x), at.y - (content.origin.y - frame.origin.y))];
         });
     }
     guestDragging = false;
@@ -4372,7 +4412,24 @@ B32_THUNK(_TransitionWindowWithOptions) {
     transitionWindow(c, w, action, r != 0, bounds);
 }
 B32_THUNK(_RepositionWindow) {
-    if (CWindow *w = windowOf(c.args.ptr())) [w->window center];
+    const GuestAddr handle = c.args.ptr();
+    CWindow *w = windowOf(handle);
+    if (!w) return c.ret(0);
+    runOnMainThread(^{
+        programMoving = true;
+        [w->window center];
+        // In a window, the desk moves up or left when its corner would cut the content: QuickDraw draws nothing above or left of it (the first rows of VISE X's
+        // archive window, whose toolbar came after the desk was placed).
+        NSRect content = [w->window contentRectForFrameRect:w->window.frame];
+        const CGFloat h = content.origin.x - deskOffset.x, v = screenTop() - NSMaxY(content) - deskOffset.y;
+        const CGFloat dx = windowedMode() ? std::min(h, 0.0) : 0, dy = windowedMode() ? std::min(v, 0.0) : 0;
+        if (dx || dy) {
+            deskOffset = NSMakePoint(deskOffset.x + dx, deskOffset.y + dy);
+            moveAllWindowsBy(dx, -dy, w->window);
+        }
+        programMoving = false;
+    });
+    b32::appkit::syncWindowPort(c.rt, handle);
     c.ret(0);
 }
 B32_THUNK(_GetWindowEventTarget) {
@@ -6255,8 +6312,9 @@ B32_THUNK(_SetControlFontStyle) {
     c.ret(0);
 }
 B32_THUNK(_GetControlPopupMenuHandle) {
-    CControl *control = controlOf(c.args.ptr());
-    c.ret(control && control->menu ? control->menu->handle : 0);
+    const GuestAddr handle = c.args.ptr();
+    CControl *control = controlOf(handle);
+    c.ret(control && control->menu ? control->menu->handle : control ? 0 : b32::appkit::classicControlMenu(c, handle));
 }
 #define B32_IDENTITY_UPP(symbol) B32_THUNK(symbol) { c.ret(c.args.ptr()); }
 B32_IDENTITY_UPP(_NewControlActionUPP)
@@ -6407,13 +6465,15 @@ bool controlDataEvent(Call &c, CControl *control, uint32_t kind, int16_t part, u
 }
 }  // namespace
 B32_THUNK(_SetControlData) {
-    CControl *control = controlOf(c.args.ptr());
+    const GuestAddr handle = c.args.ptr();
+    CControl *control = controlOf(handle);
     int part = int16_t(c.args.u32());
     uint32_t tag = c.args.u32();
     uint32_t size = c.args.u32();
     GuestAddr data = c.args.ptr();
     uint32_t moved = 0;
     int32_t status = 0;
+    if (!control && b32::appkit::classicControlMenuData(c, handle, tag, data, size, true)) return c.ret(0);
     if (controlDataEvent(c, control, 103, int16_t(part), tag, size, data, moved, status)) return c.ret(uint32_t(status));
     // A button's picture (kControlContentTag, 'cont').
     if (control && tag == fourCC("cont") && data && size >= 6) setButtonContent(c, control, data);
@@ -6582,13 +6642,18 @@ void setButtonKey(Call &c, NSString *key) {
 B32_THUNK(_SetWindowDefaultButton) { setButtonKey(c, @"\r"); }
 B32_THUNK(_SetWindowCancelButton) { setButtonKey(c, @"\e"); }
 B32_THUNK(_GetControlData) {
-    CControl *control = controlOf(c.args.ptr());
+    const GuestAddr handle = c.args.ptr();
+    CControl *control = controlOf(handle);
     const int16_t part = int16_t(c.args.u32());
     uint32_t tag = c.args.u32();
     uint32_t size = c.args.u32();
     GuestAddr out = c.args.ptr(), actual = c.args.ptr();
     uint32_t moved = 0;
     int32_t status = 0;
+    if (!control && b32::appkit::classicControlMenuData(c, handle, tag, out, size, false)) {
+        if (actual) c.mem.write<uint32_t>(actual, tag == fourCC("mnid") ? 2 : 4);
+        return c.ret(0);
+    }
     if (controlDataEvent(c, control, 104, part, tag, size, out, moved, status)) {
         if (actual) c.mem.write<uint32_t>(actual, moved);
         return c.ret(uint32_t(status));
@@ -7041,6 +7106,30 @@ NSMenuItem *itemArg(Call &c) {
 std::vector<GuestAddr> menuBar;
 std::atomic<uint32_t> pendingMenuChoice{0};  // set on the main thread when an item is chosen, taken by the next event
 uint32_t lastMenuChoice = 0;                  // what MenuSelect and MenuChoice give, once the event has gone
+// A classic program may enable and dim its items only as the menu bar is pressed, before MenuSelect, and leave them dim (PowerPlant's do: VISE X's menus were
+// all dim after the first choice). macOS opens the menus here, so the program must have done that before. Once a program is seen to change items between the press
+// and MenuSelect, the menus show what it had set at MenuSelect, and it is given such a press with no choice a moment after each thing the user did, and as the
+// pointer comes to the menu bar.
+bool modalDialogUp();
+struct MenusByPress {
+    bool on = false;
+    bool pressed = false;    // the program is handling a press in the menu bar and has not called MenuSelect
+    bool nothing = false;    // the press is one with no choice
+    int changed = 0;         // items changed since the press
+    bool stale = false;      // something happened since the last press
+    double lastEvent = 0, lastPress = 0;
+} menusByPress;
+char kProgramEnabledKey;  // on an item: whether the program has it enabled, when the menus show an earlier state
+bool itemEnabled(NSMenuItem *item) {
+    NSNumber *set = menusByPress.on ? objc_getAssociatedObject(item, &kProgramEnabledKey) : nil;
+    return set ? set.boolValue : item.enabled;
+}
+void setItemEnabled(NSMenuItem *item, bool enabled) {
+    if (!item) return;
+    if (menusByPress.pressed && itemEnabled(item) != enabled) menusByPress.changed++;
+    if (menusByPress.on) objc_setAssociatedObject(item, &kProgramEnabledKey, @(enabled), OBJC_ASSOCIATION_RETAIN);
+    else item.enabled = enabled;
+}
 bool menuBarShown = false;
 int16_t menuIdOf(GuestAddr handle) {
     GuestAddr record = handle ? runtime().mem().read<uint32_t>(handle) : 0;
@@ -7199,7 +7288,24 @@ void showMenuBar() {
         dispatch_once(&once, ^{
             [NSUserDefaults.standardUserDefaults registerDefaults:@{@"NSDisabledDictationMenuItem" : @YES, @"NSDisabledCharacterPaletteMenuItem" : @YES}];
         });
+        // Today's AppKit adds Emoji & Symbols all the same (VISE X's Edit menu had some twenty), with Writing Tools and AutoFill. The items it added go again, which also
+        // keeps the program's count of a menu's items right.
+        auto palette = [](NSMenu *menu) {
+            for (NSMenuItem *item in [[menu.itemArray copy] autorelease])
+                if (item.action == @selector(orderFrontCharacterPalette:) || item.action == NSSelectorFromString(@"startDictation:")) [menu removeItem:item];
+        };
+        NSMutableArray<NSArray *> *before = [NSMutableArray array];
+        for (NSMenuItem *top in bar.itemArray) {
+            if (top.submenu && top.submenu != application) palette(top.submenu);
+            [before addObject:top.submenu.itemArray ?: @[]];
+        }
         NSApp.mainMenu = bar;
+        for (NSUInteger i = 0; i < before.count; i++) {
+            NSMenu *menu = bar.itemArray[i].submenu;
+            if (!menu || menu == application) continue;
+            for (NSMenuItem *item in [[menu.itemArray copy] autorelease])
+                if ([before[i] indexOfObjectIdenticalTo:item] == NSNotFound) [menu removeItem:item];
+        }
         menuBarShown = true;
         // A program sets its menu bar before the application has finished launching, and the launch puts a menu
         // of its own in its place (CrossCards' six menus were gone a second later): the last bar is put back then.
@@ -7476,7 +7582,7 @@ B32_THUNK(_IsMenuItemEnabled) {
     int index = c.args.i32() & 0xffff;
     if (index == 0) return c.ret(menu ? 1 : 0);
     NSMenuItem *item = itemOf(menu, index);
-    c.ret(item && item.enabled ? 1 : 0);
+    c.ret(item && itemEnabled(item) ? 1 : 0);
 }
 B32_THUNK(_CheckMenuItem) {
     NSMenuItem *item = itemArg(c);
@@ -7530,14 +7636,14 @@ B32_THUNK(_DuplicateMenu) {
     c.mem.write<uint32_t>(out, copy);
     c.ret(0);
 }
-B32_THUNK(_EnableMenuItem) { itemArg(c).enabled = YES; }
-B32_THUNK(_DisableMenuItem) { itemArg(c).enabled = NO; }
+B32_THUNK(_EnableMenuItem) { setItemEnabled(itemArg(c), true); }
+B32_THUNK(_DisableMenuItem) { setItemEnabled(itemArg(c), false); }
 // void EnableAllMenuItems(MenuRef), DisableAllMenuItems(MenuRef): every item, the menu itself (its title) left as
 // it is (Angband greys a menu's items while a dialog is up).
 namespace {
 void enableAllItems(Call &c, bool enabled) {
     if (CMenu *menu = menuOf(c.args.ptr()))
-        for (NSMenuItem *item in menu->menu.itemArray) item.enabled = enabled;
+        for (NSMenuItem *item in menu->menu.itemArray) setItemEnabled(item, enabled);
 }
 }  // namespace
 B32_THUNK(_EnableAllMenuItems) { enableAllItems(c, true); }
@@ -7552,7 +7658,7 @@ void enableCommand(Call &c, bool enabled) {
     for (auto &[h, menu] : menus) {
         if (handle && h != handle) continue;
         for (NSMenuItem *item in menu->menu.itemArray)
-            if (command && uint32_t(item.tag) == command) item.enabled = enabled;
+            if (command && uint32_t(item.tag) == command) setItemEnabled(item, enabled);
     }
 }
 }  // namespace
@@ -7566,7 +7672,7 @@ B32_THUNK(_IsMenuCommandEnabled) {
     for (auto &[h, menu] : menus) {
         if (handle && h != handle) continue;
         for (NSMenuItem *item in menu->menu.itemArray)
-            if (command && uint32_t(item.tag) == command) return c.ret(item.enabled ? 1 : 0);
+            if (command && uint32_t(item.tag) == command) return c.ret(itemEnabled(item) ? 1 : 0);
     }
     c.ret(0);
 }
@@ -7883,6 +7989,20 @@ B32_THUNK(_MenuSelect) {
     c.args.u32();
     uint32_t choice = lastMenuChoice;
     lastMenuChoice = 0;
+    if (menusByPress.pressed && menusByPress.changed && !menusByPress.on) {
+        menusByPress.on = true;
+        log("the menus: this program enables its items as the menu bar is pressed");
+    }
+    if (menusByPress.on) {
+        for (auto &[handle, menu] : menus)
+            for (NSMenuItem *item in menu->menu.itemArray) {
+                const bool enabled = itemEnabled(item);
+                if (item.enabled != enabled) item.enabled = enabled;
+                // The choice was made in a menu from before: an item the program has dimmed now is none.
+                if (choice && !enabled && choice == menuResult(handle, uint32_t([menu->menu indexOfItem:item]) + 1)) choice = 0;
+            }
+    }
+    menusByPress.pressed = false;
     lastMenuSelected = choice;
     c.ret(choice);
 }
@@ -8038,8 +8158,8 @@ B32_THUNK(_ChangeMenuItemAttributes) {
     uint32_t set = c.args.u32(), clear = c.args.u32();
     NSMenuItem *item = itemOf(menu, index);
     if (!item) return c.ret(uint32_t(-5604));
-    if (set & 1) item.enabled = NO;
-    if (clear & 1) item.enabled = YES;
+    if (set & 1) setItemEnabled(item, false);
+    if (clear & 1) setItemEnabled(item, true);
     if (set & (1 << 5)) item.hidden = YES;
     if (clear & (1 << 5)) item.hidden = NO;
     if ((set & (1 << 6)) && !item.separatorItem) {
@@ -8954,17 +9074,46 @@ B32_THUNK(_ReceiveNextEvent) {
 // EventRecord: what (2), message (4), when (4), where {v, h} (4), modifiers (2).
 // The next event for WaitNextEvent and GetNextEvent: a menu choice in the Mac's menu bar, what the user did, then an
 // update event, before waiting.
+bool takeActivation(PumpedEvent &event) {
+    while (!activations.empty()) {
+        const auto [window, active] = activations.front();
+        activations.pop_front();
+        if (!windowOf(window)) {
+            activationTold.erase(window);
+            continue;
+        }
+        activationTold[window] = active;
+        event.valid = true, event.what = 8, event.message = window, event.where = globalMouse();
+        event.modifiers = uint16_t(carbonModifiers(NSEvent.modifierFlags) | (active ? 1 : 0));
+        return true;
+    }
+    return false;
+}
 PumpedEvent pumpClassic(Call &c, double seconds) {
     PumpedEvent event;
     // A choice in the Mac's menu bar: a mouse-down in the program's menu bar, for MenuSelect to answer.
     if (uint32_t choice = pendingMenuChoice.exchange(0)) {
         lastMenuChoice = choice;
         event.valid = true, event.what = 1, event.where = NSMakePoint(1, 1);
+        menusByPress.pressed = true, menusByPress.nothing = false, menusByPress.changed = 0;
         return event;
     }
+    if (takeActivation(event)) return event;
     // What the user did, else an update event.
     event = pumpQueued(0);
     if (event.valid || event.mouse) return event;
+    if (menusByPress.on) {
+        const double now = NSProcessInfo.processInfo.systemUptime;
+        const bool atMenuBar = NSEvent.mouseLocation.y > screenTop() - 24 && NSApp.isActive && now - menusByPress.lastPress > 1;
+        if (((menusByPress.stale && now - menusByPress.lastEvent > 0.3) || atMenuBar) && !(pressedButtons() & 1) && !modalDialogUp()) {
+            menusByPress.stale = false, menusByPress.lastPress = now;
+            menusByPress.pressed = true, menusByPress.nothing = true, menusByPress.changed = 0;
+            lastMenuChoice = 0;
+            event.valid = true, event.what = 1, event.where = NSMakePoint(1, 1);
+            return event;
+        }
+        if (menusByPress.stale) seconds = std::min(seconds, 0.1);
+    }
     // A window with the standard window handler has its update answered by it (kEventWindowUpdate to the window, else
     // kEventWindowDrawContent, the update region emptied as EndUpdate does), and WaitNextEvent never returns it: Jane's
     // Hotel has no BeginUpdate or EndUpdate, and its loop took the same update event 7,500 times a second and never
@@ -9054,6 +9203,7 @@ bool keyTakenByHandler(Call &c, const PumpedEvent &event) {
 }
 bool fillEvent(Call &c, GuestAddr record, double seconds, bool highLevel = true) {
     lastClassicPull = NSProcessInfo.processInfo.systemUptime;
+    menusByPress.pressed = false;
     if (highLevel && takeLaunchEvent(c, record)) return true;
     PumpedEvent event;
     // Suspend and resume (an osEvt, message suspendResumeMessage 1 in the top byte and resumeFlag in bit 0), as Mac OS X
@@ -9084,6 +9234,7 @@ bool fillEvent(Call &c, GuestAddr record, double seconds, bool highLevel = true)
         }
     }
     if (event.mouse) releaseEvent(c.rt, event.mouse);
+    if (event.valid && !(menusByPress.pressed && menusByPress.nothing)) menusByPress.stale = true, menusByPress.lastEvent = NSProcessInfo.processInfo.systemUptime;
     NSPoint where = event.valid ? event.where : globalMouse();
     if (record) {
         c.mem.write<int16_t>(record, event.valid ? event.what : 0);
@@ -9177,6 +9328,16 @@ B32_THUNK(_GetNextEvent) {
     uint16_t mask = uint16_t(c.args.u32());
     GuestAddr record = c.args.ptr();
     if (!(mask & ~(kUpdateMask | kActivMask))) {
+        PumpedEvent activation;
+        if ((mask & kActivMask) && record && takeActivation(activation)) {
+            c.mem.write<int16_t>(record, 8);
+            c.mem.write<uint32_t>(record + 2, activation.message);
+            c.mem.write<uint32_t>(record + 6, uint32_t(NSProcessInfo.processInfo.systemUptime * 60));
+            c.mem.write<int16_t>(record + 10, int16_t(activation.where.y));
+            c.mem.write<int16_t>(record + 12, int16_t(activation.where.x));
+            c.mem.write<uint16_t>(record + 14, activation.modifiers);
+            return c.ret(1);
+        }
         bool got = updateEventFor(c, mask, record);
         if (!got && record) c.mem.write<int16_t>(record, 0);
         c.ret(got ? 1 : 0);
@@ -10452,6 +10613,11 @@ struct CDialog {
 std::unordered_map<GuestAddr, CDialog *> dialogs;                          // by the dialog's window
 std::unordered_map<GuestAddr, std::pair<CDialog *, int>> dialogItemHandles;  // an item's handle: its dialog and number
 std::vector<CDialog *> dialogOrder;  // the most recently shown last: the one ModalDialog runs
+bool modalDialogUp() {
+    for (CDialog *d : dialogOrder)
+        if (d->window->modalClass && d->window->window.visible) return true;
+    return false;
+}
 
 CDialog *dialogOf(GuestAddr handle) {
     auto it = dialogs.find(handle);
@@ -10761,8 +10927,10 @@ void setDefaultItem(CDialog *d, int item, NSString *key) {
 void disposeDialog(Call &c, CDialog *d) {
     CWindow *w = d->window;
     if (w->window.visible) exposeUnder(c, w);
+    const bool wasKey = w->window.keyWindow;
     [w->window orderOut:nil];
     w->window.delegate = nil;
+    activateNext(wasKey);
     for (DItem &item : d->items) dialogItemHandles.erase(item.handle);
     std::erase(dialogOrder, d);
     dialogs.erase(w->handle);
@@ -10910,6 +11078,23 @@ B32_THUNK(_SetDialogDefaultItem) {
     setDefaultItem(d, int16_t(c.args.u32()), @"\r");
     c.ret(0);
 }
+// SInt16 GetDialogDefaultItem(DialogRef); DialogItemIndexZeroBased FindDialogItem(DialogRef, Point local), -1 for none.
+B32_THUNK(_GetDialogDefaultItem) {
+    CDialog *d = dialogOf(c.args.ptr());
+    int found = 0;
+    for (size_t i = 0; d && i < d->items.size() && !found; i++)
+        if ([d->items[i].view isKindOfClass:NSButton.class] && [((NSButton *)d->items[i].view).keyEquivalent isEqualToString:@"\r"]) found = int(i) + 1;
+    c.ret(uint32_t(found));
+}
+B32_THUNK(_FindDialogItem) {
+    CDialog *d = dialogOf(c.args.ptr());
+    const uint32_t point = c.args.u32();
+    const NSPoint at = NSMakePoint(int16_t(point >> 16), int16_t(point & 0xFFFF));
+    int found = -1;
+    for (size_t i = 0; d && i < d->items.size() && found < 0; i++)
+        if (NSPointInRect(at, d->items[i].rect)) found = int(i);
+    c.ret(uint32_t(found));
+}
 B32_THUNK(_SetDialogCancelItem) {
     CDialog *d = dialogOf(c.args.ptr());
     setDefaultItem(d, int16_t(c.args.u32()), @"\e");
@@ -10917,8 +11102,11 @@ B32_THUNK(_SetDialogCancelItem) {
 }
 namespace {
 bool hasButtonViews(CDialog *d) {
+    // One outside the window does not count: VISE X's splash box has its OK button 170 points below, and its filter draws the credits and ends it.
+    const NSRect window = NSMakeRect(0, 0, d->window->content.bounds.size.width, d->window->content.bounds.size.height);
     for (DItem &item : d->items)
-        if ([item.view isKindOfClass:NSButton.class] || [item.view isKindOfClass:NSTextField.class] && ((NSTextField *)item.view).editable)
+        if (([item.view isKindOfClass:NSButton.class] || ([item.view isKindOfClass:NSTextField.class] && ((NSTextField *)item.view).editable)) &&
+            NSIntersectsRect(item.rect, window))
             return true;
     return false;
 }

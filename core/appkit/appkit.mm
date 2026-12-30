@@ -517,7 +517,7 @@ void scheduleInput(NSString *spec) {
                 if (itemIndex < 1 || itemIndex > menu.numberOfItems) {
                     // An item it doesn't have: the menu's items listed, to number the next run's choice.
                     NSMutableString *items = [NSMutableString string];
-                    for (NSMenuItem *item in menu.itemArray) [items appendFormat:@" '%@'", item.title];
+                    for (NSMenuItem *item in menu.itemArray) [items appendFormat:item.enabled || item.isSeparatorItem ? @" '%@'" : @" ('%@')", item.title];  // a dimmed one in brackets
                     log("  no item %ld; the menu:%s", long(itemIndex), items.UTF8String);
                     return;
                 }

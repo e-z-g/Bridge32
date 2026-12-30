@@ -21,6 +21,8 @@ const std::string &classicParamTextOf(int i);
 using ControlDefinition = std::function<uint32_t(Call &, GuestAddr control, int message, uint32_t param)>;
 GuestAddr classicNewDefinedControl(Call &c, GuestAddr window, int top, int left, int bottom, int right, bool visible, ControlDefinition def);
 bool classicIsControl(GuestAddr control);
+GuestAddr classicControlMenu(Call &c, GuestAddr control);  // a classic pop-up's menu, or 0
+bool classicControlMenuData(Call &c, GuestAddr control, uint32_t tag, GuestAddr data, uint32_t size, bool set);  // a classic pop-up's menu or static text
 std::vector<GuestAddr> classicWindowControls(Call &c, GuestAddr window);  // from its controlList
 void classicDrawControl(Call &c, GuestAddr control);
 bool classicControlRect(Call &c, GuestAddr control, int &top, int &left, int &bottom, int &right);

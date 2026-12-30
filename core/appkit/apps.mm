@@ -1047,11 +1047,6 @@ B32_THUNK(_vImagePermuteChannels_ARGB8888) {
     c.ret(0);
 }
 
-B32_THUNK(_GetIconSuite) {
-    GuestAddr out = c.args.ptr();
-    if (out) c.mem.write<uint32_t>(out, 0);
-    c.ret(status(resNotFound));
-}
 // OSErr GetLabel(SInt16 number, RGBColor *, Str255): the Finder's labels as the system named them.
 B32_THUNK(_GetLabel) {
     static const struct { const char *name; uint16_t color[3]; } labels[8] = {
@@ -1093,6 +1088,13 @@ B32_THUNK(_SetControlPopupMenuHandle) {
     GuestAddr scratch = c.heap.calloc(1, 4);
     c.mem.write<uint32_t>(scratch, c.args.u32());
     other(c, "_SetControlData", {control, 0, 'mhan', 4, scratch});
+    c.heap.free(scratch);
+}
+B32_THUNK(_SetControlPopupMenuID) {
+    uint32_t control = c.args.u32();
+    GuestAddr scratch = c.heap.calloc(1, 4);
+    c.mem.write<int16_t>(scratch, int16_t(c.args.u32()));
+    other(c, "_SetControlData", {control, 0, 'mnid', 2, scratch});
     c.heap.free(scratch);
 }
 B32_THUNK(_RegisterMenuDefinition) { c.ret(0); }

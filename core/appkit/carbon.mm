@@ -2495,7 +2495,15 @@ B32_THUNK(_GetThemeTextDimensions) {
 // OSStatus DrawThemeTextBox(CFStringRef, ThemeFontID, ThemeDrawState, Boolean wrap, const Rect *box, SInt16 just, CGContextRef): the text in the theme's
 // font, into the context given (its y runs down) or the current port. just: 0 left, 1 centered, -1 right. SetThemeTextColor sets the port's color
 // for it, which is the theme's black or gray here by the draw state (0 is inactive).
-B32_THUNK(_SetThemeTextColor) { c.ret(0); }
+extern "C" OSStatus GetThemeTextColor(SInt16 which, SInt16 depth, Boolean color, RGBColor *);  // in the host's HIToolbox, not in its header
+B32_THUNK(_SetThemeTextColor) {
+    const int which = c.args.i32(), depth = int16_t(c.args.i32());
+    RGBColor rgb{};
+    const OSStatus status = GetThemeTextColor(which, SInt16(depth), true, &rgb);
+    if (status == noErr)
+        b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](b32::appkit::PortState &p) { p.fore.red = rgb.red, p.fore.green = rgb.green, p.fore.blue = rgb.blue; });
+    c.ret(uint32_t(status));
+}
 B32_THUNK(_DrawThemeTextBox) {
     NSString *text = (NSString *)c.rt.bridge().toHost(c.args.ptr());
     const int16_t id = int16_t(c.args.u32());
@@ -2511,22 +2519,35 @@ B32_THUNK(_DrawThemeTextBox) {
     CGFloat height = 0;
     if (!context) {
         slot = c.heap.calloc(1, 16);
-        if (c.cpu.call(c.rt.thunks().stubFor("_QDBeginCGContext"), {port, slot}) == 0) context = (CGContextRef)c.rt.bridge().toHost(c.mem.read<uint32_t>(slot));
+        if (uint32_t(c.cpu.call(c.rt.thunks().stubFor("_QDBeginCGContext"), {port, slot})) == 0) context = (CGContextRef)c.rt.bridge().toHost(c.mem.read<uint32_t>(slot));
         c.cpu.call(c.rt.thunks().stubFor("_GetPortBounds"), {port, slot + 4});
-        height = c.mem.read<int16_t>(slot + 8);
+        height = c.mem.read<int16_t>(slot + 8) - c.mem.read<int16_t>(slot + 4);  // the context has the port's origin already (VISE X's column titles)
     }
     if (context) {
         const double size = themeFontSize(id);
         NSMutableParagraphStyle *style = [[[NSMutableParagraphStyle alloc] init] autorelease];
         style.alignment = just == 1 ? NSTextAlignmentCenter : just == -1 ? NSTextAlignmentRight : NSTextAlignmentLeft;
         style.lineBreakMode = wrap ? NSLineBreakByWordWrapping : NSLineBreakByTruncatingTail;
-        NSDictionary *look = @{NSFontAttributeName : id == 2 || id == 4 ? [NSFont boldSystemFontOfSize:size] : [NSFont systemFontOfSize:size],
-                               NSForegroundColorAttributeName : state ? NSColor.blackColor : NSColor.grayColor, NSParagraphStyleAttributeName : style};
+        // kThemeCurrentPortFont (200) is the port's font, and in the port the text has the port's color (VISE X's list).
+        const b32::appkit::PortState now = b32::appkit::portState(port);
+        NSFont *font = id == 2 || id == 4 ? [NSFont boldSystemFontOfSize:size] : [NSFont systemFontOfSize:size];
+        if (id == 200)
+            if (CTFontRef own = b32::appkit::copyQuickDrawFont(now.textFont, now.textSize, now.textFace)) font = [(NSFont *)own autorelease];
+        NSColor *color = state ? NSColor.blackColor : NSColor.grayColor;
+        if (slot && (state || id == 200)) color = [NSColor colorWithDeviceRed:now.fore.red / 65535.0 green:now.fore.green / 65535.0 blue:now.fore.blue / 65535.0 alpha:1];
+        NSDictionary *look = @{NSFontAttributeName : font, NSForegroundColorAttributeName : color, NSParagraphStyleAttributeName : style};
         CGContextSaveGState(context);
         if (slot) CGContextTranslateCTM(context, 0, height), CGContextScaleCTM(context, 1, -1);
         [NSGraphicsContext saveGraphicsState];
         NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:context flipped:YES];
-        [text drawWithRect:NSMakeRect(left, top, right - left, bottom - top) options:NSStringDrawingUsesLineFragmentOrigin attributes:look];
+        static const bool traceText = getenv("B32_TRACE_TEXT") != nullptr;
+        if (traceText)
+            log("DrawThemeTextBox \"%s\" font %d (%s %g) in %d,%d,%d,%d just %d state %u color %s, port %d,%d,%d,%d", text.UTF8String, id, font.fontName.UTF8String, font.pointSize, top, left, bottom,
+                right, just, state, color.description.UTF8String, c.mem.read<int16_t>(port + b32::appkit::kPortRect), c.mem.read<int16_t>(port + b32::appkit::kPortRect + 2),
+                c.mem.read<int16_t>(port + b32::appkit::kPortRect + 4), c.mem.read<int16_t>(port + b32::appkit::kPortRect + 6));
+        // A line taller than the box is drawn all the same.
+        const CGFloat tall = wrap ? bottom - top : std::max<CGFloat>(bottom - top, std::ceil(font.ascender - font.descender + font.leading) + 1);
+        [text drawWithRect:NSMakeRect(left, top, right - left, tall) options:NSStringDrawingUsesLineFragmentOrigin attributes:look];
         [NSGraphicsContext restoreGraphicsState];
         CGContextRestoreGState(context);
     }

@@ -29,6 +29,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace b32;
@@ -2362,10 +2363,14 @@ void fillGuestHandle(Call &c, Handle host, GuestAddr master) {
 // A resource the host hasn't loaded (SetResLoad(false)) is an empty handle, its master pointer NIL, as the Resource
 // Manager gave it, until LoadResource or a later GetResource loads it (Director's IMLLib tests each Xtra's 'MXcf' so,
 // and reads an empty one as no code for this machine).
+// A resource the program released comes from the file again when it is next asked for, whatever the program did to its copy (VISE X swaps its 'INL#' to the
+// Mac's order in place each time it loads it). The copy stays readable until then.
+std::unordered_set<GuestAddr> releasedHandles;
 GuestAddr toGuestHandle(Call &c, Handle host) {
     if (!host) return 0;
     if (auto it = guestHandles.find(host); it != guestHandles.end()) {
-        if (*host && !c.mem.read<uint32_t>(it->second)) fillGuestHandle(c, host, it->second);
+        const bool again = releasedHandles.erase(it->second) != 0;
+        if (*host && (again || !c.mem.read<uint32_t>(it->second))) fillGuestHandle(c, host, it->second);
         return it->second;
     }
     if (!*host) {
@@ -2969,7 +2974,12 @@ B32_THUNK(_LoadResource) {
     LoadResource(host);
     if (*host) fillGuestHandle(c, host, guest);
 }
-B32_THUNK(_ReleaseResource) {}
+// void ReleaseResource(Handle): not for one changed and not yet written, which the Resource Manager keeps.
+B32_THUNK(_ReleaseResource) {
+    const GuestAddr guest = c.args.ptr();
+    Handle host = hostHandleOf(guest);
+    if (host && !(GetResAttrs(host) & resChanged)) releasedHandles.insert(guest);
+}
 bool b32::appkit::resourceBytes(uint32_t type, int16_t id, std::vector<uint8_t> &out) {
     Handle h = GetResource(type, id);
     if (!h) return false;
@@ -3648,4 +3658,181 @@ B32_THUNK(_GetIndexedCollectionItem) {
 B32_THUNK(_GetTheme) {
     c.args.ptr();
     c.ret(0);
+}
+
+// OSErr PBHGetFInfoSync(HParmBlkPtr), PBHSetFInfoSync(HParmBlkPtr): PBGetCatInfoSync's and PBSetCatInfoSync's work for a file. The block is 80 bytes long, where the
+// catalog's has 108, so the call has a longer copy. The name, the volume and the directory (48) stay the program's.
+namespace {
+void hfsFileInfo(Call &c, const char *catalogCall) {
+    const GuestAddr pb = c.args.ptr();
+    if (!pb) return c.ret(uint32_t(int32_t(-50)));
+    const GuestAddr block = c.heap.calloc(1, 128);
+    c.mem.copyIn(block, c.mem.ptr<char>(pb), 80);
+    const uint32_t result = uint32_t(c.cpu.call(c.rt.thunks().stubFor(catalogCall), {block}));
+    const uint32_t directory = c.mem.read<uint32_t>(pb + 48);
+    c.mem.copyIn(pb + 16, c.mem.ptr<char>(block + 16), 2);
+    if (int16_t(result) == 0) {
+        c.mem.copyIn(pb + 22, c.mem.ptr<char>(block + 22), 58);
+        c.mem.write<uint32_t>(pb + 48, directory);
+    }
+    c.heap.free(block);
+    c.ret(result);
+}
+}  // namespace
+B32_THUNK(_PBHGetFInfoSync) { hfsFileInfo(c, "_PBGetCatInfoSync"); }
+B32_THUNK(_PBHGetFInfo) { hfsFileInfo(c, "_PBGetCatInfoSync"); }
+B32_THUNK(_PBHSetFInfoSync) { hfsFileInfo(c, "_PBSetCatInfoSync"); }
+
+// OSErr FSpCatMove(const FSSpec *source, const FSSpec *folder), PBCatMoveSync(CMovePBPtr: ioNamePtr 18, ioVRefNum 22, ioNewName 28, ioNewDirID 36, ioDirID 48),
+// FSpExchangeFiles(const FSSpec *, const FSSpec *), HRename(volume, folder, name, new name), PBHRenameSync(ioMisc 28 the new name), and the locks: HSetFLock, HRstFLock,
+// PBHSetFLockSync, PBHRstFLockSync.
+namespace {
+int moveInto(const std::string &path, const std::string &folder) {
+    if (!exists(path)) return kFnfErr;
+    if (!isDirectory(folder)) return kDirNFErr;
+    const std::string to = folder + "/" + path.substr(path.find_last_of('/') + 1);
+    if (exists(to)) return kDupFNErr;
+    return ::rename(path.c_str(), to.c_str()) == 0 ? kNoErr : errnoStatus();
+}
+int renameTo(const std::string &path, const std::string &name) {
+    const std::string to = parentOf(path) + "/" + name;
+    if (!exists(path)) return kFnfErr;
+    struct stat a{}, b{};
+    if (::lstat(to.c_str(), &b) == 0 && ::lstat(path.c_str(), &a) == 0 && a.st_ino != b.st_ino) return kDupFNErr;
+    return ::rename(path.c_str(), to.c_str()) == 0 ? kNoErr : errnoStatus();
+}
+int lockFile(const std::string &path, bool lock) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return kFnfErr;
+    return ::chflags(path.c_str(), lock ? st.st_flags | UF_IMMUTABLE : st.st_flags & ~uint32_t(UF_IMMUTABLE)) == 0 ? kNoErr : errnoStatus();
+}
+std::string blockPath(Call &c, GuestAddr pb) {
+    const GuestAddr name = c.mem.read<uint32_t>(pb + 18);
+    const int32_t dir = directoryOn(c.mem.read<int16_t>(pb + 22), c.mem.read<int32_t>(pb + 48));
+    return name ? resolve(dir, pascalString(c, name)) : pathForId(dir);
+}
+void blockResult(Call &c, GuestAddr pb, int result) {
+    c.mem.write<int16_t>(pb + 16, int16_t(result));
+    c.ret(uint32_t(int32_t(result)));
+}
+}  // namespace
+B32_THUNK(_FSpCatMove) {
+    const std::string from = specPath(c, c.args.ptr());
+    c.ret(uint32_t(moveInto(from, specPath(c, c.args.ptr()))));
+}
+B32_THUNK(_PBCatMoveSync) {
+    const GuestAddr pb = c.args.ptr(), name = c.mem.read<uint32_t>(pb + 28);
+    const int32_t dir = directoryOn(c.mem.read<int16_t>(pb + 22), c.mem.read<int32_t>(pb + 36));
+    blockResult(c, pb, moveInto(blockPath(c, pb), name ? resolve(dir, pascalString(c, name)) : pathForId(dir)));
+}
+B32_THUNK(_PBCatMoveAsync) { thunk__PBCatMoveSync(c); }
+B32_THUNK(_FSpExchangeFiles) {
+    const std::string a = specPath(c, c.args.ptr()), b = specPath(c, c.args.ptr());
+    if (!exists(a) || !exists(b)) return c.ret(uint32_t(kFnfErr));
+    c.ret(uint32_t(::renamex_np(a.c_str(), b.c_str(), RENAME_SWAP) == 0 ? kNoErr : errnoStatus()));
+}
+B32_THUNK(_HRename) {
+    const int16_t volume = int16_t(c.args.u32());
+    const int32_t dir = directoryOn(volume, c.args.i32());
+    const std::string path = resolve(dir, pascalString(c, c.args.ptr()));
+    c.ret(uint32_t(renameTo(path, pascalString(c, c.args.ptr()))));
+}
+B32_THUNK(_PBHRenameSync) {
+    const GuestAddr pb = c.args.ptr();
+    blockResult(c, pb, renameTo(blockPath(c, pb), pascalString(c, c.mem.read<uint32_t>(pb + 28))));
+}
+B32_THUNK(_HSetFLock) {
+    const int16_t volume = int16_t(c.args.u32());
+    const int32_t dir = directoryOn(volume, c.args.i32());
+    c.ret(uint32_t(lockFile(resolve(dir, pascalString(c, c.args.ptr())), true)));
+}
+B32_THUNK(_HRstFLock) {
+    const int16_t volume = int16_t(c.args.u32());
+    const int32_t dir = directoryOn(volume, c.args.i32());
+    c.ret(uint32_t(lockFile(resolve(dir, pascalString(c, c.args.ptr())), false)));
+}
+B32_THUNK(_PBHSetFLockSync) {
+    const GuestAddr pb = c.args.ptr();
+    blockResult(c, pb, lockFile(blockPath(c, pb), true));
+}
+B32_THUNK(_PBHRstFLockSync) {
+    const GuestAddr pb = c.args.ptr();
+    blockResult(c, pb, lockFile(blockPath(c, pb), false));
+}
+B32_THUNK(_PBHDeleteAsync) { thunk__PBHDeleteSync(c); }
+// OSErr PBHOpenDenySync(HParmBlkPtr), PBHOpenRFSync, PBHOpenRFDenySync: the forks opened as PBHOpenDFSync opens one. A deny-mode block has its access rights in the word
+// at 26: 1 reads and 2 writes.
+B32_THUNK(_PBHOpenDenySync) {
+    const GuestAddr pb = c.args.ptr();
+    const int fd = openDataFork(blockPath(c, pb), c.mem.read<uint16_t>(pb + 26) & 3);
+    if (fd >= 0) c.mem.write<int16_t>(pb + 24, int16_t(fd));
+    blockResult(c, pb, fd < 0 ? fd : 0);
+}
+B32_THUNK(_PBHOpenRFSync) {
+    const GuestAddr pb = c.args.ptr();
+    const int fd = openResourceFork("PBHOpenRFSync", blockPath(c, pb), c.mem.read<uint8_t>(pb + 27));
+    if (fd >= 0) c.mem.write<int16_t>(pb + 24, int16_t(fd));
+    blockResult(c, pb, fd < 0 ? fd : 0);
+}
+B32_THUNK(_PBHOpenRFDenySync) {
+    const GuestAddr pb = c.args.ptr();
+    const int fd = openResourceFork("PBHOpenRFDenySync", blockPath(c, pb), c.mem.read<uint16_t>(pb + 26) & 3);
+    if (fd >= 0) c.mem.write<int16_t>(pb + 24, int16_t(fd));
+    blockResult(c, pb, fd < 0 ? fd : 0);
+}
+// OSErr PBHCopyFileSync(HParmBlkPtr): a server's copy, and paramErr here has the program copy the file by its other way.
+B32_THUNK(_PBHCopyFileSync) { blockResult(c, c.args.ptr(), kParamErr); }
+B32_THUNK(_PBSetVInfoSync) { blockResult(c, c.args.ptr(), kNoErr); }
+// OSErr UnmountVol(ConstStr63Param, short), PBUnmountVol(ParmBlkPtr): refused (fBsyErr), as by a volume in use.
+B32_THUNK(_UnmountVol) { c.ret(uint32_t(-47)); }
+B32_THUNK(_PBUnmountVol) { blockResult(c, c.args.ptr(), -47); }
+// The Desktop Database (PBDT...): Mac OS X's was empty but for what programs put in it. paramErr for one that cannot be opened, afpItemNotFound for its items.
+B32_THUNK(_PBDTGetPath) { blockResult(c, c.args.ptr(), kParamErr); }
+B32_THUNK(_PBDTOpenInform) { blockResult(c, c.args.ptr(), kParamErr); }
+B32_THUNK(_PBDTAddAPPLSync) { blockResult(c, c.args.ptr(), kParamErr); }
+B32_THUNK(_PBDTAddIconSync) { blockResult(c, c.args.ptr(), kParamErr); }
+B32_THUNK(_PBDTFlushSync) { blockResult(c, c.args.ptr(), kParamErr); }
+B32_THUNK(_PBDTSetCommentSync) { blockResult(c, c.args.ptr(), kParamErr); }
+B32_THUNK(_PBDTGetAPPLSync) { blockResult(c, c.args.ptr(), -5012); }
+B32_THUNK(_PBDTGetIconSync) { blockResult(c, c.args.ptr(), -5012); }
+B32_THUNK(_PBDTGetCommentSync) { blockResult(c, c.args.ptr(), -5012); }
+// OSErr NewAliasMinimal(const FSSpec *, AliasHandle *); GetAliasInfo(AliasHandle, AliasInfoType, Str63): the target's name (0), its parents' (1 up), its volume's (-3);
+// OSType GetAliasUserType(AliasHandle), void SetAliasUserType(AliasHandle, OSType): the record's first four bytes, big-endian.
+B32_THUNK(_NewAliasMinimal) {
+    const std::string path = specPath(c, c.args.ptr());
+    const GuestAddr out = c.args.ptr();
+    if (!out) return c.ret(uint32_t(kParamErr));
+    newAlias(c, path, out);
+    c.ret(0);
+}
+B32_THUNK(_GetAliasInfo) {
+    const GuestAddr alias = c.args.ptr();
+    int index = int16_t(c.args.u32());
+    const GuestAddr out = c.args.ptr();
+    std::string path = resolveAliasPath(c, "", alias);
+    std::string name;
+    if (index == -3) name = path.rfind("/Volumes/", 0) == 0 ? path.substr(9, path.find('/', 9) - 9) : "Macintosh HD";
+    for (; index > 0 && path.size() > 1; index--) path = parentOf(path);
+    if (index == 0) name = path.substr(path.find_last_of('/') + 1);
+    if (name.empty()) return c.ret(uint32_t(kParamErr));
+    if (out) {
+        NSData *roman = [@(name.c_str()) dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
+        const uint32_t length = uint32_t(std::min<NSUInteger>(roman.length, 63));
+        c.mem.write<uint8_t>(out, uint8_t(length));
+        c.mem.copyIn(out + 1, roman.bytes, length);
+    }
+    c.ret(0);
+}
+B32_THUNK(_GetAliasUserType) {
+    const GuestAddr alias = c.args.ptr(), p = alias ? c.mem.read<uint32_t>(alias) : 0;
+    c.ret(p ? __builtin_bswap32(c.mem.read<uint32_t>(p)) : 0);
+}
+B32_THUNK(_SetAliasUserType) {
+    const GuestAddr alias = c.args.ptr(), p = alias ? c.mem.read<uint32_t>(alias) : 0;
+    if (p) c.mem.write<uint32_t>(p, __builtin_bswap32(c.args.u32()));
+}
+// void SetResAttrs(Handle, ResAttributes): the host resource's.
+B32_THUNK(_SetResAttrs) {
+    Handle host = hostHandleOf(c.args.ptr());
+    if (host) SetResAttrs(host, ResAttributes(int16_t(c.args.u32())));
 }

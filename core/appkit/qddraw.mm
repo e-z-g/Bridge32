@@ -810,7 +810,7 @@ double textWidth(NSString *text, CTFontRef font) {
     return w;
 }
 
-// Draws text with its baseline's left end at the pen, in the fore colour, without smoothing (as QuickDraw drew
+// Draws text with its baseline's left end at the pen, in the fore colour, without smoothing but for a window's (as QuickDraw drew
 // it), the text mode's way: srcCopy fills the line's box with the back colour first; srcOr and the rest draw the
 // glyphs alone (srcXor inverts under them, srcBic paints them back). The pen moves on by the width.
 void drawTextAtPen(Call &c, NSString *text) {
@@ -828,7 +828,10 @@ void drawTextAtPen(Call &c, NSString *text) {
         std::vector<uint8_t> alpha(size_t(w) * h, 0);
         CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
         CGContextRef ctx = CGBitmapContextCreate(alpha.data(), size_t(w), size_t(h), 8, size_t(w), gray, kCGImageAlphaNone);
-        CGContextSetShouldAntialias(ctx, false);
+        // Text that goes straight to a window in millions of colors has smooth edges, as Mac OS X drew it. Without them the thin strokes of small text were lost
+        // (VISE X's labels). Anywhere else it has none: a program may look for the colors in its picture afterwards.
+        const bool smooth = s.window && s.depth == 32 && st.textMode != kSrcXor && st.textMode != kSrcBic;
+        CGContextSetShouldAntialias(ctx, smooth);
         CGContextSetShouldSmoothFonts(ctx, false);
         CGContextSetGrayFillColor(ctx, 1, 1);
         CGContextSetTextPosition(ctx, 0, down);
@@ -844,7 +847,14 @@ void drawTextAtPen(Call &c, NSString *text) {
         forClippedSpans(s, top + s.dy, left + s.dx, top + h + s.dy, left + w + s.dx, [&](int y, int x0, int x1) {
             const uint8_t *row = alpha.data() + size_t(y - s.dy - top) * w;  // the context's rows run top down
             for (int x = x0; x < x1; x++) {
-                if (row[x - s.dx - left] < 128) continue;
+                const uint32_t cover = row[x - s.dx - left];
+                if (smooth && cover && cover < 255) {
+                    const uint32_t under = rgbOfValue(s, getRaw(s, x, y)), over = rgbOf(st.fore);
+                    auto mix = [&](int shift) { return ((under >> shift & 255) * (255 - cover) + (over >> shift & 255) * cover) / 255 << shift; };
+                    putRaw(s, x, y, valueOf(s, mix(16) | mix(8) | mix(0)));
+                    continue;
+                }
+                if (cover < 128) continue;
                 switch (st.textMode) {
                 case kSrcXor: putRaw(s, x, y, inverted(s, getRaw(s, x, y))); break;
                 case kSrcBic: putRaw(s, x, y, back); break;
@@ -2570,6 +2580,42 @@ B32_THUNK(_StdBits) {
     copyBits(c, src, dst, readRect(c.mem, srcRect), readRect(c.mem, dstRect), mode, maskHandle ? &mask : nullptr, nullptr, {});
     b32::appkit::showAfterCopyInto(c.rt, dst.base);
 }
+// void ScrollRect(const Rect *, short dh, short dv, RgnHandle update): the pixels moved within the rectangle, and what they left erased, which is the region.
+B32_THUNK(_ScrollRect) {
+    GuestAddr rect = c.args.ptr();
+    const int dh = int16_t(c.args.i32()), dv = int16_t(c.args.i32());
+    const GuestAddr update = c.args.ptr();
+    auto call = [&](const char *name, std::initializer_list<uint32_t> args) { c.cpu.call(c.rt.thunks().stubFor(name), args); };
+    if (update) call("_SetEmptyRgn", {update});
+    Surface s;
+    if (!rect || (!dh && !dv) || !surfaceForPort(c.rt, b32::appkit::currentQuickDrawPort(), s)) return;
+    const Rect16 all = readRect(c.mem, rect);
+    Rect16 from = all, to = all;
+    from.left = std::max(all.left, all.left - dh), from.right = std::min(all.right, all.right - dh);
+    from.top = std::max(all.top, all.top - dv), from.bottom = std::min(all.bottom, all.bottom - dv);
+    to.left = from.left + dh, to.right = from.right + dh, to.top = from.top + dv, to.bottom = from.bottom + dv;
+    const bool moved = from.left < from.right && from.top < from.bottom;
+    if (moved) copyBits(c, s, s, from, to, kSrcCopy, nullptr, nullptr, {});
+    std::vector<Rect16> left;
+    if (!moved) left.push_back(all);
+    else {
+        Rect16 r = all;
+        if (dv > 0) r.bottom = to.top; else r.top = to.bottom;
+        if (dv) left.push_back(r);
+        r = all;
+        if (dh > 0) r.right = to.left; else r.left = to.right;
+        if (dh) left.push_back(r);
+    }
+    for (const Rect16 &r : left) {
+        drawShape(c, Verb::Erase, Shape::Rect, r);
+        if (!update) continue;
+        const GuestAddr piece = uint32_t(c.cpu.call(c.rt.thunks().stubFor("_NewRgn"), {}));
+        call("_SetRectRgn", {piece, uint32_t(r.left), uint32_t(r.top), uint32_t(r.right), uint32_t(r.bottom)});
+        call("_UnionRgn", {update, piece, update});
+        call("_DisposeRgn", {piece});
+    }
+    b32::appkit::showAfterCopyInto(c.rt, s.base);
+}
 B32_THUNK(_StdRect) {
     int verb = int8_t(c.args.i32());
     static const Verb kVerbs[] = {Verb::Frame, Verb::Paint, Verb::Erase, Verb::Invert, Verb::Paint};
@@ -3096,7 +3142,8 @@ uint32_t makePortContext(Call &c, GuestAddr port, GuestAddr out, const char *cal
     int pb = port ? c.mem.read<int16_t>(rect + 4) : 0, pr = port ? c.mem.read<int16_t>(rect + 6) : 0;
     if (!out || !surfaceForPort(c.rt, port, ps) || ps.depth != 32 || pb <= pt || pr <= pl || pt < ps.top || pl < ps.left ||
         pb > ps.bottom || pr > ps.right) {
-        if (getenv("B32_TRACE_BITMAPS")) log("%s(0x%08x): none", caller, port);
+        if (getenv("B32_TRACE_BITMAPS"))
+            log("%s(0x%08x): none; port %d,%d,%d,%d, pixels %d,%d,%d,%d of %d bits", caller, port, pt, pl, pb, pr, ps.top, ps.left, ps.bottom, ps.right, ps.depth);
         return uint32_t(kParamErr);
     }
     GuestAddr data = ps.base + uint32_t(pt - ps.top) * ps.rowBytes + uint32_t(pl - ps.left) * 4;

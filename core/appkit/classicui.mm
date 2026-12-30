@@ -169,6 +169,9 @@ struct Control {
     GuestAddr picture = 0;
     int graphicAlignment = 0, textPlacement = 0;
     int16_t menuID = 0, titleWidth = 0;  // a pop-up menu's (NewControl's min and max)
+    GuestAddr menu = 0;                  // the menu the program gave it instead
+    std::string text;                    // a static text's (procID 288), and where it goes: 0 left, 1 centre, -1 right
+    int just = 0;
     int32_t viewSize = 0;  // SetControlViewSize's: how much of a scroll bar's range shows, for the length of its thumb
     GuestAddr parent = 0;  // the view it was added to, in whose coordinates its rectangle is (classicSetParent)
 };
@@ -203,6 +206,7 @@ void classicKind(int procID, int &kind, int &variant) {
 }
 constexpr int kTriangleKind = 4;  // kControlTriangleProc 64 (65 to the left, 66 and 67 that toggle themselves)
 constexpr int kProgressKind = 5, kLittleArrowsKind = 6;  // kControlProgressBarProc 80, kControlLittleArrowsProc 96
+constexpr int kStaticTextKind = 18;  // kControlStaticTextProc 288
 constexpr int kPopupKind = 63, kPopupButtonKind = 25;  // popupMenuProc 1008, kControlPopupButtonProc 400
 bool isPopup(int kind) { return kind == kPopupKind || kind == kPopupButtonKind; }
 constexpr int kMenuPart = 2;  // kControlMenuPart
@@ -450,15 +454,18 @@ void drawStandard(Call &c, GuestAddr ctl, const Control &info) {
         if (hilite == kUpPart) b32::appkit::qdInvertRect(c, r.top + 1, r.left + 1, mid, r.right - 1);
         if (hilite == kDownPart) b32::appkit::qdInvertRect(c, mid + 1, r.left + 1, r.bottom - 1, r.right - 1);
     } else if (isPopup(kind)) {  // its title, then a frame with the item chosen and an arrow
-        const int box = r.left + info.titleWidth;
-        if (info.titleWidth > 0 && !title.empty()) text(r.left, baseline);
+        // A width of -1 is the title's own, with room after it.
+        const int box = r.left + (info.titleWidth >= 0 ? info.titleWidth : title.empty() ? 0 : std::min(r.right - r.left - 26, b32::appkit::qdTextWidth(c, title) + 6));
+        if (info.titleWidth && !title.empty()) text(r.left, baseline);
         b32::appkit::qdFrameRoundRect(c, r.top, box, r.bottom, r.right, 6, 6);
-        title = b32::appkit::menuItemTitle(b32::appkit::menuWithID(c, info.menuID), value);
+        title = b32::appkit::menuItemTitle(info.menu ? info.menu : b32::appkit::menuWithID(c, info.menuID), value);
         while (!title.empty() && b32::appkit::qdTextWidth(c, title) > r.right - box - 24) title.pop_back();
         text(box + 7, baseline);
         const int h = r.right - 11, v = (r.top + r.bottom) / 2 - 2;
         for (int i = 0; i < 4; i++) b32::appkit::qdPaintRect(c, v + i, h - 3 + i, v + i + 1, h + 4 - i);
         if (hilite && hilite != 255) b32::appkit::qdInvertRect(c, r.top + 1, box + 1, r.bottom - 1, r.right - 1);
+    } else if (kind == kStaticTextKind) {
+        if (!info.text.empty()) b32::appkit::qdTextBox(c, info.text, r.top, r.left, r.bottom, r.right, info.just, true, nullptr);
     } else {  // anything else: a frame and the title
         b32::appkit::qdFrameRect(c, r.top, r.left, r.bottom, r.right);
         text(r.left + 6, baseline);
@@ -549,8 +556,9 @@ GuestAddr newControl(Call &c, GuestAddr window, const R &rect, const std::string
     int kind = 0, variant = 0;
     classicKind(procID, kind, variant);
     if (!info.own && isPopup(kind)) {  // the menu's id and the title's width came as the minimum and maximum
-        info.menuID = int16_t(min), info.titleWidth = int16_t(std::max(0, max));
-        info.minimum = 1, info.maximum = b32::appkit::menuItemCount(b32::appkit::menuWithID(c, info.menuID));
+        info.menuID = int16_t(min), info.titleWidth = int16_t(std::max(-1, max));
+        // -12345 is no menu yet: the program gives the control one (VISE X's pop-ups).
+        info.minimum = 1, info.maximum = info.menuID == -12345 ? 0 : b32::appkit::menuItemCount(b32::appkit::menuWithID(c, info.menuID));
         // No item chosen in a menu with none: REALbasic's PopupMenu reads the item at the value less 1, and with 1 here an
         // empty menu's text was an out of bounds error (Turing Time's "Create a new Machine").
         info.value = std::min(1, info.maximum);
@@ -610,9 +618,9 @@ int trackControl(Call &c, GuestAddr ctl, int v, int h, GuestAddr action) {
         const Control info = controls[ctl];
         const R r = readR(c.mem, p + kRect);
         const int value = c.mem.read<int16_t>(p + kValue);
-        int top = r.top + 2, left = r.left + info.titleWidth + 2;
+        int top = r.top + 2, left = r.left + std::max<int>(0, info.titleWidth) + 2;
         b32_localToGlobal(top, left);
-        const int chosen = b32::appkit::popUpMenu(b32::appkit::menuWithID(c, info.menuID), top, left, value);
+        const int chosen = b32::appkit::popUpMenu(info.menu ? info.menu : b32::appkit::menuWithID(c, info.menuID), top, left, value);
         if (!controls.count(ctl)) return 0;
         if (chosen) b32::appkit::classicSetControlValue(c, ctl, 0, chosen);
         c.mem.write<uint8_t>(p + kHilite, 0);
@@ -1030,6 +1038,56 @@ GuestAddr classicNewDefinedControl(Call &c, GuestAddr window, int top, int left,
     return h;
 }
 bool classicIsControl(GuestAddr control) { return controls.count(control) != 0; }
+// A classic pop-up's menu, by handle ('mhan', 'omrf') or ID ('mnid').
+GuestAddr classicControlMenu(Call &c, GuestAddr control) {
+    auto it = controls.find(control);
+    int kind = 0, variant = 0;
+    if (it != controls.end() && !it->second.own) classicKind(it->second.procID, kind, variant);
+    if (!isPopup(kind)) return 0;
+    return it->second.menu ? it->second.menu : it->second.menuID == -12345 ? 0 : b32::appkit::menuWithID(c, it->second.menuID);
+}
+bool classicControlMenuData(Call &c, GuestAddr control, uint32_t tag, GuestAddr data, uint32_t size, bool set) {
+    auto it = controls.find(control);
+    int kind = 0, variant = 0;
+    if (it != controls.end() && !it->second.own) classicKind(it->second.procID, kind, variant);
+    if (kind == kStaticTextKind && data && (tag == 'text' || tag == 'cfst' || tag == 'just')) {
+        Control &info = it->second;
+        if (tag == 'just') {
+            if (!set) c.mem.write<int16_t>(data, int16_t(info.just));
+            else info.just = c.mem.read<int16_t>(data);
+        } else if (set) {
+            if (tag == 'text') info.text.assign(c.mem.ptr<char>(data), size);
+            else {
+                NSData *roman = [(NSString *)c.rt.bridge().toHost(c.mem.read<uint32_t>(data)) dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
+                info.text.assign(static_cast<const char *>(roman.bytes), roman.length);
+            }
+        } else if (tag == 'text') {
+            c.mem.copyIn(data, info.text.data(), uint32_t(std::min<size_t>(size, info.text.size())));
+        } else {
+            NSString *text = [[NSString alloc] initWithBytes:info.text.data() length:info.text.size() encoding:NSMacOSRomanStringEncoding];
+            c.mem.write<uint32_t>(data, c.rt.bridge().toGuest(text));
+            [text release];
+        }
+        if (set) drawControl(c, control);
+        return true;
+    }
+    if (!isPopup(kind) || !data || (tag != 'mhan' && tag != 'omrf' && tag != 'mnid')) return false;
+    if (!set) {
+        if (tag == 'mnid') c.mem.write<int16_t>(data, it->second.menuID);
+        else c.mem.write<uint32_t>(data, classicControlMenu(c, control));
+        return true;
+    }
+    if (tag == 'mnid') it->second.menuID = c.mem.read<int16_t>(data);
+    else it->second.menu = c.mem.read<uint32_t>(data);
+    const int count = b32::appkit::menuItemCount(classicControlMenu(c, control));
+    it->second.maximum = count;
+    if (const GuestAddr p = ctlRec(c, control)) {
+        c.mem.write<int16_t>(p + kMax, int16_t(count));
+        if (count && it->second.value < 1) it->second.value = 1, c.mem.write<int16_t>(p + kValue, 1);
+    }
+    drawControl(c, control);
+    return true;
+}
 std::vector<GuestAddr> classicWindowControls(Call &c, GuestAddr window) {
     std::vector<GuestAddr> list;
     for (GuestAddr h = window ? c.mem.read<uint32_t>(window + kControlList) : 0; h && list.size() < 10000;
@@ -1645,6 +1703,60 @@ B32_THUNK(_TEDelete) {
     GuestAddr te = c.args.ptr();
     if (teRec(c, te)) teReplaceSelection(c, te, "");
 }
+// TextEdit's private scrap: void TECopy(TEHandle), TECut, TEPaste, OSErr TEFromScrap(void) (the clipboard's text into it), TEToScrap(void), Handle
+// TEGetScrapHandle(void), long TEGetScrapLength(void), void TESetScrapLength(long).
+namespace {
+std::string teScrap;  // Mac Roman
+GuestAddr teScrapHandle = 0;
+std::string teSelected(Call &c, GuestAddr te) {
+    const GuestAddr p = teRec(c, te);
+    if (!p) return "";
+    const std::string text = teText(c, te);
+    const size_t from = std::min<size_t>(size_t(std::max<int>(0, c.mem.read<int16_t>(p + kSelStart))), text.size());
+    const size_t to = std::min<size_t>(size_t(std::max<int>(0, c.mem.read<int16_t>(p + kSelEnd))), text.size());
+    return to > from ? text.substr(from, to - from) : "";
+}
+}  // namespace
+B32_THUNK(_TECopy) { teScrap = teSelected(c, c.args.ptr()); }
+B32_THUNK(_TECut) {
+    const GuestAddr te = c.args.ptr();
+    teScrap = teSelected(c, te);
+    if (teRec(c, te)) teReplaceSelection(c, te, "");
+}
+B32_THUNK(_TEPaste) {
+    const GuestAddr te = c.args.ptr();
+    if (teRec(c, te)) teReplaceSelection(c, te, teScrap);
+}
+B32_THUNK(_TEFromScrap) {
+    NSString *string = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+    NSData *text = [[string stringByReplacingOccurrencesOfString:@"\n" withString:@"\r"] dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
+    if (text) teScrap.assign(static_cast<const char *>(text.bytes), std::min<size_t>(text.length, 32000));  // a TextEdit record's most
+    c.ret(0);
+}
+B32_THUNK(_TEToScrap) {
+    NSString *string = [[[NSString alloc] initWithBytes:teScrap.data() length:teScrap.size() encoding:NSMacOSRomanStringEncoding] autorelease];
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:string ?: @"" forType:NSPasteboardTypeString];
+    c.ret(0);
+}
+B32_THUNK(_TEGetScrapHandle) {
+    if (!teScrapHandle) teScrapHandle = b32::appkit::newHandleOfSize(c, 0);
+    b32::appkit::setHandleSize(c, teScrapHandle, uint32_t(teScrap.size()));
+    if (!teScrap.empty()) c.mem.copyIn(c.mem.read<uint32_t>(teScrapHandle), teScrap.data(), uint32_t(teScrap.size()));
+    c.ret(teScrapHandle);
+}
+B32_THUNK(_TEScrapHandle) { thunk__TEGetScrapHandle(c); }
+B32_THUNK(_TEGetScrapLength) { c.ret(uint32_t(teScrap.size())); }
+// void GetParamText(StringPtr, StringPtr, StringPtr, StringPtr): ParamText's four.
+B32_THUNK(_GetParamText) {
+    for (int i = 0; i < 4; i++)
+        if (GuestAddr out = c.args.ptr()) {
+            const std::string &text = b32::appkit::classicParamTextOf(i);
+            c.mem.write<uint8_t>(out, uint8_t(std::min<size_t>(text.size(), 255)));
+            c.mem.copyIn(out + 1, text.data(), uint32_t(std::min<size_t>(text.size(), 255)));
+        }
+}
+B32_THUNK(_TESetScrapLength) { teScrap.resize(size_t(std::max(0, c.args.i32()))); }
 B32_THUNK(_TECalText) { c.args.ptr(); }
 // long TEGetHeight(long endLine, long startLine, TEHandle): lines counted from 1, as many as there are.
 B32_THUNK(_TEGetHeight) {

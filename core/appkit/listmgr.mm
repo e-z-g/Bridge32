@@ -468,6 +468,28 @@ B32_THUNK(_LGetSelect) {
         }
     c.ret(0);
 }
+// void LCellSize(Point, ListHandle); Boolean LNextCell(Boolean hNext, Boolean vNext, Cell *, ListHandle): the next cell along the row, down the column or both.
+B32_THUNK(_LCellSize) {
+    const uint32_t size = c.args.u32();
+    ListView l{c, c.args.ptr()};
+    if (!l.rec()) return;
+    l.s16(kCellSize, int16_t(size & 0xFFFF));
+    l.s16(kCellSize + 2, int16_t(size >> 16));
+}
+B32_THUNK(_LNextCell) {
+    const bool across = c.args.u32() & 0xFF, down = c.args.u32() & 0xFF;
+    const GuestAddr cell = c.args.ptr();
+    ListView l{c, c.args.ptr()};
+    if (!l.rec() || !cell) return c.ret(0);
+    int row = c.mem.read<int16_t>(cell), col = c.mem.read<int16_t>(cell + 2);
+    if (across) col++;
+    if (across && down && !l.valid(row, col)) row++, col = l.f16(kDataBounds + 2);
+    if (down && !across) row++;
+    if (!l.valid(row, col)) return c.ret(0);
+    c.mem.write<int16_t>(cell, int16_t(row));
+    c.mem.write<int16_t>(cell + 2, int16_t(col));
+    c.ret(1);
+}
 // void LRect(Rect *cellRect, Cell, ListHandle)
 B32_THUNK(_LRect) {
     GuestAddr out = c.args.ptr();
