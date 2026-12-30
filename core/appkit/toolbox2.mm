@@ -350,6 +350,22 @@ B32_THUNK(_StdTxMeas) {
     if (GuestAddr info = c.args.ptr()) other(c, "_GetFontInfo", {info});
     c.ret(other(c, "_TextWidth", {text, 0, count}));
 }
+// The system font's family and size (LowMem.h): 0 for systemFont at its usual size.
+B32_THUNK(_LMGetSysFontFam) { c.ret(0); }
+B32_THUNK(_LMGetSysFontSize) { c.ret(0); }
+B32_THUNK(_LMSetSysFontFam) {}
+B32_THUNK(_LMSetSysFontSize) {}
+B32_THUNK(_LMSetLastSPExtra) {}
+// Ptr P2CStr(StringPtr): a Pascal string made a C string where it is.
+B32_THUNK(_P2CStr) {
+    const GuestAddr at = c.args.ptr();
+    if (at) {
+        const uint8_t length = c.mem.read<uint8_t>(at);
+        for (uint32_t i = 0; i < length; i++) c.mem.write<uint8_t>(at + i, c.mem.read<uint8_t>(at + i + 1));
+        c.mem.write<uint8_t>(at + length, 0);
+    }
+    c.ret(at);
+}
 B32_THUNK(_SetFractEnable) {}
 B32_THUNK(_LMGetFractEnable) { c.ret(0); }
 B32_THUNK(_LMGetMainDevice) { c.ret(other(c, "_GetMainDevice", {})); }

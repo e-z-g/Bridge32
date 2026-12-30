@@ -766,10 +766,12 @@ B32_THUNK(_FMGetATSFontRefFromFont) {
 }
 // OSStatus FMGetFontFromFontFamilyInstance(FMFontFamily, FMFontStyle, FMFont *font, FMFontStyle *intrinsic):
 // the family's face closest to the style, and the style bits that face has itself (the rest are left for
-// the caller to make up, as QuickDraw did).
+// the caller to make up, as QuickDraw did). 0 is the system font and 1 the application font (GetAppFont's answer).
 B32_THUNK(_FMGetFontFromFontFamilyInstance) {
     int16_t family = int16_t(c.args.u32()), style = int16_t(c.args.u32());
     GuestAddr fontOut = c.args.ptr(), intrinsicOut = c.args.ptr();
+    if (family == 0) family = b32::appkit::quickDrawFamilyNumber("Lucida Grande");
+    if (family == 1) family = b32::appkit::quickDrawFamilyNumber("Geneva");
     std::lock_guard guard(fontsLock);
     int16_t intrinsic = 0;
     uint32_t font = isFamily(uint32_t(family)) ? familyFace(uint32_t(family), style, &intrinsic) : 0;
@@ -1852,6 +1854,60 @@ void layoutRecords(Call &c, uint32_t handle, uint32_t lineOffset, uint32_t selec
     c.ret(kNoErr);
 }
 }  // namespace
+// OSStatus ATSUGetGlyphInfo(ATSUTextLayout, UniCharArrayOffset, UniCharCount, ByteCount *size, ATSUGlyphInfoArray *): the glyphs of a line, or with no array only its size.
+// ATSUGlyphInfoArray: the layout 0, the count 4, then 28 bytes a glyph: the glyph 0, layoutFlags 4, charIndex 8, style 12, deltaY 16, idealX 20, screenX 24 and caretX 26
+// (ATSUnicodeGlyphs.h). Boris RED draws its labels from it.
+B32_THUNK(_ATSUGetGlyphInfo) {
+    const uint32_t handle = c.args.u32(), offset = c.args.u32(), length = c.args.u32();
+    const GuestAddr sizeAt = c.args.ptr(), out = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    if (!sizeAt) return c.ret(uint32_t(kParamErr));
+    Layout &layout = it->second;
+    uint32_t start = 0;
+    CTLineRef line = copyLine(c, layout, offset, length, &start);
+    struct Glyph {
+        uint16_t glyph;
+        uint32_t index;
+        double x;
+    };
+    std::vector<Glyph> all;
+    for (id runObject in (NSArray *)CTLineGetGlyphRuns(line)) {
+        CTRunRef run = (CTRunRef)runObject;
+        const size_t n = size_t(CTRunGetGlyphCount(run));
+        std::vector<CGGlyph> glyphs(n);
+        std::vector<CGPoint> positions(n);
+        std::vector<CFIndex> indices(n);
+        CTRunGetGlyphs(run, CFRangeMake(0, 0), glyphs.data());
+        CTRunGetPositions(run, CFRangeMake(0, 0), positions.data());
+        CTRunGetStringIndices(run, CFRangeMake(0, 0), indices.data());
+        for (size_t i = 0; i < n; i++) all.push_back({glyphs[i], start + uint32_t(indices[i]), positions[i].x});
+    }
+    CFRelease(line);
+    const uint32_t bytes = 8 + 28 * uint32_t(all.size()), room = c.mem.read<uint32_t>(sizeAt);
+    c.mem.write<uint32_t>(sizeAt, bytes);
+    if (!out) return c.ret(kNoErr);
+    if (room < bytes) return c.ret(uint32_t(kParamErr));
+    c.mem.write<uint32_t>(out, handle);
+    c.mem.write<uint32_t>(out + 4, uint32_t(all.size()));
+    for (size_t i = 0; i < all.size(); i++) {
+        const GuestAddr g = out + 8 + uint32_t(i) * 28;
+        uint32_t style = 0;
+        for (const auto &run : layout.runs)
+            if (all[i].index >= run.offset && all[i].index < run.offset + run.length) style = run.style;
+        c.mem.write<uint16_t>(g, all[i].glyph);
+        c.mem.write<uint16_t>(g + 2, 0);
+        c.mem.write<uint32_t>(g + 4, 0);
+        c.mem.write<uint32_t>(g + 8, all[i].index);
+        c.mem.write<uint32_t>(g + 12, style);
+        c.mem.write<float>(g + 16, 0);
+        c.mem.write<float>(g + 20, float(all[i].x));
+        c.mem.write<int16_t>(g + 24, int16_t(std::lround(all[i].x)));
+        c.mem.write<int16_t>(g + 26, int16_t(std::lround(all[i].x)));
+    }
+    c.ret(kNoErr);
+}
 // OSStatus ATSUDirectReleaseLayoutDataArrayPtr(ATSULineRef, ATSUDirectDataSelector, void **): the array stays
 // with its layout.
 B32_THUNK(_ATSUDirectReleaseLayoutDataArrayPtr) {
@@ -1979,6 +2035,108 @@ B32_THUNK(_ATSUGlyphGetCubicPaths) {
     c.ret(outline.status);
 }
 
+// OSStatus ATSUGlyphGetIdealMetrics(ATSUStyle, ItemCount, const GlyphID *, ByteOffset stride, ATSGlyphIdealMetrics *): 24 bytes a glyph, the advance, the bearing before
+// the ink and the one after it, each an (x, y) of floats.
+B32_THUNK(_ATSUGlyphGetIdealMetrics) {
+    const uint32_t handle = c.args.u32(), count = c.args.u32();
+    const GuestAddr glyphs = c.args.ptr();
+    const uint32_t stride = c.args.u32() ?: 2;
+    const GuestAddr out = c.args.ptr();
+    CTFontRef font;
+    {
+        std::lock_guard guard(atsuiLock);
+        auto it = styles.find(handle);
+        if (it == styles.end()) return c.ret(uint32_t(kInvalidStyleStatus));
+        font = copyStyleFont(it->second);
+    }
+    for (uint32_t i = 0; i < count && out && glyphs; i++) {
+        const CGGlyph glyph = c.mem.read<uint16_t>(glyphs + i * stride);
+        CGSize advance;
+        CGRect ink;
+        CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &glyph, &advance, 1);
+        CTFontGetBoundingRectsForGlyphs(font, kCTFontOrientationHorizontal, &glyph, &ink, 1);
+        const bool none = CGRectIsEmpty(ink);
+        const float values[6] = {float(advance.width), 0, none ? 0 : float(CGRectGetMinX(ink)), 0, none ? 0 : float(advance.width - CGRectGetMaxX(ink)), 0};
+        c.mem.writeArray<float>(out + i * 24, values, 6);
+    }
+    CFRelease(font);
+    c.ret(kNoErr);
+}
+// OSStatus ATSUGlyphGetQuadraticPaths(ATSUStyle, GlyphID, new path, line (from, to), curve (from, control, to), close path, void *data, OSStatus *callbackResult): as
+// ATSUGlyphGetCubicPaths. A cubic curve goes as four quadratic ones.
+B32_THUNK(_ATSUGlyphGetQuadraticPaths) {
+    const uint32_t handle = c.args.u32();
+    const CGGlyph glyph = CGGlyph(c.args.u32() & 0xffff);
+    const GuestAddr newPath = c.args.ptr(), lineProc = c.args.ptr(), curveProc = c.args.ptr(), closeProc = c.args.ptr(), data = c.args.ptr(), resultOut = c.args.ptr();
+    CTFontRef font;
+    {
+        std::lock_guard guard(atsuiLock);
+        auto it = styles.find(handle);
+        if (it == styles.end()) return c.ret(uint32_t(kInvalidStyleStatus));
+        font = copyStyleFont(it->second);
+    }
+    CGPathRef path = CTFontCreatePathForGlyph(font, glyph, nullptr);
+    CFRelease(font);
+    __block uint32_t status = 0;
+    if (path) {
+        const GuestAddr points = c.heap.calloc(3, 8);
+        __block CGPoint pen = CGPointZero, first = CGPointZero;
+        __block bool open = false;
+        Runtime *rt = &c.rt;
+        auto put = ^(int i, CGPoint p) {
+            rt->mem().write<float>(points + uint32_t(i) * 8, float(p.x));
+            rt->mem().write<float>(points + uint32_t(i) * 8 + 4, float(-p.y));
+        };
+        auto straight = ^(CGPoint to) {
+            put(0, pen), put(1, to);
+            if (!status && lineProc && !CGPointEqualToPoint(pen, to)) status = uint32_t(Runtime::threadCpu().call(lineProc, {points, points + 8, data}));
+            pen = to;
+        };
+        auto curve = ^(CGPoint control, CGPoint to) {
+            put(0, pen), put(1, control), put(2, to);
+            if (!status && curveProc) status = uint32_t(Runtime::threadCpu().call(curveProc, {points, points + 8, points + 16, data}));
+            pen = to;
+        };
+        auto finish = ^{
+            if (!open) return;
+            straight(first);
+            open = false;
+            if (!status && closeProc) status = uint32_t(Runtime::threadCpu().call(closeProc, {data}));
+        };
+        CGPathApplyWithBlock(path, ^(const CGPathElement *e) {
+            if (status) return;
+            switch (e->type) {
+            case kCGPathElementMoveToPoint:
+                finish();
+                if (newPath) status = uint32_t(Runtime::threadCpu().call(newPath, {data}));
+                pen = first = e->points[0];
+                open = true;
+                break;
+            case kCGPathElementAddLineToPoint: straight(e->points[0]); break;
+            case kCGPathElementAddQuadCurveToPoint: curve(e->points[0], e->points[1]); break;
+            case kCGPathElementAddCurveToPoint: {
+                const CGPoint a = pen, b = e->points[0], d = e->points[1], z = e->points[2];
+                auto at = [&](double t) {
+                    const double u = 1 - t;
+                    return CGPointMake(u * u * u * a.x + 3 * u * u * t * b.x + 3 * u * t * t * d.x + t * t * t * z.x, u * u * u * a.y + 3 * u * u * t * b.y + 3 * u * t * t * d.y + t * t * t * z.y);
+                };
+                for (int i = 0; i < 4; i++) {
+                    const CGPoint from = at(i / 4.0), middle = at((i + 0.5) / 4), to = i == 3 ? z : at((i + 1) / 4.0);
+                    curve(CGPointMake(2 * middle.x - (from.x + to.x) / 2, 2 * middle.y - (from.y + to.y) / 2), to);
+                }
+                break;
+            }
+            case kCGPathElementCloseSubpath: finish(); break;
+            }
+        });
+        finish();
+        c.heap.free(points);
+        CGPathRelease(path);
+    }
+    if (resultOut) c.mem.write<uint32_t>(resultOut, status);
+    c.ret(status);
+}
+
 // OSStatus ATSUDrawText(ATSUTextLayout, UniCharArrayOffset, UniCharCount, ATSUTextMeasurement x,
 //                       ATSUTextMeasurement y): into the current QuickDraw port's pixels, at the pen
 // (kATSUUseGrafPortPenLoc) or at (x, y) in the port's coordinates, in the port's foreground color unless the
@@ -2092,7 +2250,28 @@ B32_THUNK(_ATSUDrawText) {
     }
     GuestAddr port = b32::appkit::currentQuickDrawPort();
     b32::appkit::PortPixels px;
-    if (!b32::appkit::portPixels(c.rt, port, px) || (px.depth != 1 && px.depth != 16 && px.depth != 32)) {
+    const bool world = b32::appkit::portPixels(c.rt, port, px);
+    if (port && !world) {  // a window: through a context over its pixels, clipped as the port is, with y down (Boris RED's labels)
+        const b32::appkit::PortState state = b32::appkit::portState(port);
+        const double x = xArg == kUsePenLocation ? state.penH : fixed(xArg), y = yArg == kUsePenLocation ? state.penV : fixed(yArg);
+        CTLineRef line;
+        {
+            std::lock_guard guard(atsuiLock);
+            auto it = layouts.find(handle);
+            if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+            line = copyLine(c, it->second, offset, length);
+        }
+        b32::appkit::drawInCurrentPort(c, [&](CGContextRef context) {
+            CGContextSetShouldSmoothFonts(context, false);
+            CGContextSetRGBFillColor(context, state.fore.red / 65535.0, state.fore.green / 65535.0, state.fore.blue / 65535.0, 1);
+            CGContextSetTextMatrix(context, CGAffineTransformMakeScale(1, -1));
+            CGContextSetTextPosition(context, x, y);
+            CTLineDraw(line, context);
+        });
+        CFRelease(line);
+        return c.ret(kNoErr);
+    }
+    if (!world || (px.depth != 1 && px.depth != 16 && px.depth != 32)) {
         static std::once_flag warned;
         std::call_once(warned, [] { log("ATSUDrawText: the current port has no pixels here to draw in; text is drawn only into GWorlds"); });
         c.ret(kNoErr);

@@ -270,6 +270,10 @@ id<NSDraggingDestination> destinationAt(NSWindow *window, NSPoint at, NSArray<NS
     for (NSView *v = [top hitTest:at]; v; v = v.superview)
         for (NSPasteboardType type in v.registeredDraggedTypes)
             if ([types containsObject:type]) return (id<NSDraggingDestination>)v;
+    // A window registers types as a view does (Qt 4.8), though AppKit's header has no way to read them back.
+    if (NSPointInRect(at, NSMakeRect(0, 0, window.frame.size.width, window.frame.size.height)) && [window respondsToSelector:@selector(registeredDraggedTypes)])
+        for (NSPasteboardType type in [(id)window registeredDraggedTypes])
+            if ([types containsObject:type]) return (id<NSDraggingDestination>)window;
     return nil;
 }
 bool testDrag(id receiver) {
@@ -319,6 +323,11 @@ B32_OVERRIDE_WHEN(testDrag, "dragImage:at:offset:event:pasteboard:source:slideBa
         [over draggingExited:info];
     }
     log("a drag in a test run ended over %s, operation %lu", over ? object_getClassName(over) : "nothing", (unsigned long)done);
+    if (!over && info.window) {
+        NSView *top = info.window.contentView.superview ?: info.window.contentView, *hit = [top hitTest:info.at];
+        log("  over the window '%s' and its view %s, which takes %s; the drag has %s", info.window.title.UTF8String, hit ? object_getClassName(hit) : "none",
+            [hit.registeredDraggedTypes componentsJoinedByString:@" "].UTF8String, [types componentsJoinedByString:@" "].UTF8String);
+    }
     if ([source respondsToSelector:@selector(draggedImage:endedAt:operation:)]) [source draggedImage:image endedAt:screen operation:done];
 }
 

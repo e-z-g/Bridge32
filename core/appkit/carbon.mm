@@ -1560,20 +1560,21 @@ B32_THUNK(_LMGetMBarHeight) { c.ret(22); }
 // void GetFNum(ConstStr255Param name, short *number): the installed family's number; a name not installed is the
 // application font (1).
 namespace {
-int16_t familyNumberOf(Call &c, GuestAddr name) {
-    if (!name) return 1;
+int16_t familyNumberOf(Call &c, GuestAddr name, int16_t missing = 1) {
+    if (!name) return missing;
     NSString *text = [[[NSString alloc] initWithBytes:c.mem.ptr<char>(name + 1) length:c.mem.read<uint8_t>(name)
                                              encoding:NSMacOSRomanStringEncoding] autorelease];
     int16_t number = b32::appkit::quickDrawFamilyNumber(text.UTF8String ?: "");
-    return number ? number : 1;
+    return number ? number : missing;
 }
 }  // namespace
 B32_THUNK(_GetFNum) {
     GuestAddr name = c.args.ptr();
     if (GuestAddr out = c.args.ptr()) c.mem.write<int16_t>(out, familyNumberOf(c, name));
 }
-// FMFontFamily FMGetFontFamilyFromName(ConstStr255Param): as GetFNum.
-B32_THUNK(_FMGetFontFamilyFromName) { c.ret(uint32_t(int32_t(familyNumberOf(c, c.args.ptr())))); }
+// FMFontFamily FMGetFontFamilyFromName(ConstStr255Param): as GetFNum, but kInvalidFontFamily (-1, ATSTypes.h) for a name not installed. wxWidgets 2.8 takes the application
+// font on that number alone, and with 1 it went on to a font of none (Editra).
+B32_THUNK(_FMGetFontFamilyFromName) { c.ret(uint32_t(int32_t(familyNumberOf(c, c.args.ptr(), -1)))); }
 // short FontToScript(short family): Roman (0) for every font here.
 B32_THUNK(_FontToScript) {
     c.args.u32();
@@ -2292,6 +2293,16 @@ B32_THUNK(_CoreEndianInstallFlipper) {
     GuestAddr proc = c.args.ptr(), refcon = c.args.ptr();
     if (domain == 'rsrc') b32::appkit::installResourceFlipper(type, proc, refcon);
     c.ret(0);
+}
+// OSStatus CoreEndianGetFlipper(OSType domain, OSType type, CoreEndianFlipProc *, void **refcon): the one the program installed, else handlerNotFoundErr (-1856).
+B32_THUNK(_CoreEndianGetFlipper) {
+    const uint32_t domain = c.args.u32(), type = c.args.u32();
+    const GuestAddr procOut = c.args.ptr(), refconOut = c.args.ptr();
+    uint32_t proc = 0, refcon = 0;
+    const bool found = domain == 'rsrc' && b32::appkit::resourceFlipper(type, proc, refcon);
+    if (procOut) c.mem.write<uint32_t>(procOut, proc);
+    if (refconOut) c.mem.write<uint32_t>(refconOut, refcon);
+    c.ret(found ? 0u : uint32_t(-1856));
 }
 // void ReadLocation(MachineLocation *): latitude and longitude (not known: 0), then the offset from GMT in
 // seconds in the low three bytes, under a byte that is 0x80 during daylight saving time.

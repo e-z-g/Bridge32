@@ -696,6 +696,39 @@ void scheduleInput(NSString *spec) {
             });
             continue;
         }
+        // sN: item N of the menu of the program's item in the menu bar (NSStatusItem), sN,M item M of its submenu. s99 only lists it.
+        if ([what hasPrefix:@"s"]) {
+            NSArray<NSString *> *at = [[what substringFromIndex:1] componentsSeparatedByString:@","];
+            after(when, ^{
+                for (NSWindow *w in NSApp.windows) {
+                    if (std::strcmp(object_getClassName(w), "NSStatusBarWindow")) continue;
+                    NSStatusItem *item = [w valueForKey:@"statusItem"];
+                    NSMenu *menu = item.menu;
+                    for (NSUInteger i = 0; menu && i < at.count; i++) {
+                        if ([menu.delegate respondsToSelector:@selector(menuNeedsUpdate:)]) [menu.delegate menuNeedsUpdate:menu];
+                        [menu update];
+                        const NSInteger index = at[i].integerValue - 1;
+                        if (index < 0 || index >= menu.numberOfItems) {
+                            NSMutableString *items = [NSMutableString string];
+                            for (NSMenuItem *one in menu.itemArray) [items appendFormat:one.enabled || one.isSeparatorItem ? @" '%@'" : @" ('%@')", one.title];
+                            log("the menu bar item '%s': no item %ld; its menu:%s", (item.button.title ?: @"").UTF8String, long(index + 1), items.UTF8String);
+                            return;
+                        }
+                        if (i + 1 < at.count) {
+                            menu = [menu itemAtIndex:index].submenu;
+                            continue;
+                        }
+                        log("the menu bar item: choosing '%s'", [menu itemAtIndex:index].title.UTF8String);
+                        CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ [menu performActionForItemAtIndex:index]; });
+                        return CFRunLoopWakeUp(CFRunLoopGetMain());
+                    }
+                    if (!menu) log("the menu bar item '%s' has no menu", (item.button.title ?: @"").UTF8String);
+                    return;
+                }
+                log("no item of the program's in the menu bar");
+            });
+            continue;
+        }
         // v: the window's views, logged.
         if ([what isEqualToString:@"v"]) {
             after(when, ^{

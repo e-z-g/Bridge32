@@ -1,6 +1,6 @@
 // B32_PANEL_FILE=path (more than one with a line break between), for a test run with no one at the screen: an open panel
-// is not shown and has those files as its answer, a panel for folders only has the home folder's Desktop, and a save panel
-// its suggested name there.
+// is not shown and has those files as its answer, a panel for folders only has the first folder among them, or the home folder's
+// Desktop, and a save panel its suggested name there.
 // Cocoa programs' panels are the Mac's (NSOpenPanel, NSSavePanel), and Navigation Services' use them too
 // (carbon_files.mm), so replacing the panel's methods here is enough for both. Without the variable nothing changes.
 
@@ -23,8 +23,13 @@ NSArray<NSURL *> *answersOf(NSSavePanel *panel) {
         if (type.length && !name.pathExtension.length) name = [name stringByAppendingPathExtension:type];
         return @[[NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:[@"Desktop/" stringByAppendingString:name]]]];
     }
-    if (!static_cast<NSOpenPanel *>(panel).canChooseFiles)  // a folder to save in
+    if (!static_cast<NSOpenPanel *>(panel).canChooseFiles) {  // a folder to save in, or to read (GrandPerspective)
+        for (NSString *path in [@(getenv("B32_PANEL_FILE")) componentsSeparatedByString:@"\n"]) {
+            BOOL folder = NO;
+            if ([NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&folder] && folder) return @[[NSURL fileURLWithPath:path isDirectory:YES]];
+        }
         return @[[NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"] isDirectory:YES]];
+    }
     NSMutableArray<NSURL *> *urls = [NSMutableArray array];
     for (NSString *path in [@(getenv("B32_PANEL_FILE")) componentsSeparatedByString:@"\n"])
         if (path.length) [urls addObject:[NSURL fileURLWithPath:path]];

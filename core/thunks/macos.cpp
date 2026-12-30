@@ -2091,6 +2091,67 @@ B32_THUNK(_FixRatio) {
     if (b == 0) return c.ret(a < 0 ? 0x80000000u : 0x7FFFFFFFu);
     c.ret(uint32_t(int32_t(std::clamp<int64_t>((a << 16) / b, INT32_MIN, INT32_MAX))));
 }
+// Fixed FixMulDiv(Fixed, Fixed multiplier, Fixed divisor), FixATan2(SInt32 x, SInt32 y) (radians). A Fract is 2.30: FracMul, FracDiv, FracSqrt, and FracSin and FracCos of a
+// Fixed in radians.
+namespace {
+uint32_t clamped(double v) { return uint32_t(int32_t(std::clamp(std::round(v), double(INT32_MIN), double(INT32_MAX)))); }
+constexpr double kFract = 1073741824.0;
+// A `wide`: its halves in the guest's order.
+int64_t readWide(Call &c, GuestAddr at) { return int64_t(c.mem.read<uint64_t>(at)); }
+void writeWide(Call &c, GuestAddr at, int64_t v) { c.mem.write<uint64_t>(at, uint64_t(v)); }
+}  // namespace
+B32_THUNK(_FixMulDiv) {
+    const double a = c.args.i32(), b = c.args.i32(), d = c.args.i32();
+    c.ret(d ? clamped(a * b / d) : a * b < 0 ? 0x80000000u : 0x7FFFFFFFu);
+}
+B32_THUNK(_FixATan2) {
+    const double x = c.args.i32(), y = c.args.i32();
+    c.ret(clamped(std::atan2(y, x) * 65536));
+}
+B32_THUNK(_FracMul) {
+    const double a = c.args.i32(), b = c.args.i32();
+    c.ret(clamped(a * b / kFract));
+}
+B32_THUNK(_FracDiv) {
+    const double a = c.args.i32(), b = c.args.i32();
+    c.ret(b ? clamped(a / b * kFract) : a < 0 ? 0x80000000u : 0x7FFFFFFFu);
+}
+B32_THUNK(_FracSin) { c.ret(clamped(std::sin(c.args.i32() / 65536.0) * kFract)); }
+B32_THUNK(_FracCos) { c.ret(clamped(std::cos(c.args.i32() / 65536.0) * kFract)); }
+B32_THUNK(_FracSqrt) { c.ret(clamped(std::sqrt(c.args.u32() / kFract) * kFract)); }
+// wide *WideAdd(wide *, const wide *), WideSubtract, WideMultiply(SInt32, SInt32, wide *), WideShift(wide *, SInt32 right), UInt32 WideSquareRoot(const wide *); void
+// CompFixMul(wide *, Fixed, wide *): each gives its target back.
+B32_THUNK(_WideAdd) {
+    const GuestAddr to = c.args.ptr(), from = c.args.ptr();
+    writeWide(c, to, int64_t(uint64_t(readWide(c, to)) + uint64_t(readWide(c, from))));
+    c.ret(to);
+}
+B32_THUNK(_WideSubtract) {
+    const GuestAddr to = c.args.ptr(), from = c.args.ptr();
+    writeWide(c, to, int64_t(uint64_t(readWide(c, to)) - uint64_t(readWide(c, from))));
+    c.ret(to);
+}
+B32_THUNK(_WideMultiply) {
+    const int64_t a = c.args.i32(), b = c.args.i32();
+    const GuestAddr to = c.args.ptr();
+    writeWide(c, to, a * b);
+    c.ret(to);
+}
+B32_THUNK(_WideShift) {  // to the right, rounded, or to the left by a negative count
+    const GuestAddr to = c.args.ptr();
+    const int32_t by = c.args.i32();
+    int64_t v = readWide(c, to);
+    if (by > 0) v = by > 63 ? 0 : (v >> by) + (v >> (by - 1) & 1);
+    else if (by < 0) v = by < -63 ? 0 : int64_t(uint64_t(v) << -by);
+    writeWide(c, to, v);
+    c.ret(to);
+}
+B32_THUNK(_WideSquareRoot) { c.ret(uint32_t(std::sqrt((long double)uint64_t(readWide(c, c.args.ptr()))))); }
+B32_THUNK(_CompFixMul) {
+    const GuestAddr from = c.args.ptr();
+    const int32_t by = c.args.i32();
+    writeWide(c, c.args.ptr(), int64_t(__int128(readWide(c, from)) * by >> 16));
+}
 // void Enqueue(QElemPtr, QHdrPtr): the element put at the queue's tail (OSUtils.h, 68k-aligned: QHdr qFlags 0,
 // qHead 2, qTail 6; an element's qLink at 0).
 static std::mutex queueLock;

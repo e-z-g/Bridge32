@@ -2782,6 +2782,85 @@ B32_THUNK(_SetIdentityMatrix) {
     const int32_t values[9] = {0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000};
     for (int i = 0; i < 9; i++) c.mem.write<int32_t>(matrix + uint32_t(i) * 4, values[i]);
 }
+// void ConcatMatrix(const MatrixRecord *a, MatrixRecord *b): b times a into b. Boolean EqualMatrix(m1, m2), short GetMatrixType(const MatrixRecord *) (ImageCompression.h: 0
+// identity, 1 moves, 2 scales, 3 both, 4 and 5 a general 2 x 2 without and with moving, 6 perspective), Boolean InverseMatrix(const MatrixRecord *, MatrixRecord *), void
+// RotateMatrix(MatrixRecord *, Fixed degrees, Fixed aboutX, Fixed aboutY), OSErr TransformFixedPoints(const MatrixRecord *, FixedPoint *, long count).
+namespace {
+struct Matrix {
+    double m[9];
+    static double unit(int i) { return i % 3 == 2 ? 1073741824.0 : 65536.0; }
+    static Matrix read(GuestMemory &mem, GuestAddr at) {
+        Matrix r;
+        for (int i = 0; i < 9; i++) r.m[i] = mem.read<int32_t>(at + uint32_t(i) * 4) / unit(i);
+        return r;
+    }
+    void write(GuestMemory &mem, GuestAddr at) const {
+        for (int i = 0; i < 9; i++) mem.write<int32_t>(at + uint32_t(i) * 4, int32_t(std::clamp(std::round(m[i] * unit(i)), double(INT32_MIN), double(INT32_MAX))));
+    }
+    Matrix times(const Matrix &o) const {
+        Matrix r;
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++) r.m[i * 3 + j] = m[i * 3] * o.m[j] + m[i * 3 + 1] * o.m[3 + j] + m[i * 3 + 2] * o.m[6 + j];
+        return r;
+    }
+};
+}  // namespace
+B32_THUNK(_ConcatMatrix) {
+    const GuestAddr a = c.args.ptr(), b = c.args.ptr();
+    if (a && b) Matrix::read(c.mem, b).times(Matrix::read(c.mem, a)).write(c.mem, b);
+}
+B32_THUNK(_EqualMatrix) {
+    const GuestAddr a = c.args.ptr(), b = c.args.ptr();
+    bool same = a && b;
+    for (uint32_t i = 0; same && i < 9; i++) same = c.mem.read<uint32_t>(a + i * 4) == c.mem.read<uint32_t>(b + i * 4);
+    c.ret(same ? 1 : 0);
+}
+B32_THUNK(_GetMatrixType) {
+    const GuestAddr at = c.args.ptr();
+    if (!at) return c.ret(0);
+    const Matrix m = Matrix::read(c.mem, at);
+    const bool moves = m.m[6] || m.m[7], scales = m.m[0] != 1 || m.m[4] != 1, turns = m.m[1] || m.m[3];
+    if (m.m[2] || m.m[5] || m.m[8] != 1) return c.ret(6);
+    c.ret(turns ? (moves ? 5 : 4) : (scales ? 2 : 0) + (moves ? 1 : 0));
+}
+B32_THUNK(_InverseMatrix) {
+    const GuestAddr from = c.args.ptr(), to = c.args.ptr();
+    if (!from || !to) return c.ret(0);
+    const auto &a = Matrix::read(c.mem, from).m;
+    const double det = a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6]) + a[2] * (a[3] * a[7] - a[4] * a[6]);
+    if (std::fabs(det) < 1e-12) return c.ret(0);
+    const Matrix r{{(a[4] * a[8] - a[5] * a[7]) / det, (a[2] * a[7] - a[1] * a[8]) / det, (a[1] * a[5] - a[2] * a[4]) / det,
+                    (a[5] * a[6] - a[3] * a[8]) / det, (a[0] * a[8] - a[2] * a[6]) / det, (a[2] * a[3] - a[0] * a[5]) / det,
+                    (a[3] * a[7] - a[4] * a[6]) / det, (a[1] * a[6] - a[0] * a[7]) / det, (a[0] * a[4] - a[1] * a[3]) / det}};
+    r.write(c.mem, to);
+    c.ret(1);
+}
+B32_THUNK(_RotateMatrix) {
+    const GuestAddr at = c.args.ptr();
+    const double angle = c.args.i32() / 65536.0 * M_PI / 180, x = c.args.i32() / 65536.0, y = c.args.i32() / 65536.0;
+    if (!at) return;
+    const double s = std::sin(angle), k = std::cos(angle);
+    const Matrix turn{{k, s, 0, -s, k, 0, x - x * k + y * s, y - x * s - y * k, 1}};
+    Matrix::read(c.mem, at).times(turn).write(c.mem, at);
+}
+B32_THUNK(_TransformFixedPoints) {
+    const GuestAddr at = c.args.ptr(), points = c.args.ptr();
+    const int32_t count = c.args.i32();
+    if (!at || !points) return c.ret(uint32_t(-50));
+    const auto &m = Matrix::read(c.mem, at).m;
+    for (int32_t i = 0; i < count; i++) {  // a FixedPoint is x, y
+        const GuestAddr p = points + uint32_t(i) * 8;
+        const double x = c.mem.read<int32_t>(p) / 65536.0, y = c.mem.read<int32_t>(p + 4) / 65536.0, w = x * m[2] + y * m[5] + m[8];
+        c.mem.write<int32_t>(p, int32_t(std::lround((x * m[0] + y * m[3] + m[6]) / (w ? w : 1) * 65536)));
+        c.mem.write<int32_t>(p + 4, int32_t(std::lround((x * m[1] + y * m[4] + m[7]) / (w ? w : 1) * 65536)));
+    }
+    c.ret(0);
+}
+// void InvertColor(RGBColor *): the complement.
+B32_THUNK(_InvertColor) {
+    if (const GuestAddr at = c.args.ptr())
+        for (uint32_t i = 0; i < 6; i += 2) c.mem.write<uint16_t>(at + i, uint16_t(~c.mem.read<uint16_t>(at + i)));
+}
 // void ScaleMatrix(MatrixRecord *m, Fixed scaleX, Fixed scaleY, Fixed aboutX, Fixed aboutY): "concatenates" a scaling
 // about the anchor onto what is in m (QuickTime Compression and Decompression Reference): m times
 // [[sx 0 0] [0 sy 0] [ax(1-sx) ay(1-sy) 1]], so the third column is unchanged.

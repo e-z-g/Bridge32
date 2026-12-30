@@ -174,9 +174,59 @@ void logUnknown(uint32_t property) {
         log("audio hardware: no property '%c%c%c%c'", char(property >> 24), char(property >> 16), char(property >> 8), char(property));
 }
 
+// What the Mac's output goes to, kAudioDevicePropertyDataSource ('ssrc') of its default output device: 'ispk' for its speakers, 'hdpn' for headphones, which have a device to
+// themselves on Apple silicon. 0 for a device with no source. Breakaway pauses iTunes as it changes.
+uint32_t outputSource() {
+    AudioObjectPropertyAddress address{kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    AudioObjectID output = 0;
+    UInt32 size = sizeof output, source = 0;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, nullptr, &size, &output) || !output) return 0;
+    address = {kAudioDevicePropertyDataSource, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain};
+    size = sizeof source;
+    return AudioObjectGetPropertyData(output, &address, 0, nullptr, &size, &source) ? 0 : source;
+}
+struct SourceListener {
+    uint32_t channel, isInput, proc, client;
+};
+std::vector<SourceListener> sourceListeners;  // main thread
+// Each listener is called on the main thread when the source is another one: the default device changed, or its source did.
+void watchOutputSource() {
+    static bool watching = false;
+    if (std::exchange(watching, true)) return;
+    static uint32_t last = outputSource();
+    static AudioObjectID watched = 0;
+    static AudioObjectPropertyListenerBlock changed = nil;
+    const AudioObjectPropertyAddress defaultOutput{kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    changed = [^(UInt32, const AudioObjectPropertyAddress *) {
+        AudioObjectPropertyAddress address = defaultOutput;
+        const AudioObjectPropertyAddress ofSource{kAudioDevicePropertyDataSource, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain};
+        AudioObjectID output = 0;
+        UInt32 size = sizeof output;
+        AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, nullptr, &size, &output);
+        if (output != watched) {
+            if (watched) AudioObjectRemovePropertyListenerBlock(watched, &ofSource, dispatch_get_main_queue(), changed);
+            watched = output;
+            if (watched) AudioObjectAddPropertyListenerBlock(watched, &ofSource, dispatch_get_main_queue(), changed);
+        }
+        const uint32_t now = outputSource();
+        if (now == last) return;
+        last = now;
+        for (const SourceListener &l : std::vector<SourceListener>(sourceListeners))
+            Runtime::threadCpu().call(l.proc, {kDevice, l.channel, l.isInput, uint32_t(kAudioDevicePropertyDataSource), l.client});
+    } copy];
+    AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &defaultOutput, dispatch_get_main_queue(), changed);
+    changed(0, nullptr);
+}
+
 // The property's value in guest form, or empty if there's no such property.
 bool deviceProperty(Call &c, bool isInput, uint32_t property, std::vector<uint8_t> &out) {
     // Each value is appended in the guest's byte order.
+    if (property == kAudioDevicePropertyDataSource && !isInput) {
+        const uint32_t source = GuestMemory::inGuestOrder(outputSource());
+        if (!source) return false;
+        out.insert(out.end(), reinterpret_cast<const uint8_t *>(&source), reinterpret_cast<const uint8_t *>(&source) + 4);
+        return true;
+    }
     auto put = [&](auto value) {
         auto guest = GuestMemory::inGuestOrder(value);
         out.insert(out.end(), reinterpret_cast<uint8_t *>(&guest), reinterpret_cast<uint8_t *>(&guest) + sizeof guest);
@@ -414,11 +464,26 @@ B32_THUNK(_AudioObjectIsPropertySettable) {
     c.ret(address && objectProperty(c, object, address, value) ? 0 : uint32_t(kAudioHardwareUnknownPropertyError));
 }
 
-// One device that never changes, so there's nothing to tell a listener.
+// One device that never changes but for what its output goes to, so there is nothing else to tell a listener.
 B32_THUNK(_AudioHardwareAddPropertyListener) { c.ret(0); }
 B32_THUNK(_AudioHardwareRemovePropertyListener) { c.ret(0); }
-B32_THUNK(_AudioDeviceAddPropertyListener) { c.ret(0); }
-B32_THUNK(_AudioDeviceRemovePropertyListener) { c.ret(0); }
+// OSStatus AudioDeviceAddPropertyListener(device, channel, Boolean isInput, property, proc, void *client), and Remove without the client.
+B32_THUNK(_AudioDeviceAddPropertyListener) {
+    c.args.u32();
+    const uint32_t channel = c.args.u32(), isInput = c.args.u32() & 0xff, property = c.args.u32(), proc = c.args.u32(), client = c.args.u32();
+    c.ret(0);
+    if (property != kAudioDevicePropertyDataSource || isInput || !proc) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        sourceListeners.push_back({channel, isInput, proc, client});
+        watchOutputSource();
+    });
+}
+B32_THUNK(_AudioDeviceRemovePropertyListener) {
+    for (int i = 0; i < 4; i++) c.args.u32();
+    const uint32_t proc = c.args.u32();
+    c.ret(0);
+    dispatch_async(dispatch_get_main_queue(), ^{ std::erase_if(sourceListeners, [&](const SourceListener &l) { return l.proc == proc; }); });
+}
 
 // --- the device ----------------------------------------------------------------------
 

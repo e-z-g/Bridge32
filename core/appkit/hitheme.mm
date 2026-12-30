@@ -523,6 +523,42 @@ B32_THUNK(_HIShapeGetBounds) {
     putRect(c, out, r);
     c.ret(out);
 }
+// OSStatus HIShapeEnumerate(HIShapeRef, OptionBits, HIShapeEnumerateProcPtr, void *): the program's function called with 1 at the start, 2 and a rectangle for each part of the
+// shape, and 3 at the end; an answer other than 0 ends it. Qt 4.8's Designer. OSStatus HIThemeGetMenuBackgroundShape(const HIRect *, const HIThemeMenuDrawInfo *, HIShapeRef *):
+// the menu's rectangle.
+B32_THUNK(_HIShapeEnumerate) {
+    const GuestAddr handle = c.args.ptr();
+    auto shape = (HIShapeRef)c.rt.bridge().toHost(handle);
+    const uint32_t options = c.args.u32();
+    const GuestAddr proc = c.args.ptr(), refcon = c.args.ptr();
+    if (!shape || !proc) return c.ret(uint32_t(-50));
+    const GuestAddr rect = c.heap.calloc(1, 16);
+    __block uint32_t status = 0;
+    struct Info {
+        Runtime *rt;
+        GuestAddr shape, proc, refcon, rect;
+    } info{&c.rt, handle, proc, refcon, rect};
+    status = uint32_t(HIShapeEnumerate(shape, options, [](int message, HIShapeRef, const CGRect *r, void *ref) -> OSStatus {
+        auto &i = *static_cast<Info *>(ref);
+        if (message == 2 && r) {
+            const float parts[4] = {float(r->origin.x), float(r->origin.y), float(r->size.width), float(r->size.height)};
+            i.rt->mem().writeArray<float>(i.rect, parts, 4);
+        }
+        return OSStatus(uint32_t(Runtime::threadCpu().call(i.proc, {uint32_t(message), i.shape, message == 2 ? i.rect : 0, i.refcon})));
+    }, &info));
+    c.heap.free(rect);
+    c.ret(status);
+}
+B32_THUNK(_HIThemeGetMenuBackgroundShape) {
+    const GuestAddr rect = c.args.ptr();
+    c.args.ptr();
+    const GuestAddr out = c.args.ptr();
+    if (!rect || !out) return c.ret(uint32_t(-50));
+    const CGRect r = CGRectMake(c.mem.read<float>(rect), c.mem.read<float>(rect + 4), c.mem.read<float>(rect + 8), c.mem.read<float>(rect + 12));
+    HIShapeRef shape = HIShapeCreateWithRect(&r);
+    c.mem.write<uint32_t>(out, c.rt.bridge().toGuest((id)shape));
+    c.ret(0);
+}
 // Boolean HIShapeContainsPoint(HIShapeRef, const HIPoint *), HIShapeIntersectsRect(HIShapeRef, const HIRect *)
 B32_THUNK(_HIShapeContainsPoint) {
     auto shape = (HIShapeRef)c.rt.bridge().toHost(c.args.ptr());

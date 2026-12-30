@@ -133,7 +133,9 @@ bool readClipboard(B32Pasteboard *board) {
     }
     return true;
 }
-// The clipboard given the program's items, each flavor with its data.
+// The clipboard, or the drag's pasteboard for a board of that name, given the program's items, each flavor with its data. Qt 4.8 fills the Carbon board named
+// NSDragPboard and starts AppKit's drag with the NSPasteboard of that name (Designer's widgets).
+bool isDrag(B32Pasteboard *board) { return board->name == NSPasteboardNameDrag.UTF8String; }
 void writeClipboard(B32Pasteboard *board) {
     NSMutableArray<NSPasteboardItem *> *list = [NSMutableArray array];
     for (const PasteItem &item : board->items) {
@@ -158,7 +160,7 @@ void writeClipboard(B32Pasteboard *board) {
         }
         if (to.types.count) [list addObject:to];
     }
-    NSPasteboard *mac = NSPasteboard.generalPasteboard;
+    NSPasteboard *mac = isDrag(board) ? [NSPasteboard pasteboardWithName:NSPasteboardNameDrag] : NSPasteboard.generalPasteboard;
     [mac clearContents];
     [mac writeObjects:list];
     board->seen = mac.changeCount;
@@ -197,7 +199,7 @@ B32_THUNK(_PasteboardClear) {
     if (!board) return;
     board->items.clear();
     board->owned = true;
-    if (board->clipboard) writeClipboard(board);
+    if (board->clipboard || isDrag(board)) writeClipboard(board);
     c.ret(0);
 }
 B32_THUNK(_PasteboardCopyName) {
@@ -269,7 +271,7 @@ B32_THUNK(_PasteboardPutItemFlavor) {
     flavor->identifier = identifier, flavor->type = typeForIdentifier(identifier), flavor->flags = flags;
     flavor->promised = ![data isKindOfClass:NSData.class];
     if (!flavor->promised) flavor->data.assign(static_cast<const uint8_t *>(data.bytes), static_cast<const uint8_t *>(data.bytes) + data.length);
-    if (board->clipboard) {
+    if (board->clipboard || isDrag(board)) {
         if (flavor->promised) keepPromise(c, board, number, identifier);
         writeClipboard(board);
     }

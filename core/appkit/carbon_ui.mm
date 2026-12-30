@@ -106,6 +106,7 @@ struct CControl {
     // The CGContext its draw events carry, kept while the view covers the same pixels (drawViewWithContext).
     CGContextRef drawContext = nullptr;
     void *drawPixels = nullptr;
+    uint32_t features = 0;  // a user pane's, as CreateUserPaneControl was given them
 };
 struct CWindow {
     int references = 1;  // the creator's; RetainWindow and CFRetain add one each, ReleaseWindow and CFRelease take one
@@ -156,6 +157,7 @@ struct CEvent {
     double when;
     std::atomic<int> references{1};  // the creator's; RetainEvent and the event queue add their own
     std::map<uint32_t, std::vector<uint8_t>> params;
+    bool passedOn = false;  // a handler gave it to CallNextEventHandler, so the standard handlers behind it have had it
 };
 
 std::unordered_map<GuestAddr, Target *> targets;
@@ -6591,8 +6593,12 @@ B32_THUNK(_GetAvailableWindowAttributes) {
 // control definition would declare them); noErr for a control made here.
 B32_THUNK(_GetControlFeatures) {
     GuestAddr handle = c.args.ptr(), out = c.args.ptr();
-    bool known = controlOf(handle) || b32::appkit::classicIsControl(handle);
-    if (out) c.mem.write<uint32_t>(out, 0);
+    CControl *control = controlOf(handle);
+    bool known = control || b32::appkit::classicIsControl(handle);
+    // wxWidgets gives a control the keyboard only with kControlSupportsFocus (4) or kControlGetsFocusOnClick (256) here, and nothing could be typed in Editra without them.
+    uint32_t features = control ? control->features : 0;
+    if (control && control->kind == Kind::EditText) features |= 1u << 2 | 1u << 6 | 1u << 8;
+    if (out) c.mem.write<uint32_t>(out, features);
     c.ret(known ? 0u : uint32_t(-30599));  // controlHandleInvalidErr
 }
 // OSStatus DrawThemeFocusRect(const Rect *, Boolean hasFocus): the focus ring isn't drawn here.
@@ -6792,7 +6798,7 @@ B32_THUNK(_CreateScrollingTextBoxControl) {
 B32_THUNK(_CreateUserPaneControl) {
     CWindow *w = windowOf(c.args.ptr());
     GuestAddr rect = c.args.ptr();
-    c.args.u32();
+    const uint32_t features = c.args.u32();
     GuestAddr out = c.args.ptr();
     if (out) c.mem.write<uint32_t>(out, 0);
     if (!rect) return c.ret(uint32_t(-50));
@@ -6803,6 +6809,7 @@ B32_THUNK(_CreateUserPaneControl) {
     control->target = makeTarget(c, w ? w->target : 0);
     control->window = w;
     control->kind = Kind::Pane;
+    control->features = features;
     __block NSView *view = nil;
     runOnMainThread(^{
         view = [[B32CarbonUserPane alloc] initWithFrame:bounds];
@@ -6830,8 +6837,22 @@ B32_THUNK(_HIViewIsCompositingEnabled) {
     CControl *control = controlOf(c.args.ptr());
     c.ret(control && control->window && control->window->compositing ? 1 : 0);
 }
-// OSErr EmbedControl(ControlRef, ControlRef container): only a radio group takes the control into its view, since the
-// others are drawn right as they are, beside each other in the window.
+namespace {
+// The control's view inside the container's, where it is on the screen, and its events' next target the container's. Main thread.
+void embedIn(CControl *control, CControl *container) {
+    NSView *view = (NSView *)control->view, *into = (NSView *)container->view;
+    if (!view || !into || view.superview == into || [into isDescendantOf:view]) return;
+    const NSRect frame = view.superview ? [view.superview convertRect:view.frame toView:into] : view.frame;
+    [view retain];
+    [view removeFromSuperview];
+    [into addSubview:view];
+    view.frame = frame;
+    [view release];
+    if (auto it = targets.find(control->target); it != targets.end()) it->second->parent = container->target;
+}
+}  // namespace
+// OSErr EmbedControl(ControlRef, ControlRef container): a radio group takes the control into its view, and in a compositing window a pane does. Elsewhere the controls are drawn
+// right as they are, beside each other in the window. wxWidgets 2.8 embeds a toolbar's tools in a pane that it hides when the window has a toolbar (Editra showed both).
 @class B32RadioGroup;
 B32_THUNK(_EmbedControl) {
     CControl *control = controlOf(c.args.ptr()), *container = controlOf(c.args.ptr());
@@ -6844,6 +6865,9 @@ B32_THUNK(_EmbedControl) {
         });
         container->maximum++;
         if (container->value == container->maximum) applyValue(container);
+    } else if (control && container && control != container && container->window && container->window->compositing &&
+               [(id)container->view isKindOfClass:B32CarbonPane.class]) {
+        runOnMainThread(^{ embedIn(control, container); });
     }
     c.ret(0);
 }
@@ -6875,17 +6899,10 @@ B32_THUNK(_AutoEmbedControl) {
             if (depth >= deepest) deepest = depth, into = k;
         }
         if (!into || view.superview == (NSView *)into->view) return;
-        const NSRect frame = [view.superview convertRect:view.frame toView:(NSView *)into->view];
-        [view retain];
-        [view removeFromSuperview];
-        [(NSView *)into->view addSubview:view];
-        view.frame = frame;
-        [view release];
+        embedIn(control, into);
     });
     if (getenv("B32_TRACE_WINDOWS"))
         log("AutoEmbedControl(0x%08x %s) in 0x%08x, now at %s", control->handle, object_getClassName(view), into ? into->handle : 0, NSStringFromRect(view.frame).UTF8String);
-    if (into)
-        if (auto it = targets.find(control->target); it != targets.end()) it->second->parent = into->target;
     c.ret(0);
 }
 // OSErr GetKeyboardFocus(WindowRef, ControlRef *): the control SetKeyboardFocus last gave the window, else none (0).
@@ -7278,7 +7295,26 @@ B32MenuBarTarget *menuBarTarget() {
     return target;
 }
 void readyMenu(NSMenu *menu) { [menuBarTarget() menuNeedsUpdate:menu]; }
+// macOS 27's menu bar tells the program where its titles are a moment after the bar is set. When the bar has been set again meanwhile, AppKit's search for the title
+// throws a range exception and the program ends (Boris RED sets its bar several times as it starts). Such a title is none.
+void guardMenuBarSearch() {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SEL sel = NSSelectorFromString(@"itemInArray:withID:");
+        Method method = class_getClassMethod([NSMenu class], sel);
+        if (!method) return;
+        auto search = reinterpret_cast<id (*)(id, SEL, id, id)>(method_getImplementation(method));
+        method_setImplementation(method, imp_implementationWithBlock(^id(id me, id items, id name) {
+                                     @try {
+                                         return search(me, sel, items, name);
+                                     } @catch (NSException *) {
+                                         return nil;
+                                     }
+                                 }));
+    });
+}
 void showMenuBar() {
+    guardMenuBarSearch();
     appMenu(runtime());
     std::vector<CMenu *> shown;
     for (GuestAddr handle : menuBar)
@@ -8804,15 +8840,16 @@ B32_THUNK(_SendEventToEventTarget) {
         if (h != appleEventHandlers.end()) result = int32_t(callAppleEventHandler(c.rt, c.cpu, cls, id, h->second.first, h->second.second));
     }
     if (toFocus && it->second->cls == kClassKeyboard && getenv("B32_TRACE_EVENTS"))
-        log("dispatched key event %u to target 0x%08x: %d", it->second->kind, target, result);
+        log("dispatched key event %u to target 0x%08x: %d%s", it->second->kind, target, result, it->second->passedOn ? ", passed on" : "");
     // Then the Text Services Manager's turn: raw key handlers get a press "before the Text Services Manager processes
-    // them" (Carbon Event Manager Programming Guide), and the press becomes text for the focus. Peggle Deluxe takes
-    // every raw key down (noErr) and still has its name field's characters from kEventTextInputUnicodeForKeyEvent
-    // alone, so the text event follows whatever the raw handler answered. A raw handler's answer is returned; with none, the text
+    // them" (Carbon Event Manager Programming Guide), and the press becomes text for the focus, unless a raw handler took it
+    // outright. Peggle Deluxe passes every raw key down on with CallNextEventHandler, answers noErr, and has its name field's
+    // characters from kEventTextInputUnicodeForKeyEvent alone. wxWidgets answers noErr for the Return it has made a new line
+    // of, and the text event then made a second one (Editra). A raw handler's answer is returned; with none, the text
     // handler's: REALbasic's loop passes a key left unhandled on as an EventRecord, and each one typed went into Turing
     // Time's boxes twice.
     if (toFocus && it->second->cls == kClassKeyboard &&
-        (it->second->kind == kKeyDown || it->second->kind == kKeyRepeat)) {
+        (it->second->kind == kKeyDown || it->second->kind == kKeyRepeat) && (result == kEventNotHandled || it->second->passedOn)) {
         CEvent *key = it->second;
         auto unicodes = key->params.find(kKeyUnicodesParam);
         uint32_t modifiers = 0;
@@ -8936,6 +8973,7 @@ B32_THUNK(_CallNextEventHandler) {
     c.args.ptr();
     auto it = events.find(c.args.ptr());
     bool initialize = it != events.end() && it->second->cls == kClassHIObject && it->second->kind == kHIObjectInitialize;
+    if (it != events.end()) it->second->passedOn = true;
     c.ret(initialize ? uint32_t(kNoErr) : uint32_t(kEventNotHandled));
 }
 B32_THUNK(_GetCurrentEventLoop) { c.ret(1); }
