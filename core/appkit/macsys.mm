@@ -925,6 +925,19 @@ B32_THUNK(_LSCopyKindStringForTypeInfo) {
     if (out) c.mem.write<uint32_t>(out, kind ? c.rt.bridge().toGuest((__bridge id)kind) : 0);
     c.ret(uint32_t(status));
 }
+// const CFStringEncoding *CFStringGetListOfAvailableEncodings(void): the host's, copied once, with kCFStringEncodingInvalidId after the
+// last (MIDITrail).
+B32_THUNK(_CFStringGetListOfAvailableEncodings) {
+    static const GuestAddr list = [&] {
+        const CFStringEncoding *from = CFStringGetListOfAvailableEncodings();
+        uint32_t count = 0;
+        while (from[count] != kCFStringEncodingInvalidId) count++;
+        const GuestAddr made = c.heap.alloc((count + 1) * 4);
+        for (uint32_t i = 0; i <= count; i++) c.mem.write<uint32_t>(made + 4 * i, from[i]);
+        return made;
+    }();
+    c.ret(list);
+}
 // OSStatus TECGetTextEncodingInternetName(TextEncoding, Str255), TextEncodingVariant GetTextEncodingVariant(TextEncoding): the host's.
 B32_THUNK(_TECGetTextEncodingInternetName) {
     const TextEncoding encoding = c.args.u32();

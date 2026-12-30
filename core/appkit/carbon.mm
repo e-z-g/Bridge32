@@ -2668,7 +2668,9 @@ B32_THUNK(_CMGetProfileByAVID) {
     if (out) c.mem.write<uint32_t>(out, 0);
     c.ret(uint32_t(int32_t(-176)));
 }
-// OSStatus MIDIClientCreate(CFStringRef, MIDINotifyProc, void *, MIDIClientRef *): no CoreMIDI for guests:
+#if !defined(B32_GUEST_I386)
+// OSStatus MIDIClientCreate(CFStringRef, MIDINotifyProc, void *, MIDIClientRef *): no CoreMIDI for PowerPC guests
+// (an i386 one has it: midi.mm):
 // kMIDIServerStartErr (-10839) and no client. DOSBox builds (Nam, Earthworm Jim 2, two Worlds of Ultima) go on
 // without MIDI out.
 B32_THUNK(_MIDIClientCreate) {
@@ -2682,6 +2684,7 @@ B32_THUNK(_MIDIClientCreate) {
 // OSStatus MIDIClientDispose(MIDIClientRef): none is made (MIDIClientCreate above); DOSBox disposes of the one it
 // asked for even so.
 B32_THUNK(_MIDIClientDispose) { c.ret(0); }
+#endif
 // SInt16 LMGetKeyThresh(void) and LMGetKeyRepThresh(void) (LowMem.h): the ticks before a held key repeats and
 // between repeats, from today's settings (NSEvent's keyRepeatDelay and keyRepeatInterval, in seconds).
 B32_THUNK(_LMGetKeyThresh) { c.ret(uint32_t(int32_t(int16_t(lround(NSEvent.keyRepeatDelay * 60))))); }

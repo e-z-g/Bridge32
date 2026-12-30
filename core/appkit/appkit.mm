@@ -1753,11 +1753,13 @@ bool isScaledForGuest(id receiver) {
 }
 }  // namespace
 B32_OVERRIDE_WHEN_SUPER(isScaledForGuest, "backingScaleFactor", "userSpaceScaleFactor") { o.c.retF32(1.0f); }
-B32_OVERRIDE_WHEN_SUPER(isScaledForGuest, "convertRectToBacking:", "convertRectFromBacking:") {
+// The base coordinates of 10.5 and 10.6 (-[NSView convertRectToBase:]) are pixels today as well. MIDITrail sets its viewport from them,
+// and a quarter of its scene showed.
+B32_OVERRIDE_WHEN_SUPER(isScaledForGuest, "convertRectToBacking:", "convertRectFromBacking:", "convertRectToBase:", "convertRectFromBase:") {
     for (int i = 0; i < 4; i++) o.c.mem.write<float>(o.retPtr + 4 * i, float(o.args.structFloat()));
 }
 B32_OVERRIDE_WHEN_SUPER(isScaledForGuest, "convertPointToBacking:", "convertPointFromBacking:", "convertSizeToBacking:",
-                        "convertSizeFromBacking:") {
+                        "convertSizeFromBacking:", "convertPointToBase:", "convertPointFromBase:", "convertSizeToBase:", "convertSizeFromBase:") {
     CGFloat x = o.args.structFloat(), y = o.args.structFloat();
     retPoint(o, NSMakePoint(x, y));
 }
