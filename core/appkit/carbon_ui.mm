@@ -6720,13 +6720,6 @@ B32_THUNK(_GetThemeButtonBackgroundBounds) {
     if (in && out) c.mem.writeArray<int16_t>(out, c.mem.readArray<int16_t>(in, 4).data(), 4);
     c.ret(0);
 }
-// OSStatus DrawThemeButton(const Rect *, ThemeButtonKind, const ThemeButtonDrawInfo *, const ThemeButtonDrawInfo *prev,
-// ThemeEraseUPP, ThemeButtonDrawUPP, URefCon), DrawThemePlacard(const Rect *, ThemeDrawState) and
-// DrawThemeChasingArrows(const Rect *, UInt32 index, ThemeDrawState, ThemeEraseUPP, URefCon): not drawn, as the
-// frames here (Real Studio's RBAppearancePak plug-in: SquareBid).
-B32_THUNK(_DrawThemeButton) { c.ret(0); }
-B32_THUNK(_DrawThemePlacard) { c.ret(0); }
-B32_THUNK(_DrawThemeChasingArrows) { c.ret(0); }
 // SInt32 SendControlMessage(ControlRef, SInt16 message, void *param): no control definition procedure runs here, so
 // every message (RBAppearancePak sends kControlMsgIdle, 18) is answered with 0.
 B32_THUNK(_SendControlMessage) { c.ret(0); }

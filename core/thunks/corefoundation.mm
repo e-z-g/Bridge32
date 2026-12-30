@@ -165,7 +165,9 @@ namespace {
 char rawKey;
 constexpr int kRawValues = 1, kRawKeys = 2;
 
+std::atomic<bool> anyRaw{false};
 void markRaw(id collection, int flags) {
+    if (flags) anyRaw = true;
     if (flags) objc_setAssociatedObject(collection, &rawKey, @(flags), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 int rawFlags(id collection) { return [objc_getAssociatedObject(collection, &rawKey) intValue]; }
@@ -179,6 +181,22 @@ GuestAddr guestValue(Call &c, bool raw, const void *value) {
 }  // namespace
 int b32::objc::rawCollectionFlags(id collection) { return rawFlags(collection); }
 void b32::objc::markRawCollection(id collection, int flags) { markRaw(collection, flags); }
+// A CFDictionary or CFArray of plain pointers, made with NULL callbacks, answers messages with those pointers (MixMeister BPM Analyzer reads its own pointer from a
+// notification's userInfo with -objectForKey:). The condition comes with each such message, so it asks for the flags only once one was made.
+namespace {
+bool isRawDictionary(id receiver) { return anyRaw && !object_isClass(receiver) && [receiver isKindOfClass:NSDictionary.class] && rawFlags(receiver); }
+bool isRawArray(id receiver) { return anyRaw && !object_isClass(receiver) && [receiver isKindOfClass:NSArray.class] && rawFlags(receiver); }
+}  // namespace
+B32_OVERRIDE_WHEN(isRawDictionary, "objectForKey:") {
+    const int flags = rawFlags(o.receiver);
+    const GuestAddr key = o.args.ptr();
+    o.c.ret(guestValue(o.c, flags & kRawValues, CFDictionaryGetValue((CFDictionaryRef)o.receiver, hostValue(o.c, flags & kRawKeys, key))));
+}
+B32_OVERRIDE_WHEN(isRawArray, "objectAtIndex:") {
+    const uint32_t index = o.args.u32();
+    const CFIndex count = CFArrayGetCount((CFArrayRef)o.receiver);
+    o.c.ret(CFIndex(index) < count ? guestValue(o.c, rawFlags(o.receiver) & kRawValues, CFArrayGetValueAtIndex((CFArrayRef)o.receiver, index)) : 0);
+}
 
 // CFArrayRef CFArrayCreate(CFAllocatorRef, const void **values, CFIndex count, const CFArrayCallBacks *)
 // HFS paths (kCFURLHFSPathStyle, 1): "Volume:folder:file", relative when it starts with ':', an empty part between
@@ -1346,10 +1364,93 @@ B32_THUNK(_CFUUIDGetUUIDBytes) {
     c.mem.copyIn(out, &bytes, sizeof bytes);
 }
 
-// Darwin and local notifications aren't delivered to guest callbacks yet.
-B32_THUNK(_CFNotificationCenterAddObserver) {}
-B32_THUNK(_CFNotificationCenterRemoveObserver) {}
-B32_THUNK(_CFNotificationCenterRemoveEveryObserver) {}
+// Notifications by the C calls (CFNotificationCenter.h). An observer is the program's pointer, its function and the name and object that it waits for, and each has one
+// observer of the host's, which calls the function on the thread the notification comes on. The object of a notification can be any pointer: one that is no object goes
+// through in a B32PointerBox, the same one for the same pointer, since the center compares them. Before 30 December 2026 an observer was never called and there was no
+// call to post (MixMeister BPM Analyzer).
+@interface B32PointerBox : NSObject {
+@public
+    GuestAddr address;
+}
+@end
+@implementation B32PointerBox
+@end
+namespace {
+struct Observer {
+    CFNotificationCenterRef center;
+    GuestAddr guestCenter, observer, callback, object;
+    std::string name;
+};
+std::mutex observersLock;
+std::vector<Observer *> observers;  // kept after their removal, since a notification may be on its way to one
+std::map<GuestAddr, B32PointerBox *> boxes;
+const void *notificationObject(Call &c, GuestAddr object) {
+    if (!object) return nullptr;
+    if (bridge(c).knowsObject(object) || bridge(c).isConstantString(object)) return (const void *)bridge(c).toHost(object);
+    std::lock_guard guard(observersLock);
+    B32PointerBox *&box = boxes[object];
+    if (!box) box = [B32PointerBox new], box->address = object;
+    return box;
+}
+void notified(CFNotificationCenterRef, void *context, CFStringRef name, const void *object, CFDictionaryRef info) {
+    const Observer o = *static_cast<Observer *>(context);
+    if (!o.callback) return;
+    auto &b = b32::objc::Bridge::shared()->runtime().bridge();
+    // Distributed and Darwin notifications carry an object that is a string or nothing.
+    GuestAddr from = 0;
+    if (object) from = object_getClass((id)object) == B32PointerBox.class ? ((B32PointerBox *)object)->address : b.toGuest((id)object);
+    Runtime::threadCpu().call(o.callback, {o.guestCenter, o.observer, name ? b.toGuest((id)name) : 0, from, info ? b.toGuest((id)info) : 0});
+}
+void removeObservers(Call &c, bool every) {
+    const auto center = (CFNotificationCenterRef)bridge(c).toHost(c.args.ptr());
+    const GuestAddr observer = c.args.ptr();
+    NSString *name = every ? nil : (NSString *)bridge(c).toHost(c.args.ptr());
+    const GuestAddr object = every ? 0 : c.args.ptr();
+    std::vector<Observer *> gone;
+    {
+        std::lock_guard guard(observersLock);
+        for (Observer *o : observers)
+            if (o->center == center && o->observer == observer && o->callback && (!name || o->name == name.UTF8String) && (!object || o->object == object)) gone.push_back(o);
+    }
+    for (Observer *o : gone) {
+        CFNotificationCenterRemoveEveryObserver(center, o);
+        o->callback = 0;
+    }
+}
+}  // namespace
+// void CFNotificationCenterAddObserver(center, const void *observer, CFNotificationCallback, CFStringRef name, const void *object, suspensionBehavior)
+B32_THUNK(_CFNotificationCenterAddObserver) {
+    const GuestAddr guestCenter = c.args.ptr(), observer = c.args.ptr(), callback = c.args.ptr();
+    const auto name = (CFStringRef)bridge(c).toHost(c.args.ptr());
+    const GuestAddr object = c.args.ptr();
+    const auto behavior = CFNotificationSuspensionBehavior(c.args.u32());
+    const auto center = (CFNotificationCenterRef)bridge(c).toHost(guestCenter);
+    if (!center || !callback) return;
+    const bool darwin = center == CFNotificationCenterGetDarwinNotifyCenter();
+    if (darwin && !name) return;
+    auto *o = new Observer{center, guestCenter, observer, callback, object, name ? std::string([(NSString *)name UTF8String]) : std::string()};
+    {
+        std::lock_guard guard(observersLock);
+        observers.push_back(o);
+    }
+    CFNotificationCenterAddObserver(center, o, notified, name, darwin ? nullptr : notificationObject(c, object), behavior);
+}
+B32_THUNK(_CFNotificationCenterRemoveObserver) { removeObservers(c, false); }
+B32_THUNK(_CFNotificationCenterRemoveEveryObserver) { removeObservers(c, true); }
+// void CFNotificationCenterPostNotification(center, CFStringRef name, const void *object, CFDictionaryRef userInfo, Boolean deliverImmediately), and ...WithOptions with
+// CFOptionFlags in its place.
+static void postNotification(Call &c, bool options) {
+    const auto center = (CFNotificationCenterRef)bridge(c).toHost(c.args.ptr());
+    const auto name = (CFStringRef)bridge(c).toHost(c.args.ptr());
+    const void *object = notificationObject(c, c.args.ptr());
+    const auto info = (CFDictionaryRef)bridge(c).toHost(c.args.ptr());
+    const uint32_t last = c.args.u32();
+    if (!center || !name) return;
+    if (options) CFNotificationCenterPostNotificationWithOptions(center, name, object, info, last);
+    else CFNotificationCenterPostNotification(center, name, object, info, Boolean((last & 0xFF) != 0));
+}
+B32_THUNK(_CFNotificationCenterPostNotification) { postNotification(c, false); }
+B32_THUNK(_CFNotificationCenterPostNotificationWithOptions) { postNotification(c, true); }
 
 // CFIndex CFStringGetBytes(CFStringRef, CFRange, CFStringEncoding, UInt8 lossByte,
 //     Boolean isExternalRepresentation, UInt8 *buffer, CFIndex maxBufLen, CFIndex *usedBufLen)

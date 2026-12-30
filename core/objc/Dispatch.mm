@@ -28,6 +28,12 @@
 // The AppKit shell's onMainThread (carbon_ui.mm) replaces this; a build without the shell runs the work here.
 __attribute__((weak)) void b32::appkit::onMainThread(void (^work)(void)) { work(); }
 namespace {
+// Without a message to the class: the old root class Object answers none, and PyObjC adds a category to it (Mnemosyne).
+bool inheritsFrom(Class cls, Class ancestor) {
+    for (; cls; cls = class_getSuperclass(cls))
+        if (cls == ancestor) return true;
+    return false;
+}
 // A window's or view's method called from a thread of the guest's own runs on the main thread, which today's AppKit
 // insists on and Mac OS X 10.4's didn't: Allegro 4 makes, sizes and shows its window from its game thread while the
 // main thread waits for that thread's mutex (Pyjamarama). The main thread does the work there (postMainThreadWork,
@@ -1215,7 +1221,7 @@ constexpr HostOwnedMethod kHostOwnedMethods[] = {
 bool hostCallersKeepSuperMethod(Class target, const char *sel) {
     for (const HostOwnedMethod &m : kHostOwnedMethods)
         if (std::strcmp(sel, m.sel) == 0)
-            if (Class cls = objc_getClass(m.cls); cls && [target isSubclassOfClass:cls]) return true;
+            if (Class cls = objc_getClass(m.cls); cls && inheritsFrom(target, cls)) return true;
     return false;
 }
 
@@ -1634,7 +1640,7 @@ void Bridge::installTrampoline(Class target, GuestAddr sel, const GuestMethod &g
     }
     t->fastEnumeration = std::strcmp(selName(sel), "countByEnumeratingWithState:objects:count:") == 0;
     if (Class kind = owner->isMeta ? nullptr : objc_getClass(membersKind(selName(sel)) == 1 ? "NSArray" : membersKind(selName(sel)) == 2 ? "NSSet" : "NSDictionary");
-        kind && [target isSubclassOfClass:kind])
+        kind && inheritsFrom(target, kind))
         t->members = membersKind(selName(sel));
     if (!closure || ffi_prep_closure_loc(closure, &hc.cif, trampolineEntry, t, code) != FFI_OK)
         fatal("could not create a trampoline for %s", sel_getName(hsel));

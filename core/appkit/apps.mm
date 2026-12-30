@@ -670,6 +670,7 @@ B32_THUNK(_HICreateTransformedCGImage) {
 B32_THUNK(_GetPortGrafProcs) { c.ret(0); }
 B32_THUNK(_SetPortGrafProcs) {}
 B32_THUNK(_QDAddRectToDirtyRegion) { c.ret(0); }
+B32_THUNK(_QDAddRegionToDirtyRegion) { c.ret(0); }  // OSStatus (CGrafPtr, RgnHandle), the same (Qt 3: Mnemosyne)
 B32_THUNK(_QDUnregisterNamedPixMapCursor) { c.ret(0); }
 #if defined(B32_GUEST_I386)
 // OSErr QTNewGWorld(GWorldPtr *, OSType pixelFormat, const Rect *, CTabHandle, GDHandle, GWorldFlags): NewGWorld with a

@@ -136,6 +136,82 @@ using namespace b32;
 }
 @end
 
+// An NSSound of a Standard MIDI File. QuickTime read those for NSSound, and today's -init... answers nil for one (Midi Sheet Music writes a MIDI file and plays it so).
+@interface B32MIDISound : NSSound <AVAudioPlayerDelegate> {
+    B32MIDIMoviePlayer *player_;
+    BOOL paused_;
+}
+- (instancetype)initWithMIDI:(NSData *)data;
+@end
+@implementation B32MIDISound
+- (instancetype)initWithMIDI:(NSData *)data {
+    if (!(self = [super init])) return nil;
+    player_ = [[B32MIDIMoviePlayer alloc] initWithData:data];
+    if (!player_) {
+        [self release];
+        return nil;
+    }
+    player_.delegate = self;
+    return self;
+}
+- (void)dealloc {
+    player_.delegate = nil;
+    [player_ stop];
+    [player_ release];
+    [super dealloc];
+}
+- (BOOL)play {
+    if (player_.playing) return NO;
+    if (!paused_) player_.currentTime = 0;
+    paused_ = NO;
+    return [player_ play];
+}
+- (BOOL)pause {
+    if (!player_.playing) return NO;
+    paused_ = YES;
+    [player_ pause];
+    return YES;
+}
+- (BOOL)resume { return paused_ && [self play]; }
+- (BOOL)stop {
+    const BOOL was = player_.playing || paused_;
+    paused_ = NO;
+    [player_ stop];
+    return was;
+}
+- (BOOL)isPlaying { return player_.playing || paused_; }
+- (NSTimeInterval)duration { return player_.duration; }
+- (NSTimeInterval)currentTime { return player_.currentTime; }
+- (void)setCurrentTime:(NSTimeInterval)time { player_.currentTime = time; }
+- (float)volume { return player_.volume; }
+- (void)setVolume:(float)volume { player_.volume = volume; }
+- (BOOL)loops { return player_.numberOfLoops != 0; }
+- (void)setLoops:(BOOL)loops { player_.numberOfLoops = loops ? -1 : 0; }
+- (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)done {
+    if ([(id)self.delegate respondsToSelector:@selector(sound:didFinishPlaying:)]) [self.delegate sound:self didFinishPlaying:done];
+}
+@end
+namespace {
+// NSSound's three ways to begin with sound data, each with a B32MIDISound for a file whose first bytes are MThd.
+template <typename... Rest> void soundsOfMIDI(SEL selector, NSData *(*dataOf)(id)) {
+    Method method = class_getInstanceMethod(NSSound.class, selector);
+    if (!method) return;
+    auto original = reinterpret_cast<id (*)(id, SEL, id, Rest...)>(method_getImplementation(method));
+    method_setImplementation(method, imp_implementationWithBlock(^id(id sound, id from, Rest... rest) {
+        NSData *data = from ? dataOf(from) : nil;
+        if (data.length < 14 || std::memcmp(data.bytes, "MThd", 4)) return original(sound, selector, from, rest...);
+        [sound release];
+        return [[B32MIDISound alloc] initWithMIDI:data];
+    }));
+}
+NSData *startOfFile(NSString *path) { return [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil]; }
+__attribute__((constructor)) void letSoundsBeMIDI() {
+    soundsOfMIDI<BOOL>(@selector(initWithContentsOfFile:byReference:), [](id path) { return startOfFile(path); });
+    soundsOfMIDI<BOOL>(@selector(initWithContentsOfURL:byReference:), [](id url) { return [url isFileURL] ? startOfFile([url path]) : (NSData *)nil; });
+    soundsOfMIDI<>(@selector(initWithData:), [](id data) { return (NSData *)data; });
+}
+}  // namespace
+
 namespace {
 constexpr int32_t kFnfErr = -43, kInvalidMovie = -2010;
 constexpr double kTimeScale = 600;

@@ -907,6 +907,39 @@ NSComparator guestComparator(OverrideCall &o, GuestAddr function, GuestAddr cont
 }
 }  // namespace
 
+// -[NSString cStringUsingEncoding:] in an encoding of two or four bytes for a character (NSUnicodeStringEncoding, 10, and the UTF-16 and UTF-32 ones): the program reads as
+// many characters as the string's length, but the ordinary way back to it copies bytes up to the first zero one, which is the second byte of a Latin letter. MixMeister BPM
+// Analyzer opened "/" for each path so.
+namespace {
+int characterBytes(NSStringEncoding encoding) {
+    switch (encoding) {
+    case NSUnicodeStringEncoding: case NSUTF16BigEndianStringEncoding: case NSUTF16LittleEndianStringEncoding: return 2;
+    case NSUTF32StringEncoding: case NSUTF32BigEndianStringEncoding: case NSUTF32LittleEndianStringEncoding: return 4;
+    default: return 0;
+    }
+}
+bool isTextObject(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:NSString.class]; }
+}  // namespace
+B32_OVERRIDE_WHEN(isTextObject, "cStringUsingEncoding:") {
+    const auto encoding = NSStringEncoding(o.args.u32());
+    auto *string = static_cast<NSString *>(o.receiver);
+    const int wide = characterBytes(encoding);
+    if (!wide) {
+        const char *bytes = [string cStringUsingEncoding:encoding];
+        return o.c.ret(bytes ? o.bridge.guestCString(bytes, string) : 0);
+    }
+    // In the program's byte order when the encoding names none, with no mark before the text.
+#if defined(B32_GUEST_BIG_ENDIAN)
+    const bool big = encoding != NSUTF16LittleEndianStringEncoding && encoding != NSUTF32LittleEndianStringEncoding;
+#else
+    const bool big = encoding == NSUTF16BigEndianStringEncoding || encoding == NSUTF32BigEndianStringEncoding;
+#endif
+    NSMutableData *data = [[[string dataUsingEncoding:wide == 2 ? (big ? NSUTF16BigEndianStringEncoding : NSUTF16LittleEndianStringEncoding)
+                                                                : (big ? NSUTF32BigEndianStringEncoding : NSUTF32LittleEndianStringEncoding)] mutableCopy] autorelease];
+    [data increaseLengthBy:NSUInteger(wide)];
+    o.c.ret(o.bridge.guestBytes(data.bytes, data.length, string));
+}
+
 // -[NSArray getObjects:], -getObjects:range:, -[NSSet getObjects:count:], -[NSDictionary getObjects:andKeys:] and
 // -getObjects:andKeys:count:: a collection's members written to the program's buffers, which have a word for each. The host's
 // method writes 8-byte pointers, and past the end of the room made for one it corrupted the host's memory (DiskCatalogMaker's

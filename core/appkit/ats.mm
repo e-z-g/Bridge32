@@ -2153,6 +2153,16 @@ B32_THUNK(_ATSUDrawText) {
     runPostLayout(c, handle);
     if (cgContext) {
         auto context = (CGContextRef)c.rt.bridge().toHost(cgContext);
+        // kATSUUseGrafPortPenLoc for one coordinate alone is the current port's pen, in the context's coordinates: Qt 3 moves the pen to the text's x and gives y itself, and
+        // each of its texts was drawn from the window's left edge (Mnemosyne). With both it is the context's origin.
+        if ((xArg == kUsePenLocation) != (yArg == kUsePenLocation)) {
+            const GuestAddr port = b32::appkit::currentQuickDrawPort();
+            const b32::appkit::PortState pen = b32::appkit::portState(port);
+            const int top = c.mem.read<int16_t>(port + b32::appkit::kPortRect), left = c.mem.read<int16_t>(port + b32::appkit::kPortRect + 2);
+            const int bottom = c.mem.read<int16_t>(port + b32::appkit::kPortRect + 4);
+            if (xArg == kUsePenLocation) xArg = uint32_t((pen.penH - left) * 65536);
+            else yArg = uint32_t((bottom - top - (pen.penV - top)) * 65536);
+        }
         CTLineRef line = nullptr;
         {
             std::lock_guard guard(atsuiLock);
