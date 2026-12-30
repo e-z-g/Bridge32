@@ -259,6 +259,7 @@ std::string formatGuest(Call &c, const char *format, Args &args, ObjectDescriber
         }
 #endif
         case 'n': ptr(); break;  // never write back through %n
+        case '%': out += '%'; break;  // with flags or a width before it
         case '@':
             if (!describe) fatal("%%@ in a C format string: %s", format);
             out += describe(c, ptr());

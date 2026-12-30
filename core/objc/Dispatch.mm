@@ -151,12 +151,19 @@ uint32_t wordsFor(uint32_t bytes) { return (bytes + 3) / 4; }
 //   NSView: _frame at 8 and _bounds at 24 (NSRects of floats), _superview at 40, _window at 48 (the 10.6 SDK's
 //   layout): Apple's sample OpenGL view, as Clandestiny's MyOpenGLView has it, sizes itself in -reshape with
 //   [self setFrame:[_superview frame]], which read nil and made it 0 x 0, its OpenGL drawing never seen.
+//   _subviews at 44: XviD4PSP's split view counts them, and laid out none.
+//   The rest by umo-workbench/tools/bridge32/super_ivars.py, which looks for such reads in every program of the
+//   results table (29 have some). NSTableView: _delegate at 108, _dataSource at 112. NSWindow: _frame at 8,
+//   _contentView at 24, _delegate at 28. NSApplication: _running at 50, a short. NSButtonCell: _normalImage at 60.
+//   NSDocument: _printInfo at 20.
 // Whether `host` (the guest object `guest`) has host ivars to mirror. Asked while it's surely alive.
 bool mirrorsHostIvars([[maybe_unused]] Bridge &bridge, [[maybe_unused]] id host, [[maybe_unused]] GuestAddr guest) {
 #if defined(B32_GUEST_MAC)
-    static Class textStorage = objc_getClass("NSTextStorage"), view = objc_getClass("NSView");
+    static Class textStorage = objc_getClass("NSTextStorage"), view = objc_getClass("NSView"), window = objc_getClass("NSWindow"),
+                 application = objc_getClass("NSApplication"), buttonCell = objc_getClass("NSButtonCell"), document = objc_getClass("NSDocument");
     if (!host || !guest || object_isClass(host)) return false;
-    const uint32_t needs = isOfClass(host, textStorage) ? 20 : isOfClass(host, view) ? 52 : 0;
+    const uint32_t needs = isOfClass(host, textStorage) ? 20 : isOfClass(host, view) ? 52 : isOfClass(host, window) ? 32 : isOfClass(host, application) ? 52
+                           : isOfClass(host, buttonCell) ? 64 : isOfClass(host, document) ? 24 : 0;
     if (!needs) return false;
     ClassInfo *cls = bridge.classOf(guest);
     return cls && cls->isGuest && cls->instanceSize >= needs;
@@ -188,6 +195,65 @@ void mirrorHostIvars([[maybe_unused]] Bridge &bridge, [[maybe_unused]] id host, 
         id in = reinterpret_cast<id (*)(id, SEL)>(window)(host, sel_registerName("window"));
         mem.write<uint32_t>(guest + 40, above ? bridge.toGuest(above) : 0);
         mem.write<uint32_t>(guest + 48, in ? bridge.toGuest(in) : 0);
+        // One array for the life of the view, as AppKit's was, which keeps no reference to the views.
+        static char kSubviews;
+        static IMP subviews = own("subviews");
+        NSArray *now = reinterpret_cast<id (*)(id, SEL)>(subviews)(host, sel_registerName("subviews"));
+        auto kept = (CFMutableArrayRef)objc_getAssociatedObject(host, &kSubviews);
+        const CFIndex count = CFIndex(now.count);
+        if (!kept && count) {
+            kept = CFArrayCreateMutable(nullptr, 0, nullptr);
+            objc_setAssociatedObject(host, &kSubviews, (id)kept, OBJC_ASSOCIATION_RETAIN);
+            CFRelease(kept);
+        }
+        if (kept) {
+            bool same = CFArrayGetCount(kept) == count;
+            for (CFIndex i = 0; same && i < count; i++) same = CFArrayGetValueAtIndex(kept, i) == (const void *)now[NSUInteger(i)];
+            if (!same) {
+                CFArrayRemoveAllValues(kept);
+                for (id one in now) CFArrayAppendValue(kept, one);
+            }
+        }
+        mem.write<uint32_t>(guest + 44, kept ? bridge.toGuest((id)kept) : 0);
+        static Class table = objc_getClass("NSTableView");
+        if (isOfClass(host, table) && bridge.classOf(guest)->instanceSize >= 116) {
+            static IMP delegate = method_getImplementation(class_getInstanceMethod(table, sel_registerName("delegate"))),
+                       source = method_getImplementation(class_getInstanceMethod(table, sel_registerName("dataSource")));
+            id one = reinterpret_cast<id (*)(id, SEL)>(delegate)(host, sel_registerName("delegate"));
+            id other = reinterpret_cast<id (*)(id, SEL)>(source)(host, sel_registerName("dataSource"));
+            mem.write<uint32_t>(guest + 108, one ? bridge.toGuest(one) : 0);
+            mem.write<uint32_t>(guest + 112, other ? bridge.toGuest(other) : 0);
+        }
+        mirroring = false;
+        return;
+    }
+    static Class windowClass = objc_getClass("NSWindow"), application = objc_getClass("NSApplication"), buttonCell = objc_getClass("NSButtonCell"),
+                 document = objc_getClass("NSDocument");
+    auto objectOf = [&](Class cls, const char *name, GuestAddr at) {
+        SEL sel = sel_registerName(name);
+        id value = reinterpret_cast<id (*)(id, SEL)>(method_getImplementation(class_getInstanceMethod(cls, sel)))(host, sel);
+        bridge.runtime().mem().write<uint32_t>(at, value ? bridge.toGuest(value) : 0);
+    };
+    if (isOfClass(host, windowClass)) {
+        GuestMemory &mem = bridge.runtime().mem();
+        SEL sel = sel_registerName("frame");
+        static IMP frame = method_getImplementation(class_getInstanceMethod(windowClass, sel));
+        const NSRect r = reinterpret_cast<NSRect (*)(id, SEL)>(frame)(host, sel);
+        const float parts[4] = {float(r.origin.x), float(r.origin.y), float(r.size.width), float(r.size.height)};
+        for (uint32_t i = 0; i < 4; i++) mem.write<float>(guest + 8 + i * 4, parts[i]);
+        objectOf(windowClass, "contentView", guest + 24);
+        objectOf(windowClass, "delegate", guest + 28);
+    } else if (isOfClass(host, application)) {
+        SEL sel = sel_registerName("isRunning");
+        static IMP running = method_getImplementation(class_getInstanceMethod(application, sel));
+        bridge.runtime().mem().write<uint16_t>(guest + 50, reinterpret_cast<BOOL (*)(id, SEL)>(running)(host, sel) ? 1 : 0);
+    } else if (isOfClass(host, buttonCell)) {
+        objectOf(buttonCell, "image", guest + 60);
+    } else if (isOfClass(host, document)) {
+        objectOf(document, "printInfo", guest + 20);
+    }
+    static Class storageClass = objc_getClass("NSTextStorage");
+    if (!isOfClass(host, storageClass)) {
         mirroring = false;
         return;
     }
@@ -395,14 +461,33 @@ HostCall &hostCall(const std::string &types, const char *selName, const std::str
         "initWithMantissa:exponent:isNegative:", "decimalNumberWithMantissa:exponent:isNegative:", "resultType", "enabledTextCheckingTypes",
         "setEnabledTextCheckingTypes:", "checkTextInRange:types:options:", "estimateLength", "estimateLengthOfTrack:",
         "calculateSizeOfFile:fork:estimating:",
+        // The later headers' (umo-workbench/reference/wide64.py lists them from today's). XviD4PSP's NSActivityOptions had its reason read from the upper half.
+        // NSEventMask in the methods that took an NSUInteger until the 10.12 headers is left at 32 bits.
+        "beginActivityWithOptions:reason:", "performActivityWithOptions:reason:usingBlock:", "backingAlignedRect:options:",
+        "progressWithTotalUnitCount:", "progressWithTotalUnitCount:parent:pendingUnitCount:", "discreteProgressWithTotalUnitCount:", "totalUnitCount",
+        "setTotalUnitCount:", "completedUnitCount", "setCompletedUnitCount:", "becomeCurrentWithPendingUnitCount:", "addChild:withPendingUnitCount:",
+        "performAsCurrentWithPendingUnitCount:usingBlock:", "stringFromByteCount:", "stringFromByteCount:countStyle:", "countOfBytesReceived", "countOfBytesSent",
+        "countOfBytesExpectedToReceive", "countOfBytesExpectedToSend", "checkingTypes", "dataDetectorWithTypes:error:", "initWithTypes:error:",
+        "seekToOffset:error:", "truncateAtOffset:error:", "initWithObjectID:withValues:version:", "updateWithValues:version:", "itemTimeForMachAbsoluteTime:",
+        "stepInDecodeOrderByCount:", "stepInPresentationOrderByCount:", "fileLengthLimit", "setFileLengthLimit:", "estimatedOutputFileLength", "maxRecordedFileSize",
+        "setMaxRecordedFileSize:", "minFreeDiskSpaceLimit", "setMinFreeDiskSpaceLimit:", "recordedFileSize", "totalSampleDataLength", "numberOfBytesTransferred",
 #endif
     };
+    // With an NSInteger among their arguments: only the unsigned ones are 64 bits.
+    static const std::unordered_set<std::string> wideUnsigned = {
+#if defined(B32_GUEST_MAC)
+        "checkString:range:types:options:inSpellDocumentWithTag:orthography:wordCount:", "handleTextCheckingResults:forRange:types:options:orthography:wordCount:",
+        "requestCheckingOfString:range:types:options:inSpellDocumentWithTag:completionHandler:",
+        "requestCandidatesForSelectedRange:inString:types:options:inSpellDocumentWithTag:completionHandler:",
+#endif
+    };
+    const bool onlyUnsigned = wideUnsigned.count(selName) != 0;
     bool wide = std::strstr(selName, "LongLong") != nullptr || std::strstr(selName, "Int64") != nullptr ||
-                wideSelectors.count(selName);
+                wideSelectors.count(selName) || onlyUnsigned;
     // Methods that answer a CF object as a plain pointer (NSFont's -ctFontRef: a CTFontRef as const void *).
     bool cfPointer = false;
     for (const char *name : {"ctFontRef", "_ctFontRef"}) cfPointer = cfPointer || std::strcmp(selName, name) == 0;
-    std::string key = (wide ? "W" : "N") + std::string(cfPointer ? "C" : "") + types;
+    std::string key = (onlyUnsigned ? "U" : wide ? "W" : "N") + std::string(cfPointer ? "C" : "") + types;
     // Which doubles are CGFloats depends on the guest's encoding, or else the selector.
     if (types.find('d') != std::string::npos) key += guestTypes ? "|" + *guestTypes : std::string("/") + selName;
     std::lock_guard guard(lock);
@@ -413,7 +498,7 @@ HostCall &hostCall(const std::string &types, const char *selName, const std::str
     if (guestTypes) markCGFloatsFromGuest(call->sig, *guestTypes);
     else markCGFloats(call->sig, selName);
     auto markWide = [&](Type &t) {
-        if (wide && (t.code == 'q' || t.code == 'Q')) t.wide = true;
+        if (wide && ((t.code == 'q' && !onlyUnsigned) || t.code == 'Q')) t.wide = true;
     };
     markWide(call->sig.ret);
     for (auto &a : call->sig.args) {

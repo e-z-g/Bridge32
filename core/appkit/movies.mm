@@ -695,6 +695,49 @@ B32_THUNK(_SetMoviePlayHints) {}
 // at full quality from its own buffers, and the view gives the picture its size.
 B32_THUNK(_SetMediaPlayHints) {}
 B32_THUNK(_SetTrackLoadSettings) {}
+// void GetTrackLoadSettings(Track, TimeValue *preloadTime, TimeValue *preloadDuration, long *preloadFlags, long *defaultHints): none.
+B32_THUNK(_GetTrackLoadSettings) {
+    c.args.ptr();
+    for (int i = 0; i < 4; i++)
+        if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+}
+// OSErr AttachMovieToCurrentThread(Movie), DetachMovieFromCurrentThread(Movie): a movie here works from any thread.
+B32_THUNK(_AttachMovieToCurrentThread) { c.ret(0); }
+B32_THUNK(_DetachMovieFromCurrentThread) { c.ret(0); }
+// OSErr PutMovieIntoHandle(Movie, Handle), NewMovieFromHandle(Movie *, Handle, short flags, Boolean *changed): a program copies a movie so. The handle has the movie's file
+// here, and the copy is that file opened again.
+B32_THUNK(_PutMovieIntoHandle) {
+    const GuestAddr movie = c.args.ptr(), handle = c.args.ptr();
+    std::string path;
+    {
+        std::lock_guard guard(moviesLock);
+        if (auto it = movieSources.find(movie); it != movieSources.end()) path = it->second;
+        else if (auto player = qtMoviePlayers.find(movie); player != qtMoviePlayers.end())
+            if (AVAsset *asset = player->second.currentItem.asset; [asset isKindOfClass:AVURLAsset.class]) path = ((AVURLAsset *)asset).URL.path.UTF8String ?: "";
+    }
+    if (path.empty() || !handle) return c.ret(uint32_t(-2010));  // invalidMovie
+    path = "b32moov:" + path;
+    b32::appkit::setHandleSize(c, handle, uint32_t(path.size()) + 1);
+    c.mem.copyIn(c.mem.read<uint32_t>(handle), path.c_str(), uint32_t(path.size()) + 1);
+    c.ret(0);
+}
+B32_THUNK(_NewMovieFromHandle) {
+    const GuestAddr out = c.args.ptr(), handle = c.args.ptr();
+    c.args.u32();
+    if (GuestAddr changed = c.args.ptr()) c.mem.write<uint8_t>(changed, 0);
+    const GuestAddr bytes = handle ? c.mem.read<uint32_t>(handle) : 0;
+    GuestAddr movie = 0;
+    const bool ours = bytes && std::memcmp(c.mem.ptr<char>(bytes), "b32moov:", 8) == 0;
+    const int32_t status = ours ? openMovie(c.heap, c.mem.cstr(bytes + 8), true, &movie, "NewMovieFromHandle") : -2048;  // noMovieFound
+    if (out) c.mem.write<uint32_t>(out, movie);
+    c.ret(uint32_t(status));
+}
+// void GetMediaNextInterestingTime(Media, short flags, TimeValue, Fixed rate, TimeValue *, TimeValue *duration): the movie's, whose scale the media has here.
+B32_THUNK(_GetMediaNextInterestingTime) {
+    const GuestAddr media = c.args.ptr();
+    const uint32_t flags = c.args.u32(), time = c.args.u32(), rate = c.args.u32(), at = c.args.u32();
+    c.cpu.call(c.rt.thunks().stubFor("_GetMovieNextInterestingTime"), {media > 8 ? media - 8 : 0, flags, 0, 0, time, rate, at, c.args.u32()});
+}
 B32_THUNK(_SetTrackDimensions) {
     const GuestAddr track = c.args.ptr();
     const int32_t width = c.args.i32();
@@ -711,6 +754,19 @@ B32_THUNK(_GetTrackDuration) {
 // OSType, long, short), HandlerError TCGetCurrentTimeCode, TCGetCurrentFrameAndTimeCodeDef, TCTimeCodeToString (MediaHandler first), and
 // OSErr GetCodecInfo(CodecInfo *, CodecType, CodecComponent). The codes are MacErrors.h's.
 B32_THUNK(_GetMediaHandler) { c.ret(0); }
+// The property calls of movies, components and image descriptions: kQTPropertyNotSupportedErr for each.
+B32_THUNK(_QTGetMovieProperty) { c.ret(uint32_t(-2195)); }
+B32_THUNK(_QTGetMoviePropertyInfo) { c.ret(uint32_t(-2195)); }
+B32_THUNK(_QTGetComponentProperty) { c.ret(uint32_t(-2195)); }
+B32_THUNK(_QTGetComponentPropertyInfo) { c.ret(uint32_t(-2195)); }
+B32_THUNK(_QTSetComponentProperty) { c.ret(uint32_t(-2195)); }
+B32_THUNK(_ICMImageDescriptionGetPropertyInfo) { c.ret(uint32_t(-2195)); }
+B32_THUNK(_MovieExportGetSettingsAsAtomContainer) { c.ret(0x80008001); }  // badComponentInstance
+B32_THUNK(_TCGetTimeCodeAtTime) { c.ret(0x80008001); }
+B32_THUNK(_FlattenMovieDataToDataRef) { c.ret(0); }  // no movie made
+B32_THUNK(_DisposeTrackMedia) {}
+B32_THUNK(_GetMediaSampleReference) { c.ret(uint32_t(-2008)); }  // invalidMedia
+B32_THUNK(_AddMediaSampleReference) { c.ret(uint32_t(-2008)); }
 B32_THUNK(_GetMediaSampleDescriptionCount) { c.ret(0); }
 B32_THUNK(_GetTrackUserData) { c.ret(0); }
 B32_THUNK(_GetUserDataText) { c.ret(uint32_t(-2026)); }               // userDataItemNotFound
@@ -1707,6 +1763,26 @@ static B32QTTime b32QTTime(CMTime t) {
     if (!CMTIME_IS_NUMERIC(t)) return b32QTTime(0, int32_t(kTimeScale), 1);  // kQTTimeIsIndefinite
     return b32QTTime(CMTimeConvertScale(t, int32_t(kTimeScale), kCMTimeRoundingMethod_RoundHalfAwayFromZero).value, int32_t(kTimeScale));
 }
+// QTTime.h and QTTimeRange.h: a time or a range in an NSValue, as the attributes have them.
+struct B32QTTimeRange {
+    B32QTTime time, duration;
+};
+@interface NSValue (B32QTTimeExtensions)
+@end
+@implementation NSValue (B32QTTimeExtensions)
++ (NSValue *)valueWithQTTime:(B32QTTime)time { return [NSValue valueWithBytes:&time objCType:@encode(B32QTTime)]; }
++ (NSValue *)valueWithQTTimeRange:(B32QTTimeRange)range { return [NSValue valueWithBytes:&range objCType:@encode(B32QTTimeRange)]; }
+- (B32QTTime)QTTimeValue {
+    B32QTTime time = {};
+    if (std::strcmp(self.objCType, @encode(B32QTTime)) == 0) [self getValue:&time size:sizeof time];
+    return time;
+}
+- (B32QTTimeRange)QTTimeRangeValue {
+    B32QTTimeRange range = {};
+    if (std::strcmp(self.objCType, @encode(B32QTTimeRange)) == 0) [self getValue:&range size:sizeof range];
+    return range;
+}
+@end
 // QTKit's QTTrack, one of a movie's tracks as tracksOfMediaType: and tracks give them: whether it is enabled, which
 // for a movie with a picture switches the AVPlayerItemTrack. The track stands for its QTMedia too, and its
 // quickTimeMedia is a token with the track's Mac OS language code in it, for GetMediaLanguage (Destination Treasure
@@ -1761,7 +1837,27 @@ extern "C" Boolean CFLocaleGetLanguageRegionEncodingForLocaleIdentifier(CFString
     if ([key isEqualToString:@"QTTrackDimensionsAttribute"]) return [NSValue valueWithSize:[self apertureModeDimensionsForMode:nil]];
     if ([key isEqualToString:@"QTMediaTypeAttribute"]) return track_.assetTrack.mediaType ?: AVMediaTypeAudio;
     if ([key isEqualToString:@"QTMediaTimeScaleAttribute"]) return @(track_ ? long(track_.assetTrack.naturalTimeScale) : 600L);
+    // A program divides the one by the other for the frame rate (zeitAnker Teletext's "Framerate does not match").
+    if ([key isEqualToString:@"QTMediaSampleCountAttribute"]) return track_ ? @(long([self sampleCount])) : nil;
+    if ([key isEqualToString:@"QTMediaDurationAttribute"] || [key isEqualToString:@"QTTrackRangeAttribute"]) {
+        if (!track_) return nil;
+        const int32_t scale = [key hasPrefix:@"QTMedia"] ? std::max<int32_t>(track_.assetTrack.naturalTimeScale, 1) : int32_t(kTimeScale);
+        const CMTime length = CMTimeConvertScale(track_.assetTrack.timeRange.duration, scale, kCMTimeRoundingMethod_RoundHalfAwayFromZero);
+        const B32QTTime time = b32QTTime(length.value, scale);
+        if ([key hasPrefix:@"QTMedia"]) return [NSValue valueWithQTTime:time];
+        return [NSValue valueWithQTTimeRange:{b32QTTime(0, scale), time}];
+    }
+    if ([key isEqualToString:@"QTMediaQualityAttribute"]) return @(short(0));
+    if ([key isEqualToString:@"QTTrackIDAttribute"]) return @(long(track_.assetTrack.trackID));
+    if ([key isEqualToString:@"QTTrackTimeScaleAttribute"]) return @(long(kTimeScale));
+    if ([key isEqualToString:@"QTTrackLayerAttribute"]) return @(short(0));
     return nil;
+}
+- (int64_t)sampleCount {
+    AVAssetTrack *track = track_.assetTrack;
+    if (track.canProvideSampleCursors)
+        if (AVSampleCursor *cursor = [track makeSampleCursorAtFirstSampleInDecodeOrder]) return [cursor stepInDecodeOrderByCount:INT64_MAX] + 1;
+    return std::llround(CMTimeGetSeconds(track.timeRange.duration) * track.nominalFrameRate);
 }
 - (void)setAttribute:(id)value forKey:(NSString *)key {
     if ([key isEqualToString:@"QTTrackEnabledAttribute"]) [self setEnabled:[value boolValue]];
@@ -1794,8 +1890,21 @@ extern "C" Boolean CFLocaleGetLanguageRegionEncodingForLocaleIdentifier(CFString
     for (NSString *key in @[@"QTTrackDisplayNameAttribute", @"QTTrackMediaTypeAttribute", @"QTTrackEnabledAttribute"]) all[key] = [self attributeForKey:key];
     return all;
 }
-- (NSDictionary *)mediaAttributes { return @{}; }
+- (NSDictionary *)mediaAttributes {
+    NSMutableDictionary *all = [NSMutableDictionary dictionary];
+    for (NSString *key in @[@"QTMediaTypeAttribute", @"QTMediaTimeScaleAttribute", @"QTMediaSampleCountAttribute", @"QTMediaDurationAttribute", @"QTMediaQualityAttribute"])
+        if (id value = [self attributeForKey:key]) all[key] = value;
+    return all;
+}
 - (id)track { return self; }  // the track stands for its media too
+- (id)insertSegmentOfTrack:(id)track timeRange:(B32QTTimeRange)range atTime:(B32QTTime)time { return nil; }
+- (void)insertSegmentOfTrack:(id)track fromRange:(B32QTTimeRange)from scaledToRange:(B32QTTimeRange)to {}
+- (void)insertEmptySegmentAt:(B32QTTimeRange)range {}
+- (void)deleteSegment:(B32QTTimeRange)range {}
+- (void)scaleSegment:(B32QTTimeRange)range newDuration:(B32QTTime)duration {}
+- (void)addImage:(id)image forDuration:(B32QTTime)duration withAttributes:(NSDictionary *)attributes {}
++ (id)trackWithQuickTimeTrack:(uint32_t)track error:(NSError **)error { return [[[self alloc] initWithQuickTimeTrack:track error:error] autorelease]; }
+- (id)initWithQuickTimeTrack:(uint32_t)track error:(NSError **)error { return [self initWithTrack:nil]; }
 @end
 // short GetMediaLanguage(Media): the language a QTTrack's quickTimeMedia token holds, English (0) for any other.
 B32_THUNK(_GetMediaLanguage) {
@@ -1868,6 +1977,7 @@ B32_THUNK(_GetMediaLanguage) {
 - (id)attributeForKey:(NSString *)key { return attributes_[key]; }
 - (void)setAttribute:(id)value forKey:(NSString *)key { attributes_[key] = value; }
 - (BOOL)hasCharacteristic:(NSString *)characteristic { return NO; }
+- (id)track { return nil; }
 @end
 
 @interface B32Compat_QTMovie : NSObject <AVAudioPlayerDelegate> {
@@ -2122,11 +2232,41 @@ B32_THUNK(_GetMediaLanguage) {
     player_.currentTime = seconds;
     ended_ = NO;
 }
-// QTMovieLoopsAttribute ("QTMovieLoopsAttribute") as a number: whether it plays over again for ever.
+// QTMovieLoopsAttribute ("QTMovieLoopsAttribute") as a number: whether it plays over again for ever. The attributes with nothing behind them here are kept as they are set.
 - (void)setAttribute:(id)value forKey:(NSString *)key {
     if ([key isEqualToString:@"QTMovieLoopsAttribute"]) player_.numberOfLoops = [value boolValue] ? -1 : 0;
+    else if ([key isEqualToString:@"QTMovieRateAttribute"]) self.rate = [value floatValue];
+    else if ([key isEqualToString:@"QTMovieVolumeAttribute"]) self.volume = [value floatValue];
+    else if ([key isEqualToString:@"QTMovieMutedAttribute"]) self.muted = [value boolValue];
+    else if ([key isEqualToString:@"QTMovieCurrentTimeAttribute"]) [self setCurrentTime:[value QTTimeValue]];
+    else if ([key isEqualToString:@"QTMovieDelegateAttribute"]) [self setDelegate:value];
+    else if (value && key) {
+        NSMutableDictionary *set = objc_getAssociatedObject(self, @selector(attributeForKey:));
+        if (!set) objc_setAssociatedObject(self, @selector(attributeForKey:), set = [NSMutableDictionary dictionary], OBJC_ASSOCIATION_RETAIN);
+        set[key] = value;
+    }
 }
 - (id)attributeForKey:(NSString *)key {
+    if (id set = key ? ((NSDictionary *)objc_getAssociatedObject(self, @selector(attributeForKey:)))[key] : nil) return set;
+    if ([key isEqualToString:@"QTMovieDurationAttribute"]) return [NSValue valueWithQTTime:[self duration]];
+    if ([key isEqualToString:@"QTMovieCurrentTimeAttribute"]) return [NSValue valueWithQTTime:[self currentTime]];
+    if ([key isEqualToString:@"QTMoviePosterTimeAttribute"]) return [NSValue valueWithQTTime:b32QTTime(0, int32_t(kTimeScale))];
+    if ([key isEqualToString:@"QTMovieSelectionAttribute"] || [key isEqualToString:@"QTMoviePreviewRangeAttribute"])
+        return [NSValue valueWithQTTimeRange:{b32QTTime(0, int32_t(kTimeScale)), b32QTTime(0, int32_t(kTimeScale))}];
+    if ([key isEqualToString:@"QTMovieTimeScaleAttribute"]) return @(long(kTimeScale));
+    if ([key isEqualToString:@"QTMovieDelegateAttribute"]) return delegate_;
+    for (NSString *yes in @[@"QTMovieHasDurationAttribute", @"QTMovieIsLinearAttribute", @"QTMovieIsSteppableAttribute", @"QTMovieIsActiveAttribute", @"QTMovieRateChangesPreservePitchAttribute"])
+        if ([key isEqualToString:yes]) return @YES;
+    for (NSString *no in @[@"QTMovieEditableAttribute", @"QTMovieIsInteractiveAttribute", @"QTMovieLoopsBackAndForthAttribute", @"QTMoviePlaysAllFramesAttribute", @"QTMoviePlaysSelectionOnlyAttribute",
+                           @"QTMoviePreferredMutedAttribute", @"QTMoviePreviewModeAttribute", @"QTMovieAutoAlternatesAttribute", @"QTMovieHasApertureModeDimensionsAttribute"])
+        if ([key isEqualToString:no]) return @NO;
+    if ([key isEqualToString:@"QTMoviePreferredVolumeAttribute"]) return @1.0f;
+    if ([key isEqualToString:@"QTMovieDataSizeAttribute"] || [key isEqualToString:@"QTMovieCreationTimeAttribute"] || [key isEqualToString:@"QTMovieModificationTimeAttribute"]) {
+        AVAsset *from = video_.currentItem.asset;
+        NSURL *file = [from isKindOfClass:AVURLAsset.class] ? ((AVURLAsset *)from).URL : player_.url;
+        NSDictionary *about = file.fileURL ? [NSFileManager.defaultManager attributesOfItemAtPath:file.path error:nil] : nil;
+        return about[[key hasPrefix:@"QTMovieData"] ? NSFileSize : [key hasPrefix:@"QTMovieCreation"] ? NSFileCreationDate : NSFileModificationDate];
+    }
     if ([key isEqualToString:@"QTMovieLoopsAttribute"]) return @(player_.numberOfLoops < 0);
     if ([key isEqualToString:@"QTMovieLoadStateAttribute"]) return @(100000);  // QTMovieLoadStateComplete (QTMovie.h)
     AVAsset *asset = video_.currentItem.asset;
@@ -2172,13 +2312,52 @@ B32_THUNK(_GetMediaLanguage) {
     const long long value = (long long)(uint64_t(time.valueHigh) << 32 | time.valueLow);
     return [self b32FrameAt:time.timeScale ? CMTimeMake(value, int32_t(time.timeScale)) : kCMTimeZero];
 }
+// frameImageAtTime:withAttributes:error: gives an NSImage, or a CGImageRef for the attribute QTMovieFrameImageType of QTMovieFrameImageTypeCGImageRef.
+- (id)frameImageAtTime:(B32QTTime)time withAttributes:(NSDictionary *)attributes error:(NSError **)error {
+    NSImage *image = [self frameImageAtTime:time];
+    if (NSValue *size = attributes[@"QTMovieFrameImageSize"]; size && image) image.size = size.sizeValue;
+    if (!image && error) *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:-2010 userInfo:nil];
+    if (![attributes[@"QTMovieFrameImageType"] isEqual:@"QTMovieFrameImageTypeCGImageRef"]) return image;
+    return (id)[image CGImageForProposedRect:nullptr context:nil hints:nil];
+}
+// The selection, a range of the movie the program sets and reads. Nothing here edits a movie: the editing methods do nothing.
+- (void)setSelection:(B32QTTimeRange)range { [self setAttribute:[NSValue valueWithQTTimeRange:range] forKey:@"QTMovieSelectionAttribute"]; }
+- (B32QTTime)selectionStart { return [[self attributeForKey:@"QTMovieSelectionAttribute"] QTTimeRangeValue].time; }
+- (B32QTTime)selectionDuration { return [[self attributeForKey:@"QTMovieSelectionAttribute"] QTTimeRangeValue].duration; }
+- (B32QTTime)selectionEnd {
+    const B32QTTimeRange range = [[self attributeForKey:@"QTMovieSelectionAttribute"] QTTimeRangeValue];
+    auto value = [](B32QTTime t) { return (long long)(uint64_t(t.valueHigh) << 32 | t.valueLow); };
+    if (!range.time.timeScale || !range.duration.timeScale) return range.time;
+    return b32QTTime(value(range.time) + value(range.duration) * range.time.timeScale / range.duration.timeScale, range.time.timeScale);
+}
+- (void)replaceSelectionWithSelectionFromMovie:(id)movie {}
+- (void)appendSelectionFromMovie:(id)movie {}
+- (void)insertSegmentOfMovie:(id)movie timeRange:(B32QTTimeRange)range atTime:(B32QTTime)time {}
+- (void)insertSegmentOfMovie:(id)movie fromRange:(B32QTTimeRange)from scaledToRange:(B32QTTimeRange)to {}
+- (void)insertEmptySegmentAt:(B32QTTimeRange)range {}
+- (void)deleteSegment:(B32QTTimeRange)range {}
+- (void)scaleSegment:(B32QTTimeRange)range newDuration:(B32QTTime)duration {}
+- (id)insertSegmentOfTrack:(id)track timeRange:(B32QTTimeRange)range atTime:(B32QTTime)time { return nil; }
+- (id)insertSegmentOfTrack:(id)track fromRange:(B32QTTimeRange)from scaledToRange:(B32QTTimeRange)to { return nil; }
+- (void)addChapters:(NSArray *)chapters withAttributes:(NSDictionary *)attributes error:(NSError **)error {}
+- (void)setVisualContext:(uint32_t)context {}
+- (uint32_t)visualContext { return 0; }
+- (id)initToWritableDataReference:(id)reference error:(NSError **)error { return [self initToWritableData:nil error:error]; }
+// A part of a movie as a movie: all of it here.
+- (id)initWithMovie:(id)movie timeRange:(B32QTTimeRange)range error:(NSError **)error {
+    NSURL *url = [movie attributeForKey:@"QTMovieURLAttribute"];
+    return [self initWithFile:url.path error:error];
+}
+- (id)movieWithTimeRange:(B32QTTimeRange)range error:(NSError **)error { return [[[B32Compat_QTMovie alloc] initWithMovie:self timeRange:range error:error] autorelease]; }
 - (NSImage *)currentFrameImage { return [self b32FrameAt:video_ ? video_.currentTime : kCMTimeZero]; }
 - (NSImage *)posterImage { return [self b32FrameAt:kCMTimeZero]; }
 - (NSDictionary *)movieAttributes {
     NSMutableDictionary *all = [NSMutableDictionary dictionary];
     for (NSString *key in @[@"QTMovieHasVideoAttribute", @"QTMovieHasAudioAttribute", @"QTMovieNaturalSizeAttribute", @"QTMovieRateAttribute",
                             @"QTMovieVolumeAttribute", @"QTMovieMutedAttribute", @"QTMovieURLAttribute", @"QTMovieFileNameAttribute",
-                            @"QTMovieDisplayNameAttribute", @"QTMovieLoadStateAttribute", @"QTMovieLoopsAttribute"])
+                            @"QTMovieDisplayNameAttribute", @"QTMovieLoadStateAttribute", @"QTMovieLoopsAttribute", @"QTMovieDurationAttribute",
+                            @"QTMovieCurrentTimeAttribute", @"QTMovieTimeScaleAttribute", @"QTMovieCurrentSizeAttribute", @"QTMovieHasDurationAttribute",
+                            @"QTMovieEditableAttribute", @"QTMoviePreferredRateAttribute", @"QTMoviePreferredVolumeAttribute", @"QTMovieSelectionAttribute"])
         if (id value = [self attributeForKey:key]) all[key] = value;
     return all;
 }
@@ -2267,6 +2446,25 @@ void addTimes(Call &c, int sign) {
 }  // namespace
 B32_THUNK(_QTTimeDecrement) { addTimes(c, -1); }
 B32_THUNK(_QTTimeIncrement) { addTimes(c, 1); }
+// QTTimeRange QTIntersectionTimeRange(QTTimeRange, QTTimeRange): what both have, in the first one's scale.
+B32_THUNK(_QTIntersectionTimeRange) {
+    StructResult out(c, 32);
+    double seconds[4];
+    int32_t scale = 600;
+    for (int i = 0; i < 4; i++) {
+        const int64_t value = int64_t(c.args.u64());
+        const int32_t each = c.args.i32();
+        c.args.u32();
+        if (!i && each) scale = each;
+        seconds[i] = each ? double(value) / each : 0;
+    }
+    const double from = std::max(seconds[0], seconds[2]), to = std::max(from, std::min(seconds[0] + seconds[1], seconds[2] + seconds[3]));
+    for (uint32_t i = 0; i < 2; i++) {
+        c.mem.write<uint64_t>(out + i * 16, uint64_t(std::llround((i ? to - from : from) * scale)));
+        c.mem.write<int32_t>(out + i * 16 + 8, scale);
+        c.mem.write<uint32_t>(out + i * 16 + 12, 0);
+    }
+}
 B32_THUNK(_QTMakeTimeRange) {
     StructResult out(c, 32);
     for (uint32_t i = 0; i < 32; i += 4) c.mem.write<uint32_t>(out + i, c.args.u32());

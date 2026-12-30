@@ -816,6 +816,25 @@ B32_THUNK(_vm_allocate) {
     c.mem.write<uint32_t>(out, vmAllocate(c, c.args.u32()));
     c.ret(KERN_SUCCESS);
 }
+// kern_return_t host_processor_info(host_t, processor_flavor_t, natural_t *processors, processor_info_array_t *, mach_msg_type_number_t *count): the host's figures
+// (flavor 1 basic, 2 the ticks of each processor by user, system, idle and nice), in memory the program gives back with vm_deallocate.
+B32_THUNK(_host_processor_info) {
+    c.args.u32();
+    const int flavor = c.args.i32();
+    const GuestAddr processors = c.args.ptr(), array = c.args.ptr(), count = c.args.ptr();
+    natural_t number = 0;
+    processor_info_array_t info = nullptr;
+    mach_msg_type_number_t words = 0;
+    const kern_return_t result = host_processor_info(mach_host_self(), flavor, &number, &info, &words);
+    if (result != KERN_SUCCESS) return c.ret(uint32_t(result));
+    const GuestAddr out = vmAllocate(c, std::max<uint32_t>(words * 4, 4));
+    c.mem.writeWords(out, info, words * 4);
+    vm_deallocate(mach_task_self(), vm_address_t(info), words * sizeof(int));
+    if (processors) c.mem.write<uint32_t>(processors, number);
+    if (array) c.mem.write<uint32_t>(array, out);
+    if (count) c.mem.write<uint32_t>(count, words);
+    c.ret(KERN_SUCCESS);
+}
 // kern_return_t vm_map(vm_map_t, vm_address_t *address, vm_size_t, vm_address_t mask, int flags,
 //     mem_entry_name_port_t object, vm_offset_t, boolean_t copy, vm_prot_t cur, vm_prot_t max, vm_inherit_t): new
 // zeroed memory anywhere (VM_FLAGS_ANYWHERE, no memory object), on the boundary the mask asks, as vm_allocate's

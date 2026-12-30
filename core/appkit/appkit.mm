@@ -678,11 +678,11 @@ void scheduleInput(NSString *spec) {
             continue;
         }
         // fX,Y: the files of B32_DROP_FILE (more than one with a line break between) dropped there, as from the Finder. fX,Y*N: only
-        // the Nth of them.
+        // the Nth of them. fX,Y,C: in the window's child window C (1 is the first), such as a drawer.
         if ([what hasPrefix:@"f"]) {
             NSArray<NSString *> *xy = [[what substringFromIndex:1] componentsSeparatedByString:@","];
             const char *files = getenv("B32_DROP_FILE");
-            if (xy.count != 2 || !files) continue;
+            if (xy.count < 2 || !files) continue;
             NSArray<NSString *> *paths = [@(files) componentsSeparatedByString:@"\n"];
             if (NSRange star = [what rangeOfString:@"*"]; star.location != NSNotFound) {
                 const NSInteger which = [what substringFromIndex:star.location + 1].integerValue;
@@ -691,7 +691,17 @@ void scheduleInput(NSString *spec) {
             }
             after(when, ^{
                 NSWindow *w = inputWindow();
+                if (xy.count == 3 && xy[2].integerValue >= 1 && xy[2].integerValue <= NSInteger(w.childWindows.count)) w = w.childWindows[NSUInteger(xy[2].integerValue - 1)];
                 b32::appkit::testFileDrop(w, NSMakePoint(xy[0].doubleValue, NSMaxY(w.contentLayoutRect) - xy[1].doubleValue), paths);
+            });
+            continue;
+        }
+        // v: the window's views, logged.
+        if ([what isEqualToString:@"v"]) {
+            after(when, ^{
+                NSWindow *w = inputWindow();
+                SEL describe = NSSelectorFromString(@"_subtreeDescription");
+                if ([w.contentView respondsToSelector:describe]) log("views of '%s':\n%s", w.title.UTF8String, [[w.contentView performSelector:describe] UTF8String]);
             });
             continue;
         }
@@ -1395,8 +1405,11 @@ NSRect guestRect(OverrideCall &o) {
     rect.size.height = o.args.structFloat();
     if (getenv("B32_TRACE_WINDOWS")) log("-%s rect {%g %g %g %g}", o.name, rect.origin.x, rect.origin.y, rect.size.width, rect.size.height);
     auto bad = [](CGFloat v) { return !std::isfinite(v) || std::fabs(v) > 100000; };
-    if (bad(rect.origin.x) || bad(rect.origin.y) || bad(rect.size.width) || bad(rect.size.height) || rect.size.width < 0 ||
-        rect.size.height < 0) {
+    // A view may be made a little less than nothing wide, as its container's width less the views beside it, before the container has a size (XviD4PSP's
+    // right side, which was then a screen too wide and out of its window).
+    const CGFloat least = isViewInstance(o.receiver) ? -4000 : 0;
+    if (bad(rect.origin.x) || bad(rect.origin.y) || bad(rect.size.width) || bad(rect.size.height) || rect.size.width < least ||
+        rect.size.height < least) {
         NSRect screen = NSScreen.mainScreen.frame;
         log("-%s given the rect {%g %g %g %g}; the main screen's size instead", o.name, rect.origin.x, rect.origin.y,
             rect.size.width, rect.size.height);
@@ -2032,6 +2045,17 @@ void dumpWindow(NSWindow *window) {
         log("window dump: drawing threw %s", e.reason.UTF8String);
     }
     [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:windowDumpPath() atomically:YES];
+    // The other visible windows (a drawer is one: XShelf's) go to the same name with -2, -3 and so on.
+    int number = 1;
+    for (NSWindow *other in NSApp.windows) {
+        if (other == window || !other.visible || number >= 6) continue;
+        NSView *view = other.contentView.superview ?: other.contentView;
+        NSBitmapImageRep *picture = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
+        if (!picture) continue;
+        [view cacheDisplayInRect:view.bounds toBitmapImageRep:picture];
+        NSString *path = [NSString stringWithFormat:@"%@-%d.png", windowDumpPath().stringByDeletingPathExtension, ++number];
+        [[picture representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
+    }
     static unsigned count = 0;
     if (++count <= 3)
         log("window dump %u: \"%s\" %.0fx%.0f", count, window.title.UTF8String, frame.bounds.size.width, frame.bounds.size.height);
