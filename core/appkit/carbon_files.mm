@@ -1894,6 +1894,16 @@ B32_THUNK(_FSIsAliasFile) {
     if (folderFlag) c.mem.write<uint8_t>(folderFlag, folder ? 1 : 0);
     c.ret(found ? 0u : uint32_t(kFnfErr));
 }
+// OSErr IsAliasFile(const FSSpec *, Boolean *aliasFlag, Boolean *folderFlag): the same, from an FSSpec (Name Validator).
+B32_THUNK(_IsAliasFile) {
+    const std::string path = specPath(c, c.args.ptr());
+    GuestAddr aliasFlag = c.args.ptr(), folderFlag = c.args.ptr();
+    struct stat about;
+    if (path.empty() || ::stat(path.c_str(), &about) != 0) return c.ret(uint32_t(kFnfErr));
+    if (aliasFlag) c.mem.write<uint8_t>(aliasFlag, 0);
+    if (folderFlag) c.mem.write<uint8_t>(folderFlag, S_ISDIR(about.st_mode) ? 1 : 0);
+    c.ret(0);
+}
 
 // OSStatus ATSFontActivateFromFileSpecification(const FSSpec *, ATSFontContext, ATSFontFormat,
 //                                               ATSFontFilter, OptionBits, ATSFontContainerRef *):
@@ -2521,6 +2531,20 @@ B32_THUNK(_FSResolveAlias) {
 // OSErr FSResolveAliasWithMountFlags(from, alias, target, wasChanged, unsigned long mountFlags): the same, with nothing to mount
 // (DiskCatalogMaker).
 B32_THUNK(_FSResolveAliasWithMountFlags) { thunk__FSResolveAlias(c); }
+// OSErr MatchAlias(const FSSpec *fromFile, unsigned long rules, AliasHandle, short *count, FSSpecArrayPtr list, Boolean *needsUpdate,
+// AliasFilterUPP, void *): the one file the alias resolves to, where the program gives room for more (Name Validator).
+B32_THUNK(_MatchAlias) {
+    GuestAddr from = c.args.ptr();
+    c.args.u32();
+    GuestAddr alias = c.args.ptr(), count = c.args.ptr(), list = c.args.ptr(), needsUpdate = c.args.ptr();
+    const std::string found = alias ? resolveAliasPath(c, from ? specPath(c, from) : "", c.mem.read<uint32_t>(alias)) : "";
+    if (needsUpdate) c.mem.write<uint8_t>(needsUpdate, 0);
+    const bool room = count && c.mem.read<int16_t>(count) > 0;
+    if (count) c.mem.write<int16_t>(count, found.empty() || !room ? 0 : 1);
+    if (found.empty()) return c.ret(uint32_t(kFnfErr));
+    if (room && list) b32::appkit::writeFileSpec(c, list, found);
+    c.ret(0);
+}
 // OSErr NewAlias(const FSSpec *fromFile, const FSSpec *target, AliasHandle *): a version 2 record (see ResolveAlias)
 // that names the target and holds its POSIX path (tag 18), its relative levels unknown (0xFFFF), so ResolveAlias
 // finds it by the path. Big-endian, as the record is on disk.

@@ -115,6 +115,13 @@
 - (void)play:(id)sender { [movie_ performSelector:@selector(play)]; }
 - (void)pause:(id)sender { [movie_ performSelector:@selector(stop)]; }
 - (void)gotoBeginning:(id)sender { [movie_ performSelector:@selector(gotoBeginning)]; }
+- (void)gotoEnd:(id)sender { if ([movie_ respondsToSelector:@selector(gotoEnd)]) [movie_ performSelector:@selector(gotoEnd)]; }
+- (void)stepForward:(id)sender { [movie_ performSelector:NSSelectorFromString(@"stepForward")]; }
+- (void)stepBackward:(id)sender { [movie_ performSelector:NSSelectorFromString(@"stepBackward")]; }
+- (NSRect)movieBounds { return self.bounds; }
+- (NSRect)movieControllerBounds { return NSZeroRect; }
+- (float)controllerBarHeight { return 0; }
+- (NSColor *)fillColor { return NSColor.blackColor; }
 - (BOOL)preservesAspectRatio { return preservesAspectRatio_; }
 - (void)setPreservesAspectRatio:(BOOL)preserves {
     preservesAspectRatio_ = preserves;

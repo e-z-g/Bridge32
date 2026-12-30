@@ -166,6 +166,15 @@ std::unordered_map<GuestAddr, VisualContext *> visualContexts;  // under moviesL
 // -[QTMovie quickTimeMovie]'s handles: the AVPlayer of the QTMovie behind each (nil for a movie that is sound only).
 std::unordered_map<GuestAddr, AVPlayer *> qtMoviePlayers;  // under moviesLock
 
+// The AVPlayer of a QTMovie whose -quickTimeMovie a call of the Movie Toolbox is given, nil for any other movie.
+AVPlayer *videoPlayerOf(GuestAddr movie) {
+    std::lock_guard guard(moviesLock);
+    auto it = qtMoviePlayers.find(movie);
+    return it == qtMoviePlayers.end() ? nil : it->second;
+}
+uint32_t inMovieScale(CMTime t) {
+    return CMTIME_IS_NUMERIC(t) ? uint32_t(std::max<int64_t>(CMTimeConvertScale(t, int32_t(kTimeScale), kCMTimeRoundingMethod_RoundHalfAwayFromZero).value, 0)) : 0;
+}
 AVAudioPlayer *playerOf(GuestAddr movie) {
     std::lock_guard guard(moviesLock);
     auto it = movies.find(movie);
@@ -491,6 +500,7 @@ B32_THUNK(_DisposeMovie) { disposeMovie(c.heap, c.args.ptr()); }
 B32_THUNK(_GetMovieDuration) {
     GuestAddr movie = c.args.ptr();
     if (MoviePicture *p = pictureOf(movie)) return c.ret(uint32_t(p->duration * kTimeScale));
+    if (AVPlayer *video = videoPlayerOf(movie)) return c.ret(inMovieScale(video.currentItem.asset.duration));
     AVAudioPlayer *player = playerOf(movie);
     c.ret(player ? uint32_t(player.duration * kTimeScale) : 0);
 }
@@ -500,7 +510,9 @@ B32_THUNK(_GetMovieTime) {
     AVAudioPlayer *player = playerOf(movie);
     MoviePicture *picture = pictureOf(movie);
     GuestAddr record = c.args.ptr();
+    AVPlayer *video = videoPlayerOf(movie);  // NicePlayer's clock and slider
     uint32_t now = picture ? uint32_t(std::min(picture->now(), picture->duration) * kTimeScale)
+                   : video ? std::min(inMovieScale(video.currentTime), inMovieScale(video.currentItem.asset.duration))
                            : player ? uint32_t(player.currentTime * kTimeScale) : 0;
     if (record) {
         c.mem.write<uint64_t>(record, now);
@@ -534,6 +546,7 @@ B32_THUNK(_GetMoviePreferredRate) {
 B32_THUNK(_GoToBeginningOfMovie) {
     GuestAddr movie = c.args.ptr();
     if (AVAudioPlayer *player = playerOf(movie)) player.currentTime = 0;
+    [videoPlayerOf(movie) seekToTime:kCMTimeZero];
     if (MoviePicture *p = pictureOf(movie)) {
         p->offset = 0;
         p->startedAt = NSProcessInfo.processInfo.systemUptime;
@@ -673,6 +686,7 @@ B32_THUNK(_StartMovie) {
         p->startedAt = NSProcessInfo.processInfo.systemUptime;
         p->running = true;
     }
+    [videoPlayerOf(movie) play];
     if (AVAudioPlayer *player = playerOf(movie)) {
         [player play];
         std::lock_guard guard(moviesLock);
@@ -685,6 +699,7 @@ B32_THUNK(_StopMovie) {
         p->offset = p->now();
         p->running = false;
     }
+    [videoPlayerOf(movie) pause];
     if (AVAudioPlayer *player = playerOf(movie)) {
         [player pause];
         std::lock_guard guard(moviesLock);
@@ -703,7 +718,7 @@ B32_THUNK(_GetMovieRate) {
     GuestAddr movie = c.args.ptr();
     MoviePicture *p = pictureOf(movie);
     AVAudioPlayer *player = playerOf(movie);
-    c.ret(p && p->running ? 0x10000 : player.playing ? 0x10000 : 0);
+    c.ret(p && p->running ? 0x10000 : player.playing ? 0x10000 : uint32_t(int32_t(videoPlayerOf(movie).rate * 0x10000)));
 }
 // short GetMoviesError(void): the last call's result is what each call returned.
 B32_THUNK(_GetMoviesError) { c.ret(0); }
@@ -1320,6 +1335,42 @@ B32_THUNK(_GetMovieBox) {
     MoviePicture *p = pictureOf(movie);
     for (int i = 0; i < 4 && box; i++) c.mem.write<int16_t>(box + 2 * i, p ? p->box[i] : 0);
 }
+// void GetMovieNaturalBoundsRect(Movie, Rect *): the size its pictures have, from the top left; a QTMovie's too (NicePlayer).
+B32_THUNK(_GetMovieNaturalBoundsRect) {
+    const GuestAddr movie = c.args.ptr(), box = c.args.ptr();
+    CGSize size = CGSizeZero;
+    if (MoviePicture *p = pictureOf(movie)) size = CGSizeMake(p->width, p->height);
+    else {
+        std::lock_guard guard(moviesLock);
+        if (auto it = qtMoviePlayers.find(movie); it != qtMoviePlayers.end())
+            if (AVAssetTrack *track = [it->second.currentItem.asset tracksWithMediaType:AVMediaTypeVideo].firstObject)
+                size = CGSizeApplyAffineTransform(track.naturalSize, track.preferredTransform);
+    }
+    const int16_t fields[4] = {0, 0, int16_t(std::abs(size.height)), int16_t(std::abs(size.width))};
+    if (box) c.mem.writeArray<int16_t>(box, fields, 4);
+}
+// void SetMovieTimeValue(Movie, TimeValue): the movie's time, in its scale.
+B32_THUNK(_SetMovieTimeValue) {
+    const GuestAddr movie = c.args.ptr();
+    const int32_t value = c.args.i32();
+    if (AVAudioPlayer *player = playerOf(movie)) player.currentTime = value / kTimeScale;
+    if (MoviePicture *p = pictureOf(movie)) {
+        p->offset = value / kTimeScale;
+        p->startedAt = NSProcessInfo.processInfo.systemUptime;
+        return;
+    }
+    std::lock_guard guard(moviesLock);
+    if (auto it = qtMoviePlayers.find(movie); it != qtMoviePlayers.end())
+        [it->second seekToTime:CMTimeMake(value, int32_t(kTimeScale)) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+}
+// void GetMediaSampleDescription(Media, long index, SampleDescriptionHandle): the handle stays empty, and OSStatus
+// ICMImageDescriptionGetProperty(ImageDescriptionHandle, class, ID, size, void *, ByteCount *) then has no property to give.
+B32_THUNK(_GetMediaSampleDescription) {}
+B32_THUNK(_ICMImageDescriptionGetProperty) {
+    for (int i = 0; i < 5; i++) c.args.u32();
+    if (GuestAddr used = c.args.ptr()) c.mem.write<uint32_t>(used, 0);
+    c.ret(uint32_t(int32_t(-2195)));  // kQTPropertyNotSupportedErr
+}
 B32_THUNK(_SetMovieBox) {
     GuestAddr movie = c.args.ptr();
     GuestAddr box = c.args.ptr();
@@ -1483,7 +1534,20 @@ extern "C" Boolean CFLocaleGetLanguageRegionEncodingForLocaleIdentifier(CFString
         return 0;
     return kMediaLanguageToken | uint16_t(code);
 }
-- (id)attributeForKey:(NSString *)key { return nil; }
+- (id)attributeForKey:(NSString *)key {
+    if ([key isEqualToString:@"QTTrackDisplayNameAttribute"])
+        return [track_.assetTrack.mediaType isEqualToString:AVMediaTypeVideo] ? @"Video Track" : @"Sound Track";
+    if ([key isEqualToString:@"QTTrackMediaTypeAttribute"]) return track_.assetTrack.mediaType ?: AVMediaTypeAudio;
+    if ([key isEqualToString:@"QTTrackEnabledAttribute"]) return @(enabled_);
+    return nil;
+}
+- (NSDictionary *)trackAttributes {
+    NSMutableDictionary *all = [NSMutableDictionary dictionary];
+    for (NSString *key in @[@"QTTrackDisplayNameAttribute", @"QTTrackMediaTypeAttribute", @"QTTrackEnabledAttribute"]) all[key] = [self attributeForKey:key];
+    return all;
+}
+- (NSDictionary *)mediaAttributes { return @{}; }
+- (id)track { return self; }  // the track stands for its media too
 @end
 // short GetMediaLanguage(Media): the language a QTTrack's quickTimeMedia token holds, English (0) for any other.
 B32_THUNK(_GetMediaLanguage) {
@@ -1768,6 +1832,31 @@ B32_THUNK(_GetMediaLanguage) {
         if (id value = [self attributeForKey:key]) all[key] = value;
     return all;
 }
+// Chapters (QTMovie.h, 10.5): a movie has none here (NicePlayer asks each movie it opens).
+- (BOOL)hasChapters { return NO; }
+- (NSInteger)chapterCount { return 0; }
+- (NSArray *)chapters { return @[]; }
+- (NSArray *)chapterList { return @[]; }  // private, and NicePlayer's way to them
+- (NSInteger)currentChapterIndex { return 0; }
+- (B32QTTime)maxTimeLoaded { return [self duration]; }
+- (NSInteger)chapterIndexForTime:(B32QTTime)time { return 0; }
+- (B32QTTime)startTimeOfChapter:(NSInteger)index { return b32QTTime(0, int32_t(kTimeScale)); }
+- (void)setMovieAttributes:(NSDictionary *)attributes {
+    for (NSString *key in attributes) [self setAttribute:attributes[key] forKey:key];
+}
+// The picture paused at the next frame, or the one before.
+- (void)b32Step:(int)by {
+    AVAsset *asset = video_.currentItem.asset;
+    if (!asset) return;
+    [video_ pause];
+    const std::vector<int32_t> &starts = sampleTimes(asset).starts;
+    const int32_t now = int32_t(CMTimeConvertScale(video_.currentTime, int32_t(kTimeScale), kCMTimeRoundingMethod_RoundHalfAwayFromZero).value);
+    auto at = by > 0 ? std::upper_bound(starts.begin(), starts.end(), now) : std::lower_bound(starts.begin(), starts.end(), now);
+    if (by > 0 ? at == starts.end() : at == starts.begin()) return;
+    [self setCurrentTime:b32QTTime(by > 0 ? *at : *(at - 1), int32_t(kTimeScale))];
+}
+- (void)stepForward { [self b32Step:1]; }
+- (void)stepBackward { [self b32Step:-1]; }
 // A movie to be made, frame by frame: none is made here, which a program reports (zonMotion).
 - (id)initToWritableData:(id)data error:(NSError **)error {
     if (error) *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:-50 userInfo:nil];

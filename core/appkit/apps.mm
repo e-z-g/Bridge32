@@ -213,6 +213,8 @@ B32_THUNK(_CFAbsoluteTimeGetGregorianDate) {
 
 // --- AppKit's functions -------------------------------------------------------------------------
 
+// OSErr KillProcess(const ProcessSerialNumber *): procNotFound; another program is never ended from here.
+B32_THUNK(_KillProcess) { c.ret(uint32_t(int32_t(-600))); }
 B32_THUNK(_NSUpdateDynamicServices) {}
 // BOOL NSPerformService(NSString *item, NSPasteboard *)
 B32_THUNK(_NSPerformService) {

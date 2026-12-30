@@ -111,6 +111,8 @@ NSImage *b32::appkit::iconImageSized(GuestAddr ref, double size) {
     return image;
 }
 
+// Boolean IsIconRefMaskEmpty(IconRef): whether an icon has nothing to show.
+B32_THUNK(_IsIconRefMaskEmpty) { c.ret(b32::appkit::iconImage(c.args.ptr()) ? 0 : 1); }
 // OSErr GetIconRef(SInt16 vRefNum, OSType creator, OSType type, IconRef *): one the program registered, else the system's for the
 // type ('fldr', 'APPL', 'docu', a file's type).
 B32_THUNK(_GetIconRef) {

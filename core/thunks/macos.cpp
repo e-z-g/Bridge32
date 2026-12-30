@@ -1940,6 +1940,7 @@ bool turnsTaken = false;    // the Thread Manager is in use: the turn is passed
 uint32_t turnHolder = 0;    // ThreadID holding the turn, 0 for none
 uint64_t turnsGiven = 0;    // how many times the turn was taken, for a yield to see that another had it
 uint32_t turnWaiters = 0;
+uint32_t turnTarget = 0;    // the ThreadID that YieldToThread gives the turn to, until it has it
 
 uint32_t currentThreadIdLocked() {
     GuestAddr self = startedGuestThread();
@@ -1970,8 +1971,9 @@ template <typename Pred> void waitForTurn(std::unique_lock<std::mutex> &guard, P
 }
 void takeTurn(std::unique_lock<std::mutex> &guard, uint32_t id) {
     turnWaiters++;
-    waitForTurn(guard, [&] { return turnHolder == 0 && mayRun(id); });
+    waitForTurn(guard, [&] { return turnHolder == 0 && mayRun(id) && (!turnTarget || turnTarget == id || !mayRun(turnTarget)); });
     turnWaiters--;
+    turnTarget = 0;
     turnHolder = id;
     turnsGiven++;
 }
@@ -2000,7 +2002,9 @@ void callSwitcher(uint32_t id, bool in) {
     }
     if (Cpu *cpu = proc ? Runtime::currentCpu() : nullptr) cpu->call(proc, {id, param});
 }
-void yieldHere() {
+// YieldToThread gives the turn to one thread, and does no more: REALbasic yields so until its next thread runs, and an event handled
+// on the application's thread meanwhile was in the wrong thread for its stack check (Name Validator's StackOverflowException).
+void yieldHere(uint32_t to = 0) {
     runDeferredHere();  // completions of this thread's asynchronous calls, while it still holds the turn
     uint32_t self;
     bool holds;
@@ -2015,6 +2019,7 @@ void yieldHere() {
         uint32_t id = currentThreadIdLocked();
         if (turnsTaken && turnHolder == id) {
             uint64_t before = turnsGiven;
+            turnTarget = to != id && to != kCurrentThreadID && mayRun(to) ? to : 0;
             giveTurn(id);
             waitForTurn(guard, [&] { return turnsGiven != before || turnWaiters == 0; });
             takeTurn(guard, id);
@@ -2024,7 +2029,7 @@ void yieldHere() {
         }
     }
     if (holds) callSwitcher(self, true);
-    if (!pthread_main_np()) return;
+    if (!pthread_main_np() || (to && holds)) return;
     static std::chrono::steady_clock::time_point last;
     auto now = std::chrono::steady_clock::now();
     if (now - last < std::chrono::milliseconds(5)) return;
@@ -2227,8 +2232,7 @@ B32_THUNK(_YieldToAnyThread) {
     c.ret(0);
 }
 B32_THUNK(_YieldToThread) {
-    c.args.u32();
-    yieldHere();
+    yieldHere(c.args.u32());
     c.ret(0);
 }
 // OSErr GetCurrentThread(ThreadID *)

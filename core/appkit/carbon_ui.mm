@@ -3357,6 +3357,27 @@ B32_THUNK(_CopyWindowTitleAsCFString) {
     if (out) c.mem.write<uint32_t>(out, bridge(c).toGuest([(w ? w->window.title : @"") copy]));
     c.ret(w ? 0 : uint32_t(-5600));  // errInvalidWindowRef
 }
+// OSStatus SetWindowAlternateTitle(WindowRef, CFStringRef), CopyWindowAlternateTitle(WindowRef, CFStringRef *): the title for the
+// Window menu and the Dock, NULL when there is none (Name Validator).
+namespace { char alternateTitleKey; }
+// OSStatus EnableSecureEventInput(void), DisableSecureEventInput(void): the keyboard stays shared (NicePlayer in full screen).
+B32_THUNK(_EnableSecureEventInput) { c.ret(0); }
+B32_THUNK(_DisableSecureEventInput) { c.ret(0); }
+B32_THUNK(_SetWindowAlternateTitle) {
+    CWindow *w = windowOf(c.args.ptr());
+    NSString *title = object(c);
+    if (!w) return c.ret(uint32_t(-5600));  // errInvalidWindowRef
+    objc_setAssociatedObject(w->window, &alternateTitleKey, title, OBJC_ASSOCIATION_COPY);
+    c.ret(0);
+}
+B32_THUNK(_CopyWindowAlternateTitle) {
+    CWindow *w = windowOf(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    if (!w) return c.ret(uint32_t(-5600));
+    NSString *title = objc_getAssociatedObject(w->window, &alternateTitleKey);
+    if (out) c.mem.write<uint32_t>(out, title ? bridge(c).toGuest([title copy]) : 0);
+    c.ret(0);
+}
 // OSStatus GetWindowRegion(WindowRef, WindowRegionCode, RgnHandle ioWinRgn) (MacWindows.h; it was taken as a Rect *,
 // and the rect written over the region's master pointer): the update region (kWindowUpdateRgn 34) as kept, else the
 // content's rect in global coordinates (kWindowContentRgn 33, kWindowGlobalPortRgn 40 and the rest), with the title

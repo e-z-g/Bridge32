@@ -2267,6 +2267,9 @@ void drawIntoStore(NSView *view, ViewStore &store, NSRect rect) {
     CGContextSaveGState(store.bitmap);
     storeTransform(view, store);
     CGContextClipToRect(store.bitmap, rect);
+    // What is under a view that is not opaque was drawn again before it, over the view's last drawing (the knob of NicePlayer's slider
+    // stayed at each place it had been).
+    if (!view.opaque) CGContextClearRect(store.bitmap, rect);
     callDrawRect(view, drawRect, rect);
     CGContextRestoreGState(store.bitmap);
     [NSGraphicsContext restoreGraphicsState];
