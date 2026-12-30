@@ -612,6 +612,62 @@ SendPlan *sendPlan(Bridge &bridge, Class cls, GuestAddr sel) {
 }
 }  // namespace
 
+namespace {
+// How many values the pointer in argument i of a host method has at it, where it is not one. The host's method reads or writes that many,
+// in a buffer made here: with room for one, a curve's three points from -[NSBezierPath elementAtIndex:associatedPoints:] went over
+// the host's memory (ProVoc, stopped later by malloc), and -setLineDash:count:phase: read a dash's second length from nowhere.
+// A keyword "count:", "length:" or "maxCount:" after the pointer gives the number. The rest are the methods of AppKit and Foundation
+// whose headers say it otherwise. args has just read argument i.
+size_t pointerElements(const char *name, id receiver, const Signature &sig, size_t i, const Args &args, const std::vector<std::vector<uint8_t>> &storage) {
+    // The first word of a later argument, or its second.
+    auto later = [&](size_t which, bool second = false) -> uint32_t {
+        Args ahead = args;
+        for (size_t k = i + 1; k < which; k++)
+            for (uint32_t w = wordsFor(sig.args[k].guestSize()); w; w--) ahead.u32();
+        const uint32_t first = ahead.u32();
+        return second ? ahead.u32() : first;
+    };
+    auto limited = [](size_t n) { return std::clamp<size_t>(n, 1, 1 << 22); };
+    auto is = [&](const char *selector, size_t at) { return i == at && !std::strcmp(name, selector); };
+    if (is("elementAtIndex:associatedPoints:", 3) || is("setAssociatedPoints:atIndex:", 2)) return 3;
+    if (is("fontWithName:matrix:", 3)) return 6;
+    if (is("getRectsExposedDuringLiveResize:count:", 2)) return 4;
+    if (is("getAdvancements:forGlyphs:count:", 2) || is("getBoundingRects:forGlyphs:count:", 2) ||
+        is("setLocations:startingGlyphIndexes:count:forGlyphRange:", 2))
+        return limited(later(4));
+    if (is("removeObjectsFromIndices:numIndices:", 2)) return limited(later(3));
+    if (is("getLineDash:count:phase:", 2)) {
+        NSInteger count = 0;
+        reinterpret_cast<void (*)(id, SEL, CGFloat *, NSInteger *, CGFloat *)>(objc_msgSend)(receiver, sel_registerName(name), nullptr, &count, nullptr);
+        return limited(size_t(count));
+    }
+    if (is("getIndexes:", 2) && [receiver isKindOfClass:[NSIndexPath class]]) return limited([(NSIndexPath *)receiver length]);
+    if (is("initWithColors:atLocations:colorSpace:", 3)) {
+        id colors = nil;
+        std::memcpy((void *)&colors, storage[2].data(), sizeof colors);
+        return limited([colors count]);
+    }
+    if (is("setLocation:withAdvancements:forStartOfGlyphRange:", 3)) return limited(later(4, true));
+    if (i == 4 && !std::strncmp(name, "getGlyphsInRange:glyphs:characterIndexes:", 41)) {
+        NSRange range;
+        std::memcpy(&range, storage[2].data(), sizeof range);
+        return limited(range.length + 1);
+    }
+    if ((i == 5 || i == 6) && !std::strcmp(name, "getLineFragmentInsertionPointsForCharacterAtIndex:alternatePositions:inDisplayOrder:positions:characterIndexes:")) {
+        NSUInteger at;
+        std::memcpy(&at, storage[2].data(), sizeof at);
+        return limited(reinterpret_cast<NSUInteger (*)(id, SEL, NSUInteger, BOOL, BOOL, CGFloat *, NSUInteger *)>(objc_msgSend)(
+            receiver, sel_registerName(name), at, storage[3][0] != 0, storage[4][0] != 0, nullptr, nullptr));
+    }
+    if (i + 1 >= sig.args.size() || !std::strchr("iIlLqQsS", sig.args[i + 1].code)) return 1;
+    const char *keyword = name;
+    for (size_t k = 2; keyword && k <= i; k++) keyword = std::strchr(keyword, ':') ? std::strchr(keyword, ':') + 1 : nullptr;
+    if (!keyword) return 1;
+    for (const char *counting : {"count:", "length:", "maxCount:"})
+        if (!std::strncmp(keyword, counting, std::strlen(counting))) return limited(later(i + 1));
+    return 1;
+}
+}  // namespace
 void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo *superInfo, bool stret, IMP direct) {
     GuestMemory &mem = rt_.mem();
     id recv = toHost(receiver);
@@ -736,6 +792,7 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
         const Type *type;
         GuestAddr guest;
         uint8_t *host;
+        size_t count;
     };
     std::vector<OutParam> outParams;
     std::vector<std::vector<uint8_t>> outStorage;
@@ -780,13 +837,16 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
             GuestAddr p = gload<uint32_t>(bytes);
             uint8_t *temp = nullptr;
             if (p) {
-                outStorage.emplace_back(std::max<size_t>(t.pointee->hostSize(), 8));
+                const size_t count = pointerElements(name, recv, sig, i, args, storage);
+                const size_t hostSize = t.pointee->hostSize(), guestSize = t.pointee->guestSize();
+                outStorage.emplace_back(std::max<size_t>(hostSize * count, 8));
                 temp = outStorage.back().data();
                 // Object out-params (NSError **) are outputs only, their slots often left unset, unless the
                 // method's types mark them inout: -validateValue:forKey:error:'s value, which Boxer passes set and
                 // then stores (as nil, Nam's frameskip, and the exception for it ended its DOS session).
-                if (!t.pointee->isObject() || t.inout) toHostValue(*t.pointee, mem.ptr<uint8_t>(p), temp);
-                outParams.push_back({t.pointee.get(), p, temp});
+                if (!t.pointee->isObject() || t.inout)
+                    for (size_t k = 0; k < count; k++) toHostValue(*t.pointee, mem.ptr<uint8_t>(p + uint32_t(k * guestSize)), temp + k * hostSize);
+                outParams.push_back({t.pointee.get(), p, temp, count});
             }
             std::memcpy(storage[i].data(), &temp, sizeof temp);
         } else {
@@ -889,7 +949,9 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
 afterCall:
 #endif
 
-    for (const auto &out : outParams) toGuestValue(*out.type, out.host, mem.ptr<uint8_t>(out.guest));
+    for (const auto &out : outParams)
+        for (size_t k = 0; k < out.count; k++)
+            toGuestValue(*out.type, out.host + k * out.type->hostSize(), mem.ptr<uint8_t>(out.guest + uint32_t(k * out.type->guestSize())));
 
     const Type &r = sig.ret;
     if (r.code == 'v') return;
