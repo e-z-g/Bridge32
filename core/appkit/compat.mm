@@ -2,6 +2,9 @@
 // exist here under their own names, since a nib looks its classes up by name
 // on the host, and stand in as views and objects that show nothing.
 
+#include "core/Log.h"
+
+#import <objc/objc-exception.h>
 #import <AppKit/AppKit.h>
 #include <objc/runtime.h>
 #import <AVFoundation/AVFoundation.h>
@@ -87,9 +90,37 @@
     BOOL preservesAspectRatio_;
     id delegate_;
     NSColor *fillColor_;
+    BOOL controllerHidden_;  // the program asked for no controller, and the keys do nothing then
 }
 @end
 @implementation QTMovieView
+// What a nib stores of the view (its keys as Interface Builder 3 wrote them, in QTAmateur's MyDocument.nib).
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    if ((self = [super initWithCoder:coder]) && coder.allowsKeyedCoding) {
+        // Number objects, not plain booleans.
+        id visible = [coder decodeObjectForKey:@"kCoderControllerVisible"], preserves = [coder decodeObjectForKey:@"kCoderPreservesAspectRatio"];
+        if ([visible respondsToSelector:@selector(boolValue)]) controllerHidden_ = ![visible boolValue];
+        if ([preserves respondsToSelector:@selector(boolValue)]) preservesAspectRatio_ = [preserves boolValue];
+    }
+    return self;
+}
+// The controller's keys, which work with no bar shown (QuickTime's documentation of media skins: "The space bar starts and stops a linear movie"; What's New in QuickTime 5: the left
+// and right arrow keys step). QTAmateur has no other way to start a movie here.
+- (BOOL)acceptsFirstResponder { return !controllerHidden_ && movie_; }
+- (void)keyDown:(NSEvent *)event {
+    const unichar key = event.charactersIgnoringModifiers.length ? [event.charactersIgnoringModifiers characterAtIndex:0] : 0;
+    if (controllerHidden_ || !movie_) return [super keyDown:event];
+    if (key == ' ') {
+        if ([[movie_ valueForKey:@"rate"] floatValue] != 0) [self pause:self];
+        else [self play:self];
+    } else if (key == NSRightArrowFunctionKey && [movie_ respondsToSelector:NSSelectorFromString(@"stepForward")]) {
+        [self stepForward:self];
+    } else if (key == NSLeftArrowFunctionKey && [movie_ respondsToSelector:NSSelectorFromString(@"stepBackward")]) {
+        [self stepBackward:self];
+    } else {
+        [super keyDown:event];
+    }
+}
 - (void)dealloc {
     [playerLayer_ removeFromSuperlayer];
     [playerLayer_ release];
@@ -131,7 +162,7 @@
     playerLayer_.videoGravity = preserves ? AVLayerVideoGravityResizeAspect : AVLayerVideoGravityResize;
 }
 - (BOOL)isControllerVisible { return NO; }
-- (void)setControllerVisible:(BOOL)visible {}
+- (void)setControllerVisible:(BOOL)visible { controllerHidden_ = !visible; }
 - (BOOL)isEditable { return NO; }
 - (void)setEditable:(BOOL)editable {}
 - (void)setFillColor:(NSColor *)color {
@@ -171,6 +202,40 @@
 - (BOOL)isTranslateButtonVisible { return NO; }
 - (BOOL)isVolumeButtonVisible { return NO; }
 - (BOOL)areZoomButtonsVisible { return NO; }
+@end
+
+// B32_TRACE_THROWN=1 logs each Objective-C exception as it is raised, those that AppKit catches itself among them (a nib that cannot be read).
+namespace {
+objc_exception_preprocessor nextPreprocessor = nullptr;
+[[maybe_unused]] const bool exceptionsTraced = [] {
+    if (!getenv("B32_TRACE_THROWN")) return false;
+    nextPreprocessor = objc_setExceptionPreprocessor([](id exception) -> id {
+        if ([exception isKindOfClass:NSException.class])
+            b32::log("exception raised: %s: %s", ((NSException *)exception).name.UTF8String, ((NSException *)exception).reason.UTF8String);
+        return nextPreprocessor ? nextPreprocessor(exception) : exception;
+    });
+    return true;
+}();
+}  // namespace
+
+// The views inside a QTMovieView, which a nib of Interface Builder 3 stores with it. They show nothing and leave the mouse to the movie view. Without the classes the nib could
+// not be read, and QTAmateur's documents had no window.
+@interface B32QTInnerView : NSView
+@end
+@implementation B32QTInnerView
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    if ((self = [super initWithCoder:coder])) self.hidden = YES;
+    return self;
+}
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+@end
+@interface QTMovieContentView : B32QTInnerView
+@end
+@implementation QTMovieContentView
+@end
+@interface QTMovieControllerView : B32QTInnerView
+@end
+@implementation QTMovieControllerView
 @end
 
 // Today's AppKit follows the application's mainWindow by key-value observing as a document is made. A delegate whose

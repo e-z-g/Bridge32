@@ -124,6 +124,19 @@ void shadowSetValueForUndefinedKey(id self, SEL _cmd, id value, NSString *key) {
     GuestAddr guestSelf = bridge.toGuest(self);
     ClassInfo *cls = bridge.classOf(guestSelf);
     const GuestIvar *ivar = bridge.ivarForKey(cls, [key UTF8String]);
+    // A number or BOOL field is set from the number object, as KVC unboxes it (nil is left to -setNilValueForKey:). ScopeBox sets the 24 fields of its vectorscope's lines by name.
+    if (ivar && !ivar->type.empty() && [value respondsToSelector:@selector(doubleValue)] && std::strchr("cCBsSiIlLqQfd", ivar->type[0])) {
+        GuestMemory &mem = bridge.runtime().mem();
+        const GuestAddr slot = guestSelf + mem.read<uint32_t>(ivar->offsetVar);
+        switch (ivar->type[0]) {
+        case 'c': case 'C': case 'B': return mem.write<uint8_t>(slot, uint8_t([value intValue]));
+        case 's': case 'S': return mem.write<uint16_t>(slot, uint16_t([value intValue]));
+        case 'i': case 'l': case 'I': case 'L': return mem.write<uint32_t>(slot, uint32_t([value longLongValue]));
+        case 'q': case 'Q': return mem.write<uint64_t>(slot, uint64_t([value longLongValue]));
+        case 'f': return mem.write<float>(slot, [value floatValue]);
+        case 'd': return mem.write<double>(slot, [value doubleValue]);
+        }
+    }
     if (!ivar || ivar->type.empty() || ivar->type[0] != '@') {
         // Not ours: let the first real host superclass raise as usual.
         // The first class above whose method is not this one. The object's class can be KVO's own subclass of a guest

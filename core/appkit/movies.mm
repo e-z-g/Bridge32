@@ -2670,6 +2670,48 @@ B32_THUNK(_CVPixelBufferRetain) {
     c.ret(guest);
 }
 
+// CVBuffer's calls and the pools of pixel buffers (CVBuffer.h, CVPixelBufferPool.h): the host's. A pool's buffer has its pixels outside guest memory, and the guest has the copy
+// that CVPixelBufferGetBaseAddress makes while it is locked. ScopeBox's test patterns come from a pool.
+B32_THUNK(_CVBufferRelease) {
+    if (CVPixelBufferRef buffer = guestPixelBuffer(c)) CFRelease(buffer);
+}
+B32_THUNK(_CVBufferRetain) {
+    const GuestAddr guest = c.args.ptr();
+    if (auto buffer = (CVBufferRef)c.rt.bridge().toHost(guest)) CFRetain(buffer);
+    c.ret(guest);
+}
+B32_THUNK(_CVPixelBufferGetDataSize) {
+    CVPixelBufferRef buffer = guestPixelBuffer(c);
+    c.ret(buffer ? uint32_t(CVPixelBufferGetDataSize(buffer)) : 0);
+}
+B32_THUNK(_CVPixelBufferPoolCreate) {
+    c.args.ptr();
+    auto pool = (CFDictionaryRef)c.rt.bridge().toHost(c.args.ptr());
+    auto buffers = (CFDictionaryRef)c.rt.bridge().toHost(c.args.ptr());
+    const GuestAddr out = c.args.ptr();
+    CVPixelBufferPoolRef made = nullptr;
+    const CVReturn result = CVPixelBufferPoolCreate(nullptr, pool, buffers, &made);
+    if (out) c.mem.write<uint32_t>(out, made ? c.rt.bridge().toGuest((id)made) : 0);
+    c.ret(uint32_t(result));
+}
+B32_THUNK(_CVPixelBufferPoolCreatePixelBuffer) {
+    c.args.ptr();
+    auto pool = (CVPixelBufferPoolRef)c.rt.bridge().toHost(c.args.ptr());
+    const GuestAddr out = c.args.ptr();
+    CVPixelBufferRef made = nullptr;
+    const CVReturn result = pool ? CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &made) : kCVReturnInvalidArgument;
+    if (out) c.mem.write<uint32_t>(out, made ? c.rt.bridge().toGuest((id)made) : 0);
+    c.ret(uint32_t(result));
+}
+B32_THUNK(_CVPixelBufferPoolGetPixelBufferAttributes) {
+    auto pool = (CVPixelBufferPoolRef)c.rt.bridge().toHost(c.args.ptr());
+    CFDictionaryRef attributes = pool ? CVPixelBufferPoolGetPixelBufferAttributes(pool) : nullptr;
+    c.ret(attributes ? c.rt.bridge().toGuest((id)attributes) : 0);
+}
+B32_THUNK(_CVPixelBufferPoolRelease) {
+    if (id pool = c.rt.bridge().toHost(c.args.ptr())) CFRelease((CFTypeRef)pool);
+}
+
 // QuickTime's atom containers, which hold the parameters of its video effects, and its effects: there are none here. A
 // program that finds none draws a transition itself (Runtime Revolution's wipe between pages: Killing Time).
 // OSErr QTNewAtomContainer(QTAtomContainer *), QTInsertChild(...): invalidAtomContainerErr (MacErrors.h).

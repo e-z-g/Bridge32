@@ -954,6 +954,18 @@ B32_THUNK(_AuthorizationExecuteWithPrivileges) {
     log("AuthorizationExecuteWithPrivileges(%s): denied", tool ? tool : "");
     c.ret(uint32_t(int32_t(-60005)));
 }
+// OSStatus AuthorizationMakeExternalForm(AuthorizationRef, AuthorizationExternalForm *) and AuthorizationCreateFromExternalForm(const AuthorizationExternalForm *,
+// AuthorizationRef *): a reference passed to a helper tool with administrator rights. None is passed on (errAuthorizationExternalizeNotAllowed, -60009, and
+// errAuthorizationInternalizeNotAllowed, -60010). Lingon does this as its system tabs open.
+B32_THUNK(_AuthorizationMakeExternalForm) {
+    log("AuthorizationMakeExternalForm: denied");
+    c.ret(uint32_t(-60009));
+}
+B32_THUNK(_AuthorizationCreateFromExternalForm) {
+    c.args.ptr();
+    if (const GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(-60010));
+}
 // OSStatus AuthorizationFree(AuthorizationRef, AuthorizationFlags)
 B32_THUNK(_AuthorizationFree) {
     GuestAddr ref = c.args.ptr();
