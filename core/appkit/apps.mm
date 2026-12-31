@@ -1001,11 +1001,9 @@ B32_THUNK(_CGDataProviderCreateDirectAccess) {
     if (!callbacks) return c.ret(0);
     GuestAddr get = c.mem.read<uint32_t>(callbacks), release = c.mem.read<uint32_t>(callbacks + 4),
               copy = c.mem.read<uint32_t>(callbacks + 8), done = c.mem.read<uint32_t>(callbacks + 12);
+    if (GuestAddr bytes = get ? GuestAddr(c.cpu.call(get, {info})) : 0) return c.ret(guest(c, b32::directProvider(c, info, bytes, size, release, done)));
     NSMutableData *data = [NSMutableData dataWithLength:size];
-    if (GuestAddr bytes = get ? GuestAddr(c.cpu.call(get, {info})) : 0) {
-        std::memcpy(data.mutableBytes, c.mem.ptr<char>(bytes), size);
-        if (release) c.cpu.call(release, {info, bytes});
-    } else if (copy) {
+    if (copy) {
         GuestAddr buffer = c.heap.calloc(1, size);
         c.cpu.call(copy, {info, buffer, 0, size});
         std::memcpy(data.mutableBytes, c.mem.ptr<char>(buffer), size);
@@ -1016,7 +1014,7 @@ B32_THUNK(_CGDataProviderCreateDirectAccess) {
 }
 // CGDataProviderRef CGDataProviderCreateDirect(void *info, off_t size, const CGDataProviderDirectCallbacks *) (10.5): the
 // callbacks { version, getBytePointer, releaseBytePointer, getBytesAtPosition, releaseInfo }, the position an off_t (two
-// words). Read whole at once, as CGDataProviderCreateDirectAccess is above (Opera).
+// words). The memory that getBytePointer gives is used as it is (directProvider), and a provider without it is read whole at once.
 B32_THUNK(_CGDataProviderCreateDirect) {
     GuestAddr info = c.args.ptr();
     uint32_t size = uint32_t(c.args.u64());
@@ -1024,11 +1022,9 @@ B32_THUNK(_CGDataProviderCreateDirect) {
     if (!callbacks) return c.ret(0);
     GuestAddr get = c.mem.read<uint32_t>(callbacks + 4), release = c.mem.read<uint32_t>(callbacks + 8),
               copy = c.mem.read<uint32_t>(callbacks + 12), done = c.mem.read<uint32_t>(callbacks + 16);
+    if (GuestAddr bytes = get ? GuestAddr(c.cpu.call(get, {info})) : 0) return c.ret(guest(c, b32::directProvider(c, info, bytes, size, release, done)));
     NSMutableData *data = [NSMutableData dataWithLength:size];
-    if (GuestAddr bytes = get ? GuestAddr(c.cpu.call(get, {info})) : 0) {
-        std::memcpy(data.mutableBytes, c.mem.ptr<char>(bytes), size);
-        if (release) c.cpu.call(release, {info, bytes});
-    } else if (copy) {
+    if (copy) {
         GuestAddr buffer = c.heap.calloc(1, size);
         c.cpu.call(copy, {info, buffer, 0, 0, size});
         std::memcpy(data.mutableBytes, c.mem.ptr<char>(buffer), size);

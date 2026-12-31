@@ -311,6 +311,7 @@ bool timerSignalDue();
 // A shell command for the host's shell: as given, unless its first word names a program for the
 // guest's CPU, which then runs in a copy of the launcher (spawn.cpp, Mac guests).
 std::string hostShellCommand(const std::string &command);
+struct CGDataProvider *directProvider(Call &c, GuestAddr info, GuestAddr bytes, uint32_t size, GuestAddr releaseBytes, GuestAddr releaseInfo);  // coregraphics.mm
 bool isCompanionFile(int folder, const char *name);  // "._name" beside its file, in an open folder (libsystem.cpp)
 void noteHostDescriptors();     // the files that Bridge32 has open as the program starts, which the program neither sees nor closes (libsystem.cpp)
 bool isHostDescriptor(int fd);

@@ -1023,6 +1023,7 @@ namespace {
 struct ProviderRelease {
     GuestAddr callback, info, data;
     uint32_t size;
+    GuestAddr then = 0;  // and a second call after it, with the info alone
 };
 std::mutex providerReleasesLock;
 std::vector<ProviderRelease> providerReleases;
@@ -1042,7 +1043,18 @@ void b32::appkit::releaseProviderData(Call &c) {
         if (providerReleases.empty()) return;
         due.swap(providerReleases);
     }
-    for (const ProviderRelease &r : due) c.cpu.call(r.callback, {r.info, r.data, r.size});
+    for (const ProviderRelease &r : due) {
+        if (r.callback) c.cpu.call(r.callback, {r.info, r.data, r.size});
+        if (r.then) c.cpu.call(r.then, {r.info});
+    }
+}
+// A provider over the program's memory, for CGDataProviderCreateDirect and CGDataProviderCreateDirectAccess: releaseBytePointer(info, bytes) and
+// releaseInfo(info) are called once the host is done with it. Opera draws its window into such memory for as long as the image lasts. The bytes were copied before
+// this and the callbacks called at once, so it drew into a block it had freed.
+CGDataProviderRef b32::directProvider(Call &c, GuestAddr info, GuestAddr bytes, uint32_t size, GuestAddr releaseBytes, GuestAddr releaseInfo) {
+    b32::appkit::releaseProviderData(c);
+    auto *record = new ProviderRelease{releaseBytes, info, bytes, size, releaseInfo};
+    return CGDataProviderCreateWithData(record, c.mem.ptr<void>(bytes), size, queueProviderRelease);
 }
 B32_THUNK(_CGDataProviderCreateWithData) {
     GuestAddr info = c.args.ptr();

@@ -7910,6 +7910,21 @@ B32_THUNK(_InsertMenuItemTextWithCFString) {
     }
     c.ret(0);
 }
+// OSStatus CopyMenuItems(MenuRef source, MenuItemIndex first, ItemCount, MenuRef destination, MenuItemIndex after): copies of the items, with their commands,
+// after that one (0 at the top).
+B32_THUNK(_CopyMenuItems) {
+    CMenu *from = menuOf(c.args.ptr());
+    const uint32_t first = c.args.u32() & 0xffff, count = c.args.u32();
+    CMenu *to = menuOf(c.args.ptr());
+    const uint32_t after = c.args.u32() & 0xffff;
+    if (!from || !to || !first) return c.ret(uint32_t(-50));
+    runOnMainThread(^{
+        NSInteger at = std::min<NSInteger>(after, to->menu.numberOfItems);
+        for (uint32_t i = 0; i < count && first - 1 + i < uint32_t(from->menu.numberOfItems); i++)
+            [to->menu insertItem:[[[from->menu itemAtIndex:first - 1 + i] copy] autorelease] atIndex:at++];
+    });
+    c.ret(0);
+}
 // void AppendMenu(MenuRef, ConstStr255Param data): Mac Roman items separated by ';' or a return. Of the
 // metacharacters, '(' first disables an item; '^', '!', '<' and '/' and the character after each (icon,
 // mark, style, key) are left out. Nanosaur 2 fills its screen-size pop-up this way.
