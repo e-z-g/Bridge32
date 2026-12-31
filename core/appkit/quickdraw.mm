@@ -2085,7 +2085,7 @@ B32_THUNK(_OpenDefaultComponent) {
     uint32_t type = c.args.u32(), subtype = c.args.u32();
     if (GuestAddr music = b32::openMusicComponent(c.rt, type)) return c.ret(music);
     if (type == kOSAComponentType && (subtype == 'ascr' || subtype == 0)) return c.ret(newScriptingComponent(c));
-    if (type == 'scdi') return c.ret(b32::appkit::newCompressionComponent(c));
+    if (type == 'scdi' || type == 'spit') return c.ret(b32::appkit::newCompressionComponent(c));  // 'spit' exports a movie (movieexport.mm)
     if (type != kGraphicsImporterType) {
         log("OpenDefaultComponent: no '%.4s' '%.4s' component", (char *)&type, (char *)&subtype);
         c.ret(0);
@@ -2101,7 +2101,7 @@ B32_THUNK(_OpenADefaultComponent) {
     GuestAddr instance = b32::openMusicComponent(c.rt, type);
     if (!instance && type == kGraphicsImporterType) instance = newImporter(c);
     if (!instance && type == kOSAComponentType && (subtype == 'ascr' || subtype == 0)) instance = newScriptingComponent(c);
-    if (!instance && type == 'scdi') instance = b32::appkit::newCompressionComponent(c);
+    if (!instance && (type == 'scdi' || type == 'spit')) instance = b32::appkit::newCompressionComponent(c);
     if (!instance) log("OpenADefaultComponent: no '%.4s' '%.4s' component", (char *)&type, (char *)&subtype);
     if (out) c.mem.write<uint32_t>(out, instance);
     c.ret(instance ? 0 : uint32_t(-2005));

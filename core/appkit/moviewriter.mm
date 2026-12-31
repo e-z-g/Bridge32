@@ -263,7 +263,7 @@ Bytes description(Call &c, GuestAddr handle, uint32_t type) {
         if (version == 2) {
             words(1);
             if (p + 8 <= size) out.u64(c.mem.read<uint64_t>(at + p)), p += 8;
-            words(7);
+            words(6);  // to 72, and the extensions after them are big-endian already (SoundDescriptionV2)
         }
     } else if (type == 'tmcd') {
         words(4);
@@ -308,8 +308,14 @@ struct Sequence {
     Settings settings;
     GuestAddr description = 0;
 };
+struct SoundSettings {
+    uint32_t type = 'NONE', rate = 44100u << 16, inputRate = 0;  // the rates are UnsignedFixed
+    uint16_t bits = 16, channels = 2;
+    std::vector<uint8_t> codec;
+};
 struct Compressor {
     Settings settings;
+    SoundSettings sound;
     Sequence sequence;
     GuestAddr data = 0;
 };
@@ -389,20 +395,20 @@ Settings settingsOf(uint32_t type, uint32_t quality, int16_t depth) {
     return s;
 }
 
-GuestAddr newMovie(Call &c, const std::string &path) {
+GuestAddr newMovie(b32::GuestHeap &heap, const std::string &path) {
     auto m = std::make_unique<Movie>();
-    m->handle = c.heap.calloc(1, 16);
+    m->handle = heap.calloc(1, 16);
     m->path = path;
     const GuestAddr handle = m->handle;
     std::lock_guard guard(lock);
     movies[handle] = std::move(m);
     return handle;
 }
-int32_t createFile(Call &c, const std::string &path, uint32_t flags, GuestAddr *movie) {
+int32_t createFile(b32::GuestHeap &heap, const std::string &path, uint32_t flags, GuestAddr *movie) {
     if (path.empty()) return -35;  // nsvErr
     // createMovieFileDeleteCurFile is the top bit. With no such flag a file of that name is dupFNErr.
     if (!(flags & 0x80000000u) && access(path.c_str(), F_OK) == 0) return -48;
-    const GuestAddr made = newMovie(c, path);
+    const GuestAddr made = newMovie(heap, path);
     std::lock_guard guard(lock);
     if (!begin(*movieOf(made))) {
         movies.erase(made);
@@ -459,18 +465,39 @@ void setWrittenDimensions(GuestAddr track, int32_t width, int32_t height) {
     std::lock_guard guard(lock);
     if (Track *t = trackOf(track)) t->width = width, t->height = height;
 }
-bool disposeWrittenMovie(Call &c, GuestAddr movie) {
+bool disposeWrittenMovie(GuestHeap &heap, GuestAddr movie) {
     std::lock_guard guard(lock);
     Movie *m = movieOf(movie);
     if (!m) return false;
     if (m->file) std::fclose(m->file);
     if (m->scratch) unlink(m->path.c_str());
-    for (auto &t : m->tracks) tracks.erase(t->handle), c.heap.free(t->handle);
+    for (auto &t : m->tracks) tracks.erase(t->handle), heap.free(t->handle);
     movies.erase(movie);
-    c.heap.free(movie);
+    heap.free(movie);
     return true;
 }
-GuestAddr newWrittenMovie(Call &c) { return newMovie(c, ""); }
+GuestAddr newWrittenMovie(Call &c) { return newMovie(c.heap, ""); }
+GuestAddr newWritableMovie(GuestHeap &heap, const std::string &path) {
+    if (path.empty()) return newMovie(heap, "");
+    GuestAddr movie = 0;
+    createFile(heap, path, 0x80000000u, &movie);
+    return movie;
+}
+std::string finishedMoviePath(GuestAddr movie) {
+    {
+        std::lock_guard guard(lock);
+        if (Movie *m = movieOf(movie)) return finish(*m) ? m->path : std::string();
+    }
+    return movieSourcePath(movie);
+}
+bool flattenMovie(GuestAddr movie, const std::string &path) {
+    const std::string from = finishedMoviePath(movie);
+    if (from.empty() || path.empty()) return false;
+    if (from != path) unlink(path.c_str());
+    const bool done = from == path || copyfile(from.c_str(), path.c_str(), nullptr, COPYFILE_DATA) == 0;
+    log("FlattenMovie to %s: %s", path.c_str(), done ? "written" : "failed");
+    return done;
+}
 int32_t addWrittenSample(Call &c, GuestAddr media, GuestAddr data, uint32_t size, uint32_t duration, int32_t shown, GuestAddr descriptionHandle, uint32_t count,
                          bool sync, int64_t *when) {
     return addSample(c, media, data, size, duration, shown, descriptionHandle, count, sync, when);
@@ -501,7 +528,7 @@ B32_THUNK(_CreateMovieFile) {
     const uint32_t flags = c.args.u32();
     const GuestAddr refOut = c.args.ptr(), out = c.args.ptr();
     GuestAddr movie = 0;
-    const int32_t status = createFile(c, path, flags, &movie);
+    const int32_t status = createFile(c.heap, path, flags, &movie);
     b32::log("CreateMovieFile(%s): %d", path.c_str(), status);
     if (refOut) c.mem.write<int16_t>(refOut, status ? -1 : b32::appkit::newMovieFileRef(path));
     if (out) c.mem.write<uint32_t>(out, movie);
@@ -514,7 +541,7 @@ B32_THUNK(_CreateMovieStorage) {
     const uint32_t flags = c.args.u32();
     const GuestAddr handlerOut = c.args.ptr(), out = c.args.ptr();
     GuestAddr movie = 0;
-    const int32_t status = createFile(c, path, flags, &movie);
+    const int32_t status = createFile(c.heap, path, flags, &movie);
     b32::log("CreateMovieStorage(%s): %d", path.c_str(), status);
     if (handlerOut) c.mem.write<uint32_t>(handlerOut, movie);
     if (out) c.mem.write<uint32_t>(out, movie);
@@ -542,34 +569,19 @@ B32_THUNK(_AddMovieResource) {
 }
 // void FlattenMovie(Movie, long, const FSSpec *, OSType, ScriptCode, long flags, short *resId, ConstStr255Param), and Movie FlattenMovieData(Movie, long, const
 // FSSpec *, OSType, ScriptCode, long flags): the whole movie in one file, which is how both kinds are stored here.
-namespace {
-bool flatten(Call &c, GuestAddr movie, const std::string &path) {
-    std::lock_guard guard(lock);
-    std::string from = b32::appkit::movieSourcePath(movie);
-    if (Movie *m = movieOf(movie)) {
-        if (!finish(*m)) return false;
-        from = m->path;
-    }
-    if (from.empty() || path.empty()) return false;
-    if (from != path) unlink(path.c_str());
-    const bool done = from == path || copyfile(from.c_str(), path.c_str(), nullptr, COPYFILE_DATA) == 0;
-    b32::log("FlattenMovie to %s: %s", path.c_str(), done ? "written" : "failed");
-    return done;
-}
-}  // namespace
 B32_THUNK(_FlattenMovie) {
     const GuestAddr movie = c.args.ptr();
     c.args.u32();
     const std::string path = b32::appkit::specFilePath(c, c.args.ptr());
     c.args.u32(), c.args.u32(), c.args.u32();
     if (GuestAddr id = c.args.ptr()) c.mem.write<int16_t>(id, 128);
-    flatten(c, movie, path);
+    b32::appkit::flattenMovie(movie, path);
 }
 B32_THUNK(_FlattenMovieData) {
     const GuestAddr movie = c.args.ptr();
     c.args.u32();
     const std::string path = b32::appkit::specFilePath(c, c.args.ptr());
-    c.ret(flatten(c, movie, path) ? b32::appkit::openMovieAt(c, path) : 0);
+    c.ret(b32::appkit::flattenMovie(movie, path) ? b32::appkit::openMovieAt(c, path) : 0);
 }
 // Track NewMovieTrack(Movie, Fixed width, Fixed height, short volume). A movie of NewMovie becomes a written one with its first track.
 B32_THUNK(_NewMovieTrack) {
@@ -781,6 +793,17 @@ B32_THUNK(_SCGetInfo) {
         c.mem.write<uint32_t>(info, s.temporal), c.mem.write<int32_t>(info + 4, s.frameRate), c.mem.write<int32_t>(info + 8, s.keyRate);
         return c.ret(0);
     }
+    const SoundSettings &sound = it->second.sound;
+    if (kind == 'ssct') return c.mem.write<uint32_t>(info, sound.type), c.ret(0);
+    if (kind == 'ssrt') return c.mem.write<uint32_t>(info, sound.rate), c.ret(0);
+    if (kind == 'ssir') return c.mem.write<uint32_t>(info, sound.inputRate), c.ret(0);
+    if (kind == 'ssss') return c.mem.write<uint16_t>(info, sound.bits), c.ret(0);
+    if (kind == 'sscc') return c.mem.write<uint16_t>(info, sound.channels), c.ret(0);
+    if (kind == 'cdec') {  // a new handle, the program's to dispose of
+        const GuestAddr handle = sound.codec.empty() ? 0 : b32::appkit::newHandleOfSize(c, uint32_t(sound.codec.size()));
+        if (handle) c.mem.copyIn(c.mem.read<uint32_t>(handle), sound.codec.data(), uint32_t(sound.codec.size()));
+        return c.mem.write<uint32_t>(info, handle), c.ret(0);
+    }
     c.ret(uint32_t(-8971));  // scTypeNotFoundErr
 }
 B32_THUNK(_SCSetInfo) {
@@ -796,6 +819,24 @@ B32_THUNK(_SCSetInfo) {
         if (!s.type) s.type = 'jpeg';
     }
     if (kind == 'tprl' && info) s.temporal = c.mem.read<uint32_t>(info), s.frameRate = c.mem.read<int32_t>(info + 4), s.keyRate = c.mem.read<int32_t>(info + 8);
+    // A sound's: its compressor, rate, input rate, sample size, channels, and the compressor's settings, a Handle.
+    SoundSettings &sound = it->second.sound;
+    if (kind == 'ssct' && info) sound.type = c.mem.read<uint32_t>(info);
+    if (kind == 'ssrt' && info) sound.rate = c.mem.read<uint32_t>(info);
+    if (kind == 'ssir' && info) sound.inputRate = c.mem.read<uint32_t>(info);
+    if (kind == 'ssss' && info) sound.bits = c.mem.read<uint16_t>(info);
+    if (kind == 'sscc' && info) sound.channels = c.mem.read<uint16_t>(info);
+    if (kind == 'cdec' && info) {
+        const GuestAddr handle = c.mem.read<uint32_t>(info), at = handle ? c.mem.read<uint32_t>(handle) : 0;
+        const uint32_t size = at ? b32::appkit::handleSizeOf(c, handle) : 0;
+        sound.codec.assign(size ? c.mem.ptr<uint8_t>(at) : nullptr, size ? c.mem.ptr<uint8_t>(at) + size : nullptr);
+        uint32_t bitRate = 0, channels = 0;
+        double rate = 0;
+        if (b32::appkit::readAudioSettings(sound.codec.data(), sound.codec.size(), bitRate, rate, channels)) {  // they say what the sound is made
+            if (rate && rate < 65536) sound.rate = uint32_t(rate * 65536);
+            if (channels) sound.channels = uint16_t(channels);
+        }
+    }
     c.ret(0);
 }
 B32_THUNK(_SCCompressSequenceBegin) {

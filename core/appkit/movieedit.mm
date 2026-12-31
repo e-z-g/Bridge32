@@ -260,7 +260,7 @@ B32_THUNK(_SetMediaSampleDescription) {
     Bytes b(c.mem.ptr<uint8_t>(d), c.mem.ptr<uint8_t>(d) + size);
     header(c, d, b);
     std::lock_guard guard(lock);
-    changed[media - 8].description = std::move(b);
+    changed[b32::appkit::movieOfTrack(media)].description = std::move(b);
 }
 // OSErr OpenMovieStorage(Handle dataRef, OSType, long flags, DataHandler *): a data handler that UpdateMovieInStorage and CloseMovieStorage
 // are given. The movie has its file here already, so it is only not 0.
@@ -305,15 +305,15 @@ B32_THUNK(_GenerateTrackApertureModeDimensions) {
     const GuestAddr track = c.args.ptr();
     if (track <= 8) return c.ret(uint32_t(kBadParameter));
     std::lock_guard guard(lock);
-    changed[track - 8].sizes = Change::Generated;
+    changed[b32::appkit::movieOfTrack(track)].sizes = Change::Generated;
     c.ret(0);
 }
 B32_THUNK(_RemoveTrackApertureModeDimensions) {
     const GuestAddr track = c.args.ptr();
     if (track <= 8) return c.ret(uint32_t(kBadParameter));
-    const bool has = b32::appkit::movieHasApertureModes(track - 8);
+    const bool has = b32::appkit::movieHasApertureModes(b32::appkit::movieOfTrack(track));
     std::lock_guard guard(lock);
-    if (has || changed.count(track - 8)) changed[track - 8].sizes = has ? Change::Removed : changed[track - 8].sizes;
+    if (has || changed.count(b32::appkit::movieOfTrack(track))) changed[b32::appkit::movieOfTrack(track)].sizes = has ? Change::Removed : changed[b32::appkit::movieOfTrack(track)].sizes;
     c.ret(0);
 }
 // void SetTrackClipRgn(Track, RgnHandle): no track is clipped here (GetTrackClipRgn).

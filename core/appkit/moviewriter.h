@@ -8,6 +8,9 @@
 #include <string>
 #include <vector>
 
+@class AVAsset;
+
+namespace b32 { class GuestHeap; }
 namespace b32::appkit {
 // The handle of a written movie, or of one of its tracks. A track stands for its media too.
 bool isWrittenMovie(GuestAddr movie);
@@ -30,7 +33,23 @@ std::string movieSourcePath(GuestAddr movie);
 bool writeImageDescriptionBytes(Call &c, const std::vector<uint8_t> &bigEndian, GuestAddr handle);
 bool writeImageDescription(Call &c, CMFormatDescriptionRef format, GuestAddr handle);  // imagedescription.mm
 GuestAddr newWrittenMovie(Call &c);  // NewMovie, with no file yet
-bool disposeWrittenMovie(Call &c, GuestAddr movie);
+bool disposeWrittenMovie(GuestHeap &heap, GuestAddr movie);
+GuestAddr newWritableMovie(GuestHeap &heap, const std::string &path);  // one with a new file at the path, or with none yet for ""; 0 if the file cannot be made
+bool flattenMovie(GuestAddr movie, const std::string &path);           // the whole movie in one file
+std::string finishedMoviePath(GuestAddr movie);                        // its file with all that was written, or the one it was opened from
+bool exportMovie(AVAsset *asset, const std::string &to, uint32_t type);  // movieexport.mm: in the kind of file that the path's extension says, or the type
+// soundconverter.mm's: the sound media of a movie from a file with no picture, in its own time scale.
+// A movie's track, and its media, is the movie's address and 8. The sound of a movie that has a picture too is at 12, so the two differ. The
+// addresses are multiples of 16.
+inline bool isSoundOfPicture(GuestAddr track) { return (track & 15) == 12; }
+inline GuestAddr movieOfTrack(GuestAddr track) { return track <= 8 ? 0 : isSoundOfPicture(track) ? track - 12 : track - 8; }
+bool soundMediaTiming(GuestAddr media, int32_t &scale, int32_t &duration);
+uint32_t soundDescriptionCount(GuestAddr media);
+bool describeSoundMedia(Call &c, GuestAddr media, int32_t index, GuestAddr handle);
+void forgetSoundMedia(GuestAddr movie);
+// The average bit rate, the sample rate and the channels in AAC settings, atoms with an 'esds' among them.
+bool readAudioSettings(const uint8_t *settings, size_t size, uint32_t &bitRate, double &rate, uint32_t &channels);
+bool writeSoundDescription(Call &c, CMAudioFormatDescriptionRef format, uint32_t kind, GuestAddr handle);  // imagedescription.mm
 // A sample for a written media: AddMediaSample2's. `when` is its decode time.
 int32_t addWrittenSample(Call &c, GuestAddr media, GuestAddr data, uint32_t size, uint32_t duration, int32_t shown, GuestAddr descriptionHandle, uint32_t count,
                          bool sync, int64_t *when);

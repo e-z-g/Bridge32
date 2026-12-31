@@ -99,11 +99,12 @@ bool hostCallOnMainThread(id recv, const char *name) {
         b32::Runtime &rt = b32::objc::Bridge::shared()->runtime();
         return rt.guestExports("_osx_bootstrap_ok") || rt.guestExports("_osx_event_mutex");
     }();
-    // A list always. AppKit lays it out again as the thread ends, off the main thread, and stops the program with no call left to
-    // make again (ImageShow reloads its list of pictures from the thread that finds them).
-    static Class tableClass = objc_getClass("NSTableView");
+    // A control always. AppKit lays a list out again as the thread ends, off the main thread, and stops the program with no call left to
+    // make again (ImageShow reloads its list of pictures from the thread that finds them). A button changed by another thread while
+    // the main one laid it out crashed there (RealPlayer Converter, as a conversion starts).
+    static Class controlClass = objc_getClass("NSControl");
     if (!wanted && !allegro && !mainThreadAfterRefusal.load())
-        return !pthread_main_np() && tableClass && !object_isClass(recv) && isOfClass(recv, tableClass);
+        return !pthread_main_np() && controlClass && !object_isClass(recv) && isOfClass(recv, controlClass);
 #endif
     static Class windowClass = objc_getClass("NSWindow"), viewClass = objc_getClass("NSView");
     return !pthread_main_np() && windowClass && !object_isClass(recv) &&

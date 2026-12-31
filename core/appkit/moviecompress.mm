@@ -33,7 +33,6 @@ struct Options {
     uint32_t quality = 0x200;
     double frameRate = 0;
     std::unordered_map<uint32_t, std::vector<uint8_t>> others;  // properties kept as given
-    int references = 1;
 };
 struct Encoded {
     CMSampleBufferRef sample = nullptr;
@@ -171,13 +170,29 @@ template <typename T> int32_t giveValue(Call &c, GuestAddr out, uint32_t room, G
 
 }  // namespace
 
+// Compression options are a Core Foundation object, which a program can also retain and release as one (RealPlayer Converter autoreleases
+// them). The program's handle is this object's, and the record goes with it.
+@interface B32CompressionOptions : NSObject {
+  @public
+    GuestAddr handle;
+}
+@end
+@implementation B32CompressionOptions
+- (void)dealloc {
+    {
+        std::lock_guard guard(lock);
+        optionSets.erase(handle);
+    }
+    [super dealloc];
+}
+@end
 // OSStatus ICMCompressionSessionOptionsCreate(CFAllocatorRef, ICMCompressionSessionOptionsRef *), CreateCopy(CFAllocatorRef, original, *), Retain, Release.
 namespace {
 GuestAddr newOptions(Call &c, const Options &from) {
-    const GuestAddr handle = c.heap.calloc(1, 16);
+    B32CompressionOptions *object = [[B32CompressionOptions alloc] init];  // the program's to release
+    const GuestAddr handle = object->handle = c.rt.bridge().toGuest(object);
     std::lock_guard guard(lock);
     optionSets[handle] = std::make_shared<Options>(from);
-    optionSets[handle]->references = 1;
     return handle;
 }
 }  // namespace
@@ -198,13 +213,12 @@ B32_THUNK(_ICMCompressionSessionOptionsCreateCopy) {
 }
 B32_THUNK(_ICMCompressionSessionOptionsRetain) {
     const GuestAddr handle = c.args.ptr();
-    if (auto o = find(optionSets, handle)) o->references++;
+    if (find(optionSets, handle)) [c.rt.bridge().toHost(handle) retain];
     c.ret(handle);
 }
 B32_THUNK(_ICMCompressionSessionOptionsRelease) {
     const GuestAddr handle = c.args.ptr();
-    std::lock_guard guard(lock);
-    if (auto o = find(optionSets, handle); o && --o->references == 0) optionSets.erase(handle), c.heap.free(handle);
+    if (find(optionSets, handle)) [c.rt.bridge().toHost(handle) release];
 }
 #define B32_ICM_FLAG(name, field)                                                                                    \
     B32_THUNK(_ICMCompressionSessionOptionsSet##name) {                                                              \

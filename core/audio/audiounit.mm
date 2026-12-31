@@ -324,7 +324,13 @@ B32_THUNK(_FindNextComponent) {
                     (char *)&desc.componentSubType, (char *)&desc.componentManufacturer, desc.componentFlags, desc.componentFlagsMask);
     c.ret(found ? hostHandle(found) : 0);
 }
-B32_THUNK(_OpenAComponent) { thunk__AudioComponentInstanceNew(c); }
+B32_THUNK(_OpenAComponent) {
+    // QuickTime's components are only in the list: badComponentType, and no instance (RealPlayer Converter then leaves out the H.264
+    // compressor's settings).
+    if (!isQuickTime(c.cpu.arg(0))) return thunk__AudioComponentInstanceNew(c);
+    if (const GuestAddr out = c.cpu.arg(1)) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(-2005));
+}
 // long CallComponentVersion(ComponentInstance): the component's version (OpenAL's Mac framework checks the
 // default output's); 0 for an instance not known here.
 B32_THUNK(_CallComponentVersion) {
@@ -339,6 +345,7 @@ B32_THUNK(_GetComponentVersion) { thunk__CallComponentVersion(c); }
 // ComponentInstance OpenComponent(Component): OpenAComponent's older form, the instance returned (0 on failure)
 // (OpenAL's Mac framework opens its default output this way).
 B32_THUNK(_OpenComponent) {
+    if (isQuickTime(c.cpu.arg(0))) return c.ret(0);
     auto component = static_cast<AudioComponent>(hostPointer(c.args.u32()));
     AudioComponentInstance instance = nullptr;
     if (!component || AudioComponentInstanceNew(component, &instance) != noErr) {

@@ -387,6 +387,18 @@ void redraw(Call &c, MoviePicture *p) {
     task(c, p);
     if (p->shown && p->shown == before) drawFrame(c, p, p->shown);
 }
+MoviePicture *newPicture(AVAsset *asset, AVAssetTrack *video) {
+    auto *picture = new MoviePicture;
+    picture->asset = (decltype(picture->asset))[asset retain];
+    CGSize size = video.naturalSize;
+    picture->width = int(size.width), picture->height = int(size.height);
+    picture->box[2] = int16_t(picture->height), picture->box[3] = int16_t(picture->width);
+    picture->duration = CMTimeGetSeconds(asset.duration);
+    if (openReader(picture)) return picture;
+    [picture->asset release];
+    delete picture;
+    return nullptr;
+}
 // Opens a movie file for a new guest Movie: its sound, and its picture if `pictures` allows one.
 int32_t openMovie(GuestHeap &heap, const std::string &path, bool allowPicture, GuestAddr *out, const char *caller) {
     *out = 0;
@@ -415,17 +427,7 @@ int32_t openMovie(GuestHeap &heap, const std::string &path, bool allowPicture, G
     }
     MoviePicture *picture = nullptr;
     if (video) {
-        picture = new MoviePicture;
-        picture->asset = [asset retain];
-        CGSize size = video.naturalSize;
-        picture->width = int(size.width), picture->height = int(size.height);
-        picture->box[2] = int16_t(picture->height), picture->box[3] = int16_t(picture->width);
-        picture->duration = CMTimeGetSeconds(asset.duration);
-        if (!openReader(picture)) {
-            [picture->asset release];
-            delete picture;
-            picture = nullptr;
-        }
+        picture = newPicture(asset, video);
     }
     if (!player && !picture) {
         log("%s(%s): not playable", caller, path.c_str());
@@ -591,8 +593,18 @@ B32_THUNK(_NewMovie) {
 }
 // void DisposeMovie(Movie)
 namespace {
+void deletePicture(MoviePicture *picture) {
+    if (picture->pending) CFRelease(picture->pending);
+    if (picture->shown) CVPixelBufferRelease(picture->shown);
+    [picture->reader cancelReading];
+    [picture->reader release];
+    [picture->output release];
+    [picture->asset release];
+    delete picture;
+}
 void disposeMovie(GuestHeap &heap, GuestAddr movie) {
     b32::appkit::forgetMovieChanges(movie);
+    b32::appkit::forgetSoundMedia(movie);
     AVAudioPlayer *player = nil;
     MoviePicture *picture = nullptr;
     {
@@ -612,21 +624,13 @@ void disposeMovie(GuestHeap &heap, GuestAddr movie) {
         [player stop];
         [player release];
     }
-    if (picture) {
-        if (picture->pending) CFRelease(picture->pending);
-        if (picture->shown) CVPixelBufferRelease(picture->shown);
-        [picture->reader cancelReading];
-        [picture->reader release];
-        [picture->output release];
-        [picture->asset release];
-        delete picture;
-    }
+    if (picture) deletePicture(picture);
     if (player || picture) heap.free(movie);
 }
 }  // namespace
 B32_THUNK(_DisposeMovie) {
     const GuestAddr movie = c.args.ptr();
-    if (!b32::appkit::disposeWrittenMovie(c, movie)) disposeMovie(c.heap, movie);
+    if (!b32::appkit::disposeWrittenMovie(c.heap, movie)) disposeMovie(c.heap, movie);
 }
 // TimeValue GetMovieDuration(Movie)
 B32_THUNK(_GetMovieDuration) {
@@ -685,7 +689,8 @@ B32_THUNK(_GetMovieIndTrackType) {
     // 'eyes' and 'vfrr' are the characteristics of a picture, and of one with a frame rate; 'ears' is a sound's.
     bool has = ((type == 'soun' || type == 'ears') && playerOf(movie)) ||
                ((type == 'vide' || type == 'eyes' || type == 'vfrr') && (pictureOf(movie) || videoTrackOf(movie)));
-    c.ret(has && index == 1 ? movie + 8 : 0);
+    const bool sound = (type == 'soun' || type == 'ears') && pictureOf(movie);
+    c.ret(has && index == 1 ? movie + (sound ? 12 : 8) : 0);
 }
 // Fixed GetMoviePreferredRate(Movie): normal speed.
 B32_THUNK(_GetMoviePreferredRate) {
@@ -845,7 +850,7 @@ B32_THUNK(_NewMovieFromHandle) {
 B32_THUNK(_GetMediaNextInterestingTime) {
     const GuestAddr media = c.args.ptr();
     const uint32_t flags = c.args.u32(), time = c.args.u32(), rate = c.args.u32(), at = c.args.u32();
-    c.cpu.call(c.rt.thunks().stubFor("_GetMovieNextInterestingTime"), {media > 8 ? media - 8 : 0, flags, 0, 0, time, rate, at, c.args.u32()});
+    c.cpu.call(c.rt.thunks().stubFor("_GetMovieNextInterestingTime"), {media > 8 ? b32::appkit::movieOfTrack(media) : 0, flags, 0, 0, time, rate, at, c.args.u32()});
 }
 B32_THUNK(_SetTrackDimensions) {
     const GuestAddr track = c.args.ptr();
@@ -856,7 +861,7 @@ B32_THUNK(_SetTrackDimensions) {
 B32_THUNK(_GetTrackDuration) {
     const GuestAddr track = c.args.ptr();
     if (b32::appkit::isWrittenTrack(track)) return c.ret(uint32_t(b32::appkit::writtenDuration(track)));
-    c.ret(track > 8 ? uint32_t(c.cpu.call(c.rt.thunks().stubFor("_GetMovieDuration"), {track - 8})) : 0);
+    c.ret(track > 8 ? uint32_t(c.cpu.call(c.rt.thunks().stubFor("_GetMovieDuration"), {b32::appkit::movieOfTrack(track)})) : 0);
 }
 // What a track's media holds beyond its picture and sound: no sample descriptions, no user data, no time code. MediaHandler
 // GetMediaHandler(Media), long GetMediaSampleDescriptionCount(Media), UserData GetTrackUserData(Track), OSErr GetUserDataText(UserData, Handle,
@@ -878,7 +883,8 @@ B32_THUNK(_AddMediaSampleReference) { c.ret(uint32_t(-2008)); }
 // long GetMediaSampleDescriptionCount(Media): a picture's. JES Extensifier looks at a movie's descriptions by it.
 B32_THUNK(_GetMediaSampleDescriptionCount) {
     const GuestAddr media = c.args.ptr();
-    AVAssetTrack *track = media > 8 ? videoTrackOf(media - 8) : nil;
+    if (b32::appkit::isSoundOfPicture(media)) return c.ret(b32::appkit::soundDescriptionCount(media));
+    AVAssetTrack *track = media > 8 ? videoTrackOf(b32::appkit::movieOfTrack(media)) : nil;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     c.ret(uint32_t(track.formatDescriptions.count));
@@ -929,7 +935,7 @@ B32_THUNK(_SetMovieVolume) {
 B32_THUNK(_SetTrackVolume) {
     GuestAddr track = c.args.ptr();
     int16_t volume = int16_t(c.args.u32());
-    if (AVAudioPlayer *player = track > 8 ? playerOf(track - 8) : nil)
+    if (AVAudioPlayer *player = track > 8 ? playerOf(b32::appkit::movieOfTrack(track)) : nil)
         player.volume = std::max(0.0f, std::min(1.0f, volume / 256.0f));
 }
 B32_THUNK(_StartMovie) {
@@ -982,7 +988,7 @@ B32_THUNK(_LoadMediaIntoRam) { c.ret(0); }
 // a movie's picture and 'soun' for its sound, by Apple (Jack of All Tribes, looking through its movies' tracks).
 B32_THUNK(_GetMediaHandlerDescription) {
     GuestAddr media = c.args.ptr(), type = c.args.ptr(), name = c.args.ptr(), maker = c.args.ptr();
-    bool picture = media > 8 && pictureOf(media - 8);
+    bool picture = media > 8 && !b32::appkit::isSoundOfPicture(media) && pictureOf(b32::appkit::movieOfTrack(media));
     if (type) c.mem.write<uint32_t>(type, picture ? 'vide' : 'soun');
     if (name) c.mem.write<uint8_t>(name, 0);
     if (maker) c.mem.write<uint32_t>(maker, 'appl');
@@ -992,11 +998,11 @@ B32_THUNK(_GetMediaHandlerDescription) {
 B32_THUNK(_SetTrackEnabled) {
     GuestAddr track = c.args.ptr();
     bool enabled = c.args.u32() & 0xFF;
-    if (AVAudioPlayer *player = track > 8 ? playerOf(track - 8) : nil) player.volume = enabled ? 1.0f : 0.0f;
+    if (AVAudioPlayer *player = track > 8 ? playerOf(b32::appkit::movieOfTrack(track)) : nil) player.volume = enabled ? 1.0f : 0.0f;
 }
 B32_THUNK(_GetTrackEnabled) {
     GuestAddr track = c.args.ptr();
-    AVAudioPlayer *player = track > 8 ? playerOf(track - 8) : nil;
+    AVAudioPlayer *player = track > 8 ? playerOf(b32::appkit::movieOfTrack(track)) : nil;
     c.ret(!player || player.volume > 0);
 }
 
@@ -1681,7 +1687,18 @@ B32_THUNK(_DisposeMovieController) {
 B32_THUNK(_SetMovieGWorld) {
     GuestAddr movie = c.args.ptr();
     GuestAddr port = c.args.ptr();
-    if (MoviePicture *p = pictureOf(movie)) p->port = port;
+    MoviePicture *p = pictureOf(movie);
+    // A QTMovie's, to be drawn with QuickDraw from now on: it has a picture of its own then, which the Movie Toolbox's calls for its time
+    // and MoviesTask go to (RealPlayer Converter steps through a movie so, a frame at a time into an offscreen world).
+    if (AVPlayer *player = !p && port ? videoPlayerOf(movie) : nil) {
+        AVAsset *asset = player.currentItem.asset;
+        if (AVAssetTrack *video = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject; video && (p = newPicture(asset, video))) {
+            log("SetMovieGWorld: a QTMovie's picture, %dx%d, for QuickDraw", p->width, p->height);
+            std::lock_guard guard(moviesLock);
+            pictures[movie] = p;
+        }
+    }
+    if (p) p->port = port;
 }
 // void GetMovieBox(Movie, Rect *), SetMovieBox(Movie, const Rect *): a picture's box (top, left, bottom, right),
 // its natural size at 0,0 to begin with; a sound's is empty.
@@ -1689,7 +1706,12 @@ B32_THUNK(_GetMovieBox) {
     GuestAddr movie = c.args.ptr();
     GuestAddr box = c.args.ptr();
     MoviePicture *p = pictureOf(movie);
-    for (int i = 0; i < 4 && box; i++) c.mem.write<int16_t>(box + 2 * i, p ? p->box[i] : 0);
+    int16_t sides[4] = {0, 0, 0, 0};
+    if (p) std::memcpy(sides, p->box, sizeof sides);
+    else if (AVPlayer *player = videoPlayerOf(movie))
+        if (AVAssetTrack *video = [player.currentItem.asset tracksWithMediaType:AVMediaTypeVideo].firstObject)
+            sides[2] = int16_t(video.naturalSize.height), sides[3] = int16_t(video.naturalSize.width);
+    for (int i = 0; i < 4 && box; i++) c.mem.write<int16_t>(box + 2 * i, sides[i]);
 }
 // void GetMovieNaturalBoundsRect(Movie, Rect *): the size its pictures have, from the top left; a QTMovie's too (NicePlayer).
 B32_THUNK(_GetMovieNaturalBoundsRect) {
@@ -1787,7 +1809,7 @@ B32_THUNK(_SetTrackMatrix) {}
 B32_THUNK(_GetTrackClipRgn) { c.ret(0); }
 B32_THUNK(_GetTrackMovieBoundsRgn) {
     const GuestAddr track = c.args.ptr();
-    MoviePicture *p = track > 8 ? pictureOf(track - 8) : nullptr;
+    MoviePicture *p = track > 8 ? pictureOf(b32::appkit::movieOfTrack(track)) : nullptr;
     const std::vector<uint8_t> record = b32::appkit::rectRegionRecord(0, 0, p ? p->height : 0, p ? p->width : 0);
     const GuestAddr handle = b32::appkit::newHandleOfSize(c, uint32_t(record.size())), region = c.mem.read<uint32_t>(handle);
     for (uint32_t i = 0; i + 1 < record.size(); i += 2) c.mem.write<uint16_t>(region + i, uint16_t(record[i] << 8 | record[i + 1]));
@@ -1811,9 +1833,10 @@ B32_THUNK(_CanQuickTimeOpenDataRef) {
 // void GetTrackDimensions(Track, Fixed *width, Fixed *height)
 B32_THUNK(_GetTrackDimensions) {
     const GuestAddr track = c.args.ptr(), width = c.args.ptr(), height = c.args.ptr();
-    MoviePicture *p = track > 8 ? pictureOf(track - 8) : nullptr;
+    MoviePicture *p = track > 8 ? pictureOf(b32::appkit::movieOfTrack(track)) : nullptr;
+    if (b32::appkit::isSoundOfPicture(track)) p = nullptr;
     int32_t w = p ? p->width << 16 : 0, h = p ? p->height << 16 : 0;
-    if (AVAssetTrack *video = !p && track > 8 ? videoTrackOf(track - 8) : nil) {
+    if (AVAssetTrack *video = !p && track > 8 && !b32::appkit::isSoundOfPicture(track) ? videoTrackOf(b32::appkit::movieOfTrack(track)) : nil) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         w = int32_t(video.naturalSize.width) << 16, h = int32_t(video.naturalSize.height) << 16;
@@ -1848,7 +1871,7 @@ B32_THUNK(_GetMovieVolume) {
 }
 B32_THUNK(_GetTrackVolume) {
     const GuestAddr track = c.args.ptr();
-    AVAudioPlayer *player = track > 8 ? playerOf(track - 8) : nil;
+    AVAudioPlayer *player = track > 8 ? playerOf(b32::appkit::movieOfTrack(track)) : nil;
     c.ret(player ? uint32_t(std::lround(player.volume * 256)) : 0x100);
 }
 B32_THUNK(_SetMovieProgressProc) {}
@@ -1886,7 +1909,7 @@ B32_THUNK(_GetMoviePict) {
 }
 B32_THUNK(_GetTrackPict) {
     const GuestAddr track = c.args.ptr();
-    c.ret(track > 8 ? framePict(c, track - 8, c.args.i32() / kTimeScale) : 0);
+    c.ret(track > 8 ? framePict(c, b32::appkit::movieOfTrack(track), c.args.i32() / kTimeScale) : 0);
 }
 B32_THUNK(_SetMoviePosterTime) {}
 B32_THUNK(_SetMovieActiveSegment) {}
@@ -1912,7 +1935,7 @@ B32_THUNK(_GetMovieTrack) {
 B32_THUNK(_GetTrackMovie) {
     const GuestAddr track = c.args.ptr();
     if (GuestAddr movie = b32::appkit::writtenMovieOf(track)) return c.ret(movie);
-    c.ret(track > 8 ? track - 8 : 0);
+    c.ret(track > 8 ? b32::appkit::movieOfTrack(track) : 0);
 }
 B32_THUNK(_GetTrackID) { c.ret(1); }
 B32_THUNK(_GetTrackOffset) { c.ret(0); }
@@ -1922,15 +1945,22 @@ B32_THUNK(_GetTrackReferenceCount) { c.ret(0); }
 B32_THUNK(_GetTrackReference) { c.ret(0); }
 B32_THUNK(_GetNextTrackReferenceType) { c.ret(0); }
 B32_THUNK(_GetMediaTimeScale) {
-    const int32_t written = b32::appkit::writtenScale(c.args.ptr());
-    c.ret(written ? uint32_t(written) : uint32_t(kTimeScale));
+    const GuestAddr media = c.args.ptr();
+    int32_t scale = b32::appkit::writtenScale(media), duration = 0;
+    if (!scale && !b32::appkit::soundMediaTiming(media, scale, duration)) scale = int32_t(kTimeScale);
+    c.ret(uint32_t(scale));
 }
 B32_THUNK(_GetMediaDuration) {
     const GuestAddr media = c.args.ptr();
     if (b32::appkit::isWrittenTrack(media)) return c.ret(uint32_t(b32::appkit::writtenMediaDuration(media)));
-    c.ret(uint32_t(media > 8 ? durationOf(media - 8) : 0));
+    if (int32_t scale, duration; b32::appkit::soundMediaTiming(media, scale, duration)) return c.ret(uint32_t(duration));
+    c.ret(uint32_t(media > 8 ? durationOf(b32::appkit::movieOfTrack(media)) : 0));
 }
-B32_THUNK(_TrackTimeToMediaTime) { c.ret(c.args.u32()); }
+B32_THUNK(_TrackTimeToMediaTime) {
+    const int32_t time = c.args.i32();
+    int32_t scale = 0, duration = 0;
+    c.ret(uint32_t(b32::appkit::soundMediaTiming(c.args.ptr(), scale, duration) ? int32_t(int64_t(time) * scale / int64_t(kTimeScale)) : time));
+}
 B32_THUNK(_GoToEndOfMovie) {
     const GuestAddr movie = c.args.ptr();
     setMovieTime(movie, durationOf(movie));
@@ -1943,14 +1973,15 @@ B32_THUNK(_GetMediaSampleDescription) {
     const GuestAddr media = c.args.ptr();
     const int32_t index = c.args.i32();
     const GuestAddr handle = c.args.ptr();
-    AVAssetTrack *track = media > 8 ? videoTrackOf(media - 8) : nil;
+    AVAssetTrack *track = media > 8 && !b32::appkit::isSoundOfPicture(media) ? videoTrackOf(b32::appkit::movieOfTrack(media)) : nil;
+    if (!track && handle) b32::appkit::describeSoundMedia(c, media, index, handle);
     if (!track || !handle) return;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     CMFormatDescriptionRef format = index >= 1 && index <= NSInteger(track.formatDescriptions.count) ? (CMFormatDescriptionRef)track.formatDescriptions[NSUInteger(index - 1)] : nullptr;
     const CGSize natural = track.naturalSize;
 #pragma clang diagnostic pop
-    if (std::vector<uint8_t> now; index == 1 && b32::appkit::changedImageDescription(media - 8, now) && b32::appkit::writeImageDescriptionBytes(c, now, handle)) return;
+    if (std::vector<uint8_t> now; index == 1 && b32::appkit::changedImageDescription(b32::appkit::movieOfTrack(media), now) && b32::appkit::writeImageDescriptionBytes(c, now, handle)) return;
     if (!format || b32::appkit::writeImageDescription(c, format, handle)) return;
     const CMVideoDimensions coded = CMVideoFormatDescriptionGetDimensions(format);
     const FourCharCode codec = CMFormatDescriptionGetMediaSubType(format);
@@ -2321,6 +2352,8 @@ B32_THUNK(_GetMediaLanguage) {
     BOOL idling_;
 @public
     BOOL ended_;  // played to its end (AVPlayer's time can stop short of the duration there)
+    BOOL written_;                    // made to be written to (initToWritableFile:error:), with the Movie Toolbox's calls on its quickTimeMovie
+    AVMutableComposition *pieces_;    // or by putting parts of other movies together
 }
 @end
 @implementation B32Compat_QTMovie
@@ -2390,14 +2423,28 @@ B32_THUNK(_GetMediaLanguage) {
 - (void)generateApertureModeDimensions {}
 - (void)removeApertureModeDimensions {}
 - (uint32_t)quickTimeMovieController { return 0; }
-// A movie here is played and not edited or written.
-- (BOOL)canUpdateMovieFile { return NO; }
-- (BOOL)updateMovieFile { return NO; }
+// A movie from a file is played here and not edited. One made to be written to is.
+- (BOOL)canUpdateMovieFile { return written_; }
+- (BOOL)updateMovieFile { return written_ && !b32::appkit::finishedMoviePath(quickTimeMovie_).empty(); }
 - (BOOL)removeChapters { return NO; }
 - (void)removeTrack:(id)track {}
 - (NSData *)movieFormatRepresentation { return nil; }
 - (BOOL)writeToFile:(NSString *)path withAttributes:(NSDictionary *)attributes { return [self writeToFile:path withAttributes:attributes error:nil]; }
+// The movie flattened, or exported in the kind of file that QTMovieExportType says. The export's settings are not read, so
+// a movie from a file is only flattened.
 - (BOOL)writeToFile:(NSString *)path withAttributes:(NSDictionary *)attributes error:(NSError **)error {
+    const BOOL exports = [attributes[@"QTMovieExport"] boolValue];
+    const uint32_t type = exports ? [attributes[@"QTMovieExportType"] unsignedIntValue] : 'MooV';
+    const std::string to = path.length ? path.fileSystemRepresentation : "";
+    if (written_ && pieces_.tracks.count && b32::appkit::exportMovie(pieces_, to, type)) return YES;
+    if (written_ && !pieces_.tracks.count) {
+        if (type == 'MooV' || !type) {
+            if (b32::appkit::flattenMovie(quickTimeMovie_, to)) return YES;
+        } else if (const std::string from = b32::appkit::finishedMoviePath(quickTimeMovie_); !from.empty()) {
+            if (b32::appkit::exportMovie([AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@(from.c_str())] options:nil], to, type)) return YES;
+        }
+    }
+    if (!written_ && !exports && [self b32Asset] && b32::appkit::exportMovie([self b32Asset], to, type)) return YES;
     if (error) *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:-2195 userInfo:nil];  // kQTPropertyNotSupportedErr
     return NO;
 }
@@ -2468,12 +2515,20 @@ B32_THUNK(_GetMediaLanguage) {
     }
     return self;
 }
+// What the movie was opened from, for a part of it to go into another.
+- (AVAsset *)b32Asset {
+    if (video_) return video_.currentItem.asset;
+    return player_.url ? [AVURLAsset URLAssetWithURL:player_.url options:nil] : nil;
+}
 - (void)dealloc {
+    if (written_) b32::appkit::disposeWrittenMovie(objc::Bridge::shared()->runtime().heap(), quickTimeMovie_);
+    [pieces_ release];
     if (quickTimeMovie_ && !wraps_) {
         {
             std::lock_guard guard(moviesLock);
             qtMoviePlayers.erase(quickTimeMovie_);
             qtMovieSounds.erase(quickTimeMovie_);
+            if (auto it = pictures.find(quickTimeMovie_); it != pictures.end()) deletePicture(it->second), pictures.erase(it);
             for (auto &[h, v] : visualContexts)
                 if (v->item && v->item == video_.currentItem) detachOutput(v);
         }
@@ -2547,6 +2602,8 @@ B32_THUNK(_GetMediaLanguage) {
 }
 // -duration, -currentTime and -setCurrentTime: in QTKit's QTTime, which the guest lays out as B32QTTime.
 - (B32QTTime)duration {
+    if (written_ && pieces_.tracks.count) return b32QTTime(pieces_.duration);
+    if (written_) return b32QTTime(b32::appkit::writtenDuration(quickTimeMovie_), b32::appkit::writtenScale(quickTimeMovie_));
     if (video_) return b32QTTime(video_.currentItem.asset.duration);
     return b32QTTime(llround(player_.duration * 600), 600);
 }
@@ -2654,7 +2711,8 @@ B32_THUNK(_GetMediaLanguage) {
     if (![attributes[@"QTMovieFrameImageType"] isEqual:@"QTMovieFrameImageTypeCGImageRef"]) return image;
     return (id)[image CGImageForProposedRect:nullptr context:nil hints:nil];
 }
-// The selection, a range of the movie the program sets and reads. Nothing here edits a movie: the editing methods do nothing.
+// The selection, a range of the movie the program sets and reads. A movie made to be written to is edited by adding parts of
+// others to it. The other editing methods do nothing.
 - (void)setSelection:(B32QTTimeRange)range { [self setAttribute:[NSValue valueWithQTTimeRange:range] forKey:@"QTMovieSelectionAttribute"]; }
 - (B32QTTime)selectionStart { return [[self attributeForKey:@"QTMovieSelectionAttribute"] QTTimeRangeValue].time; }
 - (B32QTTime)selectionDuration { return [[self attributeForKey:@"QTMovieSelectionAttribute"] QTTimeRangeValue].duration; }
@@ -2665,8 +2723,26 @@ B32_THUNK(_GetMediaLanguage) {
     return b32QTTime(value(range.time) + value(range.duration) * range.time.timeScale / range.duration.timeScale, range.time.timeScale);
 }
 - (void)replaceSelectionWithSelectionFromMovie:(id)movie {}
-- (void)appendSelectionFromMovie:(id)movie {}
-- (void)insertSegmentOfMovie:(id)movie timeRange:(B32QTTimeRange)range atTime:(B32QTTime)time {}
+- (void)appendSelectionFromMovie:(id)movie {
+    const B32QTTimeRange range = [[movie attributeForKey:@"QTMovieSelectionAttribute"] QTTimeRangeValue];
+    [self b32Insert:movie range:range at:pieces_ ? pieces_.duration : kCMTimeZero];
+}
+- (void)insertSegmentOfMovie:(id)movie timeRange:(B32QTTimeRange)range atTime:(B32QTTime)time {
+    [self b32Insert:movie range:range at:time.timeScale ? CMTimeMake((long long)(uint64_t(time.valueHigh) << 32 | time.valueLow), int32_t(time.timeScale)) : kCMTimeZero];
+}
+- (void)b32Insert:(B32Compat_QTMovie *)movie range:(B32QTTimeRange)range at:(CMTime)at {
+    AVAsset *from = [movie isKindOfClass:B32Compat_QTMovie.class] ? [movie b32Asset] : nil;
+    auto time = [](B32QTTime t) { return t.timeScale ? CMTimeMake((long long)(uint64_t(t.valueHigh) << 32 | t.valueLow), int32_t(t.timeScale)) : kCMTimeZero; };
+    if (!written_ || !from) return;
+    if (!pieces_) pieces_ = [[AVMutableComposition alloc] init];
+    NSError *error = nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    const CMTimeRange part = CMTimeRangeGetIntersection(CMTimeRangeMake(time(range.time), time(range.duration)), CMTimeRangeMake(kCMTimeZero, from.duration));
+    const bool put = !CMTIMERANGE_IS_EMPTY(part) && [pieces_ insertTimeRange:part ofAsset:from atTime:at error:&error];
+#pragma clang diagnostic pop
+    log("QTMovie: %.3f s put at %.3f s: %s", CMTimeGetSeconds(part.duration), CMTimeGetSeconds(at), put ? "yes" : error.description.UTF8String ?: "nothing");
+}
 - (void)insertSegmentOfMovie:(id)movie fromRange:(B32QTTimeRange)from scaledToRange:(B32QTTimeRange)to {}
 - (void)insertEmptySegmentAt:(B32QTTimeRange)range {}
 - (void)deleteSegment:(B32QTTimeRange)range {}
@@ -2720,13 +2796,24 @@ B32_THUNK(_GetMediaLanguage) {
 }
 - (void)stepForward { [self b32Step:1]; }
 - (void)stepBackward { [self b32Step:-1]; }
-// A movie to be made, frame by frame: none is made here, which a program reports (zonMotion).
-- (id)initToWritableData:(id)data error:(NSError **)error {
-    if (error) *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:-50 userInfo:nil];
+// A movie to be made, in a new file or in memory. The program adds to it with the Movie Toolbox's calls on its quickTimeMovie, or with
+// parts of other movies. One in memory is in a temporary file here until it is written somewhere, and the program's data stays empty.
+- (id)initToWritableData:(id)data error:(NSError **)error { return [self b32InitToWrite:"" error:error]; }
+- (id)initToWritableFile:(NSString *)path error:(NSError **)error {
+    if (!path.length) return [self b32InitToWrite:"/" error:error];
+    return [self b32InitToWrite:path.fileSystemRepresentation error:error];
+}
+- (id)b32InitToWrite:(std::string)path error:(NSError **)error {
+    if (!(self = [super init])) return nil;
+    const GuestAddr movie = b32::appkit::newWritableMovie(objc::Bridge::shared()->runtime().heap(), path);
+    if (movie) {
+        quickTimeMovie_ = movie, wraps_ = YES, written_ = YES;
+        return self;
+    }
+    if (error) *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:-36 userInfo:nil];
     [self release];
     return nil;
 }
-- (id)initToWritableFile:(NSString *)path error:(NSError **)error { return [self initToWritableData:nil error:error]; }
 // QTKit's media types are AVFoundation's four-letter codes ("vide", "soun"). A movie that is sound only has one sound
 // track. The Fall Trilogy counts the sound tracks of its videos and chooses among them by language when there are two
 // or more.
@@ -2942,6 +3029,25 @@ B32_THUNK(_CVPixelBufferPoolCreatePixelBuffer) {
     const CVReturn result = pool ? CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &made) : kCVReturnInvalidArgument;
     if (out) c.mem.write<uint32_t>(out, made ? c.rt.bridge().toGuest((id)made) : 0);
     c.ret(uint32_t(result));
+}
+// CVReturn CVPixelBufferCreate(CFAllocatorRef, size_t width, size_t height, OSType format, CFDictionaryRef attributes, CVPixelBufferRef *out),
+// void CVBufferSetAttachment(CVBufferRef, CFStringRef key, CFTypeRef value, CVAttachmentMode) (RealPlayer Converter's frames).
+B32_THUNK(_CVPixelBufferCreate) {
+    c.args.ptr();
+    const uint32_t width = c.args.u32(), height = c.args.u32(), format = c.args.u32();
+    auto attributes = (CFDictionaryRef)c.rt.bridge().toHost(c.args.ptr());
+    const GuestAddr out = c.args.ptr();
+    CVPixelBufferRef made = nullptr;
+    const CVReturn result = CVPixelBufferCreate(nullptr, width, height, format, attributes, &made);
+    if (out) c.mem.write<uint32_t>(out, made ? c.rt.bridge().toGuest((id)made) : 0);
+    c.ret(uint32_t(result));
+}
+B32_THUNK(_CVBufferSetAttachment) {
+    CVPixelBufferRef buffer = guestPixelBuffer(c);
+    auto key = (CFStringRef)c.rt.bridge().toHost(c.args.ptr());
+    auto value = (CFTypeRef)c.rt.bridge().toHost(c.args.ptr());
+    const uint32_t mode = c.args.u32();
+    if (buffer && key && value) CVBufferSetAttachment(buffer, key, value, CVAttachmentMode(mode));
 }
 B32_THUNK(_CVPixelBufferPoolGetPixelBufferAttributes) {
     auto pool = (CVPixelBufferPoolRef)c.rt.bridge().toHost(c.args.ptr());
@@ -3169,12 +3275,12 @@ B32_THUNK(_QTGetTrackProperty) {
     const uint32_t id = c.cpu.arg(2), type = id == 'cadi' ? 'clef' : id == 'prdi' ? 'prof' : id == 'endi' ? 'enof' : 0;
     if (type && c.cpu.arg(1) == 'visu' && c.cpu.arg(3) >= 8 && c.cpu.arg(4) && track > 8) {
         uint32_t size[2];
-        if (!b32::appkit::movieApertureSize(track - 8, type, size)) return c.ret(kNoSuchProperty);
+        if (!b32::appkit::movieApertureSize(b32::appkit::movieOfTrack(track), type, size)) return c.ret(kNoSuchProperty);
         c.mem.write<uint32_t>(c.cpu.arg(4), size[0]), c.mem.write<uint32_t>(c.cpu.arg(4) + 4, size[1]);
         if (c.cpu.arg(5)) c.mem.write<uint32_t>(c.cpu.arg(5), 8);
         return c.ret(0);
     }
-    hasApertureModes(c, track > 8 ? track - 8 : 0);
+    hasApertureModes(c, track > 8 ? b32::appkit::movieOfTrack(track) : 0);
 }
 B32_THUNK(_QTGetMovieProperty) { hasApertureModes(c, c.args.ptr()); }
 // OSErr QTSetMovieProperty(Movie, class, id, ByteCount, const void *): the aperture mode ('visu' 'apmd', an OSType) is accepted and changes
@@ -3252,14 +3358,14 @@ B32_THUNK(_GetTrackNextInterestingTime) {
     const GuestAddr track = c.args.ptr();
     const uint32_t flags = c.args.u32(), time = c.args.u32(), rate = c.args.u32();
     const GuestAddr timeOut = c.args.ptr(), durationOut = c.args.ptr();
-    if (track > 8) c.cpu.call(c.rt.thunks().stubFor("_GetMovieNextInterestingTime"), {track - 8, flags, 0, 0, time, rate, timeOut, durationOut});
+    if (track > 8) c.cpu.call(c.rt.thunks().stubFor("_GetMovieNextInterestingTime"), {b32::appkit::movieOfTrack(track), flags, 0, 0, time, rate, timeOut, durationOut});
 }
 // long GetMediaSampleCount(Media): a picture's frames, by its length and rate.
 B32_THUNK(_GetMediaSampleCount) {
     const GuestAddr media = c.args.ptr();
     AVAsset *asset = nil;
-    if (MoviePicture *p = media > 8 ? pictureOf(media - 8) : nullptr) asset = p->asset;
-    else if (AVPlayer *video = media > 8 ? videoPlayerOf(media - 8) : nil) asset = video.currentItem.asset;
+    if (MoviePicture *p = media > 8 ? pictureOf(b32::appkit::movieOfTrack(media)) : nullptr) asset = p->asset;
+    else if (AVPlayer *video = media > 8 ? videoPlayerOf(b32::appkit::movieOfTrack(media)) : nil) asset = video.currentItem.asset;
     AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
     c.ret(track ? uint32_t(std::lround(CMTimeGetSeconds(track.timeRange.duration) * track.nominalFrameRate)) : 0);
 }
@@ -3408,7 +3514,7 @@ B32_THUNK(_GetComponentPublicResource) {
 // as evenly spaced, by the track's frame rate, and the times are in the Movie Toolbox's scale here.
 namespace {
 double sampleSeconds(GuestAddr media) {
-    AVAssetTrack *track = media > 8 ? videoTrackOf(media - 8) : nil;
+    AVAssetTrack *track = media > 8 ? videoTrackOf(b32::appkit::movieOfTrack(media)) : nil;
     return track && track.nominalFrameRate > 0 ? 1.0 / track.nominalFrameRate : 0;
 }
 struct SampleAt {
@@ -3416,7 +3522,7 @@ struct SampleAt {
 };
 SampleAt sampleAtTime(GuestAddr media, int64_t time) {
     const double each = sampleSeconds(media) * kTimeScale;
-    if (each <= 0) return {1, 0, std::max(1, durationOf(media > 8 ? media - 8 : media))};
+    if (each <= 0) return {1, 0, std::max(1, durationOf(media > 8 ? b32::appkit::movieOfTrack(media) : media))};
     const int64_t n = int64_t(std::max<double>(0, double(time) / each + 1e-6));
     return {n + 1, llround(double(n) * each), std::max<int64_t>(1, llround(each))};
 }
@@ -3462,7 +3568,7 @@ B32_THUNK(_MediaDisplayTimeToSampleNum) {
 B32_THUNK(_GetTrackDataSize) {
     const GuestAddr track = c.args.ptr();
     c.args.i32();
-    const GuestAddr movie = track > 8 ? track - 8 : 0;
+    const GuestAddr movie = track > 8 ? b32::appkit::movieOfTrack(track) : 0;
     c.ret(uint32_t(shareOf(movie, dataSizeOf(movie), c.args.i32())));
 }
 namespace {
@@ -3475,7 +3581,7 @@ void dataSize64(Call &c, GuestAddr movie) {
 }  // namespace
 B32_THUNK(_GetTrackDataSize64) {
     const GuestAddr track = c.args.ptr();
-    dataSize64(c, track > 8 ? track - 8 : 0);
+    dataSize64(c, track > 8 ? b32::appkit::movieOfTrack(track) : 0);
 }
 B32_THUNK(_GetMovieDataSize64) { dataSize64(c, c.args.ptr()); }
 // OSErr GetMediaDataRefCount(Media, short *): one, the movie's file. OSErr GetMediaDataRef(Media, short, Handle *, OSType *, long *attributes)

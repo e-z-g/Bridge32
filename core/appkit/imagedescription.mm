@@ -1,9 +1,10 @@
-// QuickTime's image descriptions: what a movie's picture is coded with, its size, and its extensions, among them the shape of its
-// pixels ('pasp'), its color ('colr'), its fields ('fiel') and the part to show ('clap'). JES Extensifier reads and writes them.
+// QuickTime's image descriptions, and a sound description at the end. An image description has what a movie's picture is coded with, its size,
+// and its extensions, among them the shape of its pixels ('pasp'), its color ('colr'), its fields ('fiel') and the part to show ('clap').
+// JES Extensifier reads and writes them.
 //
 // An ImageDescription (ImageCompression.h) is 86 bytes, then the extensions, each a size, a type and its contents. The first 86 bytes
-// are in the program's byte order. Extensions are big-endian always, sizes and types included (Apple's Q&A 1572, "Sample
-// Description Endianness"). The extension calls pass their contents so, and the property calls in the program's byte order.
+// are in the program's byte order. Extensions are big-endian always, sizes and types included (Apple's Q&A "Sample
+// Description Endianness", DTS40007467). The extension calls pass their contents so, and the property calls in the program's byte order.
 #include "core/Runtime.h"
 #include "core/appkit/Carbon.h"
 #include "core/appkit/moviewriter.h"
@@ -240,4 +241,99 @@ B32_THUNK(_ICMImageDescriptionSetProperty) {
     append(d, p->extension, contents.data(), uint32_t(contents.size()));
     store(c, handle, d);
     c.ret(0);
+}
+
+// OSStatus QTSoundDescriptionCreate(AudioStreamBasicDescription *, AudioChannelLayout *, ByteCount, void *magicCookie, ByteCount,
+// QTSoundDescriptionKind, SoundDescriptionHandle *): the description that Core Media writes in a movie file, with the first 36 bytes, and version 1's
+// and 2's further fields, in the program's byte order. RealPlayer Converter describes its sound samples so.
+B32_THUNK(_QTSoundDescriptionCreate) {
+    const GuestAddr format = c.args.ptr(), layout = c.args.ptr();
+    const uint32_t layoutSize = c.args.u32();
+    const GuestAddr cookie = c.args.ptr();
+    const uint32_t cookieSize = c.args.u32(), kind = c.args.u32();
+    const GuestAddr out = c.args.ptr();
+    if (out) c.mem.write<uint32_t>(out, 0);
+    if (!format || !out) return c.ret(uint32_t(kBadParameter));
+    AudioStreamBasicDescription stream = {};
+    stream.mSampleRate = c.mem.read<double>(format);
+    UInt32 *fields = &stream.mFormatID;  // eight 32-bit fields in both
+    for (uint32_t i = 0; i < 8; i++) fields[i] = c.mem.read<uint32_t>(format + 8 + i * 4);
+    std::vector<uint32_t> channels(layout ? layoutSize / 4 : 0);  // an AudioChannelLayout is 32-bit fields throughout
+    for (uint32_t i = 0; i < channels.size(); i++) channels[i] = c.mem.read<uint32_t>(layout + i * 4);
+    CMAudioFormatDescriptionRef made = nullptr;
+    OSStatus status = CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &stream, channels.size() * 4,
+                                                     channels.empty() ? nullptr : reinterpret_cast<const AudioChannelLayout *>(channels.data()), cookie ? cookieSize : 0,
+                                                     cookie && cookieSize ? c.mem.ptr<uint8_t>(cookie) : nullptr, nullptr, &made);
+    if (status != noErr) return c.ret(uint32_t(status));
+    const GuestAddr handle = b32::appkit::newHandleOfSize(c, 0);
+    const bool written = b32::appkit::writeSoundDescription(c, made, kind, handle);
+    CFRelease(made);
+    if (!written) return c.ret(uint32_t(kBadParameter));
+    c.mem.write<uint32_t>(out, handle);
+    c.ret(0);
+}
+bool b32::appkit::writeSoundDescription(Call &c, CMAudioFormatDescriptionRef format, uint32_t kind, GuestAddr handle) {
+    CMBlockBufferRef block = nullptr;
+    const OSStatus status = CMAudioFormatDescriptionCopyAsBigEndianSoundDescriptionBlockBuffer(
+        kCFAllocatorDefault, format, kind == 'mvv2' ? kCMSoundDescriptionFlavor_QuickTimeMovieV2 : kCMSoundDescriptionFlavor_QuickTimeMovie, &block);
+    if (status != noErr || !block) return false;
+    std::vector<uint8_t> d(CMBlockBufferGetDataLength(block));
+    CMBlockBufferCopyDataBytes(block, 0, d.size(), d.data());
+    CFRelease(block);
+    if (d.size() < 36) return false;
+    b32::appkit::setHandleSize(c, handle, uint32_t(d.size()));
+    const GuestAddr to = c.mem.read<uint32_t>(handle);
+    c.mem.copyIn(to, d.data(), d.size());
+    auto long32 = [&](uint32_t at) { if (at + 4 <= d.size()) c.mem.write<uint32_t>(to + at, big32(&d[at])); };
+    for (uint32_t at : {4u, 8u, 20u, 32u}) long32(at);
+    c.mem.write<uint32_t>(to, uint32_t(d.size()));
+    for (uint32_t at : {12u, 14u, 16u, 18u, 24u, 26u, 28u, 30u}) c.mem.write<uint16_t>(to + at, uint16_t(d[at] << 8 | d[at + 1]));
+    const int version = d[16] << 8 | d[17];
+    if (version == 1)
+        for (uint32_t at = 36; at < 52; at += 4) long32(at);
+    if (version == 2 && d.size() >= 72) {
+        long32(36);
+        c.mem.write<uint64_t>(to + 40, uint64_t(big32(&d[40])) << 32 | big32(&d[44]));
+        for (uint32_t at = 48; at < 72; at += 4) long32(at);
+    }
+    return true;
+}
+
+// A sound description's extensions follow its 36 bytes, or 52 in version 1 and 72 in version 2. AddSoundDescriptionExtension(SoundDescriptionHandle, Handle
+// contents, OSType), GetSoundDescriptionExtension(SoundDescriptionHandle, Handle *contents, OSType), in a new handle.
+B32_THUNK(_AddSoundDescriptionExtension) {
+    const GuestAddr handle = c.args.ptr(), contents = c.args.ptr();
+    const uint32_t type = c.args.u32();
+    const GuestAddr d = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (!d || !contents) return c.ret(uint32_t(kBadParameter));
+    const uint32_t size = c.mem.read<uint32_t>(d), more = b32::appkit::handleSizeOf(c, contents);
+    b32::appkit::setHandleSize(c, handle, size + 8 + more);
+    const GuestAddr to = c.mem.read<uint32_t>(handle);
+    uint8_t header[8];
+    putBig32(header, more + 8), putBig32(header + 4, type);
+    c.mem.copyIn(to + size, header, 8);
+    if (more) c.mem.copyIn(to + size + 8, c.mem.ptr<uint8_t>(c.mem.read<uint32_t>(contents)), more);
+    c.mem.write<uint32_t>(to, size + 8 + more);
+    c.ret(0);
+}
+B32_THUNK(_GetSoundDescriptionExtension) {
+    const GuestAddr handle = c.args.ptr(), out = c.args.ptr();
+    const uint32_t type = c.args.u32();
+    const GuestAddr d = handle ? c.mem.read<uint32_t>(handle) : 0;
+    if (!d || !out) return c.ret(uint32_t(kBadParameter));
+    const uint32_t size = c.mem.read<uint32_t>(d), version = size >= 36 ? c.mem.read<uint16_t>(d + 16) : 0;
+    for (uint32_t at = version == 2 ? 72 : version == 1 ? 52 : 36; at + 8 <= size;) {
+        const uint8_t *p = c.mem.ptr<uint8_t>(d + at);
+        const uint32_t each = big32(p);
+        if (each < 8 || each > size - at) break;
+        if (big32(p + 4) == type) {
+            const std::vector<uint8_t> found(p + 8, p + each);
+            const GuestAddr made = b32::appkit::newHandleOfSize(c, uint32_t(found.size()));
+            if (!found.empty()) c.mem.copyIn(c.mem.read<uint32_t>(made), found.data(), uint32_t(found.size()));
+            c.mem.write<uint32_t>(out, made);
+            return c.ret(0);
+        }
+        at += each;
+    }
+    c.ret(uint32_t(kNoExtension));
 }
