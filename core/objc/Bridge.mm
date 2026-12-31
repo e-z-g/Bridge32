@@ -623,6 +623,15 @@ GuestAddr Bridge::resolveHostConstant(const std::string &symbol) {
     void *value = nullptr;
     if (address && inDataSegment(address)) {
         value = *static_cast<void **>(address);
+        // CoreMIDI sets its property names at the first call of it, one with no object too (pMix's MIDI driver).
+        if (!value && symbol.rfind("_kMIDI", 0) == 0) {
+            using GetString = int32_t (*)(uint32_t, CFStringRef, CFStringRef *);
+            if (auto get = (GetString)dlsym(RTLD_DEFAULT, "MIDIObjectGetStringProperty")) {
+                CFStringRef none = nullptr;
+                get(0, CFSTR("name"), &none);
+                value = *static_cast<void **>(address);
+            }
+        }
         if (!looksLikeObject(value)) return 0;
     } else if (!address && (endsWith(symbol, "Notification") || endsWith(symbol, "Key") ||
                             (symbol.compare(0, 3, "_QT") == 0 && endsWith(symbol, "Attribute")) || isQTKitString(symbol))) {

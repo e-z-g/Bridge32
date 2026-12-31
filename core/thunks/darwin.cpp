@@ -1293,6 +1293,31 @@ B32_THUNK(_pthread_setname_np) { c.ret(uint32_t(pthread_setname_np(c.mem.cstr(c.
 
 B32_THUNK(_srandom) { srandom(c.args.u32()); }
 B32_THUNK(_random) { c.ret(uint32_t(random())); }
+// char *initstate(unsigned seed, char *state, size_t size), and char *setstate(const char *state): random() works in the guest's array, and
+// the answer is the array used before. The one the C library starts with has a guest block that stands for it.
+namespace {
+GuestAddr randomState = 0, firstRandomState = 0;
+char *firstHostState = nullptr;
+GuestAddr swapRandomState(Call &c, GuestAddr now, char *before) {
+    if (!firstRandomState) firstRandomState = randomState = c.heap.calloc(1, 128), firstHostState = before;
+    const GuestAddr was = randomState;
+    randomState = now;
+    return was;
+}
+}  // namespace
+B32_THUNK(_initstate) {
+    const uint32_t seed = c.args.u32();
+    const GuestAddr state = c.args.ptr();
+    const uint32_t size = c.args.u32();
+    char *before = state && size >= 8 ? ::initstate(seed, c.mem.ptr<char>(state), size) : nullptr;
+    c.ret(before ? swapRandomState(c, state, before) : 0);
+}
+B32_THUNK(_setstate) {
+    const GuestAddr state = c.args.ptr();
+    char *host = state && state == firstRandomState ? firstHostState : state ? c.mem.ptr<char>(state) : nullptr;
+    char *before = host ? ::setstate(host) : nullptr;
+    c.ret(before ? swapRandomState(c, state, before) : 0);
+}
 B32_THUNK(_arc4random_buf) {
     GuestAddr buf = c.args.ptr();
     arc4random_buf(c.mem.ptr<void>(buf), c.args.u32());

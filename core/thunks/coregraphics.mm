@@ -56,6 +56,7 @@ B32_THUNK(_CFRetain) {
 // A context over a QuickDraw port (CreateCGContextForPort) shows what was drawn into it when it is released, flushed or
 // synchronized (core/appkit/qddraw.mm).
 __attribute__((weak)) bool b32::appkit::showPortContext(b32::Runtime &, CGContextRef, bool) { return false; }
+__attribute__((weak)) void b32::appkit::clearedInContext(CGContextRef, CGRect) {}
 B32_THUNK(_CFRelease) {
     GuestAddr obj = c.args.ptr();
     if (b32::appkit::isCarbonObject(obj)) return b32::appkit::releaseCarbonObject(c, obj);
@@ -677,7 +678,11 @@ B32_THUNK(_CGContextStrokeEllipseInRect) {
 }
 B32_THUNK(_CGContextClearRect) {
     auto ctx = ref<CGContextRef>(c);
-    CGContextClearRect(ctx, rect(c));
+    const CGRect r = rect(c);
+    CGContextClearRect(ctx, r);
+#if defined(B32_GUEST_MAC)
+    b32::appkit::clearedInContext(ctx, r);
+#endif
 }
 B32_THUNK(_CGContextClipToRect) {
     auto ctx = ref<CGContextRef>(c);

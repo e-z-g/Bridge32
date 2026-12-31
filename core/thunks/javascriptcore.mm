@@ -25,6 +25,7 @@
 
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -525,6 +526,36 @@ B32_THUNK(_JSObjectMakeFunctionWithCallback) {
     c.ret(guestValue(ctx, JSObjectMakeFunctionWithCallback(ctx, name, fn)));
 }
 
+// JSObjectRef JSObjectMakeFunction(ctx, JSStringRef name, unsigned count, const JSStringRef names[], JSStringRef body, JSStringRef url, int line,
+// JSValueRef *exception)
+B32_THUNK(_JSObjectMakeFunction) {
+    JSContextRef ctx = ctxOf(c.args.u32());
+    JSStringRef name = stringOf(c.args.u32());
+    const uint32_t count = c.args.u32();
+    const GuestAddr namesAt = c.args.ptr();
+    JSStringRef body = stringOf(c.args.u32()), url = stringOf(c.args.u32());
+    const int line = c.args.i32();
+    ExceptionOut e(c, ctx, c.args.ptr());
+    std::vector<JSStringRef> names(count);
+    for (uint32_t i = 0; i < count; i++) names[i] = stringOf(c.mem.read<uint32_t>(namesAt + i * 4));
+    c.ret(guestValue(ctx, JSObjectMakeFunction(ctx, name, count, names.data(), body, url, line, e.ptr())));
+}
+B32_THUNK(_JSClassRetain) {
+    const uint32_t h = c.args.u32();
+    JSClassRetain(ref<JSClassRef>(h));
+    c.ret(h);
+}
+B32_THUNK(_JSValueIsInstanceOfConstructor) {
+    JSContextRef ctx = ctxOf(c.args.u32());
+    JSValueRef value = valueOf(c.args.u32());
+    JSObjectRef constructor = objectOf(c.args.u32());
+    ExceptionOut e(c, ctx, c.args.ptr());
+    c.ret(JSValueIsInstanceOfConstructor(ctx, value, constructor, e.ptr()));
+}
+
+// const JSClassDefinition kJSClassDefinitionEmpty: a version and an attributes word, a name, a parent and 13 more pointers, all 0
+B32_DATA(_kJSClassDefinitionEmpty, 68) {}
+
 // --- strings -------------------------------------------------------------------------
 
 B32_THUNK(_JSStringCreateWithUTF8CString) {
@@ -536,6 +567,34 @@ B32_THUNK(_JSStringCreateWithCharacters) {
     GuestAddr chars = c.args.ptr();
     uint32_t count = c.args.u32();
     c.ret(handle(JSStringCreateWithCharacters(chars ? c.mem.ptr<JSChar>(chars) : nullptr, count)));
+}
+// JSStringRef JSStringCreateWithCFString(CFStringRef), and CFStringRef JSStringCopyCFString(CFAllocatorRef, JSStringRef)
+B32_THUNK(_JSStringCreateWithCFString) {
+    CFStringRef text = (CFStringRef)c.rt.bridge().toHost(c.args.ptr());
+    c.ret(handle(JSStringCreateWithCFString(text ?: CFSTR(""))));
+}
+B32_THUNK(_JSStringCopyCFString) {
+    c.args.ptr();
+    JSStringRef s = stringOf(c.args.u32());
+    c.ret(s ? c.rt.bridge().toGuest((id)JSStringCopyCFString(nullptr, s)) : 0);
+}
+// const JSChar *JSStringGetCharactersPtr(JSStringRef): a copy in guest memory, kept with the string's handle.
+B32_THUNK(_JSStringGetCharactersPtr) {
+    static std::mutex lock;
+    static std::unordered_map<uint32_t, std::pair<GuestAddr, std::u16string>> copies;
+    const uint32_t h = c.args.u32();
+    JSStringRef s = stringOf(h);
+    if (!s) return c.ret(0);
+    std::u16string text(reinterpret_cast<const char16_t *>(JSStringGetCharactersPtr(s)), JSStringGetLength(s));
+    std::lock_guard guard(lock);
+    auto &copy = copies[h];
+    if (!copy.first || copy.second != text) {
+        if (copy.first) c.heap.free(copy.first);
+        copy.first = c.heap.calloc(1, uint32_t(text.size() * 2 + 2));
+        for (size_t i = 0; i < text.size(); i++) c.mem.write<uint16_t>(copy.first + uint32_t(i) * 2, uint16_t(text[i]));
+        copy.second = std::move(text);
+    }
+    c.ret(copy.first);
 }
 B32_THUNK(_JSStringRetain) {
     uint32_t h = c.args.u32();

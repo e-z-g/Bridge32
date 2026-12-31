@@ -1838,6 +1838,22 @@ void layoutRecords(Call &c, uint32_t handle, uint32_t lineOffset, uint32_t selec
         }
     }
     double width = CTLineGetTypographicBounds(line, nullptr, nullptr, nullptr);
+    // ATSUI had a record for each character: the later characters of a ligature have the deleted glyph, 0xFFFF, where the
+    // ligature ends. Qt 4 sets a character's place in its glyphs from these records, and read one it had not set after an
+    // "fi" (HappyBirthday's list of people). A surrogate pair has one record.
+    std::vector<uint8_t> covered(chars.size());
+    for (const Record &r : records)
+        if (r.offset / 2 < covered.size()) covered[r.offset / 2] = 1;
+    for (size_t k = 1; k < chars.size(); k++) {
+        if (covered[k] || (chars[k] >= 0xDC00 && chars[k] < 0xE000)) continue;
+        size_t owner = records.size();
+        for (size_t r = 0; r < records.size(); r++)
+            if (records[r].offset / 2 < k && (owner == records.size() || records[r].offset >= records[owner].offset)) owner = r;
+        if (owner == records.size()) continue;
+        const int32_t end = owner + 1 < records.size() ? records[owner + 1].position : int32_t(std::lround(width * 65536));
+        records.insert(records.begin() + long(owner) + 1, {0xFFFF, 0, uint32_t(k * 2), end});
+        covered[k] = 1;
+    }
     CFRelease(line);
     records.push_back({0xFFFF, kTerminator, uint32_t(chars.size() * 2), int32_t(std::lround(width * 65536))});
     if (selector <= 3) {

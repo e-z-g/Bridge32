@@ -2925,10 +2925,36 @@ B32_THUNK(_PScomposite) {
     said = true;
 }
 
-B32_THUNK(_NSRectFill) { NSRectFill(rectArg(c)); }
+// A window's views and its background were one picture, so a view filled with the clear color cleared the background too, and
+// a window that is not opaque was seen through there. Each view has a layer now. The background is made clear when such a fill
+// is of the whole window (PixelConduit's labels, in a window over its node view).
+void b32::appkit::clearedInView(NSRect rect) {
+    NSView *view = NSView.focusView;
+    NSWindow *window = view.window;
+    if (!window || window.opaque || (window.styleMask & NSWindowStyleMaskTitled) || window.backgroundColor.alphaComponent == 0) return;
+    NSRect all = window.contentView.bounds, filled = [view convertRect:NSIntersectionRect(rect, view.bounds) toView:window.contentView];
+    if (NSContainsRect(NSInsetRect(filled, -1, -1), all)) window.backgroundColor = NSColor.clearColor;
+}
+void b32::appkit::clearedInContext(CGContextRef context, CGRect rect) {
+    if (context && context == NSGraphicsContext.currentContext.CGContext) clearedInView(rect);
+}
+static bool fillIsClear() {
+    using Get = CGColorRef (*)(CGContextRef);
+    static Get get = (Get)dlsym(RTLD_DEFAULT, "CGContextGetFillColorAsColor");
+    CGContextRef g = NSGraphicsContext.currentContext.CGContext;
+    CGColorRef color = get && g ? get(g) : nullptr;
+    return color && CGColorGetAlpha(color) == 0;
+}
+B32_THUNK(_NSRectFill) {
+    NSRect r = rectArg(c);
+    NSRectFill(r);
+    if (fillIsClear()) b32::appkit::clearedInView(r);
+}
 B32_THUNK(_NSRectFillUsingOperation) {
     NSRect r = rectArg(c);
-    NSRectFillUsingOperation(r, NSCompositingOperation(c.args.u32()));
+    const auto operation = NSCompositingOperation(c.args.u32());
+    NSRectFillUsingOperation(r, operation);
+    if (operation == NSCompositingOperationClear || (operation == NSCompositingOperationCopy && fillIsClear())) b32::appkit::clearedInView(r);
 }
 B32_THUNK(_NSFrameRect) { NSFrameRect(rectArg(c)); }
 // void NSDrawLightBezel(NSRect, NSRect clipRect): two rects of four floats (Ballerburg's castle pictures).

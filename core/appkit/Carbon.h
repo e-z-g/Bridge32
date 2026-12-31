@@ -181,6 +181,10 @@ void releaseCarbonObject(Call &c, uint32_t handle);
 // A Quartz context CreateCGContextForPort made over a port's pixels: the port shown again (false for any other
 // context); `last` for a release, which forgets it once its last reference goes.
 bool showPortContext(Runtime &rt, CGContextRef ctx, bool last);
+#ifdef __OBJC__
+void clearedInView(CGRect rect);
+void clearedInContext(CGContextRef context, CGRect rect);
+#endif
 // Text ATSU draws into a window's context while another port is current, drawn again over QuickDraw's drawing at the
 // next flush (qddraw.mm): whether to keep it, the pixels it changed (its rectangle in the bitmap's rows from the top,
 // with the pixels there before it was drawn), and the drawing again, for one port or (0) every one.

@@ -1180,8 +1180,15 @@ B32_THUNK(_CVDisplayLinkRelease) {
     if (handle) CVDisplayLinkRelease(static_cast<CVDisplayLinkRef>(hostPointer(handle)));
 }
 B32_THUNK(_CVDisplayLinkGetNominalOutputVideoRefreshPeriod) {
-    StructResult out(c, 24);
-    (void)out;
+    // CVTime: the value as 8 bytes, its scale and its flags. A program multiplies it out (PixelConduit waits 50 periods or so before it
+    // plays, and waited for ever on a value that was not set).
+    StructResult out(c, 16);
+    const uint32_t handle = c.args.u32();
+    CVTime period = handle ? CVDisplayLinkGetNominalOutputVideoRefreshPeriod(static_cast<CVDisplayLinkRef>(hostPointer(handle))) : kCVIndefiniteTime;
+    if (period.timeScale <= 0 || period.timeValue <= 0 || (period.flags & kCVTimeIsIndefinite)) period = {1, 60, 0};
+    c.mem.write<int64_t>(out, period.timeValue);
+    c.mem.write<int32_t>(out + 8, period.timeScale);
+    c.mem.write<int32_t>(out + 12, period.flags);
 }
 
 // OSStatus CSBackupSetItemExcluded(NSURL *item, Boolean exclude, Boolean excludeByPath): Time Machine

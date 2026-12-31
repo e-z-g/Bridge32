@@ -255,7 +255,11 @@ struct VisualContext {
     CGLContextObj cgl = nullptr;              // an OpenGL texture context's
     AVPlayerItemVideoOutput *output = nil;    // a QTMovie's frames
     AVPlayerItem *item = nil;                 // the item the output is on
+    GuestAddr available = 0, availableRefCon = 0;  // QTVisualContextSetImageAvailableCallback's
+    AVAssetImageGenerator *stills = nil;      // for the frames of a QTMovie that is not running
+    double still = -1;                        // the time of the last of them
 };
+std::unordered_map<GuestAddr, double> movieTargets;  // under moviesLock: the time a QTMovie that is not running was last set to
 std::unordered_map<GuestAddr, VisualContext *> visualContexts;  // under moviesLock
 // -[QTMovie quickTimeMovie]'s handles: the AVPlayer of the QTMovie behind each (nil for a movie that is sound only).
 std::unordered_map<GuestAddr, AVPlayer *> qtMoviePlayers;  // under moviesLock
@@ -650,12 +654,24 @@ B32_THUNK(_GetMovieTime) {
     }
     c.ret(now);
 }
+namespace {
+// The video track of a movie, whichever way it was opened: a QTMovie's by its quickTimeMovie, or the Movie Toolbox's.
+AVAssetTrack *videoTrackOf(GuestAddr movie) {
+    AVAsset *asset = videoPlayerOf(movie).currentItem.asset;
+    if (!asset)
+        if (MoviePicture *p = pictureOf(movie)) asset = p->asset;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+#pragma clang diagnostic pop
+}
+}  // namespace
 // Track GetMovieIndTrack(Movie, long index): the sound's one track, as an opaque non-zero value.
 B32_THUNK(_GetMovieIndTrack) {
     GuestAddr movie = c.args.ptr();
     int32_t index = c.args.i32();
     if (b32::appkit::isWrittenMovie(movie)) return c.ret(b32::appkit::writtenTrack(movie, index, 0));
-    c.ret((playerOf(movie) || pictureOf(movie)) && index == 1 ? movie + 8 : 0);
+    c.ret((playerOf(movie) || pictureOf(movie) || videoTrackOf(movie)) && index == 1 ? movie + 8 : 0);
 }
 // Track GetMovieIndTrackType(Movie, long index, OSType trackType, long flags): the one track, when it is the sound's
 // and 'soun' is asked for, or the picture's and 'vide' (flags, which say whether the type is a media type or a
@@ -666,7 +682,9 @@ B32_THUNK(_GetMovieIndTrackType) {
     uint32_t type = c.args.u32();
     c.args.u32();
     if (b32::appkit::isWrittenMovie(movie)) return c.ret(b32::appkit::writtenTrack(movie, index, type));
-    bool has = (type == 'soun' && playerOf(movie)) || (type == 'vide' && pictureOf(movie));
+    // 'eyes' and 'vfrr' are the characteristics of a picture, and of one with a frame rate; 'ears' is a sound's.
+    bool has = ((type == 'soun' || type == 'ears') && playerOf(movie)) ||
+               ((type == 'vide' || type == 'eyes' || type == 'vfrr') && (pictureOf(movie) || videoTrackOf(movie)));
     c.ret(has && index == 1 ? movie + 8 : 0);
 }
 // Fixed GetMoviePreferredRate(Movie): normal speed.
@@ -867,6 +885,9 @@ B32_THUNK(_TCTimeCodeToString) { c.ret(0x80008001); }
 B32_THUNK(_GetCodecInfo) { c.ret(uint32_t(-8961)); }                   // noCodecErr
 // void SetMovieActive(Movie, Boolean): a movie plays when started whether or not it is active (Phoenix Ball sets it).
 B32_THUNK(_SetMovieActive) {}
+namespace {
+void taskContext(Call &c, GuestAddr handle);
+}
 // void MoviesTask(Movie, long maxMilliSecs): a movie's picture drawn as its clock stands; 0 for every movie. The stop
 // callbacks of movies that have ended are called here too.
 B32_THUNK(_MoviesTask) {
@@ -878,6 +899,16 @@ B32_THUNK(_MoviesTask) {
             if (!movie || m == movie) due.push_back(p);
     }
     for (MoviePicture *p : due) task(c, p);
+    std::vector<GuestAddr> contexts;
+    {
+        std::lock_guard guard(moviesLock);
+        for (auto &[handle, v] : visualContexts) {
+            if (!v->item || !v->available) continue;
+            auto player = qtMoviePlayers.find(movie);
+            if (!movie || (player != qtMoviePlayers.end() && player->second.currentItem == v->item)) contexts.push_back(handle);
+        }
+    }
+    for (GuestAddr handle : contexts) taskContext(c, handle);
     fireStopCallBacks(c);
 }
 // void SetMovieVolume(Movie, short volume): 0x100 is full.
@@ -1094,34 +1125,121 @@ VisualContext *visualContextOf(GuestAddr handle) {
     auto it = visualContexts.find(handle);
     return it == visualContexts.end() ? nullptr : it->second;
 }
+// A frame of the QTMovie behind a context while it is not running: the one at the time it was set to, once for each time. A player's
+// output gives frames only as it plays, and a program steps through a paused movie with SetMovieTimeValue and MoviesTask
+// (PixelConduit). `paused` is whether the movie stands still, frame or not.
+CVPixelBufferRef copyStill(GuestAddr handle, bool &paused) {
+    AVAssetImageGenerator *generator = nil;
+    double at = 0;
+    {
+        std::lock_guard guard(moviesLock);
+        auto it = visualContexts.find(handle);
+        if (it == visualContexts.end() || !it->second->item) return nullptr;
+        VisualContext *v = it->second;
+        for (auto &[movie, player] : qtMoviePlayers) {
+            if (player.currentItem != v->item) continue;
+            if (player.rate != 0) return v->still = -1, nullptr;
+            paused = true;
+            auto target = movieTargets.find(movie);
+            at = target != movieTargets.end() ? target->second : std::max(0.0, CMTimeGetSeconds(player.currentTime));
+        }
+        if (!paused || std::fabs(at - v->still) < 1e-4 || !std::isfinite(at)) return nullptr;
+        v->still = at;
+        if (!v->stills) {
+            v->stills = [[AVAssetImageGenerator alloc] initWithAsset:v->item.asset];
+            v->stills.requestedTimeToleranceBefore = v->stills.requestedTimeToleranceAfter = kCMTimeZero;
+        }
+        generator = [[v->stills retain] autorelease];
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CGImageRef image = [generator copyCGImageAtTime:CMTimeMakeWithSeconds(at, 90000) actualTime:nullptr error:nil];
+#pragma clang diagnostic pop
+    if (!image) return nullptr;
+    const size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+    CVPixelBufferRef frame = nullptr;
+    if (CVPixelBufferCreate(nullptr, w, h, kCVPixelFormatType_32BGRA, nullptr, &frame) == kCVReturnSuccess) {
+        CVPixelBufferLockBaseAddress(frame, 0);
+        // In the picture's color space, so its values are not converted: a frame of the running movie has the same ones.
+        static CGColorSpaceRef device = CGColorSpaceCreateDeviceRGB();
+        CGColorSpaceRef space = CGImageGetColorSpace(image);
+        if (!space || CGColorSpaceGetModel(space) != kCGColorSpaceModelRGB || !CGColorSpaceSupportsOutput(space)) space = device;
+        CGContextRef g = CGBitmapContextCreate(CVPixelBufferGetBaseAddress(frame), w, h, 8, CVPixelBufferGetBytesPerRow(frame), space,
+                                               uint32_t(kCGImageAlphaNoneSkipFirst) | uint32_t(kCGBitmapByteOrder32Little));
+        if (g) CGContextDrawImage(g, CGRectMake(0, 0, w, h), image), CGContextRelease(g);
+        CVPixelBufferUnlockBaseAddress(frame, 0);
+    }
+    CGImageRelease(image);
+    return frame;
+}
+// Takes the frame for now of the QTMovie behind a context when it is a new one, and says so to the program's callback.
+void pollContext(GuestAddr handle) {
+    AVPlayerItemVideoOutput *output = nil;
+    {
+        std::lock_guard guard(moviesLock);
+        if (auto it = visualContexts.find(handle); it != visualContexts.end()) output = [[it->second->output retain] autorelease];
+    }
+    if (!output) return;
+    bool paused = false;
+    CVPixelBufferRef frame = copyStill(handle, paused);
+    if (!paused) {
+        CMTime now = [output itemTimeForMachAbsoluteTime:int64_t(mach_absolute_time())];
+        if (![output hasNewPixelBufferForItemTime:now]) return;
+        frame = [output copyPixelBufferForItemTime:now itemTimeForDisplay:nullptr];
+    }
+    if (!frame) return;
+    GuestAddr callback = 0, refCon = 0;
+    {
+        std::lock_guard guard(moviesLock);
+        auto it = visualContexts.find(handle);
+        if (it == visualContexts.end()) return CVPixelBufferRelease(frame);
+        if (it->second->latest) CVPixelBufferRelease(it->second->latest);
+        it->second->latest = frame;
+        it->second->fresh = true;
+        callback = it->second->available, refCon = it->second->availableRefCon;
+    }
+    // void (*)(QTVisualContextRef, const CVTimeStamp *, void *refCon): NULL for the time is a frame to show at once.
+    if (callback) Runtime::threadCpu().call(callback, {handle, 0u, refCon});
+}
+// QuickTime called the callback as a movie ran, with no call from the program. The contexts that have one are looked at 60 times a
+// second, on the main thread, until the last of them goes.
+void pollCallbacks() {
+    static NSTimer *timer = nil;
+    if (timer) return;
+    timer = [NSTimer timerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *) {
+        std::vector<GuestAddr> running;
+        bool any = false;
+        {
+            std::lock_guard guard(moviesLock);
+            for (auto &[handle, v] : visualContexts) {
+                if (!v->available) continue;
+                any = true;
+                for (auto &[movie, player] : qtMoviePlayers)
+                    if (v->item && player.currentItem == v->item && player.rate != 0) running.push_back(handle);
+            }
+        }
+        if (!any) return [timer invalidate], void(timer = nil);
+        for (GuestAddr handle : running) pollContext(handle);
+    }];
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+}
 // Runs the clock of each movie drawing into the context, and takes a QTMovie's frame for now when it is new.
 void taskContext(Call &c, GuestAddr handle) {
     std::vector<MoviePicture *> due;
-    AVPlayerItemVideoOutput *output = nil;
     {
         std::lock_guard guard(moviesLock);
         for (auto &[m, p] : pictures)
             if (p->context == handle) due.push_back(p);
-        if (auto it = visualContexts.find(handle); it != visualContexts.end()) output = [[it->second->output retain] autorelease];
     }
     for (MoviePicture *p : due) task(c, p);
-    if (!output) return;
-    CMTime now = [output itemTimeForMachAbsoluteTime:int64_t(mach_absolute_time())];
-    if (![output hasNewPixelBufferForItemTime:now]) return;
-    CVPixelBufferRef frame = [output copyPixelBufferForItemTime:now itemTimeForDisplay:nullptr];
-    if (!frame) return;
-    std::lock_guard guard(moviesLock);
-    auto it = visualContexts.find(handle);
-    if (it == visualContexts.end()) return CVPixelBufferRelease(frame);
-    if (it->second->latest) CVPixelBufferRelease(it->second->latest);
-    it->second->latest = frame;
-    it->second->fresh = true;
+    pollContext(handle);
 }
 // Takes a context's output off its player item.
 void detachOutput(VisualContext *v) {
     if (v->output && v->item) [v->item removeOutput:v->output];
     [v->output release], v->output = nil;
     [v->item release], v->item = nil;
+    [v->stills release], v->stills = nil, v->still = -1;
 }
 }  // namespace
 @implementation B32VisualContext
@@ -1307,6 +1425,15 @@ B32_OVERRIDE_WHEN(isCIImageClass, "imageWithCVImageBuffer:", "imageWithCVImageBu
 }
 // void QTVisualContextTask(QTVisualContextRef)
 B32_THUNK(_QTVisualContextTask) { taskContext(c, c.args.ptr()); }
+// OSStatus QTVisualContextSetImageAvailableCallback(QTVisualContextRef, QTVisualContextImageAvailableCallback, void *refCon)
+B32_THUNK(_QTVisualContextSetImageAvailableCallback) {
+    VisualContext *context = visualContextOf(c.args.ptr());
+    const GuestAddr callback = c.args.ptr(), refCon = c.args.ptr();
+    std::lock_guard guard(moviesLock);
+    if (context) context->available = callback, context->availableRefCon = refCon;
+    if (context && callback) dispatch_async(dispatch_get_main_queue(), ^{ pollCallbacks(); });
+    c.ret(context ? 0 : uint32_t(-50));
+}
 // Boolean QTVisualContextIsNewImageAvailable(QTVisualContextRef, const CVTimeStamp *): a frame not yet copied out.
 B32_THUNK(_QTVisualContextIsNewImageAvailable) {
     GuestAddr handle = c.args.ptr();
@@ -1322,6 +1449,7 @@ B32_THUNK(_QTVisualContextCopyImageForTime) {
     c.args.ptr(), c.args.ptr();
     GuestAddr out = c.args.ptr();
     if (out) c.mem.write<uint32_t>(out, 0);
+    taskContext(c, handle);
     VisualContext *context = visualContextOf(handle);
     CVPixelBufferRef frame = nullptr;
     {
@@ -1339,7 +1467,7 @@ B32_THUNK(_QTVisualContextCopyImageForTime) {
     int srcW = int(CVPixelBufferGetWidth(frame)), srcH = int(CVPixelBufferGetHeight(frame));
     int w = context->width > 0 ? context->width : srcW, h = context->height > 0 ? context->height : srcH;
     OSType format = context->format;
-    int bytes = format == kCVPixelFormatType_24RGB ? 3 : 4;
+    int bytes = format == kCVPixelFormatType_24RGB ? 3 : format == kCVPixelFormatType_422YpCbCr8 ? 2 : 4;
     size_t rowBytes = (size_t(w) * bytes + 15) & ~size_t(15);
     GuestAddr pixels = c.heap.calloc(1, uint32_t(rowBytes * h));
     CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
@@ -1351,6 +1479,12 @@ B32_THUNK(_QTVisualContextCopyImageForTime) {
         for (int x = 0; x < w; x++, dst += bytes) {
             const uint8_t *px = line + size_t(x * srcW / w) * 4;  // B, G, R, A
             switch (format) {
+            case kCVPixelFormatType_422YpCbCr8: {  // Cb Y0 Cr Y1, by ITU-R BT.601, in the video range
+                const int b = px[0], g = px[1], r = px[2];
+                dst[1] = uint8_t(16 + (66 * r + 129 * g + 25 * b + 128) / 256);
+                dst[0] = uint8_t(x & 1 ? 128 + (112 * r - 94 * g - 18 * b) / 256 : 128 + (112 * b - 74 * g - 38 * r) / 256);
+                break;
+            }
             case kCVPixelFormatType_32BGRA: dst[0] = px[0], dst[1] = px[1], dst[2] = px[2], dst[3] = 0xff; break;
             case kCVPixelFormatType_32RGBA: dst[0] = px[2], dst[1] = px[1], dst[2] = px[0], dst[3] = 0xff; break;
             case kCVPixelFormatType_32ABGR: dst[0] = 0xff, dst[1] = px[0], dst[2] = px[1], dst[3] = px[2]; break;
@@ -1576,9 +1710,21 @@ void setMovieTime(GuestAddr movie, int32_t value) {
         if (p->offset < before) openReader(p);  // the frames are read forwards only
         return;
     }
-    std::lock_guard guard(moviesLock);
-    if (auto it = qtMoviePlayers.find(movie); it != qtMoviePlayers.end())
-        [it->second seekToTime:CMTimeMake(value, int32_t(kTimeScale)) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    // The player's time follows when the seek is done; until then the movie's time is the one asked for. The seek can say that it is
+    // done before it returns, so the lock is not kept for it.
+    const double target = value / double(kTimeScale);
+    AVPlayer *video = nil;
+    {
+        std::lock_guard guard(moviesLock);
+        auto it = qtMoviePlayers.find(movie);
+        if (it == qtMoviePlayers.end()) return;
+        video = [[it->second retain] autorelease];
+        movieTargets[movie] = target;
+    }
+    [video seekToTime:CMTimeMake(value, int32_t(kTimeScale)) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL done) {
+        std::lock_guard guard(moviesLock);
+        if (auto set = movieTargets.find(movie); done && set != movieTargets.end() && set->second == target) movieTargets.erase(set);
+    }];
 }
 }  // namespace
 B32_THUNK(_SetMovieTimeValue) {
@@ -1634,6 +1780,12 @@ B32_THUNK(_GetTrackDimensions) {
     const GuestAddr track = c.args.ptr(), width = c.args.ptr(), height = c.args.ptr();
     MoviePicture *p = track > 8 ? pictureOf(track - 8) : nullptr;
     int32_t w = p ? p->width << 16 : 0, h = p ? p->height << 16 : 0;
+    if (AVAssetTrack *video = !p && track > 8 ? videoTrackOf(track - 8) : nil) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        w = int32_t(video.naturalSize.width) << 16, h = int32_t(video.naturalSize.height) << 16;
+#pragma clang diagnostic pop
+    }
     b32::appkit::writtenDimensions(track, w, h);
     if (width) c.mem.write<int32_t>(width, w);
     if (height) c.mem.write<int32_t>(height, h);
@@ -1720,7 +1872,35 @@ B32_THUNK(_GoToEndOfMovie) {
 
 // void GetMediaSampleDescription(Media, long index, SampleDescriptionHandle): the handle stays empty, and OSStatus
 // ICMImageDescriptionGetProperty(ImageDescriptionHandle, class, ID, size, void *, ByteCount *) then has no property to give.
-B32_THUNK(_GetMediaSampleDescription) {}
+// void GetMediaSampleDescription(Media, long index, SampleDescriptionHandle): a picture's ImageDescription (ImageCompression.h, 86 bytes):
+// the size 0, the codec 4, the version 16, the vendor 20, the qualities 24 and 28, the width 32 and height 34, 72 dpi as Fixed 36 and 40,
+// the frame count 48, the codec's name (Str31) 50, the depth 82 and the color table 84.
+B32_THUNK(_GetMediaSampleDescription) {
+    const GuestAddr media = c.args.ptr();
+    c.args.u32();
+    const GuestAddr handle = c.args.ptr();
+    AVAssetTrack *track = media > 8 ? videoTrackOf(media - 8) : nil;
+    if (!track || !handle) return;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CMFormatDescriptionRef format = (CMFormatDescriptionRef)track.formatDescriptions.firstObject;
+    const CGSize natural = track.naturalSize;
+#pragma clang diagnostic pop
+    if (!format) return;
+    const CMVideoDimensions coded = CMVideoFormatDescriptionGetDimensions(format);
+    const FourCharCode codec = CMFormatDescriptionGetMediaSubType(format);
+    b32::appkit::setHandleSize(c, handle, 86);
+    const GuestAddr d = c.mem.read<uint32_t>(handle);
+    for (uint32_t i = 0; i < 86; i++) c.mem.write<uint8_t>(d + i, 0);
+    c.mem.write<uint32_t>(d, 86), c.mem.write<uint32_t>(d + 4, codec);
+    c.mem.write<uint32_t>(d + 20, 'appl'), c.mem.write<uint32_t>(d + 24, 512), c.mem.write<uint32_t>(d + 28, 512);
+    c.mem.write<int16_t>(d + 32, int16_t(coded.width ? coded.width : natural.width));
+    c.mem.write<int16_t>(d + 34, int16_t(coded.height ? coded.height : natural.height));
+    c.mem.write<uint32_t>(d + 36, 72u << 16), c.mem.write<uint32_t>(d + 40, 72u << 16), c.mem.write<int16_t>(d + 48, 1);
+    const char *name = codec == 'avc1' ? "H.264" : codec == 'mp4v' ? "MPEG-4 Video" : codec == 'jpeg' ? "Photo - JPEG" : "";
+    c.mem.write<uint8_t>(d + 50, uint8_t(std::strlen(name))), c.mem.copyIn(d + 51, name, std::strlen(name));
+    c.mem.write<int16_t>(d + 82, 24), c.mem.write<int16_t>(d + 84, -1);
+}
 B32_THUNK(_ICMImageDescriptionGetProperty) {
     for (int i = 0; i < 5; i++) c.args.u32();
     if (GuestAddr used = c.args.ptr()) c.mem.write<uint32_t>(used, 0);
@@ -3029,3 +3209,94 @@ B32_THUNK(_QTTimeFromString) {
 B32_THUNK(_ClearMoviesStickyError) {}
 B32_THUNK(_EnterMoviesOnThread) { c.ret(0); }
 B32_THUNK(_ExitMoviesOnThread) { c.ret(0); }
+
+// Core Video's attachments and sizes, and its descriptions of pixel formats.
+B32_THUNK(_CVBufferGetAttachment) {
+    CVBufferRef buffer = (CVBufferRef)c.rt.bridge().toHost(c.args.ptr());
+    CFStringRef key = (CFStringRef)c.rt.bridge().toHost(c.args.ptr());
+    const GuestAddr modeOut = c.args.ptr();
+    CVAttachmentMode mode = kCVAttachmentMode_ShouldNotPropagate;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CFTypeRef value = buffer && key ? CVBufferGetAttachment(buffer, key, &mode) : nullptr;
+#pragma clang diagnostic pop
+    if (modeOut) c.mem.write<uint32_t>(modeOut, mode);
+    c.ret(value ? c.rt.bridge().toGuest((id)value) : 0);
+}
+B32_THUNK(_CVBufferRemoveAttachment) {
+    CVBufferRef buffer = (CVBufferRef)c.rt.bridge().toHost(c.args.ptr());
+    CFStringRef key = (CFStringRef)c.rt.bridge().toHost(c.args.ptr());
+    if (buffer && key) CVBufferRemoveAttachment(buffer, key);
+}
+// CGSize CVImageBufferGetEncodedSize(CVImageBufferRef), and the size to show it at
+B32_THUNK(_CVImageBufferGetEncodedSize) {
+    StructResult out(c, 8);
+    CVPixelBufferRef buffer = guestPixelBuffer(c);
+    const CGSize size = buffer ? CVImageBufferGetEncodedSize(buffer) : CGSizeZero;
+    c.mem.write<float>(out, float(size.width)), c.mem.write<float>(out + 4, float(size.height));
+}
+B32_THUNK(_CVImageBufferGetDisplaySize) {
+    StructResult out(c, 8);
+    CVPixelBufferRef buffer = guestPixelBuffer(c);
+    const CGSize size = buffer ? CVImageBufferGetDisplaySize(buffer) : CGSizeZero;
+    c.mem.write<float>(out, float(size.width)), c.mem.write<float>(out + 4, float(size.height));
+}
+B32_THUNK(_CVPixelFormatDescriptionCreateWithPixelFormatType) {
+    c.args.ptr();
+    CFDictionaryRef description = CVPixelFormatDescriptionCreateWithPixelFormatType(nullptr, c.args.u32());
+    c.ret(description ? c.rt.bridge().toGuest((id)description) : 0);
+}
+// OSStatus ICMSetPixelFormatInfo(OSType, ICMPixelFormatInfoPtr) and ICMGetPixelFormatInfo: what a program says of a pixel format
+// it adds. The record's first word is its size.
+namespace {
+std::unordered_map<uint32_t, std::vector<uint8_t>> pixelFormatInfos;  // under moviesLock
+}
+B32_THUNK(_ICMSetPixelFormatInfo) {
+    const uint32_t format = c.args.u32();
+    const GuestAddr info = c.args.ptr();
+    if (!info) return c.ret(uint32_t(-50));
+    const uint32_t size = std::clamp<uint32_t>(c.mem.read<uint32_t>(info), 4, 256);
+    std::lock_guard guard(moviesLock);
+    pixelFormatInfos[format] = c.mem.readArray<uint8_t>(info, size);
+    c.ret(0);
+}
+B32_THUNK(_ICMGetPixelFormatInfo) {
+    const uint32_t format = c.args.u32();
+    const GuestAddr info = c.args.ptr();
+    std::lock_guard guard(moviesLock);
+    auto it = pixelFormatInfos.find(format);
+    if (info && it == pixelFormatInfos.end() &&
+        (format == kCVPixelFormatType_422YpCbCr8 || format == kCVPixelFormatType_32BGRA || format == kCVPixelFormatType_32ARGB)) {
+        // ICMPixelFormatInfo, 100 bytes (ImageCompression.h): the size, the flags, short bitsPerPixel[14] at 8, Fixed defaultGammaLevel
+        // at 36, short horizontalSubsampling[14] at 40 and verticalSubsampling[14] at 68, cmpCount at 96 and cmpSize at 98.
+        const bool yuv = format == kCVPixelFormatType_422YpCbCr8;
+        c.mem.write<uint32_t>(info + 4, 0);
+        for (uint32_t i = 0; i < 14; i++) {
+            c.mem.write<int16_t>(info + 8 + i * 2, i ? 0 : yuv ? 16 : 32);
+            c.mem.write<int16_t>(info + 40 + i * 2, i ? 0 : yuv ? 2 : 1), c.mem.write<int16_t>(info + 68 + i * 2, i ? 0 : 1);
+        }
+        c.mem.write<uint32_t>(info + 36, 0), c.mem.write<int16_t>(info + 96, yuv ? 3 : 4), c.mem.write<int16_t>(info + 98, 8);
+        return c.ret(0);
+    }
+    if (!info || it == pixelFormatInfos.end()) return c.ret(uint32_t(info ? -157 : -50));  // cDepthErr: a format not known
+    const uint32_t size = c.mem.read<uint32_t>(info);
+    c.mem.copyIn(info, it->second.data(), std::min<size_t>(size ? size : it->second.size(), it->second.size()));
+    c.ret(0);
+}
+// OSErr GetComponentPublicResource(Component, OSType, short id, Handle *): a decoder's list of the pixel formats it gives ('cpix'), which a
+// program matches with its formats before it makes a pixel buffer context (PixelConduit). No component here has another resource.
+B32_THUNK(_GetComponentPublicResource) {
+    c.args.u32();
+    const uint32_t type = c.args.u32();
+    c.args.u32();
+    const GuestAddr out = c.args.ptr();
+    if (type != 'cpix' || !out) {
+        if (out) c.mem.write<uint32_t>(out, 0);
+        return c.ret(uint32_t(-192));  // resNotFound
+    }
+    const uint32_t formats[] = {kCVPixelFormatType_422YpCbCr8, kCVPixelFormatType_32BGRA, kCVPixelFormatType_32ARGB};
+    const GuestAddr handle = b32::appkit::newHandleOfSize(c, sizeof formats), data = c.mem.read<uint32_t>(handle);
+    for (uint32_t i = 0; i < 3; i++) c.mem.write<uint32_t>(data + i * 4, formats[i]);
+    c.mem.write<uint32_t>(out, handle);
+    c.ret(0);
+}
