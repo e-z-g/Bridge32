@@ -281,6 +281,15 @@ void mirrorHostIvars([[maybe_unused]] Bridge &bridge, [[maybe_unused]] id host, 
 #endif
 }
 // Holds the object across a host call, then mirrors its ivars for the guest, if it has any to mirror.
+// NSObject's -_isDeallocating, where the object has it.
+bool isBeingDeallocated(id object) {
+    static const SEL question = sel_registerName("_isDeallocating");
+    static const IMP answer = class_getMethodImplementation([NSObject class], question);
+    static const bool known = class_getInstanceMethod([NSObject class], question) != nullptr;
+    if (!object || !known || object_isClass(object) || class_getMethodImplementation(object_getClass(object), question) != answer) return false;
+    return reinterpret_cast<BOOL (*)(id, SEL)>(answer)(object, question);
+}
+
 struct HostIvarMirror {
     Bridge &bridge;
     id host;
@@ -1030,7 +1039,9 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
 
     // Not after -dealloc: [super dealloc] from a guest -dealloc frees the object whatever the mirror retained (Stand
     // O'Food 3's views, released by an autorelease pool after its promo page closed).
-    HostIvarMirror mirror(*this, strcmp(name, "dealloc") == 0 ? nil : recv, receiver);
+    // Nor after any message to an object on its way out, since a program can have swapped -dealloc with a method of its own: CHLayoutManager's runs the host's under the name
+    // chlayoutautoremove_dynamicDealloc (ScopeBox).
+    HostIvarMirror mirror(*this, strcmp(name, "dealloc") == 0 || isBeingDeallocated(recv) ? nil : recv, receiver);
     alignas(16) uint8_t result[256] = {};
     if (sig.ret.hostSize() > sizeof result) fatal("return type of %s is too large", name);
     // The guest can't catch a host exception (no unwinding into guest
@@ -1119,6 +1130,8 @@ afterCall:
         if (value && value < (uint64_t(1) << 32))
             fatal("%c[%s %s] returned 0x%lx, which isn't an object (type %s)", object_isClass(recv) ? '+' : '-',
                   object_getClassName(recv), name, (unsigned long)value, types.c_str());
+        if (object_isClass(recv) && (!strcmp(name, "alloc") || !strcmp(name, "allocWithZone:") || !strcmp(name, "new")))
+            dropLeftover(*reinterpret_cast<id *>(result));
     }
     // Zones have long been ignored (allocWithZone: takes any zone as the default one), and NULL is the default
     // zone, so a guest that asks an object for its zone gets that.

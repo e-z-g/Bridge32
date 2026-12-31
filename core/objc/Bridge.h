@@ -138,6 +138,7 @@ public:
     bool knowsObject(GuestAddr object);
     // Whether the address is one of the guest's own constant CFStrings (a CFSTR in an image, or one made loose).
     bool isConstantString(GuestAddr object);
+    void dropLeftover(id object);
     GuestAddr toGuest(id object);
 
     // Makes a guest address that isn't a bridged object (a framework's global,
@@ -333,6 +334,8 @@ private:
 
     // Handle table: index -> host object and its guest address.
     std::vector<id> handleObjects_;
+    void dropRecord(id object, GuestAddr guest);
+    std::unordered_set<id> unmarked_;  // objects that can go without their sentinel (isUnmarkedType)
     std::vector<GuestAddr> handleGuests_;
     std::vector<uint32_t> freeHandles_;
     std::unordered_map<id, GuestAddr> guestByHost_;

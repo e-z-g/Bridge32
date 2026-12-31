@@ -41,7 +41,7 @@ using namespace b32::objc;
         log("dealloc of %s (handle %u); host backtrace:", className, handle);
         for (NSString *frame in NSThread.callStackSymbols) log("    %s", frame.UTF8String);
     }
-    bridge->destroyGuestHalf(handle);
+    if (handle != UINT32_MAX) bridge->destroyGuestHalf(handle);
     [super dealloc];
 }
 @end
@@ -1312,6 +1312,17 @@ bool sameScalars(const char *host, const std::string &derived, bool delegates) {
 
 // --- objects ----------------------------------------------------------------
 
+namespace {
+// A Core Foundation object that macOS (27.2) destroys without its associated objects, so its sentinel stays: a data provider
+// made with CGDataProviderCreateWithData. Such objects answer YES to -_isDeallocating from the start.
+bool isUnmarkedType(id object) {
+    static Class cfType = objc_getClass("__NSCFType");
+    static SEL question = sel_registerName("_isDeallocating");
+    return cfType && object_getClass(object) == cfType && class_respondsToSelector(cfType, question) &&
+           reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(object, question);
+}
+}  // namespace
+
 GuestAddr Bridge::allocObject(id object, ClassInfo *isa, uint32_t size) {
     uint32_t handle;
     if (!freeHandles_.empty()) {
@@ -1337,6 +1348,7 @@ GuestAddr Bridge::allocObject(id object, ClassInfo *isa, uint32_t size) {
         if (traceDealloc && std::strstr(object_getClassName(object), traceDealloc)) sentinel->className = object_getClassName(object);
         objc_setAssociatedObject(object, &sentinelKey, sentinel, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [sentinel release];
+        if (isUnmarkedType(object)) unmarked_.insert(object);
     }
     // Kept, as a collector would keep what the guest refers to (an autorelease pool can't be retained;
     // the guest's -drain pops it, and its -release does nothing, as under the collector). Retained once
@@ -1444,6 +1456,7 @@ void Bridge::destroyGuestHalf(uint32_t handle) {
 
 void Bridge::forget(uint32_t handle) {
     std::lock_guard guard(lock_);
+    if (!unmarked_.empty()) unmarked_.erase(handleObjects_[handle]);
     guestByHost_.erase(handleObjects_[handle]);
     handleByGuest_.erase(handleGuests_[handle]);
     if (!adopted_.erase(handle)) rt_.heap().free(handleGuests_[handle]);
@@ -1464,6 +1477,29 @@ bool isProtocolObject(id object) {
 }
 }  // namespace
 
+void Bridge::dropRecord(id object, GuestAddr guest) {
+    const uint32_t handle = handleByGuest_[guest];
+    if (auto *old = (B32Sentinel *)objc_getAssociatedObject(object, &sentinelKey)) old->handle = UINT32_MAX;
+    forget(handle);
+}
+
+// An instance of a guest class just allocated, whose address has a record of another class: the record is one left by an
+// object destroyed without its associated objects.
+void Bridge::dropLeftover(id object) {
+    if (!object || object_isClass(object) || isTaggedPointer(object)) return;
+    std::lock_guard guard(lock_);
+    auto it = guestByHost_.find(object);
+    if (it == guestByHost_.end()) return;
+    ClassInfo *cls = nullptr;
+    for (Class c = object_getClass(object); c && !cls; c = class_getSuperclass(c))
+        if (auto known = byHostClass_.find(c); known != byHostClass_.end() && known->second->isGuest) cls = known->second;
+    if (!cls) return;
+    ClassInfo *has = classInfo(rt_.mem().read<uint32_t>(it->second));
+    if (has == cls) return;
+    log("a new %s is at the address of a %s that left its record; it gets a new one", cls->name.c_str(), has ? has->name.c_str() : "?");
+    dropRecord(object, it->second);
+}
+
 GuestAddr Bridge::toGuest(id object) {
     // A number below a page is no object. AppKit calls a method of iClip's own with a BOOL where it declares an object, and on a
     // Mac the method sees the number.
@@ -1481,7 +1517,14 @@ GuestAddr Bridge::toGuest(id object) {
         if (class_isMetaClass(c)) return stubFor(objc_getClass(class_getName(c)))->meta->addr;
         return stubFor(c)->addr;
     }
-    if (auto it = guestByHost_.find(object); it != guestByHost_.end()) return it->second;
+    if (auto it = guestByHost_.find(object); it != guestByHost_.end()) {
+        // An object of another class where an unmarked one was: the record is the old one's, 16 bytes. Qt's cocoa plug-in
+        // makes a data provider for each icon, and a QNSView of 180 bytes made at the address of one took other blocks'
+        // contents for its fields (TunesKit Video Cutter, about two runs in five).
+        static Class cfType = objc_getClass("__NSCFType");
+        if (unmarked_.empty() || !unmarked_.count(object) || object_getClass(object) == cfType) return it->second;
+        dropRecord(object, it->second);
+    }
     if (GuestAddr block = blocks::toGuest(*this, object)) return block;
     if (isProtocolObject(object)) {
         // The guest's own protocol_t by that name, or a minimal one { isa, name }.
