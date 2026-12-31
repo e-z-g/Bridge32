@@ -800,7 +800,7 @@ size_t pointerElements(const char *name, id receiver, const Signature &sig, size
     auto is = [&](const char *selector, size_t at) { return i == at && !std::strcmp(name, selector); };
     if (is("elementAtIndex:associatedPoints:", 3) || is("setAssociatedPoints:atIndex:", 2)) return 3;
     if (is("fontWithName:matrix:", 3)) return 6;
-    if (is("getRectsExposedDuringLiveResize:count:", 2)) return 4;
+    if (sig.args[i].count) return limited(sig.args[i].count);  // an array argument (Encoding.cpp)
     if (is("getAdvancements:forGlyphs:count:", 2) || is("getBoundingRects:forGlyphs:count:", 2) ||
         is("setLocations:startingGlyphIndexes:count:forGlyphRange:", 2))
         return limited(later(4));

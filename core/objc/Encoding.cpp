@@ -182,7 +182,24 @@ Signature parseSignature(const char *encoding) {
     lastSignature = encoding;
     const char *p = encoding;
     sig.ret = parseType(p);
-    while (*p) sig.args.push_back(parseType(p));
+    while (*p) {
+        // An array argument is the address of its first element, as C passes it: -getRectsExposedDuringLiveResize:count: is
+        // encoded [4{CGRect=...}] today and was read as 16 words, so its count came from past the arguments, and a Qt 4
+        // window stopped the program when it was resized by hand (Scrabble3D).
+        // A bare [4] is a vector, passed by value.
+        const char *element = p + 1;
+        while (*element >= '0' && *element <= '9') element++;
+        const bool array = *p == '[' && *element != ']';
+        Type type = parseType(p);
+        if (array) {
+            Type pointer;
+            pointer.code = '^';
+            pointer.count = type.count;
+            pointer.pointee = std::make_shared<Type>(type.fields[0]);
+            type = std::move(pointer);
+        }
+        sig.args.push_back(std::move(type));
+    }
     return sig;
 }
 

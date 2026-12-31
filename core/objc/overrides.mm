@@ -1370,6 +1370,21 @@ B32_OVERRIDE_WHEN(isFileManager, "subpathsAtPath:", "directoryContentsAtPath:") 
 __attribute__((weak)) std::string b32::withTodaysJava(const std::string &script) { return script; }
 namespace {
 bool isTask(id receiver) { return [receiver isKindOfClass:[NSTask class]]; }
+// Bridge32's settings for a program the task starts, in an environment that the program made without them (Wings3D's launcher).
+void giveSettings(NSTask *task) {
+    // The child's scripted input is B32_CHILD_CLICKS, not this run's B32_CLICKS (a launcher's clicks), as for
+    // posix_spawn and -[NSWorkspace launchApplication:] (AssaultCube's launcher starts its game so).
+    NSMutableDictionary *environment = [([task environment] ?: NSProcessInfo.processInfo.environment) mutableCopy];
+    for (NSString *key in NSProcessInfo.processInfo.environment)
+        if ([key hasPrefix:@"B32_"] && !environment[key]) environment[key] = NSProcessInfo.processInfo.environment[key];
+    [environment removeObjectForKey:@"B32_CLICKS"];
+    if (NSString *child = environment[@"B32_CHILD_CLICKS"]) {
+        environment[@"B32_CLICKS"] = child;
+        [environment removeObjectForKey:@"B32_CHILD_CLICKS"];
+    }
+    [task setEnvironment:environment];
+    [environment release];
+}
 void routeTaskToLauncher(id task) {
     NSString *path = [task launchPath];
     if (!path) return;
@@ -1385,7 +1400,8 @@ void routeTaskToLauncher(id task) {
             if (changed == script) return;
             NSMutableArray *arguments = [[given mutableCopy] autorelease];
             arguments[i + 1] = @(changed.c_str());
-            return [task setArguments:arguments];
+            [task setArguments:arguments];
+            return giveSettings(task);
         }
         // A shell with a script's file: the same for its text, which is given with -c when something in it changes, and the file's name as $0.
         NSString *file = given.count && [given[0] isKindOfClass:[NSString class]] && ![given[0] hasPrefix:@"-"] ? given[0] : nil;
@@ -1397,25 +1413,14 @@ void routeTaskToLauncher(id task) {
         [arguments insertObject:@(changed.c_str()) atIndex:0];
         [arguments insertObject:@"-c" atIndex:0];
         [task setArguments:arguments];
-        return;
+        return giveSettings(task);
     }
     NSMutableArray *arguments = [NSMutableArray array];
     for (const std::string &a : leading) [arguments addObject:@(a.c_str())];
     if (NSArray *given = [task arguments]) [arguments addObjectsFromArray:given];
     [task setLaunchPath:@(launcher.c_str())];
     [task setArguments:arguments];
-    // The child's scripted input is B32_CHILD_CLICKS, not this run's B32_CLICKS (a launcher's clicks), as for
-    // posix_spawn and -[NSWorkspace launchApplication:] (AssaultCube's launcher starts its game so).
-    NSMutableDictionary *environment = [([task environment] ?: NSProcessInfo.processInfo.environment) mutableCopy];
-    for (NSString *key in NSProcessInfo.processInfo.environment)
-        if ([key hasPrefix:@"B32_"] && !environment[key]) environment[key] = NSProcessInfo.processInfo.environment[key];
-    [environment removeObjectForKey:@"B32_CLICKS"];
-    if (NSString *child = environment[@"B32_CHILD_CLICKS"]) {
-        environment[@"B32_CLICKS"] = child;
-        [environment removeObjectForKey:@"B32_CHILD_CLICKS"];
-    }
-    [task setEnvironment:environment];
-    [environment release];
+    giveSettings(task);
 }
 }  // namespace
 B32_OVERRIDE_WHEN(isTask, "launch") {
