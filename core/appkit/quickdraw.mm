@@ -2605,7 +2605,7 @@ struct ViewPort {
     NSView *view;
     GuestAddr base;                    // the buffer's first row: the window frame's top
     uint32_t width, height, rowBytes;  // the view's area
-    uint32_t above;                    // rows above the view's area: the frame's height less the view's
+    uint32_t above, left;              // where the view's area is in the pixels: rows from the frame's top, and columns
 };
 std::mutex viewPortsLock;
 std::unordered_map<GuestAddr, ViewPort> viewPorts;        // port -> its view and pixels
@@ -2629,24 +2629,32 @@ GuestAddr viewPortOf(Runtime &rt, NSView *view) {
     NSSize size = view.bounds.size;
     if (size.width < 1 || size.height < 1) size = view.window.contentView.bounds.size;
     uint32_t width = std::max<uint32_t>(1, uint32_t(size.width)), height = std::max<uint32_t>(1, uint32_t(size.height));
-    // The rows above the view: the window's frame as the guest will be told it ([NSWindow frame]), less the view.
-    uint32_t above = 0;
-    if (NSWindow *window = view.window) above = uint32_t(std::max<CGFloat>(0, window.frame.size.height - size.height));
+    // Where the view is in the window's frame, as the guest will be told it ([NSWindow frame]). SDL 1.2 given a view of the
+    // program's writes at the view's place in the window's rows. Movie Effects has it at the top right, and with rows of the
+    // view's width, and the view taken to be at the frame's bottom left, its picture was written outside the part shown.
+    uint32_t above = 0, left = 0, across = width, down = height;
+    if (NSWindow *window = view.window) {
+        const NSRect at = [view convertRect:view.bounds toView:nil];
+        above = uint32_t(std::max<CGFloat>(0, window.frame.size.height - NSMaxY(at)));
+        left = uint32_t(std::max<CGFloat>(0, NSMinX(at)));
+        across = std::max(left + width, uint32_t(window.frame.size.width));
+        down = std::max(above + height, uint32_t(window.frame.size.height)) - above;
+    }
     // A further margin below, so a window that grows after this doesn't take the picture past the buffer again.
     constexpr uint32_t kMarginRows = 64;
-    uint32_t rowBytes = width * 4;
-    GuestAddr base = rt.heap().calloc(above + height + kMarginRows, rowBytes);
+    uint32_t rowBytes = across * 4;
+    GuestAddr base = rt.heap().calloc(above + down + kMarginRows, rowBytes);
     GuestAddr mapBounds = rt.heap().calloc(1, 8), portRect = rt.heap().calloc(1, 8);
-    writeRect(rt, mapBounds, -int16_t(above), 0, int16_t(height), int16_t(width));
+    writeRect(rt, mapBounds, -int16_t(above), -int16_t(left), int16_t(down), int16_t(across - left));
     writeRect(rt, portRect, 0, 0, int16_t(height), int16_t(width));
     GuestAddr viewMap = newPixMapHandle(rt, base, rowBytes, mapBounds, 32);
     markHostOrder(rt, viewMap);
     GuestAddr port = newWorldPort(rt, viewMap, portRect);
-    viewPorts[port] = {view, base, width, height, rowBytes, above};
+    viewPorts[port] = {view, base, width, height, rowBytes, above, left};
     portOfView[(__bridge void *)view] = port;
     showPending[port] = new PendingPicture;
     [view retain];
-    log("NSQuickDrawView port 0x%08x: %ux%u, %u rows of window frame above", port, width, height, above);
+    log("NSQuickDrawView port 0x%08x: %ux%u, %u rows down and %u columns across in the window's frame", port, width, height, above, left);
     return port;
 }
 
@@ -2671,8 +2679,9 @@ void showViewPort(Runtime &rt, GuestAddr port) {
         vp = it->second;
         pending = showPending[port];
     }
-    CFDataRef copied = CFDataCreate(nullptr, rt.mem().ptr<UInt8>(vp.base + vp.above * vp.rowBytes),
-                                    CFIndex(size_t(vp.rowBytes) * vp.height));
+    // From the view's first pixel to its last: the last row ends at the view's right edge.
+    CFDataRef copied = CFDataCreate(nullptr, rt.mem().ptr<UInt8>(vp.base + vp.above * vp.rowBytes + vp.left * 4),
+                                    CFIndex(size_t(vp.rowBytes) * (vp.height - 1) + vp.width * 4));
     {
         std::lock_guard guard(pending->lock);
         bool queued = pending->data != nullptr;
@@ -2707,9 +2716,27 @@ void showViewPort(Runtime &rt, GuestAddr port) {
         CGImageRef image = CGImageCreate(width, height, 8, 32, vp.rowBytes, space, info, provider, nullptr, false,
                                          kCGRenderingIntentDefault);
         vp.view.wantsLayer = YES;
-        vp.view.layer.contentsGravity = kCAGravityResize;
-        vp.view.layer.magnificationFilter = kCAFilterNearest;
-        vp.view.layer.contents = (__bridge id)image;
+        CALayer *shown = vp.view.layer;
+        // The port's pixels were the window's on Mac OS X, so what a program flushed was over the view's subviews. Movie Effects
+        // has a black color well in the view as its backdrop. The picture is above them in a layer of its own.
+        bool covered = false;
+        for (NSView *inside in vp.view.subviews) covered |= !inside.hidden;
+        static const char kPictureLayer = 0;
+        CALayer *above = objc_getAssociatedObject(vp.view, &kPictureLayer);
+        if (covered || above) {
+            if (!above) {
+                above = [CALayer layer];
+                above.zPosition = 1000;
+                above.actions = @{@"contents" : [NSNull null], @"bounds" : [NSNull null], @"position" : [NSNull null]};
+                objc_setAssociatedObject(vp.view, &kPictureLayer, above, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            if (above.superlayer != shown) [shown addSublayer:above];
+            above.frame = shown.bounds;
+            shown = above;
+        }
+        shown.contentsGravity = kCAGravityResize;
+        shown.magnificationFilter = kCAFilterNearest;
+        shown.contents = (__bridge id)image;
         CGImageRelease(image);
         CGColorSpaceRelease(space);
         CGDataProviderRelease(provider);

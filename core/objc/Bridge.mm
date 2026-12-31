@@ -423,6 +423,56 @@ void shadowOutletSetter(id self, SEL _cmd, id value) {
         if (old) [bridge.toHost(old) release];
     }
 }
+
+// -mutableArrayValueForKey: gives a proxy of one kind for a key with a setter and of another for a field alone. Through a
+// setter, each addition replaces the array with a changed copy, and an addition to nil throws. On a field, the array itself
+// changes, and an addition to nil makes it. The setter above is no part of the program, so with it the proxy acts on the
+// field. Movie Effects leaves its list of effects nil for an array controller's first addition to make, and it stayed empty.
+NSMutableArray *fieldArray(id proxy, bool make) {
+    static const Ivar containerIvar = class_getInstanceVariable(NSClassFromString(@"NSKeyValueSlowMutableArray"), "_container");
+    static const Ivar keyIvar = class_getInstanceVariable(NSClassFromString(@"NSKeyValueSlowMutableArray"), "_key");
+    id container = containerIvar ? object_getIvar(proxy, containerIvar) : nil;
+    NSString *key = keyIvar ? object_getIvar(proxy, keyIvar) : nil;
+    if (!container || !key.length) return nil;
+    NSString *setter = [NSString stringWithFormat:@"set%@%@:", [key substringToIndex:1].uppercaseString, [key substringFromIndex:1]];
+    // -class, as an observed object has a class of Foundation's over its own, with a setter of its own.
+    if (class_getMethodImplementation([container class], NSSelectorFromString(setter)) != reinterpret_cast<IMP>(shadowOutletSetter)) return nil;
+    Bridge &bridge = *Bridge::shared();
+    const GuestAddr guest = bridge.toGuest(container);
+    const GuestIvar *ivar = bridge.ivarForKey(bridge.classOf(guest), key.UTF8String);
+    if (!ivar) return nil;
+    GuestMemory &mem = bridge.runtime().mem();
+    const GuestAddr slot = guest + mem.read<uint32_t>(ivar->offsetVar);
+    id array = bridge.toHost(mem.read<uint32_t>(slot));
+    if (!array && make) {
+        array = [[NSMutableArray alloc] init];  // the field's
+        mem.write<uint32_t>(slot, bridge.toGuest(array));
+    }
+    return [array isKindOfClass:[NSMutableArray class]] ? array : nil;
+}
+template <bool Make, typename... A>
+void actOnField(const char *name) {
+    Class proxy = NSClassFromString(@"NSKeyValueSlowMutableArray");
+    SEL sel = sel_registerName(name);
+    Method m = proxy ? class_getInstanceMethod(proxy, sel) : nullptr;
+    if (!m) return;
+    auto host = reinterpret_cast<void (*)(id, SEL, A...)>(method_getImplementation(m));
+    class_replaceMethod(proxy, sel, imp_implementationWithBlock(^(id self, A... args) {
+        if (NSMutableArray *array = fieldArray(self, Make)) return reinterpret_cast<void (*)(id, SEL, A...)>(objc_msgSend)(array, sel, args...);
+        host(self, sel, args...);
+    }), method_getTypeEncoding(m));
+}
+[[maybe_unused]] const bool fieldArraysHooked = [] {
+    actOnField<true, id>("addObject:");
+    actOnField<true, id, NSUInteger>("insertObject:atIndex:");
+    actOnField<true, NSArray *, NSIndexSet *>("insertObjects:atIndexes:");
+    actOnField<false>("removeLastObject");
+    actOnField<false, NSUInteger>("removeObjectAtIndex:");
+    actOnField<false, NSIndexSet *>("removeObjectsAtIndexes:");
+    actOnField<false, NSUInteger, id>("replaceObjectAtIndex:withObject:");
+    actOnField<false, NSIndexSet *, NSArray *>("replaceObjectsAtIndexes:withObjects:");
+    return true;
+}();
 }  // namespace
 #endif
 
