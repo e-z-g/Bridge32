@@ -3350,3 +3350,47 @@ B32_OVERRIDE_WHEN(isFadedVisibleWindow, "release") {
     [w orderOut:nil];
     [w release];
 }
+
+// Security-scoped bookmarks, with which a sandboxed program returns to a folder the user chose. macOS makes them only for a
+// program with the entitlement, and Bridge32 is not in the App Sandbox: the bookmark is a plain one, and a resource's access
+// is granted from the start (Easy CHM to PDF Converter's output folder).
+static bool isURL(id receiver) { return [receiver isKindOfClass:NSURL.class]; }
+static bool isURLClass(id receiver) { return object_isClass(receiver) && [(Class)receiver isSubclassOfClass:NSURL.class]; }
+constexpr NSUInteger kScopedCreation = NSURLBookmarkCreationWithSecurityScope | NSURLBookmarkCreationSecurityScopeAllowOnlyReadAccess;
+
+B32_OVERRIDE_WHEN(isURL, "bookmarkDataWithOptions:includingResourceValuesForKeys:relativeToURL:error:") {
+    const NSUInteger options = o.args.u32();
+    NSArray *keys = o.bridge.toHost(o.args.ptr());
+    NSURL *relative = o.bridge.toHost(o.args.ptr());
+    const b32::GuestAddr errorOut = o.args.ptr();
+    // A scoped bookmark's relative URL is the document it is for, and a plain one's is a folder above the file.
+    if (options & kScopedCreation) relative = nil;
+    NSError *error = nil;
+    NSData *data = [(NSURL *)o.receiver bookmarkDataWithOptions:options & ~kScopedCreation includingResourceValuesForKeys:keys relativeToURL:relative error:&error];
+    if (!data && errorOut) o.c.mem.write<uint32_t>(errorOut, o.bridge.toGuest(error));
+    o.c.ret(o.bridge.toGuest(data));
+}
+static NSURL *resolveBookmark(b32::objc::OverrideCall &o) {
+    NSData *data = o.bridge.toHost(o.args.ptr());
+    const NSUInteger options = o.args.u32();
+    NSURL *relative = o.bridge.toHost(o.args.ptr());
+    const b32::GuestAddr staleOut = o.args.ptr(), errorOut = o.args.ptr();
+    if (options & NSURLBookmarkResolutionWithSecurityScope) relative = nil;
+    BOOL stale = NO;
+    NSError *error = nil;
+    NSURL *url = data ? [NSURL URLByResolvingBookmarkData:data options:options & ~NSUInteger(NSURLBookmarkResolutionWithSecurityScope)
+                                            relativeToURL:relative bookmarkDataIsStale:&stale error:&error] : nil;
+    if (staleOut) o.c.mem.write<uint8_t>(staleOut, stale ? 1 : 0);
+    if (!url && errorOut) o.c.mem.write<uint32_t>(errorOut, o.bridge.toGuest(error));
+    return url;
+}
+B32_OVERRIDE_WHEN(isURLClass, "URLByResolvingBookmarkData:options:relativeToURL:bookmarkDataIsStale:error:") {
+    o.c.ret(o.bridge.toGuest(resolveBookmark(o)));
+}
+B32_OVERRIDE_WHEN(isURL, "initByResolvingBookmarkData:options:relativeToURL:bookmarkDataIsStale:error:") {
+    o.c.ret(o.bridge.toGuest([resolveBookmark(o) retain]));
+}
+B32_OVERRIDE_WHEN(isURL, "startAccessingSecurityScopedResource") {
+    [(NSURL *)o.receiver startAccessingSecurityScopedResource];
+    o.c.ret(1);
+}

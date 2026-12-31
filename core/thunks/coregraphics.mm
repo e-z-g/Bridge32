@@ -72,6 +72,15 @@ B32_THUNK(_CGContextRelease) {
     b32::appkit::showPortContext(c.rt, ctx, true);
     CGContextRelease(ctx);
 }
+// void CGContextBeginPage(CGContextRef, const CGRect *mediaBox)
+B32_THUNK(_CGContextBeginPage) {
+    auto ctx = ref<CGContextRef>(c);
+    const GuestAddr box = c.args.ptr();
+    if (!ctx) return;
+    CGRect r = CGRectZero;
+    if (box) r = CGRectMake(c.mem.read<float>(box), c.mem.read<float>(box + 4), c.mem.read<float>(box + 8), c.mem.read<float>(box + 12));
+    CGContextBeginPage(ctx, box ? &r : nullptr);
+}
 B32_THUNK(_CGContextSynchronize) {
     auto ctx = ref<CGContextRef>(c);
     if (!ctx) return;

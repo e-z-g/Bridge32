@@ -292,3 +292,89 @@ B32_THUNK(_vDSP_zvabs) {
 
 // const char *u_errorName(UErrorCode)
 B32_THUNK(_u_errorName) { c.ret(c.rt.internString(u_errorName(UErrorCode(c.args.i32())))); }
+
+// ICU's converters, as Apple's libxml2 calls them for an encoding it has no table of (Easy CHM to PDF Converter's pages in
+// CP1252). The SDK has no ucnv.h; the declarations are ICU's.
+extern "C" {
+struct UConverter;
+UConverter *ucnv_open(const char *name, UErrorCode *status);
+void ucnv_close(UConverter *converter);
+void ucnv_convertEx(UConverter *to, UConverter *from, char **target, const char *targetLimit, const char **source, const char *sourceLimit,
+                    UChar *pivotStart, UChar **pivotSource, UChar **pivotTarget, const UChar *pivotLimit, UBool reset, UBool flush,
+                    UErrorCode *status);
+void ucnv_setToUCallBack(UConverter *converter, void (*action)(), const void *context, void (**oldAction)(), const void **oldContext, UErrorCode *status);
+void ucnv_setFromUCallBack(UConverter *converter, void (*action)(), const void *context, void (**oldAction)(), const void **oldContext, UErrorCode *status);
+void UCNV_TO_U_CALLBACK_STOP();
+void UCNV_FROM_U_CALLBACK_STOP();
+}
+
+namespace {
+std::unordered_map<GuestAddr, UConverter *> converters;
+UConverter *converterAt(GuestAddr handle) {
+    std::lock_guard guard(regexesLock);
+    auto it = converters.find(handle);
+    return it == converters.end() ? nullptr : it->second;
+}
+}  // namespace
+
+B32_THUNK(_ucnv_open) {
+    const GuestAddr name = c.args.ptr();
+    Status status(c, c.args.ptr());
+    UConverter *made = ucnv_open(name ? c.mem.cstr(name) : nullptr, &status.code);
+    if (!made) return c.ret(0);
+    const GuestAddr handle = c.heap.calloc(1, 16);
+    std::lock_guard guard(regexesLock);
+    converters[handle] = made;
+    c.ret(handle);
+}
+B32_THUNK(_ucnv_close) {
+    const GuestAddr handle = c.args.ptr();
+    UConverter *converter = converterAt(handle);
+    if (!converter) return;
+    ucnv_close(converter);
+    std::lock_guard guard(regexesLock);
+    converters.erase(handle);
+    c.heap.free(handle);
+}
+// void ucnv_setToUCallBack(UConverter *, UConverterToUCallback, const void *context, UConverterToUCallback *old, const void **oldContext,
+// UErrorCode *): libxml2 gives ICU's function that stops at a character with no equivalent, which is the one set here.
+namespace {
+void stopAtUnmapped(Call &c, bool toUnicode) {
+    UConverter *converter = converterAt(c.args.ptr());
+    c.args.ptr(), c.args.ptr();
+    const GuestAddr oldAction = c.args.ptr(), oldContext = c.args.ptr();
+    Status status(c, c.args.ptr());
+    if (oldAction) c.mem.write<uint32_t>(oldAction, 0);
+    if (oldContext) c.mem.write<uint32_t>(oldContext, 0);
+    if (!converter) return;
+    void (*was)() = nullptr;
+    const void *wasContext = nullptr;
+    if (toUnicode) ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_STOP, nullptr, &was, &wasContext, &status.code);
+    else ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_STOP, nullptr, &was, &wasContext, &status.code);
+}
+}  // namespace
+B32_THUNK(_ucnv_setToUCallBack) { stopAtUnmapped(c, true); }
+B32_THUNK(_ucnv_setFromUCallBack) { stopAtUnmapped(c, false); }
+B32_THUNK(_ucnv_convertEx) {
+    UConverter *to = converterAt(c.args.ptr()), *from = converterAt(c.args.ptr());
+    const GuestAddr targetAt = c.args.ptr(), targetLimit = c.args.ptr(), sourceAt = c.args.ptr(), sourceLimit = c.args.ptr();
+    const GuestAddr pivotStart = c.args.ptr(), pivotSourceAt = c.args.ptr(), pivotTargetAt = c.args.ptr(), pivotLimit = c.args.ptr();
+    const UBool reset = UBool(c.args.u32()), flush = UBool(c.args.u32());
+    Status status(c, c.args.ptr());
+    if (!to || !from || !targetAt || !sourceAt) {
+        status.code = U_ILLEGAL_ARGUMENT_ERROR;
+        return;
+    }
+    auto host = [&](GuestAddr at) { return at ? c.mem.ptr<char>(at) : nullptr; };
+    auto held = [&](GuestAddr at) { return at ? host(c.mem.read<uint32_t>(at)) : nullptr; };
+    char *target = held(targetAt);
+    const char *source = held(sourceAt);
+    auto *pivotSource = reinterpret_cast<UChar *>(held(pivotSourceAt)), *pivotTarget = reinterpret_cast<UChar *>(held(pivotTargetAt));
+    ucnv_convertEx(to, from, &target, host(targetLimit), &source, host(sourceLimit), reinterpret_cast<UChar *>(host(pivotStart)),
+                   pivotSourceAt ? &pivotSource : nullptr, pivotTargetAt ? &pivotTarget : nullptr,
+                   reinterpret_cast<const UChar *>(host(pivotLimit)), reset, flush, &status.code);
+    auto give = [&](GuestAddr at, const void *p) {
+        if (at) c.mem.write<uint32_t>(at, p ? c.mem.guestAddrOf(static_cast<const uint8_t *>(p)) : 0);
+    };
+    give(targetAt, target), give(sourceAt, source), give(pivotSourceAt, pivotSource), give(pivotTargetAt, pivotTarget);
+}

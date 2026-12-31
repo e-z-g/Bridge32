@@ -1042,6 +1042,8 @@ void Bridge::hostDispatch(Call &c, GuestAddr receiver, GuestAddr sel, ClassInfo 
     // Nor after any message to an object on its way out, since a program can have swapped -dealloc with a method of its own: CHLayoutManager's runs the host's under the name
     // chlayoutautoremove_dynamicDealloc (ScopeBox).
     HostIvarMirror mirror(*this, strcmp(name, "dealloc") == 0 || isBeingDeallocated(recv) ? nil : recv, receiver);
+    // Asked before the call, which can destroy the receiver: an -init that fails does (NSImage's initWithContentsOfFile: with a folder, iDMG).
+    const bool allocates = (!strcmp(name, "alloc") || !strcmp(name, "allocWithZone:") || !strcmp(name, "new")) && object_isClass(recv);
     alignas(16) uint8_t result[256] = {};
     if (sig.ret.hostSize() > sizeof result) fatal("return type of %s is too large", name);
     // The guest can't catch a host exception (no unwinding into guest
@@ -1130,8 +1132,7 @@ afterCall:
         if (value && value < (uint64_t(1) << 32))
             fatal("%c[%s %s] returned 0x%lx, which isn't an object (type %s)", object_isClass(recv) ? '+' : '-',
                   object_getClassName(recv), name, (unsigned long)value, types.c_str());
-        if (object_isClass(recv) && (!strcmp(name, "alloc") || !strcmp(name, "allocWithZone:") || !strcmp(name, "new")))
-            dropLeftover(*reinterpret_cast<id *>(result));
+        if (allocates) dropLeftover(*reinterpret_cast<id *>(result));
     }
     // Zones have long been ignored (allocWithZone: takes any zone as the default one), and NULL is the default
     // zone, so a guest that asks an object for its zone gets that.
