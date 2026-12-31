@@ -149,3 +149,8 @@ B32_THUNK(_xmlSAXUserParseMemory) {
     xmlSAXHandler handler = hostHandler(parse);
     c.ret(uint32_t(xmlSAXUserParseMemory(&handler, &parse, c.mem.ptr<char>(buffer), size)));
 }
+
+// xsltSecurityPrefsPtr xsltGetDefaultSecurityPrefs(void), void xsltSetDefaultSecurityPrefs(xsltSecurityPrefsPtr): no preferences, as libxslt starts with.
+// LibreOffice's RDF store puts the ones it found back when it closes, and uses no other call of libxslt.
+B32_THUNK(_xsltGetDefaultSecurityPrefs) { c.ret(0); }
+B32_THUNK(_xsltSetDefaultSecurityPrefs) {}

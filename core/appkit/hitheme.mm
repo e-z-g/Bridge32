@@ -9,6 +9,7 @@
 #include "core/appkit/QuickDraw.h"
 #include "core/thunks/Thunks.h"
 
+#import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 
 using namespace b32;
@@ -346,6 +347,37 @@ B32_THUNK(_HIThemeDrawBackground) {
     c.ret(uint32_t(HIThemeDrawBackground(&bounds, &b, ctx, orientation)));
 }
 
+// OSStatus HIThemeApplyBackground(const HIRect *, const HIThemeBackgroundDrawInfo *, CGContextRef, HIThemeOrientation): the background as the fill of what is
+// drawn next. Today's windows have a plain one, so the fill is the window's color.
+B32_THUNK(_HIThemeApplyBackground) {
+    c.args.ptr(), c.args.ptr();
+    CGContextRef ctx = context(c, c.args.ptr());
+    if (!ctx) return c.ret(uint32_t(-50));
+    CGContextSetFillColorWithColor(ctx, NSColor.windowBackgroundColor.CGColor);
+    c.ret(0);
+}
+// OSStatus HIThemeDrawMenuItem(const HIRect *menu, const HIRect *item, const HIThemeMenuItemDrawInfo *, CGContextRef, HIThemeOrientation, HIRect *content): the info
+// is { version, item type (2 bytes), state (2) }; state 1 is the selected item, drawn on the selection's color.
+B32_THUNK(_HIThemeDrawMenuItem) {
+    c.args.ptr();
+    const GuestAddr itemAt = c.args.ptr(), info = c.args.ptr(), ctxAt = c.args.ptr();
+    c.args.u32();
+    const GuestAddr content = c.args.ptr();
+    CGContextRef ctx = context(c, ctxAt);
+    if (!itemAt || !info || !ctx) return c.ret(uint32_t(-50));
+    const CGRect item = guestRect(c, itemAt);
+    if (c.mem.read<uint16_t>(info + 6) == 1) {
+        CGContextSaveGState(ctx);
+        CGContextSetFillColorWithColor(ctx, NSColor.selectedContentBackgroundColor.CGColor);
+        CGContextFillRect(ctx, item);
+        CGContextRestoreGState(ctx);
+    }
+    if (content) {
+        const float edges[4] = {float(item.origin.x), float(item.origin.y), float(item.size.width), float(item.size.height)};
+        c.mem.writeArray<float>(content, edges, 4);
+    }
+    c.ret(0);
+}
 // OSStatus HIThemeDrawHeader and HIThemeDrawPlacard(const HIRect *, const info *, CGContextRef, HIThemeOrientation): the
 // info is { version, state, kind }, a placard's without the kind (DiskTracker).
 namespace {

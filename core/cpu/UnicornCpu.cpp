@@ -310,6 +310,43 @@ UnicornCpu::UnicornCpu(GuestMemory &mem, SvcHandler handler)
                               }
                           }
                       }
+                      // __cxa_throw(object, type_info *, destructor), with B32_TRACE_CXX=1 (its address is libc++abi's or libstdc++'s in the log, and the
+                      // symbol's offset): the type's name, and the object's first word as text, for a const char * and for an rtl_uString of LibreOffice's
+                      // { count, length, UTF-16 }, an std::string among them.
+                      static const bool cxx = getenv("B32_TRACE_CXX") != nullptr;
+                      if (cxx) {
+                          auto text = [uc](uint32_t at, uint32_t limit) {
+                              std::string out;
+                              for (uint32_t k = 0; k < limit; k++) {
+                                  uint8_t ch = 0;
+                                  if (uc_mem_read(uc, at + k, &ch, 1) != UC_ERR_OK || !ch) break;
+                                  if (ch < 0x20 || ch > 0x7E) return std::string();
+                                  out += char(ch);
+                              }
+                              return out;
+                          };
+                          auto word = [uc](uint32_t at) {
+                              uint32_t v = 0;
+                              uc_mem_read(uc, at, &v, 4);
+                              return v;
+                          };
+                          std::string said;
+                          for (uint32_t k = 0; k < 2 && said.empty(); k++) {
+                              const uint32_t at = word(words[1] + k * 4), length = word(at + 4);
+                              said = text(at, 300);
+                              if (said.size() > 2 || !length || length > 1000) continue;
+                              said.clear();
+                              for (uint32_t i = 0; i < length; i++) {
+                                  uint16_t ch = 0;
+                                  uc_mem_read(uc, at + 8 + i * 2, &ch, 2);
+                                  if (ch < 0x20 || ch > 0x7E) { said.clear(); break; }
+                                  said += char(ch);
+                              }
+                          }
+                          log("C++ exception %s \"%s\" from 0x%x, type_info 0x%x, its base's 0x%x, the object's words %x %x %x %x %x %x", text(word(words[2] + 4), 200).c_str(), said.c_str(), words[0],
+                              words[2], word(words[2] + 8), word(words[1]),
+                              word(words[1] + 4), word(words[1] + 8), word(words[1] + 12), word(words[1] + 16), word(words[1] + 20));
+                      }
                       // A Microsoft C++ throw (RaiseException(0xE06D7363, flags, 3, block), from a Windows
                       // program under a layer such as eON): the block holds the thrown object and its ThrowInfo,
                       // whose catchable types name what was thrown. A thrown string is shown as text.

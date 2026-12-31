@@ -714,6 +714,24 @@ B32_THUNK(_CGContextAddRects) {
     auto rects = guestRects(c, at, count);
     CGContextAddRects(ctx, rects.data(), count);
 }
+// void CGContextAddLines(CGContextRef, const CGPoint *, size_t), void CGPathAddRects(CGMutablePathRef, const CGAffineTransform *, const CGRect *, size_t)
+B32_THUNK(_CGContextAddLines) {
+    auto ctx = ref<CGContextRef>(c);
+    GuestAddr at = c.args.ptr();
+    const uint32_t count = c.args.u32();
+    std::vector<CGPoint> points(count);
+    for (uint32_t i = 0; i < count; i++) points[i] = CGPointMake(c.mem.read<float>(at + i * 8), c.mem.read<float>(at + i * 8 + 4));
+    if (ctx && count) CGContextAddLines(ctx, points.data(), count);
+}
+B32_THUNK(_CGPathAddRects) {
+    auto path = (CGMutablePathRef)ref<CGPathRef>(c);
+    GuestAddr m = c.args.ptr(), at = c.args.ptr();
+    const uint32_t count = c.args.u32();
+    CGAffineTransform t = CGAffineTransformIdentity;
+    if (m) t = CGAffineTransformMake(c.mem.read<float>(m), c.mem.read<float>(m + 4), c.mem.read<float>(m + 8), c.mem.read<float>(m + 12), c.mem.read<float>(m + 16), c.mem.read<float>(m + 20));
+    auto rects = guestRects(c, at, count);
+    if (path && count) CGPathAddRects(path, m ? &t : nullptr, rects.data(), count);
+}
 B32_THUNK(_CGContextFillRects) {
     auto ctx = ref<CGContextRef>(c);
     GuestAddr at = c.args.ptr();

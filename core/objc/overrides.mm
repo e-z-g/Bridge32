@@ -1321,6 +1321,46 @@ B32_OVERRIDE_WHEN(readsWholeFiles, "inputStreamWithFileAtPath:", "initWithFileAt
     returnObject(o, sendSel(o, o.sel, programInfoPlist(o.bridge.toHost(o.args.ptr()))));
 }
 
+// --- the listings of NSFileManager -------------------------------------------------------------------------------
+// They leave out the companion files of a disk that is not a Mac's, as readdir does here (isCompanionFile, core/thunks/libsystem.cpp).
+namespace {
+bool isFileManager(id receiver) { return !object_isClass(receiver) && [receiver isKindOfClass:[NSFileManager class]]; }
+bool isCompanionPath(NSString *path) {
+    NSString *name = path.lastPathComponent;
+    if (![name hasPrefix:@"._"]) return false;
+    const int folder = ::open(path.stringByDeletingLastPathComponent.fileSystemRepresentation, O_RDONLY | O_DIRECTORY);
+    const bool companion = folder >= 0 && b32::isCompanionFile(folder, name.fileSystemRepresentation);
+    if (folder >= 0) ::close(folder);
+    return companion;
+}
+NSArray *withoutCompanions(NSArray *names, NSString *folder) {
+    if (![names isKindOfClass:[NSArray class]]) return names;
+    NSMutableArray *left = nil;
+    for (NSUInteger i = names.count; i-- > 0;) {
+        id name = names[i];
+        NSString *path = [name isKindOfClass:[NSURL class]] ? [name path] : [name isKindOfClass:[NSString class]] ? [folder stringByAppendingPathComponent:name] : nil;
+        if (!path || !isCompanionPath(path)) continue;
+        if (!left) left = [[names mutableCopy] autorelease];
+        [left removeObjectAtIndex:i];
+    }
+    return left ?: names;
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isFileManager, "contentsOfDirectoryAtPath:error:", "subpathsOfDirectoryAtPath:error:") {
+    NSString *path = (NSString *)o.bridge.toHost(o.args.ptr());
+    const GuestAddr errorOut = o.args.ptr();
+    NSError *error = nil;
+    NSFileManager *files = (NSFileManager *)o.receiver;
+    NSArray *names = !std::strcmp(o.name, "contentsOfDirectoryAtPath:error:") ? [files contentsOfDirectoryAtPath:path error:&error]
+                                                                              : [files subpathsOfDirectoryAtPath:path error:&error];
+    if (errorOut && !names) o.c.mem.write<uint32_t>(errorOut, error ? o.bridge.toGuest(error) : 0);
+    returnObject(o, withoutCompanions(names, path));
+}
+B32_OVERRIDE_WHEN(isFileManager, "subpathsAtPath:", "directoryContentsAtPath:") {
+    NSString *path = (NSString *)o.bridge.toHost(o.args.ptr());
+    returnObject(o, withoutCompanions(sendSel(o, o.sel, path), path));
+}
+
 // --- NSTask -----------------------------------------------------------------------------------------------------
 // A task whose launch path is a program for the guest's CPU runs it in a copy of the launcher, as posix_spawn does
 // (core/thunks/spawn.cpp): macOS can't start an i386 or PowerPC program. Goban talks to GNU Go, the gnugo beside it in

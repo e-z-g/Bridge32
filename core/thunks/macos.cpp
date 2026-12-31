@@ -307,6 +307,7 @@ B32_THUNK(_getrlimit) {
     struct rlimit limit {};
     int result = ::getrlimit(resource, &limit);
     if (result == 0 && out) {
+        if (resource == RLIMIT_NOFILE) limit.rlim_cur = std::min<rlim_t>(limit.rlim_cur, 10240);  // as sysconf's _SC_OPEN_MAX
         c.mem.write<uint64_t>(out, limit.rlim_cur);
         c.mem.write<uint64_t>(out + 8, limit.rlim_max);
     }
@@ -670,6 +671,7 @@ B32_THUNK(_getdirentries) {
     while (true) {
         if (!r.pending) {
             struct dirent *e = readdir(r.dir);
+            while (e && isCompanionFile(::dirfd(r.dir), e->d_name)) e = readdir(r.dir);
             if (!e) break;
             r.held = *e;
             r.pending = true;

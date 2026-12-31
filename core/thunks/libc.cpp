@@ -498,6 +498,35 @@ B32_THUNK(_wcscat) {
     c.mem.writeWide(dst, text + c.mem.readWide(c.args.ptr()));
     c.ret(dst);
 }
+B32_THUNK(_wcsncat) {
+    GuestAddr dst = c.args.ptr();
+    const std::wstring more = c.mem.readWide(c.args.ptr());
+    c.mem.writeWide(dst, c.mem.readWide(dst) + more.substr(0, c.args.u32()));
+    c.ret(dst);
+}
+B32_THUNK(_wcpcpy) {  // to the end of the copy
+    GuestAddr dst = c.args.ptr();
+    const std::wstring text = c.mem.readWide(c.args.ptr());
+    c.mem.writeWide(dst, text);
+    c.ret(dst + uint32_t(text.size()) * 4);
+}
+B32_THUNK(_wcsdup) {
+    const std::wstring text = c.mem.readWide(c.args.ptr());
+    const GuestAddr copy = c.heap.alloc(uint32_t(text.size() + 1) * 4);
+    c.mem.writeWide(copy, text);
+    c.ret(copy);
+}
+B32_THUNK(_wcsnlen) {
+    const GuestAddr text = c.args.ptr();
+    const uint32_t most = c.args.u32();
+    uint32_t n = 0;
+    while (n < most && c.mem.read<uint32_t>(text + n * 4)) n++;
+    c.ret(n);
+}
+B32_THUNK(_wcswidth) {
+    const std::wstring text = c.mem.readWide(c.args.ptr());
+    c.ret(uint32_t(::wcswidth(text.c_str(), c.args.u32())));
+}
 B32_THUNK(_wcscmp) {
     std::wstring a = c.mem.readWide(c.args.ptr());
     std::wstring b = c.mem.readWide(c.args.ptr());

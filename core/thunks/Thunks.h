@@ -311,6 +311,9 @@ bool timerSignalDue();
 // A shell command for the host's shell: as given, unless its first word names a program for the
 // guest's CPU, which then runs in a copy of the launcher (spawn.cpp, Mac guests).
 std::string hostShellCommand(const std::string &command);
+bool isCompanionFile(int folder, const char *name);  // "._name" beside its file, in an open folder (libsystem.cpp)
+void noteHostDescriptors();     // the files that Bridge32 has open as the program starts, which the program neither sees nor closes (libsystem.cpp)
+bool isHostDescriptor(int fd);
 std::string withTodaysJava(const std::string &script);  // a script with the paths of Apple's Java changed to the installed one's (java.mm)
 std::string hostShellScript(const std::string &script);  // every command of a script, for AppleScript's do shell script
 // Opens an application bundle as `open` would, a guest's one in a copy of the launcher (spawn.cpp, Mac guests).

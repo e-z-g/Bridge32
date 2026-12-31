@@ -910,7 +910,7 @@ NSArray<NSString *> *itemsOf(const char *path) {
     if (DIR *folder = ::opendir(path)) {
         while (const dirent *entry = ::readdir(folder)) {
             struct stat st;
-            if (entry->d_type != DT_LNK || ::fstatat(::dirfd(folder), entry->d_name, &st, 0) == 0) continue;
+            if (!isCompanionFile(::dirfd(folder), entry->d_name) && (entry->d_type != DT_LNK || ::fstatat(::dirfd(folder), entry->d_name, &st, 0) == 0)) continue;
             if (!left) left = [NSMutableSet set];
             if (NSString *name = @(entry->d_name)) [left addObject:name];
         }

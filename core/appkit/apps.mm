@@ -222,6 +222,24 @@ B32_THUNK(_NSPerformService) {
     c.ret(NSPerformService(item, board) ? 1 : 0);
 }
 B32_THUNK(_NSAccessibilityPostNotification) {}
+// NSString *NSAccessibilityRoleDescription(NSString *role, NSString *subrole), NSAccessibilityActionDescription(NSString *action), id
+// NSAccessibilityUnignoredAncestor(id element), NSArray *NSAccessibilityUnignoredChildren(NSArray *): the host's (LibreOffice).
+B32_THUNK(_NSAccessibilityRoleDescription) {
+    id role = c.rt.bridge().toHost(c.args.ptr()), subrole = c.rt.bridge().toHost(c.args.ptr());
+    c.ret(role ? c.rt.bridge().toGuest(NSAccessibilityRoleDescription(role, subrole)) : 0);
+}
+B32_THUNK(_NSAccessibilityActionDescription) {
+    id action = c.rt.bridge().toHost(c.args.ptr());
+    c.ret(action ? c.rt.bridge().toGuest(NSAccessibilityActionDescription(action)) : 0);
+}
+B32_THUNK(_NSAccessibilityUnignoredAncestor) {
+    id element = c.rt.bridge().toHost(c.args.ptr());
+    c.ret(element ? c.rt.bridge().toGuest(NSAccessibilityUnignoredAncestor(element)) : 0);
+}
+B32_THUNK(_NSAccessibilityUnignoredChildren) {
+    id children = c.rt.bridge().toHost(c.args.ptr());
+    c.ret(children ? c.rt.bridge().toGuest(NSAccessibilityUnignoredChildren(children)) : 0);
+}
 // void NSDrawThreePartImage(NSRect, NSImage *start, NSImage *center, NSImage *end, BOOL vertical,
 // NSCompositingOperation, CGFloat alpha, BOOL flipped) and NSDrawNinePartImage(NSRect, nine images by rows, the same).
 B32_THUNK(_NSDrawThreePartImage) {

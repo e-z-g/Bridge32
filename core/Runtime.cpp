@@ -343,7 +343,16 @@ GuestAddr Runtime::lateExport(const std::string &symbol) {
     return 0;
 }
 
-GuestAddr Runtime::lookUp(const std::string &symbol, bool inApp) {
+// A weak definition's address is the copy that the images share, for dlsym too: LibreOffice throws an exception with the type_info that dlsym gives, and with an
+// image's copy no catch matched it.
+GuestAddr Runtime::sharedDefinition(const std::string &symbol, GuestAddr found) {
+    std::lock_guard guard(openLock_);
+    auto it = found ? weakDefinitions_.find(symbol) : weakDefinitions_.end();
+    return it == weakDefinitions_.end() ? found : it->second;
+}
+GuestAddr Runtime::lookUp(const std::string &symbol, bool inApp) { return sharedDefinition(symbol, lookUpOwn(symbol, inApp)); }
+
+GuestAddr Runtime::lookUpOwn(const std::string &symbol, bool inApp) {
     if (auto it = image_.exports.find(symbol); inApp && it != image_.exports.end()) return it->second;
     if (libraryExports_.count(symbol) || dataSymbol(symbol) || ThunkRegistry::find(symbol)) return resolve(symbol);
     if (GuestAddr objcData = bridge_->resolveDataSymbol(symbol)) return objcData;
@@ -996,7 +1005,7 @@ GuestAddr Runtime::librarySymbol(uint32_t handle, const std::string &symbol) {
     if (handle == 0 || handle > libraries_.size()) return 0;
     const auto &exports = libraries_[handle - 1].exports;
     auto it = exports.find(symbol);
-    return it == exports.end() ? 0 : it->second;
+    return it == exports.end() ? 0 : sharedDefinition(symbol, it->second);
 }
 
 #if defined(B32_GUEST_PPC)
@@ -1394,6 +1403,7 @@ GuestAddr Runtime::buildProcessStack(GuestAddr top, const std::vector<std::strin
 }
 
 int Runtime::run(const std::vector<std::string> &argv, const std::vector<std::string> &envp) {
+    noteHostDescriptors();
     GuestAddr stackBottom = layout::kStackBase;
     mem_->map(stackBottom, layout::kStackSize);
 #if defined(B32_GUEST_MAC)

@@ -546,8 +546,10 @@ B32_THUNK(_opendir) {
     std::string hostName = hfsName(c.mem.cstr(c.args.ptr()));
     const char *path = hostName.c_str();
     DIR *d = ::opendir(path);
+    const int error = errno;
     B32_FILE_LOG("opendir(%s) = %p", path, (void *)d);
     if (!d) {
+        setGuestErrno(c, error);  // LibreOffice goes on without a folder that is not there (ENOENT) and ends at any other error
         c.ret(0);
         return;
     }
@@ -569,6 +571,7 @@ bool nextEntry(Call &c, GuestAddr handle, bool inode64, GuestAddr *into) {
     if (!*into) *into = d.entry;
     GuestAddr entry = *into;
     struct dirent *e = ::readdir(d.host);
+    while (e && isCompanionFile(::dirfd(d.host), e->d_name)) e = ::readdir(d.host);
     if (!e) return false;
     if (inode64) {
         c.mem.copyIn(entry, e, sizeof *e);
@@ -640,6 +643,7 @@ void scanDirectory(Call &c, bool inode64) {
     }
     std::vector<GuestAddr> entries;
     while (struct dirent *e = ::readdir(dir)) {
+        if (isCompanionFile(::dirfd(dir), e->d_name)) continue;
         GuestAddr entry = guestDirent(c, *e, inode64);
         if (select && !uint32_t(c.cpu.call(select, {entry}))) {
             c.heap.free(entry);
@@ -820,6 +824,13 @@ B32_THUNK(_fts_read) {
     keepUserFields(c, *w);
     errno = 0;
     FTSENT *e = ::fts_read(w->host);
+    while (e && e->fts_level > 0 && e->fts_name[0] == '.' && e->fts_name[1] == '_') {
+        const int folder = ::open(e->fts_parent && e->fts_parent->fts_accpath ? std::string(e->fts_path, e->fts_pathlen - e->fts_namelen).c_str() : ".", O_RDONLY | O_DIRECTORY);
+        const bool companion = folder >= 0 && isCompanionFile(folder, e->fts_name);
+        if (folder >= 0) ::close(folder);
+        if (!companion) break;
+        e = ::fts_read(w->host);
+    }
     if (!e) {
         setGuestErrno(c, errno);
         w->current = nullptr;
@@ -1791,6 +1802,9 @@ B32_THUNK(__Exit) {
 B32_THUNK(_sysconf) {
     int name = c.args.i32();
     long value = name == _SC_PAGESIZE ? 4096 : ::sysconf(name);
+    // The most open files, 10240 (OPEN_MAX, sys/syslimits.h) where the Mac has no limit now: LibreOffice looks at each number up to it as it starts, and a process
+    // that it started again had two thousand million.
+    if (name == _SC_OPEN_MAX && (value < 0 || value > 10240)) value = 10240;
     c.ret(uint32_t(int32_t(std::min<long>(value, INT32_MAX))));
 }
 

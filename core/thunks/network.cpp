@@ -539,10 +539,50 @@ constexpr int32_t kOTBadReferenceErr = -3153, kOTBadConfigurationErr = -3282, kO
 // OSStatus InitOpenTransportInContext(OTInitializationFlags, OTClientContextPtr *)
 B32_THUNK(_InitOpenTransportInContext) {
     c.args.u32();
-    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
-    c.ret(uint32_t(kOTNotFoundErr));
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, c.heap.calloc(1, 16));
+    c.ret(0);
 }
-B32_THUNK(_CloseOpenTransportInContext) {}
+B32_THUNK(_CloseOpenTransportInContext) {
+    if (const GuestAddr context = c.args.ptr()) c.heap.free(context);
+}
+// OSStatus OTInetGetInterfaceInfo(InetInterfaceInfo *, SInt32 which): the Mac itself (127.0.0.1) as the one interface, and none after it. The record has 552 bytes:
+// the address, net mask, broadcast, gateway and name server addresses, the version and the hardware address (all 0 but the first two), and more. Bryce ends when
+// Open Transport does not start or has no interface.
+B32_THUNK(_OTInetGetInterfaceInfo) {
+    const GuestAddr info = c.args.ptr();
+    const int32_t which = c.args.i32();
+    if (!info || which > 0) return c.ret(uint32_t(kOTNotFoundErr));
+    std::memset(c.mem.ptr<char>(info), 0, 552);
+    c.mem.write<uint32_t>(info, 0x7F000001);
+    c.mem.write<uint32_t>(info + 4, 0xFF000000);
+    c.ret(0);
+}
+// void OTInetHostToString(InetHost, char *): "127.0.0.1". OSStatus OTInetStringToHost(const char *, InetHost *). An InetHost is the number itself.
+B32_THUNK(_OTInetHostToString) {
+    const uint32_t host = c.args.u32();
+    char text[16];
+    std::snprintf(text, sizeof text, "%u.%u.%u.%u", host >> 24, host >> 16 & 255, host >> 8 & 255, host & 255);
+    if (const GuestAddr out = c.args.ptr()) c.mem.copyIn(out, text, uint32_t(std::strlen(text) + 1));
+}
+B32_THUNK(_OTInetStringToHost) {
+    const GuestAddr text = c.args.ptr(), out = c.args.ptr();
+    unsigned part[4];
+    if (!text || std::sscanf(c.mem.cstr(text), "%3u.%3u.%3u.%3u", &part[0], &part[1], &part[2], &part[3]) != 4) return c.ret(uint32_t(-3150));  // kOTBadNameErr
+    if (out) c.mem.write<uint32_t>(out, part[0] << 24 | (part[1] & 255) << 16 | (part[2] & 255) << 8 | (part[3] & 255));
+    c.ret(0);
+}
+// void OTInitInetAddress(InetAddress *, InetPort, InetHost): the type AF_INET (2), the port, the host, 8 unused bytes. void OTMemcpy(void *, const void *, size).
+B32_THUNK(_OTInitInetAddress) {
+    const GuestAddr address = c.args.ptr();
+    const uint32_t port = c.args.u32(), host = c.args.u32();
+    if (!address) return;
+    std::memset(c.mem.ptr<char>(address), 0, 16);
+    c.mem.write<uint16_t>(address, 2), c.mem.write<uint16_t>(address + 2, uint16_t(port)), c.mem.write<uint32_t>(address + 4, host);
+}
+B32_THUNK(_OTMemcpy) {
+    const GuestAddr to = c.args.ptr(), from = c.args.ptr();
+    if (const uint32_t size = c.args.u32(); size && to && from) std::memmove(c.mem.ptr<char>(to), c.mem.ptr<char>(from), size);
+}
 // OTConfigurationRef OTCreateConfiguration(const char *path)
 B32_THUNK(_OTCreateConfiguration) { c.ret(0); }
 // EndpointRef OTOpenEndpointInContext(OTConfigurationRef, OTOpenFlags, TEndpointInfo *, OSStatus *err, context)
@@ -565,6 +605,10 @@ B32_THUNK(_OTCloseProvider) { c.ret(uint32_t(kOTBadReferenceErr)); }
 B32_THUNK(_OTBind) { c.ret(uint32_t(kOTBadReferenceErr)); }
 B32_THUNK(_OTUnbind) { c.ret(uint32_t(kOTBadReferenceErr)); }
 B32_THUNK(_OTConnect) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTListen) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTAccept) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTGetProtAddress) { c.ret(uint32_t(kOTBadReferenceErr)); }
+B32_THUNK(_OTOptionManagement) { c.ret(uint32_t(kOTBadReferenceErr)); }
 B32_THUNK(_OTLook) { c.ret(uint32_t(kOTBadReferenceErr)); }
 B32_THUNK(_OTCountDataBytes) { c.ret(uint32_t(kOTBadReferenceErr)); }
 B32_THUNK(_OTRcv) { c.ret(uint32_t(kOTBadReferenceErr)); }

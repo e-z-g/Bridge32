@@ -9,6 +9,8 @@
 #include "core/Log.h"
 #include "core/Runtime.h"
 
+#include <fcntl.h>
+#include <bitset>
 #include <CommonCrypto/CommonDigest.h>
 #include <runetype.h>
 #include <poll.h>
@@ -340,7 +342,7 @@ B32_THUNK(_setsid) {
 // Games call ptrace(PT_DENY_ATTACH) to keep debuggers off (Sonic & All-Stars
 // Racing Transformed, through dlsym); it succeeds and does nothing.
 B32_THUNK(_ptrace) { c.ret(0); }
-B32_THUNK(_getdtablesize) { c.ret(uint32_t(getdtablesize())); }
+B32_THUNK(_getdtablesize) { c.ret(uint32_t(std::clamp(getdtablesize(), 0, 10240))); }  // as sysconf's _SC_OPEN_MAX
 
 B32_THUNK(_time) {
     GuestAddr out = c.args.ptr();
@@ -456,8 +458,41 @@ B32_THUNK(_read) {
     errno = error;
     retErrno(c, n);
 }
+// LibreOffice closes each file that is open as it starts, which were the log's and others of Bridge32's. The ones that were open before main, from the
+// process that started this one, are the program's to close.
+namespace {
+constexpr int kMostDescriptors = 1024;
+std::bitset<kMostDescriptors> openDescriptors() {
+    std::bitset<kMostDescriptors> open;
+    for (int fd = 3; fd < kMostDescriptors; fd++) open[size_t(fd)] = fcntl(fd, F_GETFD) != -1;
+    return open;
+}
+const std::bitset<kMostDescriptors> inherited = openDescriptors();
+std::bitset<kMostDescriptors> hosts;
+}  // namespace
+// A disk that is not a Mac's has the extended attributes of a file in one beside it, "._" and its name (AppleDouble, whose first word is 0x00051607). A Mac's disk
+// has none unless they were copied to it from such a disk or an archive, and then they are files that no program expects in its folders. LibreOffice reads each
+// file of its registry folder, and ended at the first of these. A listing leaves them out while the file they are for is there.
+bool b32::isCompanionFile(int folder, const char *name) {
+    if (name[0] != '.' || name[1] != '_' || !name[2]) return false;
+    struct stat beside;
+    if (::fstatat(folder, name + 2, &beside, AT_SYMLINK_NOFOLLOW) != 0) return false;
+    const int fd = ::openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+    const uint8_t magic[4] = {0x00, 0x05, 0x16, 0x07};
+    uint8_t first[4] = {};
+    const bool companion = ::read(fd, first, 4) == 4 && !std::memcmp(first, magic, 4);
+    ::close(fd);
+    return companion;
+}
+void b32::noteHostDescriptors() { hosts = openDescriptors() & ~inherited; }
+bool b32::isHostDescriptor(int fd) { return fd >= 3 && fd < kMostDescriptors && hosts[size_t(fd)]; }
 B32_THUNK(_close) {
     int fd = c.args.i32();
+    if (isHostDescriptor(fd)) {
+        setGuestErrno(c, EBADF);
+        return c.ret(uint32_t(-1));
+    }
     if (ForkChild *child = forkChild) {
         if (!child->hasDescriptor(fd)) {
             setGuestErrno(c, EBADF);

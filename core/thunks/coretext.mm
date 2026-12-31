@@ -461,6 +461,12 @@ B32_THUNK(_CTRunGetAttributes) { c.ret(guest(c, CTRunGetAttributes(ref<CTRunRef>
 // The direct pointers are host memory; NULL tells callers to copy with
 // CTRunGetGlyphs/CTRunGetPositions instead, as the API allows.
 B32_THUNK(_CTRunGetGlyphsPtr) { c.ret(0); }
+B32_THUNK(_CTRunGetAdvancesPtr) { c.ret(0); }  // none, as CTRun.h allows: CTRunGetAdvances copies them
+B32_THUNK(_CTTypesetterSuggestClusterBreak) {
+    auto typesetter = ref<CTTypesetterRef>(c);
+    CFIndex start = c.args.i32();
+    c.ret(uint32_t(CTTypesetterSuggestClusterBreak(typesetter, start, c.args.f64())));
+}
 B32_THUNK(_CTRunGetPositionsPtr) { c.ret(0); }
 // CTRunStatus CTRunGetStatus(CTRunRef); const CFIndex *CTRunGetStringIndicesPtr(CTRunRef): NULL, which the header
 // allows, so the caller copies them with CTRunGetStringIndices(CTRunRef, CFRange, CFIndex buffer[]), 32-bit in the

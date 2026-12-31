@@ -777,6 +777,12 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
         int64_t addend = 0;
         uint64_t segOffset = 0;
         int segIndex = 0;
+        uint8_t type = BIND_TYPE_POINTER;
+        // A jump or call in i386 code (BIND_TYPE_TEXT_PCREL32) has the distance from its end.
+        auto bindHere = [&](GuestAddr where, const std::string &name, int64_t plus, bool isLazy) {
+            bind(where, name, plus, isLazy);
+            if (type == BIND_TYPE_TEXT_PCREL32) mem_.write<uint32_t>(where, mem_.read<uint32_t>(where) - (where + 4));
+        };
         auto address = [&] { return GuestAddr(segments.at(segIndex).vmaddr + segOffset); };
         while (p < end) {
             uint8_t byte = *p++;
@@ -790,7 +796,7 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
                 symbol = reinterpret_cast<const char *>(p);
                 p += symbol.size() + 1;
                 break;
-            case BIND_OPCODE_SET_TYPE_IMM: break;  // always BIND_TYPE_POINTER in 32-bit images
+            case BIND_OPCODE_SET_TYPE_IMM: type = imm; break;
             case BIND_OPCODE_SET_ADDEND_SLEB: addend = readSleb(p, end); break;
             case BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB:
                 segIndex = imm;
@@ -798,21 +804,21 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
                 break;
             case BIND_OPCODE_ADD_ADDR_ULEB: segOffset += readUleb(p, end); break;
             case BIND_OPCODE_DO_BIND:
-                bind(address(), symbol, addend, lazy);
+                bindHere(address(), symbol, addend, lazy);
                 segOffset += 4;
                 break;
             case BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB:
-                bind(address(), symbol, addend, lazy);
+                bindHere(address(), symbol, addend, lazy);
                 segOffset += 4 + readUleb(p, end);
                 break;
             case BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED:
-                bind(address(), symbol, addend, lazy);
+                bindHere(address(), symbol, addend, lazy);
                 segOffset += 4 + imm * 4;
                 break;
             case BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB: {
                 uint64_t count = readUleb(p, end), skip = readUleb(p, end);
                 for (uint64_t k = 0; k < count; k++) {
-                    bind(address(), symbol, addend);
+                    bindHere(address(), symbol, addend, false);
                     segOffset += 4 + skip;
                 }
                 break;
@@ -824,6 +830,9 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
     if (haveDyldInfo) {
         runBindOpcodes(dyldInfo.bind_off, dyldInfo.bind_size, false);
         runBindOpcodes(dyldInfo.lazy_bind_off, dyldInfo.lazy_bind_size, true);
+        // The pointers in the image's data to its weak definitions, which go to the shared copies. Without them the base in a type_info was the image's copy, and no
+        // catch in another library matched the exception by it (LibreOffice).
+        runBindOpcodes(dyldInfo.weak_bind_off, dyldInfo.weak_bind_size, false);
     }
 
     if (routine) image.initializers.push_back(routine + slide);
