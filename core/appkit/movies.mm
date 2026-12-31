@@ -592,6 +592,7 @@ B32_THUNK(_NewMovie) {
 // void DisposeMovie(Movie)
 namespace {
 void disposeMovie(GuestHeap &heap, GuestAddr movie) {
+    b32::appkit::forgetMovieChanges(movie);
     AVAudioPlayer *player = nil;
     MoviePicture *picture = nullptr;
     {
@@ -863,8 +864,6 @@ B32_THUNK(_GetTrackDuration) {
 // OSErr GetCodecInfo(CodecInfo *, CodecType, CodecComponent). The codes are MacErrors.h's.
 B32_THUNK(_GetMediaHandler) { c.ret(0); }
 // The property calls of movies, components and image descriptions: kQTPropertyNotSupportedErr for each.
-static void thunk__QTGetTrackProperty(Call &c);
-B32_THUNK(_QTGetMovieProperty) { thunk__QTGetTrackProperty(c); }  // the same one answer (JES Extensifier)
 B32_THUNK(_QTGetMoviePropertyInfo) { c.ret(uint32_t(-2195)); }
 B32_THUNK(_QTGetComponentProperty) { c.ret(uint32_t(-2195)); }
 B32_THUNK(_QTGetComponentPropertyInfo) { c.ret(uint32_t(-2195)); }
@@ -876,7 +875,15 @@ B32_THUNK(_FlattenMovieDataToDataRef) { c.ret(0); }  // no movie made
 B32_THUNK(_DisposeTrackMedia) {}
 B32_THUNK(_GetMediaSampleReference) { c.ret(uint32_t(-2008)); }  // invalidMedia
 B32_THUNK(_AddMediaSampleReference) { c.ret(uint32_t(-2008)); }
-B32_THUNK(_GetMediaSampleDescriptionCount) { c.ret(0); }
+// long GetMediaSampleDescriptionCount(Media): a picture's. JES Extensifier looks at a movie's descriptions by it.
+B32_THUNK(_GetMediaSampleDescriptionCount) {
+    const GuestAddr media = c.args.ptr();
+    AVAssetTrack *track = media > 8 ? videoTrackOf(media - 8) : nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    c.ret(uint32_t(track.formatDescriptions.count));
+#pragma clang diagnostic pop
+}
 B32_THUNK(_GetTrackUserData) { c.ret(0); }
 B32_THUNK(_GetUserDataText) { c.ret(uint32_t(-2026)); }               // userDataItemNotFound
 B32_THUNK(_TCGetCurrentTimeCode) { c.ret(0x80008001); }                // badComponentInstance
@@ -1845,7 +1852,10 @@ B32_THUNK(_GetTrackVolume) {
     c.ret(player ? uint32_t(std::lround(player.volume * 256)) : 0x100);
 }
 B32_THUNK(_SetMovieProgressProc) {}
-B32_THUNK(_HasMovieChanged) { c.ret(0); }
+B32_THUNK(_HasMovieChanged) {
+    std::vector<uint8_t> description;
+    c.ret(b32::appkit::changedImageDescription(c.args.ptr(), description));
+}
 B32_THUNK(_ClearMovieChanged) {}
 B32_THUNK(_GetMoviePosterTime) { c.ret(0); }
 // PicHandle GetMoviePict(Movie, TimeValue), GetMoviePosterPict(Movie), GetTrackPict(Track, TimeValue): a frame as a picture for the program
@@ -1931,15 +1941,16 @@ B32_THUNK(_GoToEndOfMovie) {
 // the frame count 48, the codec's name (Str31) 50, the depth 82 and the color table 84.
 B32_THUNK(_GetMediaSampleDescription) {
     const GuestAddr media = c.args.ptr();
-    c.args.u32();
+    const int32_t index = c.args.i32();
     const GuestAddr handle = c.args.ptr();
     AVAssetTrack *track = media > 8 ? videoTrackOf(media - 8) : nil;
     if (!track || !handle) return;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    CMFormatDescriptionRef format = (CMFormatDescriptionRef)track.formatDescriptions.firstObject;
+    CMFormatDescriptionRef format = index >= 1 && index <= NSInteger(track.formatDescriptions.count) ? (CMFormatDescriptionRef)track.formatDescriptions[NSUInteger(index - 1)] : nullptr;
     const CGSize natural = track.naturalSize;
 #pragma clang diagnostic pop
+    if (std::vector<uint8_t> now; index == 1 && b32::appkit::changedImageDescription(media - 8, now) && b32::appkit::writeImageDescriptionBytes(c, now, handle)) return;
     if (!format || b32::appkit::writeImageDescription(c, format, handle)) return;
     const CMVideoDimensions coded = CMVideoFormatDescriptionGetDimensions(format);
     const FourCharCode codec = CMFormatDescriptionGetMediaSubType(format);
@@ -3139,17 +3150,39 @@ B32_THUNK(_MovieAudioExtractionFillBuffer) {
     if (flags) c.mem.write<uint32_t>(flags, frames < wanted ? 1 : 0);  // kQTMovieAudioExtractionComplete
     c.ret(uint32_t(status));
 }
-// OSErr QTGetTrackPropertyInfo, QTGetTrackProperty, QTSetTrackProperty(Track, class, id, ...): of a track's properties only whether it has
-// aperture mode dimensions ('visu' 'hamd', a Boolean) has an answer, which is no. A file's own ('tapt') are not read here.
+// OSErr QTGetTrackPropertyInfo, QTGetTrackProperty, QTSetTrackProperty(Track, class, id, ...): of a track's properties, and a movie's, only
+// whether it has aperture mode dimensions ('visu' 'hamd', a Boolean), and a track's dimensions for the clean, production and encoded pixels
+// modes ('cadi', 'prdi' and 'endi', a FixedPoint), have an answer (movieedit.mm).
 B32_THUNK(_QTGetTrackPropertyInfo) { c.ret(kNoSuchProperty); }
-B32_THUNK(_QTGetTrackProperty) {
-    c.args.ptr();
+namespace {
+void hasApertureModes(Call &c, GuestAddr movie) {
     const uint32_t kind = c.args.u32(), id = c.args.u32(), room = c.args.u32();
     const GuestAddr out = c.args.ptr(), used = c.args.ptr();
     if (kind != 'visu' || id != 'hamd' || !out || room < 1) return c.ret(kNoSuchProperty);
-    c.mem.write<uint8_t>(out, 0);
+    c.mem.write<uint8_t>(out, movie && b32::appkit::movieHasApertureModes(movie));
     if (used) c.mem.write<uint32_t>(used, 1);
     c.ret(0);
+}
+}  // namespace
+B32_THUNK(_QTGetTrackProperty) {
+    const GuestAddr track = c.args.ptr();
+    const uint32_t id = c.cpu.arg(2), type = id == 'cadi' ? 'clef' : id == 'prdi' ? 'prof' : id == 'endi' ? 'enof' : 0;
+    if (type && c.cpu.arg(1) == 'visu' && c.cpu.arg(3) >= 8 && c.cpu.arg(4) && track > 8) {
+        uint32_t size[2];
+        if (!b32::appkit::movieApertureSize(track - 8, type, size)) return c.ret(kNoSuchProperty);
+        c.mem.write<uint32_t>(c.cpu.arg(4), size[0]), c.mem.write<uint32_t>(c.cpu.arg(4) + 4, size[1]);
+        if (c.cpu.arg(5)) c.mem.write<uint32_t>(c.cpu.arg(5), 8);
+        return c.ret(0);
+    }
+    hasApertureModes(c, track > 8 ? track - 8 : 0);
+}
+B32_THUNK(_QTGetMovieProperty) { hasApertureModes(c, c.args.ptr()); }
+// OSErr QTSetMovieProperty(Movie, class, id, ByteCount, const void *): the aperture mode ('visu' 'apmd', an OSType) is accepted and changes
+// nothing, as a movie draws its whole picture here (JES Extensifier sets it for its preview). A movie has no other to set.
+B32_THUNK(_QTSetMovieProperty) {
+    c.args.ptr();
+    const uint32_t kind = c.args.u32(), id = c.args.u32();
+    c.ret(kind == 'visu' && id == 'apmd' ? 0 : kNoSuchProperty);
 }
 B32_THUNK(_QTSetTrackProperty) { c.ret(kNoSuchProperty); }
 // QTSoundDescriptionGetProperty(SoundDescriptionHandle, ...) and its Info: no track has a sound description here (GetMediaSampleDescription).

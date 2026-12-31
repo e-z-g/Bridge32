@@ -1266,7 +1266,10 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
         control->maximum = int32_t(titles.count);
         // With no initialValue the first button is the one chosen: Nanosaur 2 never sets its image chooser and
         // takes the value less 1 as the number of the picture to show, 0 at the start.
+        // A nib that has selectedRow, from 0, names it so, in a group of one column (JES Extensifier).
         if (!childText(e, @"initialValue") && titles.count) control->value = 1;
+        if (NSString *selected = childText(e, @"selectedRow"); selected && !childText(e, @"initialValue") && (childText(e, @"numColumns") ?: childText(e, @"numCols")).intValue <= 1 && selected.intValue >= 0 && selected.intValue < int(titles.count))
+            control->value = selected.intValue + 1;
         NSString *columnText = childText(e, @"numColumns") ?: childText(e, @"numCols");
         NSInteger columns = std::max(1, [columnText intValue]);
         NSInteger rows = childText(e, @"numRows") ? std::max(1, [childText(e, @"numRows") intValue])
@@ -1396,6 +1399,21 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
     controls[control->handle] = control;
     window->controls.push_back(control);
     if (NSString *number = [e attributeForName:@"id"].stringValue) nibControls[number.UTF8String] = control;
+    // A radio group's buttons are views of its own to the program (JES Extensifier puts a copy of each group in its place, made from
+    // its buttons' frames and titles).
+    if (control->kind == Kind::RadioGroup)
+        for (NSView *button in view.subviews) {
+            auto *part = new CControl{};
+            part->handle = newHandle(c);
+            part->target = makeTarget(c, control->target);
+            part->window = window;
+            part->kind = Kind::CheckBox;
+            part->maximum = 2;
+            part->view = button;
+            controlByView[button] = part;
+            controls[part->handle] = part;
+            window->controls.push_back(part);
+        }
     addSubviews(c, doc, e, window, compositing ? inWindow.origin : origin, compositing, control->holdsControls ? view : into);
     if (control->kind == Kind::Tabs) {
         for (NSXMLElement *item in child(e, @"tabItems").children) {
@@ -7281,6 +7299,15 @@ void embedIn(CControl *control, CControl *container) {
 // OSErr EmbedControl(ControlRef, ControlRef container): a radio group takes the control into its view, and in a compositing window a pane does. Elsewhere the controls are drawn
 // right as they are, beside each other in the window. wxWidgets 2.8 embeds a toolbar's tools in a pane that it hides when the window has a toolbar (Editra showed both).
 @class B32RadioGroup;
+namespace {
+// A button embedded in a radio group. The group's value is the number of its button that is on, its maximum how many it has, and it
+// switches them itself and is what a click hits (ControlDefinitions.h, "Radio Group").
+void joinRadioGroup(CControl *button, CControl *group) {
+    runOnMainThread(^{ ((NSButton *)button->view).action = @selector(radioFired:); });
+    group->minimum = 0, group->maximum++;
+    applyValue(group);
+}
+}  // namespace
 B32_THUNK(_EmbedControl) {
     CControl *control = controlOf(c.args.ptr()), *container = controlOf(c.args.ptr());
     if (control && container && container->kind == Kind::RadioGroup && control->kind == Kind::CheckBox) {
@@ -7290,8 +7317,7 @@ B32_THUNK(_EmbedControl) {
             [group addSubview:view];
             view.frame = frame;
         });
-        container->maximum++;
-        if (container->value == container->maximum) applyValue(container);
+        joinRadioGroup(control, container);
     } else if (control && container && control != container && container->window && container->window->compositing &&
                [(id)container->view isKindOfClass:B32CarbonPane.class]) {
         runOnMainThread(^{ embedIn(control, container); });
@@ -13049,6 +13075,7 @@ B32_THUNK(_HIViewAddSubview) {
         [view removeFromSuperview];
         [into addSubview:view];
     });
+    if (parent->kind == Kind::RadioGroup && [view isKindOfClass:NSButton.class]) joinRadioGroup(child, parent);
     // The child and every view in it take the parent's window: Qt 4 builds a widget's views before its window has
     // them, and the views inside kept no window (QtMutatris's, never drawn).
     std::vector<CControl *> moved;
@@ -14609,6 +14636,8 @@ std::vector<GuestAddr> subviewsOf(CControl *control) {
         for (NSView *sub in view.subviews.reverseObjectEnumerator)
             if (auto it = controlByView.find((void *)sub); it != controlByView.end()) found.push_back(it->second->handle);
     });
+    // A radio group's are by number, as its value is a button's index.
+    if (control && control->kind == Kind::RadioGroup) std::reverse(found.begin(), found.end());
     return found;
 }
 }  // namespace

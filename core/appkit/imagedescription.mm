@@ -110,6 +110,11 @@ bool b32::appkit::writeImageDescription(Call &c, CMFormatDescriptionRef format, 
     const bool copied = d.size() >= kHeader && CMBlockBufferCopyDataBytes(block, 0, d.size(), d.data()) == noErr;
     CFRelease(block);
     if (!copied) return false;
+    return writeImageDescriptionBytes(c, d, handle);
+}
+// The same, from its bytes as a movie file has them.
+bool b32::appkit::writeImageDescriptionBytes(Call &c, const std::vector<uint8_t> &d, GuestAddr handle) {
+    if (d.size() < kHeader) return false;
     // The header's fields after the size, which store() writes, and the codec's name at 50, which is text.
     const std::vector<uint8_t> header(d.begin(), d.begin() + kHeader);
     store(c, handle, d);

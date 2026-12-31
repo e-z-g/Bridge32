@@ -522,12 +522,13 @@ B32_THUNK(_CreateMovieStorage) {
 }
 B32_THUNK(_CloseMovieStorage) { c.ret(0); }
 // OSErr AddMovieToStorage(Movie, DataHandler), AddMovieResource(Movie, short ref, short *resId, ConstStr255Param), UpdateMovieResource(Movie, short,
-// short, ConstStr255Param): the movie's description after its samples. A movie opened from a file has it there already.
+// short, ConstStr255Param): the movie's description after its samples. A movie opened from a file has it there already, but for
+// a change (movieedit.mm).
 namespace {
 void writeMovie(Call &c, GuestAddr movie) {
     std::lock_guard guard(lock);
     Movie *m = movieOf(movie);
-    c.ret(m ? (finish(*m) ? 0u : uint32_t(-36)) : 0u);
+    c.ret(m ? (finish(*m) ? 0u : uint32_t(-36)) : uint32_t(b32::appkit::saveMovieChanges(movie)));
 }
 }  // namespace
 B32_THUNK(_AddMovieToStorage) { writeMovie(c, c.args.ptr()); }

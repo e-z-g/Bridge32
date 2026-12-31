@@ -20,6 +20,14 @@ GuestAddr writtenMovieOf(GuestAddr track);
 uint32_t writtenMediaType(GuestAddr track);
 void writtenDimensions(GuestAddr track, int32_t &width, int32_t &height);  // Fixed
 void setWrittenDimensions(GuestAddr track, int32_t width, int32_t height);
+// movieedit.mm's: a change to a movie from a file, and saving it there.
+bool changedImageDescription(GuestAddr movie, std::vector<uint8_t> &description);
+void forgetMovieChanges(GuestAddr movie);
+bool movieHasApertureModes(GuestAddr movie);
+bool movieApertureSize(GuestAddr movie, uint32_t type, uint32_t size[2]);  // 'clef', 'prof' or 'enof', in Fixed
+int32_t saveMovieChanges(GuestAddr movie);
+std::string movieSourcePath(GuestAddr movie);
+bool writeImageDescriptionBytes(Call &c, const std::vector<uint8_t> &bigEndian, GuestAddr handle);
 bool writeImageDescription(Call &c, CMFormatDescriptionRef format, GuestAddr handle);  // imagedescription.mm
 GuestAddr newWrittenMovie(Call &c);  // NewMovie, with no file yet
 bool disposeWrittenMovie(Call &c, GuestAddr movie);
