@@ -76,6 +76,7 @@ public:
         for (auto &[addr, bytes] : cegKept_) std::memcpy(mem_->ptr<uint8_t>(addr), bytes.data(), bytes.size());
     }
     const Image &imageAt(size_t i) const { return i == 0 ? image_ : libraries_[i - 1]; }
+    bool imagesHaveText(const char *text) const;  // among the C strings of the program and its libraries
     Cpu &mainCpu() { return *cpu_; }
     objc::Bridge &bridge() { return *bridge_; }
 

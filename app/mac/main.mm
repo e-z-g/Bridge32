@@ -366,6 +366,13 @@ int main(int argc, char **argv) {
         } else if (argc == 1 && getppid() == 1 && !ciderWithoutOptions) {
             guestArgv.push_back("-psn_0_0");
         }
+        // macOS has not passed it since 10.9, so a program that does not look for it is better without it. Summoning Wars
+        // takes any first argument for a saved game, opened its world without a player and never wrote a new character.
+        if (!guestArgs && !std::string(path.fileSystemRepresentation).ends_with("/LaunchCFMApp") && !rt.imagesHaveText("-psn") && !rt.imagesHaveText("psn_")) {
+            const size_t before = guestArgv.size();
+            std::erase(guestArgv, "-psn_0_0");
+            if (guestArgv.size() != before) b32::log("no -psn argument, as nothing the program loaded looks for one");
+        }
         std::vector<std::string> envp = {std::string("HOME=") + NSHomeDirectory().fileSystemRepresentation,
                                          std::string("TMPDIR=") + NSTemporaryDirectory().fileSystemRepresentation,
                                          std::string("USER=") + NSUserName().UTF8String, "PATH=/usr/bin:/bin:/usr/sbin:/sbin"};

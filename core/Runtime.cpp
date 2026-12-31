@@ -377,6 +377,15 @@ void loadHostLibrary(const std::string &path) {
 }
 }  // namespace
 
+bool Runtime::imagesHaveText(const char *text) const {
+    for (size_t i = 0; i < imageCount(); i++)
+        for (const Section &section : imageAt(i).sections)
+            if (section.type == 2 && section.size &&  // S_CSTRING_LITERALS
+                memmem(mem_->ptr<char>(section.addr), section.size, text, std::strlen(text)))
+                return true;
+    return false;
+}
+
 void Runtime::openHostFramework(const std::string &path) {
     static std::mutex lock;
     static std::set<std::string> opened;
