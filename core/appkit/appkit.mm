@@ -154,6 +154,18 @@ bool isClearAt(NSWindow *w, NSPoint at) {
     return !hit || (hit == w.contentView && hit.class == [NSView class] && !hit.layer.contents);
 }
 bool scripted = false, scriptedDown = false;
+// The menu that is open, apart from the menu bar's, in a run with scripted input.
+NSMenu *openMenu = nil;
+[[maybe_unused]] const bool openMenusFollowed = [] {
+    if (!getenv("B32_CLICKS")) return false;
+    [NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidBeginTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        if (note.object != NSApp.mainMenu) openMenu = [note.object retain];
+    }];
+    [NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidEndTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        if (note.object == openMenu) [openMenu autorelease], openMenu = nil;
+    }];
+    return true;
+}();
 NSPoint scriptedAt;  // on the screen, from the main display's top left
 NSPoint scriptedContent;  // in the window's content, from its top left
 NSPoint scriptedAsked;    // the point last asked for, where scriptedContent is where the program put the pointer since
@@ -740,7 +752,7 @@ void scheduleInput(NSString *spec) {
             continue;
         }
         // oTITLE: the item with that title chosen in the first pop-up menu that has it, as bTITLE. An open menu takes no scripted
-        // keys or presses.
+        // keys or presses. With no such pop-up button, the item of the menu that is open (iFileX draws its pop-ups and opens a menu).
         if ([what hasPrefix:@"o"]) {
             NSString *title = [[what substringFromIndex:1] stringByReplacingOccurrencesOfString:@"_" withString:@" "];
             after(when, ^{
@@ -765,6 +777,14 @@ void scheduleInput(NSString *spec) {
                         [views addObjectsFromArray:views[i].subviews];
                     }
                 }
+                if (NSMenu *menu = openMenu)
+                    for (NSInteger n = 0; n < menu.numberOfItems; n++)
+                        if ([[[menu itemAtIndex:n].title stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] isEqualToString:title]) {
+                            log("scripted choice of '%s' in the open menu", title.UTF8String);
+                            [menu cancelTracking];
+                            CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ [menu performActionForItemAtIndex:n]; });
+                            return CFRunLoopWakeUp(CFRunLoopGetMain());
+                        }
                 log("scripted choice: no pop-up menu with '%s'", title.UTF8String);
             });
             continue;

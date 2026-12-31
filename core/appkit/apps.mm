@@ -377,6 +377,27 @@ B32_THUNK(_LSGetApplicationForURL) {
     if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
     c.ret(status(-10814));
 }
+// OSStatus LSCopyKindStringForRef(const FSRef *, CFStringRef *kind), LSCopyKindStringForURL(CFURLRef, CFStringRef *kind): the kind that the Finder
+// shows for a file (iFileX's list of files found).
+namespace {
+void copyKind(Call &c, NSURL *file, GuestAddr out) {
+    NSString *kind = nil;
+    if (![file getResourceValue:&kind forKey:NSURLLocalizedTypeDescriptionKey error:nil] || !kind) return c.ret(uint32_t(int32_t(fnfErr)));
+    if (out) c.mem.write<uint32_t>(out, c.rt.bridge().toGuest([kind copy]));  // the program's to release
+    c.ret(0);
+}
+}  // namespace
+B32_THUNK(_LSCopyKindStringForRef) {
+    const GuestAddr ref = c.args.ptr(), out = c.args.ptr();
+    char path[PATH_MAX];
+    if (!ref || FSRefMakePath(reinterpret_cast<const FSRef *>(c.mem.ptr<uint8_t>(ref)), reinterpret_cast<uint8_t *>(path), sizeof path) != noErr)
+        return c.ret(uint32_t(int32_t(fnfErr)));
+    copyKind(c, [NSURL fileURLWithPath:@(path)], out);
+}
+B32_THUNK(_LSCopyKindStringForURL) {
+    NSURL *file = (NSURL *)c.rt.bridge().toHost(c.args.ptr());
+    copyKind(c, file, c.args.ptr());
+}
 // OSStatus LSCopyKindStringForMIMEType(CFStringRef, CFStringRef *kind): no kind known, as for a type with no program.
 B32_THUNK(_LSCopyKindStringForMIMEType) {
     c.args.ptr();

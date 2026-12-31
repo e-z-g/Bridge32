@@ -2157,6 +2157,15 @@ void volumeInfo(Call &c, bool extended) {
         total = uint64_t(st.f_blocks) * st.f_bsize;
         free = uint64_t(st.f_bavail) * st.f_bsize;
     }
+    // The rest of the record, to ioVFndrInfo's end at 122, with the dates of the volume's top folder (30, 34), 'H+' at 64 and zeros for what
+    // is not known. Left as they were, they had what was on the program's stack. MoreFiles' IndexedSearch adds up the volume's number, creation
+    // date, blocks and file system ID to see whether a search goes on with the same volume, and iFileX's began again without end.
+    std::memset(c.mem.ptr<uint8_t>(pb + 30), 0, 122 - 30);
+    if (struct stat top; ::stat(volume.mount.c_str(), &top) == 0) {
+        c.mem.write<uint32_t>(pb + 30, uint32_t(top.st_birthtimespec.tv_sec + 2082844800));
+        c.mem.write<uint32_t>(pb + 34, uint32_t(top.st_mtimespec.tv_sec + 2082844800));
+    }
+    c.mem.write<uint16_t>(pb + 64, 0x482B);
     if (extended) {
         c.mem.write<uint64_t>(pb + 122, total);
         c.mem.write<uint64_t>(pb + 130, std::min(free, total));

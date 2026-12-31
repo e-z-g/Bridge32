@@ -979,6 +979,17 @@ B32_THUNK(_CGPathCreateCopyByStrokingPath) {
 // --- geometry ----------------------------------------------------------------------------------------
 
 // CGRect CGImageCreateWithImageInRect(CGImageRef, CGRect)
+// CGImageRef CGImageCreateWithMaskingColors(CGImageRef, const CGFloat components[]): the image with a range of colors left out, a lowest and
+// a highest value for each component, or NULL (REALbasic's framework draws an icon in a list so: iFileX).
+B32_THUNK(_CGImageCreateWithMaskingColors) {
+    auto image = ref<CGImageRef>(c);
+    const GuestAddr ranges = c.args.ptr();
+    CGColorSpaceRef space = image ? CGImageGetColorSpace(image) : nullptr;
+    if (!space || !ranges) return c.ret(0);
+    std::vector<CGFloat> values(2 * CGColorSpaceGetNumberOfComponents(space));
+    for (size_t i = 0; i < values.size(); i++) values[i] = c.mem.read<float>(ranges + uint32_t(i) * 4);
+    c.ret(c.rt.bridge().toGuest((id)CGImageCreateWithMaskingColors(image, values.data())));
+}
 B32_THUNK(_CGImageCreateWithImageInRect) {
     auto image = ref<CGImageRef>(c);
     c.ret(c.rt.bridge().toGuest((id)CGImageCreateWithImageInRect(image, rect(c))));

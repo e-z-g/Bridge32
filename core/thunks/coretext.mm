@@ -398,6 +398,11 @@ B32_THUNK(_CTLineGetStringRange) {
     StructResult out(c, 8);
     writeRange(c, out, CTLineGetStringRange(ref<CTLineRef>(c)));
 }
+// CFRange CTFrameGetVisibleStringRange(CTFrameRef): the characters that fit in the frame.
+B32_THUNK(_CTFrameGetVisibleStringRange) {
+    StructResult out(c, 8);
+    writeRange(c, out, CTFrameGetVisibleStringRange(ref<CTFrameRef>(c)));
+}
 // CGRect CTLineGetImageBounds(CTLineRef, CGContextRef): through r0.
 B32_THUNK(_CTLineGetImageBounds) {
     StructResult out(c, 16);
