@@ -981,10 +981,30 @@ B32_THUNK(_CFNumberCreate) {
     c.ret(bridge(c).toGuest((id)number));
 }
 
-// --- CFNetServices (Bonjour): local multiplayer isn't bridged; creation fails --------------
-
-B32_THUNK(_CFNetServiceBrowserCreate) { c.ret(0); }
-B32_THUNK(_CFNetServiceCreate) { c.ret(0); }
+// --- CFNetServices (Bonjour): services and browsers are the host's, and nothing is announced, searched for or resolved, so macOS has no question about the
+// local network. A service that was none ended XBMC, which releases it when it could not be announced.
+B32_THUNK(_CFNetServiceBrowserCreate) {
+    CFNetServiceClientContext context = {};
+    CFNetServiceBrowserRef browser = CFNetServiceBrowserCreate(nullptr, [](CFNetServiceBrowserRef, CFOptionFlags, CFTypeRef, CFStreamError *, void *) {}, &context);
+    c.ret(browser ? bridge(c).toGuest((id)browser) : 0);
+}
+// CFNetServiceRef CFNetServiceCreate(CFAllocatorRef, CFStringRef domain, CFStringRef type, CFStringRef name, SInt32 port)
+B32_THUNK(_CFNetServiceCreate) {
+    c.args.ptr();
+    auto text = [&] {
+        id value = bridge(c).toHost(c.args.ptr());
+        return (CFStringRef)([value isKindOfClass:NSString.class] ? value : @"");
+    };
+    CFStringRef domain = text(), type = text(), name = text();
+    const int32_t port = c.args.i32();
+    CFNetServiceRef service = CFNetServiceCreate(nullptr, domain, type, name, port);
+    c.ret(service ? bridge(c).toGuest((id)service) : 0);
+}
+// Boolean CFNetServiceBrowserSearchForServices(browser, domain, type, CFStreamError *), ...StopSearch(browser, CFStreamError *),
+// CFNetServiceResolveWithTimeout(service, CFTimeInterval, CFStreamError *)
+B32_THUNK(_CFNetServiceBrowserSearchForServices) { c.ret(0); }
+B32_THUNK(_CFNetServiceBrowserStopSearch) {}
+B32_THUNK(_CFNetServiceResolveWithTimeout) { c.ret(0); }
 
 // An SInt32, not an object.
 // const CFTimeInterval kCFAbsoluteTimeIntervalSince1904, CFDateRef CFDateFormatterCreateDateFromString(allocator, formatter,

@@ -65,6 +65,8 @@ public:
     ThunkTable &thunks() { return *thunks_; }
     const Image &image() const { return image_; }
     // dyld's image list: the app (0), then the guest libraries in load order.
+    // Loads the Mac's framework a program opens with dlopen, once, as those it links are loaded.
+    static void openHostFramework(const std::string &path);
     size_t imageCount() const { return 1 + libraries_.size(); }
     // Steam's CEG decrypts the program's data sections in place, symbol pointers included, which Bridge32 bound at
     // load where dyld leaves lazy ones to be bound later: the bound pointers are kept at load and written back once

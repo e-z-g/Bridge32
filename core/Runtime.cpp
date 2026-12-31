@@ -368,6 +368,13 @@ void loadHostLibrary(const std::string &path) {
 }
 }  // namespace
 
+void Runtime::openHostFramework(const std::string &path) {
+    static std::mutex lock;
+    static std::set<std::string> opened;
+    std::lock_guard guard(lock);
+    if (opened.insert(path).second) loadHostLibrary(path);
+}
+
 std::string Runtime::findGuestLibrary(const std::string &installName, const std::string &loader) const {
     auto readable = [](const std::string &path) { return access(path.c_str(), R_OK) == 0; };
     // A copy of an app that lost its symbolic links (on ADDL6TB: Vertigo's Cg.framework has only Versions/1.0/Cg,

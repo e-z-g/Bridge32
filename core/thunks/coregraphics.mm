@@ -1724,10 +1724,18 @@ void writeRectTo(Call &c, GuestAddr out, CGRect r) {
 }
 }  // namespace
 
-// CGAffineTransform CGContextGetCTM(CGContextRef) and the bounding boxes: through r0.
+// CGAffineTransform CGContextGetCTM(CGContextRef) and the bounding boxes: through r0. The transform is given from the context's base, as a window's context had it,
+// whose base was the window from its bottom left. A view's context has a base that is flipped now, and a flipped view's own transform there is the identity.
+// Qt 4 makes a brush's pattern matrix from it, and patterns are placed by the base, so DAZ Studio's opening picture was upside down.
+extern "C" CGAffineTransform CGContextGetBaseCTM(CGContextRef);
 B32_THUNK(_CGContextGetCTM) {
     StructResult out(c, 24);
-    writeTransform(c, out, CGContextGetCTM(ref<CGContextRef>(c)));
+    auto ctx = ref<CGContextRef>(c);
+    CGAffineTransform current = CGContextGetCTM(ctx);
+    if (ctx)
+        if (const CGAffineTransform base = CGContextGetBaseCTM(ctx); base.a * base.d - base.b * base.c != 0 && !CGAffineTransformIsIdentity(base))
+            current = CGAffineTransformConcat(current, CGAffineTransformInvert(base));
+    writeTransform(c, out, current);
 }
 // CGAffineTransform CGContextGetTextMatrix(CGContextRef), returned through the hidden pointer as GetCTM (Scrabble3D,
 // Algodoo)

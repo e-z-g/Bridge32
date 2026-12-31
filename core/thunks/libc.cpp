@@ -622,6 +622,9 @@ B32_THUNK(_dlopen) {
     }
     if (name.rfind("/System/", 0) == 0 || name.rfind("/usr/lib/", 0) == 0) {
         log("dlopen(%s)", name.c_str());
+        // A framework's Objective-C classes are there once the host has it too. Switch, a Mono program, opens WebKit so and makes a subclass
+        // of WebView, which was one of NSObject while there was no WebView.
+        if (name.rfind("/System/Library/Frameworks/", 0) == 0) Runtime::openHostFramework(name);
         c.ret(kDlHandle);
         return;
     }

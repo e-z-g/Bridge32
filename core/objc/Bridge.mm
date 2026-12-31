@@ -963,6 +963,13 @@ GuestAddr Bridge::allocateClassPair(ClassInfo *super, const std::string &name) {
     mem.write<uint32_t>(metaRo + layout32::kRoFlags, layout32::kRoMeta);
     mem.write<uint32_t>(metaRo + layout32::kRoName, nameAddr);
     realizeGuestClass(cls);
+    static const bool trace = getenv("B32_TRACE_CLASSES") != nullptr;
+    if (trace) {
+        ClassInfo *made = classNamed(name);
+        Class host = made ? made->host : nil;
+        log("objc_allocateClassPair(%s, %s): host %s of %s, %zu bytes", super ? super->name.c_str() : "none", name.c_str(), host ? class_getName(host) : "none",
+            host && class_getSuperclass(host) ? class_getName(class_getSuperclass(host)) : "none", host ? class_getInstanceSize(host) : 0);
+    }
     return cls;
 }
 
