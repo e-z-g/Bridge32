@@ -3024,3 +3024,74 @@ B32_THUNK(_getgroups) {
     if (count > 0 && list) for (int i = 0; i < std::min(n, count); i++) c.mem.write<uint32_t>(list + uint32_t(i) * 4, groups[i]);
     c.ret(uint32_t(count > 0 ? std::min(n, count) : n));
 }
+
+// --- SearchKit ----------------------------------------------------------------------------------------------------------------
+// An SKDocumentRef is a Core Foundation object, which a program can retain and autorelease (CHM View). The document identifiers
+// are CFIndex: 4 bytes for the guest.
+namespace {
+template <typename T> T hostRef(Call &c) { return (T)(CFTypeRef)bridge(c).toHost(c.args.ptr()); }
+}  // namespace
+B32_THUNK(_SKDocumentCreateWithURL) {
+    CFURLRef url = hostRef<CFURLRef>(c);
+    c.ret(url ? bridge(c).toGuest((id)SKDocumentCreateWithURL(url)) : 0);
+}
+B32_THUNK(_SKDocumentCopyURL) {
+    SKDocumentRef document = hostRef<SKDocumentRef>(c);
+    c.ret(document ? bridge(c).toGuest((id)SKDocumentCopyURL(document)) : 0);
+}
+// Boolean SKIndexAddDocumentWithText(SKIndexRef, SKDocumentRef, CFStringRef text, Boolean canReplace)
+B32_THUNK(_SKIndexAddDocumentWithText) {
+    SKIndexRef index = hostRef<SKIndexRef>(c);
+    SKDocumentRef document = hostRef<SKDocumentRef>(c);
+    CFStringRef text = hostRef<CFStringRef>(c);
+    const Boolean replace = Boolean(c.args.u32());
+    c.ret(index && document ? SKIndexAddDocumentWithText(index, document, text, replace) : 0);
+}
+B32_THUNK(_SKSearchCreate) {
+    SKIndexRef index = hostRef<SKIndexRef>(c);
+    CFStringRef query = hostRef<CFStringRef>(c);
+    const SKSearchOptions options = c.args.u32();
+    c.ret(index && query ? bridge(c).toGuest((id)SKSearchCreate(index, query, options)) : 0);
+}
+B32_THUNK(_SKSearchCancel) {
+    if (SKSearchRef search = hostRef<SKSearchRef>(c)) SKSearchCancel(search);
+}
+// Boolean SKSearchFindMatches(SKSearchRef, CFIndex maximum, SKDocumentID *identifiers, float *scores, CFTimeInterval maximumTime,
+// CFIndex *found): YES while there is more to find.
+B32_THUNK(_SKSearchFindMatches) {
+    SKSearchRef search = hostRef<SKSearchRef>(c);
+    const int32_t most = std::max(0, c.args.i32());
+    const GuestAddr identifiersOut = c.args.ptr(), scoresOut = c.args.ptr();
+    const CFTimeInterval time = c.args.f64();
+    const GuestAddr foundOut = c.args.ptr();
+    std::vector<SKDocumentID> identifiers(size_t(most) + 1);
+    std::vector<float> scores(size_t(most) + 1);
+    CFIndex found = 0;
+    const Boolean more = search ? SKSearchFindMatches(search, most, identifiers.data(), scores.data(), time, &found) : false;
+    for (CFIndex i = 0; i < found; i++) {
+        if (identifiersOut) c.mem.write<int32_t>(identifiersOut + uint32_t(i) * 4, int32_t(identifiers[size_t(i)]));
+        if (scoresOut) c.mem.write<float>(scoresOut + uint32_t(i) * 4, scores[size_t(i)]);
+    }
+    if (foundOut) c.mem.write<int32_t>(foundOut, int32_t(found));
+    c.ret(more);
+}
+// void SKIndexCopyDocumentRefsForDocumentIDs(SKIndexRef, CFIndex count, SKDocumentID *, SKDocumentRef *), and the same with URLs
+namespace {
+void copyForIdentifiers(Call &c, void (*copy)(SKIndexRef, CFIndex, SKDocumentID *, CFTypeRef *)) {
+    SKIndexRef index = hostRef<SKIndexRef>(c);
+    const int32_t count = std::max(0, c.args.i32());
+    const GuestAddr in = c.args.ptr(), out = c.args.ptr();
+    if (!index || !in || !out || !count) return;
+    std::vector<SKDocumentID> identifiers(static_cast<size_t>(count));
+    std::vector<CFTypeRef> objects(size_t(count), nullptr);
+    for (int32_t i = 0; i < count; i++) identifiers[size_t(i)] = c.mem.read<int32_t>(in + uint32_t(i) * 4);
+    copy(index, count, identifiers.data(), objects.data());
+    for (int32_t i = 0; i < count; i++) c.mem.write<uint32_t>(out + uint32_t(i) * 4, bridge(c).toGuest((id)objects[size_t(i)]));
+}
+}  // namespace
+B32_THUNK(_SKIndexCopyDocumentRefsForDocumentIDs) {
+    copyForIdentifiers(c, [](SKIndexRef i, CFIndex n, SKDocumentID *ids, CFTypeRef *out) { SKIndexCopyDocumentRefsForDocumentIDs(i, n, ids, out); });
+}
+B32_THUNK(_SKIndexCopyDocumentURLsForDocumentIDs) {
+    copyForIdentifiers(c, [](SKIndexRef i, CFIndex n, SKDocumentID *ids, CFTypeRef *out) { SKIndexCopyDocumentURLsForDocumentIDs(i, n, ids, (CFURLRef *)out); });
+}

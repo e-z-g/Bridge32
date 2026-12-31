@@ -469,6 +469,28 @@ B32_THUNK(_SecStaticCodeCheckValidity) {
     b32::log("SecStaticCodeCheckValidity = %d", int(status));
     c.ret(uint32_t(status));
 }
+// OSStatus SecStaticCodeCheckValidityWithErrors(SecStaticCodeRef, SecCSFlags, SecRequirementRef, CFErrorRef *), and
+// SecCodeCheckValidityWithErrors
+namespace {
+template <typename Code, typename Check> void checkWithErrors(Call &c, const char *name, Check check) {
+    Code code = (Code)c.rt.bridge().toHost(c.args.ptr());
+    SecCSFlags flags = c.args.u32();
+    SecRequirementRef requirement = (SecRequirementRef)c.rt.bridge().toHost(c.args.ptr());
+    GuestAddr out = c.args.ptr();
+    CFErrorRef error = nullptr;
+    OSStatus status = code ? check(code, flags, requirement, &error) : errSecCSInvalidObjectRef;
+    b32::log("%s = %d", name, int(status));
+    if (out) c.mem.write<uint32_t>(out, error ? c.rt.bridge().toGuest((id)error) : 0);
+    else if (error) CFRelease(error);
+    c.ret(uint32_t(status));
+}
+}  // namespace
+B32_THUNK(_SecStaticCodeCheckValidityWithErrors) {
+    checkWithErrors<SecStaticCodeRef>(c, "SecStaticCodeCheckValidityWithErrors", SecStaticCodeCheckValidityWithErrors);
+}
+B32_THUNK(_SecCodeCheckValidityWithErrors) {
+    checkWithErrors<SecCodeRef>(c, "SecCodeCheckValidityWithErrors", SecCodeCheckValidityWithErrors);
+}
 // OSStatus SecRequirementCreateWithString(CFStringRef text, SecCSFlags flags, SecRequirementRef *requirement)
 // (10.6): the host compiles the requirement; Adobe AIR 3.5 checks its own process against one at start-up.
 B32_THUNK(_SecRequirementCreateWithString) {
