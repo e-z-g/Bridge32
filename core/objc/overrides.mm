@@ -27,7 +27,7 @@ namespace {
 NSString *formatted(OverrideCall &o) {
     NSString *format = o.bridge.toHost(o.args.ptr());
     std::string s = formatGuest(o.c, [format UTF8String], o.args, describeObject);
-    return [NSString stringWithUTF8String:s.c_str()];
+    return [NSString stringWithUTF8String:b32::asText(s).c_str()];
 }
 
 // Guest objects up to a nil terminator, as host objects.
@@ -69,20 +69,20 @@ B32_OVERRIDE("initWithFormat:arguments:") {
     NSString *format = o.bridge.toHost(o.args.ptr());
     Args va = Args::fromVaList(o.c.cpu, o.args.ptr());
     std::string s = formatGuest(o.c, [format UTF8String], va, describeObject);
-    returnObject(o, [static_cast<NSString *>(o.receiver) initWithString:[NSString stringWithUTF8String:s.c_str()]]);
+    returnObject(o, [static_cast<NSString *>(o.receiver) initWithString:[NSString stringWithUTF8String:b32::asText(s).c_str()]]);
 }
 B32_OVERRIDE("initWithFormat:locale:arguments:") {
     NSString *format = o.bridge.toHost(o.args.ptr());
     o.args.ptr();  // locale
     Args va = Args::fromVaList(o.c.cpu, o.args.ptr());
     std::string s = formatGuest(o.c, [format UTF8String], va, describeObject);
-    returnObject(o, [static_cast<NSString *>(o.receiver) initWithString:[NSString stringWithUTF8String:s.c_str()]]);
+    returnObject(o, [static_cast<NSString *>(o.receiver) initWithString:[NSString stringWithUTF8String:b32::asText(s).c_str()]]);
 }
 B32_OVERRIDE("initWithFormat:locale:", "stringWithFormat:locale:") {
     NSString *format = o.bridge.toHost(o.args.ptr());
     o.args.ptr();  // locale
     std::string s = formatGuest(o.c, [format UTF8String], o.args, describeObject);
-    NSString *text = [NSString stringWithUTF8String:s.c_str()];
+    NSString *text = [NSString stringWithUTF8String:b32::asText(s).c_str()];
     returnObject(o, o.sel == @selector(stringWithFormat:locale:)
                         ? [static_cast<Class>(o.receiver) stringWithString:text]
                         : [static_cast<NSString *>(o.receiver) initWithString:text]);
@@ -151,7 +151,7 @@ B32_OVERRIDE("alertWithMessageText:defaultButton:alternateButton:otherButton:inf
     NSString *format = o.bridge.toHost(o.args.ptr());
     const std::string s = format ? formatGuest(o.c, format.UTF8String, o.args, describeObject) : "";
     returnObject(o, reinterpret_cast<id (*)(id, SEL, NSString *, NSString *, NSString *, NSString *, NSString *, ...)>(objc_msgSend)(
-                        o.receiver, o.sel, texts[0], texts[1], texts[2], texts[3], @"%@", [NSString stringWithUTF8String:s.c_str()] ?: @""));
+                        o.receiver, o.sel, texts[0], texts[1], texts[2], texts[3], @"%@", [NSString stringWithUTF8String:b32::asText(s).c_str()] ?: @""));
 }
 // -[NSAssertionHandler handleFailureInMethod:object:file:lineNumber:description:], ... and handleFailureInFunction:file:lineNumber:
 // description:, ...: NSAssert's and NSCAssert's. Each raises NSInternalInconsistencyException.
@@ -163,7 +163,7 @@ B32_OVERRIDE("handleFailureInMethod:object:file:lineNumber:description:") {
     NSString *format = o.bridge.toHost(o.args.ptr());
     const std::string s = format ? formatGuest(o.c, format.UTF8String, o.args, describeObject) : "";
     reinterpret_cast<void (*)(id, SEL, SEL, id, NSString *, NSInteger, NSString *, ...)>(objc_msgSend)(o.receiver, o.sel, method, object, file, line, @"%@",
-                                                                                                        [NSString stringWithUTF8String:s.c_str()] ?: @"");
+                                                                                                        [NSString stringWithUTF8String:b32::asText(s).c_str()] ?: @"");
 }
 B32_OVERRIDE("handleFailureInFunction:file:lineNumber:description:") {
     NSString *function = o.bridge.toHost(o.args.ptr()), *file = o.bridge.toHost(o.args.ptr());
@@ -171,7 +171,7 @@ B32_OVERRIDE("handleFailureInFunction:file:lineNumber:description:") {
     NSString *format = o.bridge.toHost(o.args.ptr());
     const std::string s = format ? formatGuest(o.c, format.UTF8String, o.args, describeObject) : "";
     reinterpret_cast<void (*)(id, SEL, NSString *, NSString *, NSInteger, NSString *, ...)>(objc_msgSend)(o.receiver, o.sel, function, file, line, @"%@",
-                                                                                                           [NSString stringWithUTF8String:s.c_str()] ?: @"");
+                                                                                                           [NSString stringWithUTF8String:b32::asText(s).c_str()] ?: @"");
 }
 // -[NSGradient initWithColorsAndLocations:], ...: a colour and a CGFloat (a double among variable arguments) for each stop, to nil, in
 // the generic RGB space (NSGradient.h).

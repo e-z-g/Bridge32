@@ -11,6 +11,7 @@
 #include "core/objc/Dispatch.h"
 
 #import <Foundation/Foundation.h>
+#include <map>
 #include <CFNetwork/CFNetwork.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
@@ -180,6 +181,27 @@ GuestAddr guestValue(Call &c, bool raw, const void *value) {
     return raw ? GuestAddr(uintptr_t(value)) : bridge(c).toGuest((id)value);
 }
 }  // namespace
+std::string b32::asText(const std::string &formatted) {
+    auto lengthAt = [&](size_t i) -> size_t {
+        const uint8_t b = uint8_t(formatted[i]);
+        const size_t n = b < 0x80 ? 1 : b >= 0xC2 && b < 0xE0 ? 2 : b >= 0xE0 && b < 0xF0 ? 3 : b >= 0xF0 && b < 0xF5 ? 4 : 0;
+        for (size_t k = 1; k < n; k++)
+            if (i + k >= formatted.size() || (uint8_t(formatted[i + k]) & 0xC0) != 0x80) return 0;
+        return n;
+    };
+    std::string out;
+    for (size_t i = 0; i < formatted.size();) {
+        if (const size_t n = lengthAt(i)) {
+            out.append(formatted, i, n);
+            i += n;
+            continue;
+        }
+        NSString *one = [[[NSString alloc] initWithBytes:&formatted[i] length:1 encoding:NSMacOSRomanStringEncoding] autorelease];
+        out += one.UTF8String ?: "?";
+        i++;
+    }
+    return out;
+}
 int b32::objc::rawCollectionFlags(id collection) { return rawFlags(collection); }
 void b32::objc::markRawCollection(id collection, int flags) { markRaw(collection, flags); }
 // A CFDictionary or CFArray of plain pointers, made with NULL callbacks, answers messages with those pointers (MixMeister BPM Analyzer reads its own pointer from a
@@ -1258,8 +1280,38 @@ B32_OBJC_CONSTANT(kCFStreamPropertySocketNativeHandle)
 
 // --- the rest of CFString and CFArray -----------------------------------------------------------------
 
-// The characters live in host memory; "no direct pointer" is always allowed.
-B32_THUNK(_CFStringGetCharactersPtr) { c.ret(0); }
+// const UniChar *CFStringGetCharactersPtr(CFStringRef): the characters of a text of up to 4096, as a copy in guest memory that lasts as long as the
+// string. For a longer one no pointer, as any string may answer (CFString.h), so that a program that calls this for each character does not have the
+// text copied each time. macOS has no pointer for most strings now, where a formatted one gave it on the systems of the time, and code of the
+// time reads it unchecked: Panorama Maker 5 names its temporary files so, and with no name each was the one there already, for ever.
+B32_THUNK(_CFStringGetCharactersPtr) {
+    constexpr CFIndex kLongest = 4096;
+    static char keptKey;                                  // an NSNumber: the copy's address, then its length
+    static std::map<std::vector<UniChar>, GuestAddr> shared;  // for strings that are no objects of their own (tagged pointers)
+    static std::mutex lock;
+    CFStringRef string = (CFStringRef)bridge(c).toHost(c.args.ptr());
+    if (!string || CFGetTypeID(string) != CFStringGetTypeID()) return c.ret(0);
+    const CFIndex length = CFStringGetLength(string);
+    if (length > kLongest) return c.ret(0);
+    std::vector<UniChar> text(size_t(length) + 1, 0);
+    CFStringGetCharacters(string, CFRangeMake(0, length), text.data());
+    std::lock_guard guard(lock);
+    GuestAddr copy = 0;
+    if (intptr_t(string) < 0) {
+        GuestAddr &at = shared[text];
+        if (!at) at = c.heap.alloc(uint32_t(text.size() * 2));
+        copy = at;
+    } else {
+        NSNumber *kept = objc_getAssociatedObject((id)string, &keptKey);
+        if (kept && uint32_t(kept.unsignedLongLongValue) == uint32_t(length)) copy = GuestAddr(kept.unsignedLongLongValue >> 32);
+        if (!copy) {
+            copy = bridge(c).guestBytes(text.data(), uint32_t(text.size() * 2), (id)string);
+            objc_setAssociatedObject((id)string, &keptKey, @((unsigned long long)(copy) << 32 | uint32_t(length)), OBJC_ASSOCIATION_RETAIN);
+        }
+    }
+    c.mem.writeArray<UniChar>(copy, text.data(), uint32_t(text.size()));
+    c.ret(copy);
+}
 
 // CFMachPortRef CFMachPortCreate(CFAllocatorRef, CFMachPortCallBack, CFMachPortContext *, Boolean *shouldFree): a
 // host port with a receive right, as the guest's object. A guest callback isn't called: messages to the port go
@@ -1284,7 +1336,7 @@ B32_THUNK(_CFStringCreateWithFormat) {
     c.args.ptr();
     NSString *format = (NSString *)bridge(c).toHost(c.args.ptr());
     std::string s = formatGuest(c, format.UTF8String, c.args, objc::describeObject);
-    c.ret(bridge(c).toGuest([[NSString alloc] initWithUTF8String:s.c_str()]));
+    c.ret(bridge(c).toGuest([[NSString alloc] initWithUTF8String:b32::asText(s).c_str()]));
 }
 
 // void CFStringGetCharacters(CFStringRef, CFRange, UniChar *buffer): the guest's CFRange is two words.
@@ -1355,7 +1407,7 @@ B32_THUNK(_CFStringCreateWithFormatAndArguments) {
     NSString *format = (NSString *)bridge(c).toHost(c.args.ptr());
     Args va = Args::fromVaList(c.cpu, c.args.ptr());
     std::string s = formatGuest(c, format.UTF8String, va, objc::describeObject);
-    c.ret(bridge(c).toGuest([[NSString alloc] initWithUTF8String:s.c_str()]));
+    c.ret(bridge(c).toGuest([[NSString alloc] initWithUTF8String:b32::asText(s).c_str()]));
 }
 
 // void CFStringAppendFormat(CFMutableStringRef, CFDictionaryRef options, CFStringRef format, ...)
@@ -1364,7 +1416,7 @@ B32_THUNK(_CFStringAppendFormat) {
     c.args.ptr();
     NSString *format = (NSString *)bridge(c).toHost(c.args.ptr());
     std::string s = formatGuest(c, format.UTF8String, c.args, objc::describeObject);
-    [string appendString:[NSString stringWithUTF8String:s.c_str()]];
+    [string appendString:[NSString stringWithUTF8String:b32::asText(s).c_str()]];
 }
 
 // Boolean CFStringTransform(CFMutableStringRef, CFRange *range, CFStringRef transform, Boolean reverse):

@@ -43,6 +43,49 @@ std::unordered_map<GuestAddr, uint32_t> ports;    // guest pthread_t -> host Mac
 bool slotsUsed[layout::kMaxThreads] = {true};     // slot 0 is the main thread
 thread_local GuestAddr selfHandle = 0;
 
+// pthread_cancel's request to a thread, and what a thread that waits has to be woken from. The thread ends at its next cancellation
+// point ("Cancellation Points", pthread_setcancelstate(3)): of those, pthread_testcancel, the sleeps and the condition waits.
+struct Cancel {
+    std::mutex lock;
+    std::condition_variable asleep;
+    std::condition_variable_any *waiting = nullptr;
+    std::atomic<bool> asked{false}, enabled{true};
+    bool due() const { return asked && enabled; }
+};
+std::unordered_map<GuestAddr, std::shared_ptr<Cancel>> cancels;  // guest pthread_t -> its request, while it runs; under threadsLock
+thread_local std::shared_ptr<Cancel> ownCancel;
+
+// Ends the calling thread, after the handlers pthread_cleanup_push (a macro) has put in the list at the record's second word:
+// { routine, argument, next }.
+[[noreturn]] void endThread(Call &c, uint32_t value) {
+    if (selfHandle) {
+        const GuestAddr list = selfHandle + 4;
+        while (const GuestAddr handler = c.mem.read<uint32_t>(list)) {
+            c.mem.write<uint32_t>(list, c.mem.read<uint32_t>(handler + 8));
+            c.cpu.call(c.mem.read<uint32_t>(handler), {c.mem.read<uint32_t>(handler + 4)});
+        }
+    }
+    throw Runtime::ThreadExit{value};
+}
+void cancellationPoint(Call &c) {
+    if (!ownCancel || !ownCancel->due()) return;
+    ownCancel->enabled = false;
+    endThread(c, 1);  // PTHREAD_CANCELED
+}
+// While a condition wait lasts, so that pthread_cancel can end it.
+struct Waiting {
+    explicit Waiting(std::condition_variable_any &on) {
+        if (!ownCancel) return;
+        std::lock_guard guard(ownCancel->lock);
+        ownCancel->waiting = &on;
+    }
+    ~Waiting() {
+        if (!ownCancel) return;
+        std::lock_guard guard(ownCancel->lock);
+        ownCancel->waiting = nullptr;
+    }
+};
+
 // Host threads that call into the guest without pthread_create (the main
 // thread, GCD workers, audio threads) get their own pthread_t on first use.
 // Garbage collectors key their thread tables by it, so no two threads may
@@ -225,12 +268,17 @@ void createThread(Call &c, bool suspended) {
     {
         std::lock_guard guard(threadsLock);
         threads[handle] = thread;
+        cancels[handle] = std::make_shared<Cancel>();
     }
     std::shared_ptr<StartGate> gate = suspended ? std::make_shared<StartGate>() : nullptr;
     Runtime &rt = c.rt;
     std::lock_guard guard(threadsLock);
     thread->host = std::thread([&rt, thread, handle, start, arg, gate, stackTop, trace = trace] {
         selfHandle = handle;
+        {
+            std::lock_guard guard(threadsLock);
+            ownCancel = cancels[handle];
+        }
         if (gate) {
             std::unique_lock wait(gate->lock);
             gate->opened.wait(wait, [&] { return gate->open; });
@@ -240,6 +288,7 @@ void createThread(Call &c, bool suspended) {
         std::lock_guard guard(threadsLock);
         slotsUsed[thread->slot] = false;
         ports.erase(handle);
+        cancels.erase(handle);
         thread->finished = true;
         if (thread->detached) retireRecord(rt.heap(), handle);
     });
@@ -341,10 +390,22 @@ B32_THUNK(_pthread_detach) {
     c.ret(0);
 }
 
-// Cancellation would need cancellation points in every blocking thunk; the
-// request is logged and the thread keeps running.
+// int pthread_cancel(pthread_t). Panorama Maker 5 cancels the thread that reads a folder's pictures, and joins it, when another folder is
+// selected; the thread loops on pthread_testcancel, so the program stood still there while the request was ignored.
 B32_THUNK(_pthread_cancel) {
-    log("pthread_cancel(0x%08x) ignored", c.args.ptr());
+    const GuestAddr handle = c.args.ptr();
+    std::shared_ptr<Cancel> cancel;
+    {
+        std::lock_guard guard(threadsLock);
+        if (auto it = cancels.find(handle); it != cancels.end()) cancel = it->second;
+    }
+    if (!cancel) return c.ret(ESRCH);
+    std::lock_guard guard(cancel->lock);
+    cancel->asked = true;
+    if (cancel->enabled) {
+        cancel->asleep.notify_all();
+        if (cancel->waiting) cancel->waiting->notify_all();
+    }
     c.ret(0);
 }
 
@@ -494,7 +555,12 @@ B32_THUNK(_pthread_cond_broadcast) {
 B32_THUNK(_pthread_cond_wait) {
     GuestAddr cv = c.args.ptr();
     GuestMutex &m = mutexAt(c, c.args.ptr());
-    condAt(cv).wait(m);
+    cancellationPoint(c);
+    {
+        Waiting waiting(condAt(cv));
+        condAt(cv).wait(m);
+    }
+    cancellationPoint(c);
     c.ret(0);
 }
 
@@ -507,7 +573,14 @@ B32_THUNK(_pthread_cond_timedwait) {
     auto since = std::chrono::seconds(c.mem.read<int32_t>(ts)) + std::chrono::nanoseconds(c.mem.read<int32_t>(ts + 4));
     auto deadline = std::chrono::system_clock::time_point(
         std::chrono::duration_cast<std::chrono::system_clock::duration>(since));
-    c.ret(condAt(cv).wait_until(m, deadline) == std::cv_status::timeout ? ETIMEDOUT : 0);
+    cancellationPoint(c);
+    std::cv_status status;
+    {
+        Waiting waiting(condAt(cv));
+        status = condAt(cv).wait_until(m, deadline);
+    }
+    cancellationPoint(c);
+    c.ret(status == std::cv_status::timeout ? ETIMEDOUT : 0);
 }
 
 // int pthread_cond_timedwait_relative_np(pthread_cond_t *, pthread_mutex_t *, const struct timespec *reltime)
@@ -516,7 +589,14 @@ B32_THUNK(_pthread_cond_timedwait_relative_np) {
     GuestMutex &m = mutexAt(c, c.args.ptr());
     GuestAddr ts = c.args.ptr();
     auto wait = std::chrono::seconds(c.mem.read<int32_t>(ts)) + std::chrono::nanoseconds(c.mem.read<int32_t>(ts + 4));
-    c.ret(condAt(cv).wait_for(m, wait) == std::cv_status::timeout ? ETIMEDOUT : 0);
+    cancellationPoint(c);
+    std::cv_status status;
+    {
+        Waiting waiting(condAt(cv));
+        status = condAt(cv).wait_for(m, wait);
+    }
+    cancellationPoint(c);
+    c.ret(status == std::cv_status::timeout ? ETIMEDOUT : 0);
 }
 
 // void *pthread_get_stackaddr_np(pthread_t): the top of the calling thread's
@@ -752,7 +832,13 @@ B32_THUNK(_pthread_setspecific) {
 namespace {
 void sleepServingMain(std::chrono::nanoseconds duration) {
     if (!pthread_main_np()) {
-        std::this_thread::sleep_for(duration);
+        // A long sleep ends when the thread is cancelled. A short one is left as precise as it was.
+        if (ownCancel && duration > std::chrono::milliseconds(50)) {
+            std::unique_lock guard(ownCancel->lock);
+            ownCancel->asleep.wait_for(guard, duration, [] { return ownCancel->due(); });
+        } else {
+            std::this_thread::sleep_for(duration);
+        }
         return;
     }
     const auto until = std::chrono::steady_clock::now() + duration;
@@ -765,18 +851,24 @@ void sleepServingMain(std::chrono::nanoseconds duration) {
 }
 }  // namespace
 B32_THUNK(_usleep) {
+    cancellationPoint(c);
     sleepServingMain(std::chrono::microseconds(c.args.u32()));
+    cancellationPoint(c);
     c.ret(0);
 }
 B32_THUNK(_sleep) {
+    cancellationPoint(c);
     sleepServingMain(std::chrono::seconds(c.args.u32()));
+    cancellationPoint(c);
     c.ret(0);
 }
 // struct timespec in the guest: two 32-bit words.
 B32_THUNK(_nanosleep) {
     GuestAddr req = c.args.ptr(), rem = c.args.ptr();
     auto duration = std::chrono::seconds(c.mem.read<int32_t>(req)) + std::chrono::nanoseconds(c.mem.read<int32_t>(req + 4));
+    cancellationPoint(c);
     sleepServingMain(duration);
+    cancellationPoint(c);
     if (rem) {
         c.mem.write<uint32_t>(rem, 0);
         c.mem.write<uint32_t>(rem + 4, 0);
@@ -784,16 +876,17 @@ B32_THUNK(_nanosleep) {
     c.ret(0);
 }
 
-// Guest threads are never cancelled.
-B32_THUNK(_pthread_testcancel) {}
+B32_THUNK(_pthread_testcancel) { cancellationPoint(c); }
 B32_THUNK(_pthread_setcanceltype) {
     c.args.i32();
     if (GuestAddr old = c.args.ptr()) c.mem.write<uint32_t>(old, PTHREAD_CANCEL_DEFERRED);
     c.ret(0);
 }
 B32_THUNK(_pthread_setcancelstate) {
-    c.args.i32();
-    if (GuestAddr old = c.args.ptr()) c.mem.write<uint32_t>(old, PTHREAD_CANCEL_ENABLE);
+    const bool enable = (c.args.i32() & 1) != 0;  // PTHREAD_CANCEL_ENABLE 1, PTHREAD_CANCEL_DISABLE 0
+    const bool was = !ownCancel || ownCancel->enabled;
+    if (GuestAddr old = c.args.ptr()) c.mem.write<uint32_t>(old, was ? PTHREAD_CANCEL_ENABLE : PTHREAD_CANCEL_DISABLE);
+    if (ownCancel) ownCancel->enabled = enable;
     c.ret(0);
 }
 B32_THUNK(_sched_get_priority_max) { c.ret(uint32_t(::sched_get_priority_max(c.args.i32()))); }
@@ -837,7 +930,7 @@ B32_THUNK(_pthread_yield_np) { std::this_thread::yield(); }
 // --- the rest of the API apps touch ---------------------------------------------------------
 
 // void pthread_exit(void *value): unwinds to Runtime::runThread.
-B32_THUNK(_pthread_exit) { throw Runtime::ThreadExit{c.args.ptr()}; }
+B32_THUNK(_pthread_exit) { endThread(c, c.args.ptr()); }
 
 namespace {
 std::mutex onceLock;

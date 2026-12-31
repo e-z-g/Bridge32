@@ -1782,6 +1782,21 @@ B32_THUNK(_ConvertFromUnicodeToText) {
     finishConvert(c, a, read, written, outCount);
     c.ret(uint32_t(err));
 }
+// OSStatus ConvertFromUnicodeToPString(UnicodeToTextInfo, ByteCount, const UniChar[], Str255): the bytes after their count
+B32_THUNK(_ConvertFromUnicodeToPString) {
+    GuestAddr info = c.args.ptr();
+    const uint32_t length = c.args.u32();
+    GuestAddr source = c.args.ptr(), out = c.args.ptr();
+    if (!out) return c.ret(uint32_t(int32_t(-50)));
+    const GuestAddr written = c.heap.calloc(1, 4);
+    std::vector<uint32_t> args = {info, length, source, 0, 0, 0, 0, 0, 255, 0, written, out + 1};
+    const uint32_t status = uint32_t(c.cpu.call(c.rt.thunks().stubFor("_ConvertFromUnicodeToText"), args));
+    c.mem.write<uint8_t>(out, uint8_t(std::min<uint32_t>(255, c.mem.read<uint32_t>(written))));
+    c.heap.free(written);
+    c.ret(status);
+}
+// Fixed Frac2Fix(Fract): 2 bits and 30 to 16 and 16
+B32_THUNK(_Frac2Fix) { c.ret(uint32_t((int64_t(c.args.i32()) + (1 << 13)) >> 14)); }
 // void SetOutlinePreferred(Boolean): outline fonts are all there is.
 B32_THUNK(_SetOutlinePreferred) { c.args.u32(); }
 // OSErr AEInstallSpecialHandler(AEKeyword, AEEventHandlerUPP, Boolean): accepted; no special handler is ever called.

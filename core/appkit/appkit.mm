@@ -3115,7 +3115,7 @@ NSString *formatted(Call &c, GuestAddr format) {
     if (!format) return nil;
     NSString *host = bridge(c).toHost(format);
     std::string text = formatGuest(c, host.UTF8String, c.args, describeObject);
-    return [NSString stringWithUTF8String:text.c_str()];
+    return [NSString stringWithUTF8String:b32::asText(text).c_str()];
 }
 
 // title, message format, default button, alternate button, other button, arguments...

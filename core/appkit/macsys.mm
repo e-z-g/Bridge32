@@ -3159,3 +3159,128 @@ B32_THUNK(__NSGetCarbonMenu) { c.ret(0); }
 B32_DATA(_NSWhite, 4) { rt.mem().write<float>(addr, 1.0f); }
 B32_DATA(_NSLightGray, 4) { rt.mem().write<float>(addr, 2.0f / 3.0f); }
 B32_DATA(_NSDarkGray, 4) { rt.mem().write<float>(addr, 1.0f / 3.0f); }
+
+// void *CFPlugInInstanceCreate(CFAllocatorRef, CFUUIDRef factory, CFUUIDRef type): the plug-in's Info.plist has the name of the factory's
+// function, which is guest code and makes the instance (Panorama Maker 5's Extras and Print bundles).
+B32_THUNK(_CFPlugInInstanceCreate) {
+    const GuestAddr allocator = c.args.ptr();
+    auto factory = (CFUUIDRef)bridge(c).toHost(c.args.ptr());
+    const GuestAddr type = c.args.ptr();
+    if (!factory) return c.ret(0);
+    NSString *wanted = [(NSString *)CFUUIDCreateString(nullptr, factory) autorelease];
+    for (id one in (NSArray *)CFBundleGetAllBundles()) {
+        NSDictionary *info = (NSDictionary *)CFBundleGetInfoDictionary((CFBundleRef)one);
+        NSDictionary *factories = info[@"CFPlugInFactories"];
+        if (![factories isKindOfClass:NSDictionary.class]) continue;
+        NSString *function = nil;
+        for (NSString *key in factories)
+            if ([key caseInsensitiveCompare:wanted] == NSOrderedSame) function = factories[key];
+        if (![function isKindOfClass:NSString.class]) continue;
+        const uint32_t entry = uint32_t(c.cpu.call(c.rt.thunks().stubFor("_CFBundleGetFunctionPointerForName"),
+                                                   {bridge(c).toGuest(one), bridge(c).toGuest(function)}));
+        log("CFPlugInInstanceCreate: %s of %s, %s", function.UTF8String, [(NSString *)CFBundleGetIdentifier((CFBundleRef)one) UTF8String] ?: "a bundle",
+            entry ? "called" : "not found");
+        if (entry) return c.ret(uint32_t(c.cpu.call(entry, {allocator, type})));
+    }
+    log("CFPlugInInstanceCreate: no bundle has the factory %s", wanted.UTF8String);
+    c.ret(0);
+}
+
+// CFStreamError CFReadStreamGetError(CFReadStreamRef) and CFWriteStreamGetError(CFWriteStreamRef): the domain and the code, 4 bytes each
+B32_THUNK(_CFReadStreamGetError) {
+    StructResult out(c, 8);
+    auto stream = (CFReadStreamRef)bridge(c).toHost(c.args.ptr());
+    const CFStreamError error = stream ? CFReadStreamGetError(stream) : CFStreamError{0, 0};
+    c.mem.write<int32_t>(out, int32_t(error.domain)), c.mem.write<int32_t>(out + 4, error.error);
+}
+B32_THUNK(_CFWriteStreamGetError) {
+    StructResult out(c, 8);
+    auto stream = (CFWriteStreamRef)bridge(c).toHost(c.args.ptr());
+    const CFStreamError error = stream ? CFWriteStreamGetError(stream) : CFStreamError{0, 0};
+    c.mem.write<int32_t>(out, int32_t(error.domain)), c.mem.write<int32_t>(out + 4, error.error);
+}
+
+// --- CFTree (CFTree.h) ---------------------------------------------------------------------------------------------------------
+// The host's trees, each with a record of the guest's context { version, info, retain, release, copyDescription } as its info.
+namespace {
+struct TreeInfo {
+    GuestAddr info, retain, release, describe;
+};
+void releaseTree(const void *p) {
+    auto *tree = static_cast<const TreeInfo *>(p);
+    if (tree->release) Runtime::threadCpu().call(tree->release, {tree->info});
+    delete tree;
+}
+CFTreeContext hostTreeContext(Call &c, GuestAddr context) {
+    auto *tree = new TreeInfo{};
+    if (context) {
+        tree->info = c.mem.read<uint32_t>(context + 4), tree->retain = c.mem.read<uint32_t>(context + 8);
+        tree->release = c.mem.read<uint32_t>(context + 12), tree->describe = c.mem.read<uint32_t>(context + 16);
+        if (tree->retain) tree->info = GuestAddr(c.cpu.call(tree->retain, {tree->info}));
+    }
+    // CFTreeCreate and CFTreeSetContext retain the info by this function, and there is one holder of the record.
+    return {0, tree, nullptr, releaseTree, nullptr};
+}
+CFTreeRef treeArg(Call &c) { return (CFTreeRef)bridge(c).toHost(c.args.ptr()); }
+void giveTree(Call &c, CFTreeRef tree) { c.ret(tree ? bridge(c).toGuest((id)tree) : 0); }
+}  // namespace
+B32_THUNK(_CFTreeGetTypeID) { c.ret(uint32_t(CFTreeGetTypeID())); }
+B32_THUNK(_CFTreeCreate) {
+    c.args.ptr();
+    const CFTreeContext context = hostTreeContext(c, c.args.ptr());
+    giveTree(c, CFTreeCreate(nullptr, &context));
+}
+B32_THUNK(_CFTreeSetContext) {
+    CFTreeRef tree = treeArg(c);
+    const CFTreeContext context = hostTreeContext(c, c.args.ptr());
+    if (tree) CFTreeSetContext(tree, &context);
+}
+B32_THUNK(_CFTreeGetContext) {
+    CFTreeRef tree = treeArg(c);
+    const GuestAddr out = c.args.ptr();
+    if (!tree || !out) return;
+    CFTreeContext context{};
+    CFTreeGetContext(tree, &context);
+    auto *info = static_cast<const TreeInfo *>(context.info);
+    const uint32_t words[5] = {0, info ? info->info : 0, info ? info->retain : 0, info ? info->release : 0, info ? info->describe : 0};
+    c.mem.writeArray<uint32_t>(out, words, 5);
+}
+B32_THUNK(_CFTreeGetParent) { giveTree(c, CFTreeGetParent(treeArg(c))); }
+B32_THUNK(_CFTreeGetNextSibling) { giveTree(c, CFTreeGetNextSibling(treeArg(c))); }
+B32_THUNK(_CFTreeGetFirstChild) { giveTree(c, CFTreeGetFirstChild(treeArg(c))); }
+B32_THUNK(_CFTreeFindRoot) { giveTree(c, CFTreeFindRoot(treeArg(c))); }
+B32_THUNK(_CFTreeGetChildCount) { c.ret(uint32_t(CFTreeGetChildCount(treeArg(c)))); }
+B32_THUNK(_CFTreeGetChildAtIndex) {
+    CFTreeRef tree = treeArg(c);
+    const int32_t index = c.args.i32();
+    giveTree(c, index >= 0 && index < CFTreeGetChildCount(tree) ? CFTreeGetChildAtIndex(tree, index) : nullptr);
+}
+B32_THUNK(_CFTreeGetChildren) {
+    CFTreeRef tree = treeArg(c);
+    const GuestAddr out = c.args.ptr();
+    for (CFIndex i = 0, n = CFTreeGetChildCount(tree); out && i < n; i++)
+        c.mem.write<uint32_t>(out + uint32_t(i) * 4, bridge(c).toGuest((id)CFTreeGetChildAtIndex(tree, i)));
+}
+B32_THUNK(_CFTreeApplyFunctionToChildren) {
+    CFTreeRef tree = treeArg(c);
+    const GuestAddr function = c.args.ptr(), context = c.args.ptr();
+    for (CFTreeRef child = CFTreeGetFirstChild(tree); child;) {
+        CFTreeRef next = CFTreeGetNextSibling(child);
+        c.cpu.call(function, {bridge(c).toGuest((id)child), context});
+        child = next;
+    }
+}
+B32_THUNK(_CFTreePrependChild) {
+    CFTreeRef tree = treeArg(c);
+    CFTreePrependChild(tree, treeArg(c));
+}
+B32_THUNK(_CFTreeAppendChild) {
+    CFTreeRef tree = treeArg(c);
+    CFTreeAppendChild(tree, treeArg(c));
+}
+B32_THUNK(_CFTreeInsertSibling) {
+    CFTreeRef tree = treeArg(c);
+    CFTreeInsertSibling(tree, treeArg(c));
+}
+B32_THUNK(_CFTreeRemove) { CFTreeRemove(treeArg(c)); }
+B32_THUNK(_CFTreeRemoveAllChildren) { CFTreeRemoveAllChildren(treeArg(c)); }

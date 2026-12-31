@@ -1179,6 +1179,63 @@ B32_THUNK(_ATSUSetRunStyle) {
     c.ret(kNoErr);
 }
 
+// OSStatus ATSUClearLayoutControls(ATSUTextLayout, ItemCount, const ATSUAttributeTag[]): the ones ATSUSetLayoutControls keeps, or both with
+// a count of 0xFFFFFFFF (kATSUClearAll)
+B32_THUNK(_ATSUClearLayoutControls) {
+    const uint32_t handle = c.args.u32(), count = c.args.u32();
+    const GuestAddr tags = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    auto clear = [&](uint32_t tag) {
+        if (tag == 32767) it->second.context = 0;
+        else if (tag == 15) it->second.overrideSelector = 0, it->second.overrideUPP = 0;
+    };
+    if (count == 0xFFFFFFFF) clear(32767), clear(15);
+    else for (uint32_t i = 0; tags && i < count; i++) clear(c.mem.read<uint32_t>(tags + i * 4));
+    c.ret(kNoErr);
+}
+// OSStatus ATSUCreateAndCopyTextLayout(ATSUTextLayout, ATSUTextLayout *): the text, its styles and its breaks, with none of the arrays handed out
+B32_THUNK(_ATSUCreateAndCopyTextLayout) {
+    const uint32_t from = c.args.u32();
+    const GuestAddr out = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(from);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    Layout copy = it->second;
+    copy.records = 0, copy.recordCapacity = 0;
+    for (int i = 0; i < 4; i++) copy.deltas[i] = 0, copy.deltaCapacity[i] = 0;
+    const uint32_t made = nextLayout++;
+    layouts[made] = copy;
+    if (out) c.mem.write<uint32_t>(out, made);
+    c.ret(kNoErr);
+}
+// OSStatus ATSUGetTextLocation(ATSUTextLayout, void **text, Boolean *isHandle, UniCharArrayOffset *, UniCharCount *, UniCharCount *total)
+B32_THUNK(_ATSUGetTextLocation) {
+    const uint32_t handle = c.args.u32();
+    const GuestAddr text = c.args.ptr(), isHandle = c.args.ptr(), offset = c.args.ptr(), length = c.args.ptr(), total = c.args.ptr();
+    std::lock_guard guard(atsuiLock);
+    auto it = layouts.find(handle);
+    if (it == layouts.end()) return c.ret(uint32_t(kInvalidLayoutStatus));
+    if (text) c.mem.write<uint32_t>(text, it->second.text);
+    if (isHandle) c.mem.write<uint8_t>(isHandle, 0);
+    if (offset) c.mem.write<uint32_t>(offset, it->second.offset);
+    if (length) c.mem.write<uint32_t>(length, it->second.length);
+    if (total) c.mem.write<uint32_t>(total, it->second.offset + it->second.length);
+    c.ret(kNoErr);
+}
+B32_THUNK(_ATSUCopyLineControls) { c.ret(kNoErr); }
+// OSStatus ATSUClearStyle(ATSUStyle): as it was made
+B32_THUNK(_ATSUClearStyle) {
+    const uint32_t style = c.args.u32();
+    std::lock_guard guard(atsuiLock);
+    auto it = styles.find(style);
+    if (it == styles.end()) return c.ret(uint32_t(kInvalidStyleStatus));
+    it->second = TextStyle();
+    c.ret(kNoErr);
+}
+// OSStatus ATSUSetVariations(ATSUStyle, ItemCount, const ATSUFontVariationAxis[], const ATSUFontVariationValue[]): the font as it is
+B32_THUNK(_ATSUSetVariations) { c.ret(kNoErr); }
 // OSStatus ATSUSetLayoutControls(ATSUTextLayout, ItemCount, const ATSUAttributeTag *, const ByteCount *,
 // const ATSUAttributeValuePtr *): the CGContext to draw into (32767) and a layout operation override (15, an
 // ATSULayoutOperationOverrideSpecifier { selector, UPP }) are kept; the rest have no effect. pyglet's Carbon fonts
@@ -1400,8 +1457,7 @@ B32_THUNK(_ATSUSetTabArray) {
 }
 // OSStatus ATSUBreakLine(ATSUTextLayout, UniCharArrayOffset lineStart, ATSUTextMeasurement width (Fixed),
 // Boolean useAsSoftLineBreak, UniCharArrayOffset *lineBreak): where CoreText would end a line of that width starting
-// there (CTTypesetterSuggestLineBreak, at a word's end where it can). Soft line breaks aren't kept here, so the flag
-// changes nothing; noErr whether or not the break fell inside a word.
+// there (CTTypesetterSuggestLineBreak, at a word's end where it can).
 namespace {
 // Where the line that starts at lineStart ends for a width (Fixed), as the text's offset; the end of the layout's
 // text when the rest fits.
@@ -1415,6 +1471,19 @@ uint32_t lineBreak(Call &c, const Layout &layout, uint32_t lineStart, uint32_t w
         CFRelease(setter);
     }
     return start + uint32_t(count);
+}
+// Whether a line that ends at an offset ends inside a word, for want of width: the break is made all the same, and ATSUBreakLine's result is
+// kATSULineBreakInWord. Panorama Maker 5 starts its messages with a narrow box and widens it to the longest word on that result.
+constexpr int32_t kLineBreakInWord = -8808;
+bool breaksWord(Call &c, const Layout &layout, uint32_t lineStart, uint32_t at) {
+    uint32_t start = 0;
+    NSString *text = layoutText(c, layout, lineStart, kToTextEnd, &start).string;
+    if (at <= start || at - start >= text.length) return false;
+    CFStringTokenizerRef tokens = CFStringTokenizerCreate(nullptr, (CFStringRef)text, CFRangeMake(0, CFIndex(text.length)), kCFStringTokenizerUnitLineBreak, nullptr);
+    const bool inside = CFStringTokenizerGoToTokenAtIndex(tokens, at - start) != kCFStringTokenizerTokenNone &&
+                        CFStringTokenizerGetCurrentTokenRange(tokens).location != CFIndex(at - start);
+    CFRelease(tokens);
+    return inside;
 }
 // A range's first offset and its end, the constants for the whole text resolved.
 std::pair<uint32_t, uint32_t> textRange(const Layout &layout, uint32_t start, uint32_t length) {
@@ -1438,7 +1507,7 @@ B32_THUNK(_ATSUBreakLine) {
     uint32_t at = lineBreak(c, layout, lineStart, width);
     if (keep && at < layout.offset + layout.length) layout.softBreaks.insert(at);
     if (out) c.mem.write<uint32_t>(out, at);
-    c.ret(uint32_t(kNoErr));
+    c.ret(at < layout.offset + layout.length && breaksWord(c, layout, lineStart, at) ? uint32_t(kLineBreakInWord) : uint32_t(kNoErr));
 }
 // The soft breaks (10.4u ATSUnicodeDrawing.h): ATSUBatchBreakLines(layout, start, length, ATSUTextMeasurement
 // width, ItemCount *count) breaks the range into lines of that width and keeps the breaks; ATSUSetSoftLineBreak
@@ -2427,7 +2496,7 @@ static void unjustifiedBounds(Call &c) {
 }
 // OSStatus ATSUGetGlyphBounds(ATSUTextLayout, ATSUTextMeasurement x, y, UniCharArrayOffset start, UniCharCount
 //     length, UInt16 typeOfBounds, ItemCount maximum, ATSTrapezoid bounds[], ItemCount *actual): one trapezoid (a
-// rectangle: the layout is one line, left to right) for the characters, from the line's ascent above (x, y) to its
+// rectangle: the text is left to right) for the characters, from the line's ascent above (x, y) to its
 // descent below, in QuickDraw's coordinates (down from the top), as Fixed points. The type of bounds (caret,
 // device or fractional origins) changes nothing here; the pen's location as the base point is taken as (0, 0).
 B32_THUNK(_ATSUGetGlyphBounds) {
@@ -2442,11 +2511,17 @@ B32_THUNK(_ATSUGetGlyphBounds) {
     uint32_t end = layout.offset + layout.length;
     uint32_t first = start == kFromTextBeginning ? layout.offset : std::clamp(start, layout.offset, end);
     uint32_t last = length == kToTextEnd ? end : std::min(end, first + length);
-    CTLineRef line = copyLine(c, layout, kFromTextBeginning, kToTextEnd);
+    // The line that has the first character, between two soft breaks: places along it count from its start (Panorama Maker 5 measures
+    // each line of its messages, and made the box narrower while one seemed too wide for it).
+    uint32_t lineStart = layout.offset, lineEnd = end;
+    if (auto next = layout.softBreaks.upper_bound(first); next != layout.softBreaks.end()) lineEnd = std::min(end, *next);
+    if (auto next = layout.softBreaks.upper_bound(first); next != layout.softBreaks.begin()) lineStart = std::max(lineStart, *std::prev(next));
+    last = std::clamp(last, first, lineEnd);
+    CTLineRef line = copyLine(c, layout, lineStart, lineEnd - lineStart);
     CGFloat ascent = 0, descent = 0, leading = 0;
     CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
-    double left = CTLineGetOffsetForStringIndex(line, first - layout.offset, nullptr);
-    double right = CTLineGetOffsetForStringIndex(line, last - layout.offset, nullptr);
+    double left = CTLineGetOffsetForStringIndex(line, first - lineStart, nullptr);
+    double right = CTLineGetOffsetForStringIndex(line, last - lineStart, nullptr);
     CFRelease(line);
     double x = xArg == kUsePenLocation ? 0 : fixed(xArg), y = yArg == kUsePenLocation ? 0 : fixed(yArg);
     auto toFixed = [](double v) { return uint32_t(int32_t(std::lround(v * 65536.0))); };

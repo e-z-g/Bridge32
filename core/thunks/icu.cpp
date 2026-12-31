@@ -5,6 +5,7 @@
 // Status codes go in and out through the guest's UErrorCode, as ICU's functions take it.
 
 #include "Thunks.h"
+#include "CTable.h"
 
 #include "core/Log.h"
 #include "core/Runtime.h"
@@ -13,6 +14,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <dlfcn.h>
+#include <vector>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -378,3 +381,111 @@ B32_THUNK(_ucnv_convertEx) {
     };
     give(targetAt, target), give(sourceAt, source), give(pivotSourceAt, pivotSource), give(pivotTargetAt, pivotTarget);
 }
+
+// PCRE 8 (libpcre.dylib), which macOS still has and its SDK has no header for: a compiled pattern is a handle, and the text and the offsets
+// of the matches are in guest memory. The Mac's default tables are used whatever tables a program gives, and pcre_study adds nothing.
+// Mandelbrot, a Free Pascal program, looks each of these up by name.
+namespace {
+void *pcre(const char *name) {
+    static void *library = dlopen("/usr/lib/libpcre.dylib", RTLD_NOW);
+    return library ? dlsym(library, name) : nullptr;
+}
+void compilePattern(Call &c, bool withCode) {
+    using Compile = void *(*)(const char *, int, int *, const char **, int *, const unsigned char *);
+    static auto compile = reinterpret_cast<Compile>(pcre("pcre_compile2"));
+    const GuestAddr pattern = c.args.ptr();
+    const int options = c.args.i32();
+    const GuestAddr codeOut = withCode ? c.args.ptr() : 0, errorOut = c.args.ptr(), offsetOut = c.args.ptr();
+    int code = 0, offset = 0;
+    const char *error = nullptr;
+    void *made = compile && pattern ? compile(c.mem.cstr(pattern), options, &code, &error, &offset, nullptr) : nullptr;
+    if (codeOut) c.mem.write<int32_t>(codeOut, code);
+    if (errorOut) c.mem.write<uint32_t>(errorOut, error ? c.rt.internString(error) : 0);
+    if (offsetOut) c.mem.write<int32_t>(offsetOut, offset);
+    c.ret(made ? hostHandle(made) : 0);
+}
+void *patternAt(uint32_t handle) { return handle && isHostHandle(handle) ? hostPointer(handle) : nullptr; }
+}  // namespace
+B32_THUNK(_pcre_compile) { compilePattern(c, false); }
+B32_THUNK(_pcre_compile2) { compilePattern(c, true); }
+B32_THUNK(_pcre_study) {
+    c.args.u32(), c.args.u32();
+    if (const GuestAddr error = c.args.ptr()) c.mem.write<uint32_t>(error, 0);
+    c.ret(0);
+}
+B32_THUNK(_pcre_free_study) {}
+// int pcre_exec(const pcre *, const pcre_extra *, const char *subject, int length, int start, int options, int *offsets, int count)
+B32_THUNK(_pcre_exec) {
+    using Exec = int (*)(const void *, const void *, const char *, int, int, int, int *, int);
+    static auto exec = reinterpret_cast<Exec>(pcre("pcre_exec"));
+    void *pattern = patternAt(c.args.u32());
+    c.args.u32();
+    const GuestAddr subject = c.args.ptr();
+    const int length = c.args.i32(), start = c.args.i32(), options = c.args.i32();
+    const GuestAddr offsetsAt = c.args.ptr();
+    const int count = std::clamp(c.args.i32(), 0, 65536);
+    if (!exec || !pattern || !subject) return c.ret(uint32_t(-2));  // PCRE_ERROR_NULL
+    std::vector<int> offsets(size_t(count) + 1, -1);
+    const int result = exec(pattern, nullptr, c.mem.ptr<char>(subject), length, start, options, offsets.data(), offsetsAt ? count : 0);
+    for (int i = 0; offsetsAt && i < count; i++) c.mem.write<int32_t>(offsetsAt + uint32_t(i) * 4, offsets[size_t(i)]);
+    c.ret(uint32_t(result));
+}
+// int pcre_fullinfo(const pcre *, const pcre_extra *, int what, void *where): an int for most, 8 bytes on the host for the options (0), the
+// sizes (1, 10) and the tables, and a pointer into the pattern for the names (9), which are copied.
+B32_THUNK(_pcre_fullinfo) {
+    using Info = int (*)(const void *, const void *, int, void *);
+    static auto info = reinterpret_cast<Info>(pcre("pcre_fullinfo"));
+    void *pattern = patternAt(c.args.u32());
+    c.args.u32();
+    const int what = c.args.i32();
+    const GuestAddr out = c.args.ptr();
+    if (!info || !pattern || !out) return c.ret(uint32_t(-2));
+    uint64_t value = 0;
+    const int result = info(pattern, nullptr, what, &value);
+    if (result == 0 && what == 9) {
+        int32_t size = 0, names = 0;
+        info(pattern, nullptr, 7, &size), info(pattern, nullptr, 8, &names);
+        const uint32_t bytes = uint32_t(size * names);
+        const GuestAddr copy = c.heap.calloc(1, bytes + 1);
+        if (bytes) c.mem.copyIn(copy, reinterpret_cast<const void *>(value), bytes);
+        c.mem.write<uint32_t>(out, copy);
+    } else if (result == 0) {
+        c.mem.write<uint32_t>(out, uint32_t(value));
+    }
+    c.ret(uint32_t(result));
+}
+B32_THUNK(_pcre_config) {
+    using Config = int (*)(int, void *);
+    static auto config = reinterpret_cast<Config>(pcre("pcre_config"));
+    const int what = c.args.i32();
+    const GuestAddr out = c.args.ptr();
+    uint64_t value = 0;
+    const int result = config ? config(what, &value) : -3;
+    if (out && result == 0) c.mem.write<uint32_t>(out, uint32_t(value));
+    c.ret(uint32_t(result));
+}
+B32_THUNK(_pcre_version) {
+    static auto version = reinterpret_cast<const char *(*)()>(pcre("pcre_version"));
+    c.ret(version ? c.rt.internString(version()) : 0);
+}
+B32_THUNK(_pcre_maketables) { c.ret(c.heap.calloc(1, 1088)); }
+B32_THUNK(_pcre_get_stringnumber) {
+    static auto number = reinterpret_cast<int (*)(const void *, const char *)>(pcre("pcre_get_stringnumber"));
+    void *pattern = patternAt(c.args.u32());
+    const GuestAddr name = c.args.ptr();
+    c.ret(uint32_t(number && pattern && name ? number(pattern, c.mem.cstr(name)) : -7));
+}
+// void (*pcre_free)(void *) and void *(*pcre_malloc)(size_t), variables: a program frees a pattern through the first.
+B32_THUNK(__b32_pcre_free) {
+    const uint32_t handle = c.args.u32();
+    if (void *pattern = patternAt(handle)) {
+        static auto release = reinterpret_cast<void (**)(void *)>(pcre("pcre_free"));
+        forgetHostHandle(pattern);
+        if (release && *release) (*release)(pattern);
+    } else if (handle && c.mem.isMapped(handle)) {
+        c.heap.freeFromGuest(handle);
+    }
+}
+B32_DATA(_pcre_free, 4) { rt.mem().write<uint32_t>(addr, rt.thunks().stubFor("__b32_pcre_free")); }
+B32_DATA(_pcre_malloc, 4) { rt.mem().write<uint32_t>(addr, rt.thunks().stubFor("_malloc")); }
+B32_DATA(_pcre_callout, 4) {}

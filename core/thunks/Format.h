@@ -22,4 +22,8 @@ std::wstring utf8ToWide(const std::string &text);
 // %ls, %l[ and %lc store wide characters (the UTF-8 input decoded), as in both sscanf and swscanf.
 int scanGuest(Call &c, Args &args, const char *input, const char *format, size_t *consumed = nullptr);
 
+// A formatted text as UTF-8: a %s gives the bytes a program has, which are often Mac Roman, and Foundation and Core Foundation read them so. Each
+// byte that is no part of a UTF-8 character becomes the Mac Roman one. As they were, such a text made no string at all (Panorama Maker 5).
+std::string asText(const std::string &formatted);
+
 }  // namespace b32

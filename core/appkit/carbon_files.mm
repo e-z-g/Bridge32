@@ -87,6 +87,35 @@ void writePascal(Call &c, GuestAddr out, const std::string &utf8, uint32_t max =
     c.mem.write<uint8_t>(out, uint8_t(n));
     c.mem.copyIn(out + 1, bytes.bytes, n);
 }
+// A name of more than 31 characters, as the File Manager gave it to the calls whose names are a Str31: the start of it, "#", the file's
+// number in hexadecimal and the extension. The short name finds the file again. Panorama Maker 5 has 63 bytes for a name, and a longer one
+// went over its stack.
+std::mutex shortNamesLock;
+std::unordered_map<std::string, std::string> shortNames;  // folder/short name -> the name
+std::string classicName(const std::string &path) {
+    const std::string leaf = leafOf(path);
+    auto roman = [](NSString *s) { return [s dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES].length; };
+    NSString *whole = @(leaf.c_str());
+    if (!whole || roman(whole) <= 31) return leaf;
+    struct stat st {};
+    ::lstat(path.c_str(), &st);
+    NSString *extension = whole.pathExtension;
+    extension = extension.length && roman(extension) <= 5 ? [@"." stringByAppendingString:extension] : @"";
+    NSString *tail = [NSString stringWithFormat:@"#%X%@", uint32_t(st.st_ino), extension];
+    NSString *start = extension.length ? whole.stringByDeletingPathExtension : whole;
+    while (start.length && roman(start) + roman(tail) > 31) start = [start substringToIndex:[start rangeOfComposedCharacterSequenceAtIndex:start.length - 1].location];
+    const std::string name = [start stringByAppendingString:tail].UTF8String;
+    std::lock_guard guard(shortNamesLock);
+    shortNames[path.substr(0, path.find_last_of('/') + 1) + name] = leaf;
+    return name;
+}
+std::string longName(const std::string &folder, const std::string &name) {
+    if (name.find('#') == std::string::npos) return name;
+    std::lock_guard guard(shortNamesLock);
+    auto it = shortNames.find(folder + "/" + name);
+    struct stat st;
+    return it != shortNames.end() && ::lstat((folder + "/" + name).c_str(), &st) != 0 ? it->second : name;
+}
 std::string volumeRoot(const std::string &name);
 // A name relative to a directory; ':' separates components, and a leading one means "relative".
 std::string resolve(int32_t dir, const std::string &name) {
@@ -112,7 +141,7 @@ std::string resolve(int32_t dir, const std::string &name) {
         size_t colon = rest.find(':', start);
         std::string part = rest.substr(start, colon == std::string::npos ? std::string::npos : colon - start);
         if (!part.empty()) {
-            path += "/" + part;
+            path += "/" + longName(path, part);
         } else if (colon != std::string::npos) {
             size_t slash = path.find_last_of('/');
             path = slash == std::string::npos ? "" : path.substr(0, slash);
@@ -943,7 +972,7 @@ B32_THUNK(_PBGetCatInfoSync) {
     static const bool trace = getenv("B32_TRACE_FILES") != nullptr;
     if (trace) log("PBGetCatInfoSync(%s, index %d; volume %d, folder %d)", path.c_str(), index, c.mem.read<int16_t>(pb + 22), c.mem.read<int32_t>(pb + 48));
     if (!exists(path)) return finish(int16_t(kFnfErr));
-    if (namePtr) writePascal(c, namePtr, path == "/" ? "Macintosh HD" : leafOf(path));
+    if (namePtr) writePascal(c, namePtr, path == "/" ? "Macintosh HD" : classicName(path));
     c.mem.write<int16_t>(pb + 22, volumeOf(path));
     bool directory = isDirectory(path);
     c.mem.write<uint8_t>(pb + 30, directory ? 0x10 : 0);

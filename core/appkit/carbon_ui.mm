@@ -7260,6 +7260,20 @@ B32_THUNK(_EmbedControl) {
     } else if (control && container && control != container && container->window && container->window->compositing &&
                [(id)container->view isKindOfClass:B32CarbonPane.class]) {
         runOnMainThread(^{ embedIn(control, container); });
+    } else if (control && container && control != container && !control->window && container->window && control->view) {
+        // A view made for no window, in a window that is not compositing or in a container that is no pane: it goes in the window, at the
+        // place its bounds have there (Panorama Maker 5's folder list).
+        CWindow *w = container->window;
+        runOnMainThread(^{
+            NSView *view = (NSView *)control->view;
+            if (view.superview) return;
+            if (w->compositing && container->view && (NSView *)container->view != (NSView *)w->content)
+                view.frame = [(NSView *)container->view convertRect:view.frame toView:w->content];
+            [w->content addSubview:view];
+        });
+        if (auto it = targets.find(control->target); it != targets.end()) it->second->parent = container->target;
+        control->window = w;
+        w->controls.push_back(control);
     }
     c.ret(0);
 }
@@ -13542,6 +13556,8 @@ NSString *titleArg(Call &c) {
 }
 }  // namespace
 GuestAddr b32::appkit::makeCarbonControl(Call &c, GuestAddr window, NSView *(^make)(void)) {
+    // For no window: a view that HIViewAddSubview places later (Panorama Maker 5's folder list).
+    if (!window) return newLooseControl(c, make)->handle;
     CWindow *w = windowOf(window);
     return w ? madeControl(c, w, Kind::Pane, make)->handle : 0;
 }
