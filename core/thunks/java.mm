@@ -140,6 +140,11 @@ B32_THUNK(_launchJavaApplication) {
             if ([key isKindOfClass:[NSString class]] && [value isKindOfClass:[NSString class]])
                 args.push_back(std::string("-D") + key.UTF8String + "=" + expand(value, java, bundle).UTF8String);
         }
+    // A game with LWJGL has a view to draw in, which its library looks for and today's Java does not give (app/mac/java_view.m).
+    NSString *view = [NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"libB32JavaView.dylib"];
+    if ([[classPath componentsJoinedByString:@":"] rangeOfString:@"lwjgl" options:NSCaseInsensitiveSearch].length &&
+        [NSFileManager.defaultManager fileExistsAtPath:view])
+        args.push_back(std::string("-agentpath:") + view.fileSystemRepresentation);
     args.push_back(mainClass.UTF8String);
     for (NSString *argument in strings(java[@"Arguments"])) args.push_back(expand(argument, java, bundle).UTF8String);
     // The program's own arguments, but for the process serial number Finder once passed.

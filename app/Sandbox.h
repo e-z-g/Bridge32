@@ -142,6 +142,9 @@ inline void enterSandbox(NSString *bundlePath) {
     // B32_SANDBOX_NO_GAME_CENTER=1, for test runs: GameKit finds no Game Center service, so a test's play adds no
     // achievements or scores to the account signed in on the Mac. Starbase Gunship signed in and read that account's
     // achievements (26 December 2026).
+    // B32_SANDBOX_NO_SOUND=1: the sound server is out of reach, for a Java program's test run. Its Java replaces this process
+    // and plays past B32_MUTE.
+    if (getenv("B32_SANDBOX_NO_SOUND")) profile += "(deny mach-lookup (global-name \"com.apple.audio.audiohald\"))\n";
     if (getenv("B32_SANDBOX_NO_GAME_CENTER")) profile += "(deny mach-lookup (global-name \"com.apple.gamed\"))\n";
     // B32_SANDBOX_NO_SETTINGS=1, for test runs: the preferences service (cfprefsd) is out of reach, since it writes a
     // program's settings in the account's own ~/Library/Preferences whatever home folder the run has. The settings

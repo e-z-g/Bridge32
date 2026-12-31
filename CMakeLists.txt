@@ -306,8 +306,19 @@ if(B32_MAC)
     # the guests were written for, so the shell claims the 10.14 SDK.
     add_custom_command(TARGET Bridge32 POST_BUILD
         COMMAND xcrun vtool -set-build-version macos 14.0 10.14 -replace -output $<TARGET_FILE:Bridge32> $<TARGET_FILE:Bridge32>
+        COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_BINARY_DIR}/libB32JavaView.dylib" $<TARGET_FILE_DIR:Bridge32>
         COMMAND codesign --force --sign - $<TARGET_BUNDLE_DIR:Bridge32>
         COMMENT "Marking Bridge32.app as built for the 10.14 SDK")
+    # For the Java process, which is x86_64 (Java 8, with a game's x86_64 libraries) or arm64.
+    add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/libB32JavaView.dylib"
+        COMMAND xcrun clang -arch x86_64 -arch arm64 -mmacosx-version-min=11.0 -dynamiclib -O2 -fno-objc-arc -Wall -Wno-deprecated-declarations
+            -install_name @rpath/libB32JavaView.dylib -framework AppKit -framework QuartzCore
+            -o "${CMAKE_BINARY_DIR}/libB32JavaView.dylib" "${CMAKE_SOURCE_DIR}/app/mac/java_view.m"
+        COMMAND codesign --force --sign - "${CMAKE_BINARY_DIR}/libB32JavaView.dylib"
+        DEPENDS "${CMAKE_SOURCE_DIR}/app/mac/java_view.m")
+    add_custom_target(b32-java-view DEPENDS "${CMAKE_BINARY_DIR}/libB32JavaView.dylib")
+    add_dependencies(Bridge32 b32-java-view)
+    set_property(TARGET Bridge32 APPEND PROPERTY LINK_DEPENDS "${CMAKE_BINARY_DIR}/libB32JavaView.dylib")
 endif()
 
 # Guest tests: binaries built by tests/guest/Makefile (ARCH=arm or i386).
