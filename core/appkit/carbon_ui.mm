@@ -138,6 +138,7 @@ struct CWindow {
     NSRect fullScreenFrom = NSZeroRect;
     // The content's colour (SetWindowContentColor), 0x00RRGGBB, which the window's place is erased to as it shows.
     uint32_t contentColor = 0xFFFFFF;
+    bool drawnHidden = false;  // drawn in while hidden (notePortDrawing)
     bool themeBackground = false;  // SetThemeWindowBackground gave it a brush: an update erases to it (drawUpdate)
     // The screen's pixels where it came up, and that place (saveUnder).
     std::vector<uint32_t> under;
@@ -653,8 +654,20 @@ static bool hasField(NSView *view) {
 @end
 // The views in a view laid out after its size changed, by the settings of HIViewSetLayoutInfo.
 void layoutAfterResize(NSView *holder, NSSize old);
+static void queueMoved(NSView *view, NSRect before);
 @implementation B32HIObjectView
 - (BOOL)isFlipped { return YES; }
+// Its pixels are the window's: where it was and where it is are drawn again however it is moved, by a call of the program's or by the view around it.
+- (void)setFrameOrigin:(NSPoint)origin {
+    const NSRect before = self.frame;
+    [super setFrameOrigin:origin];
+    if (!NSEqualPoints(before.origin, origin)) queueMoved(self, before);
+}
+- (void)setFrameSize:(NSSize)size {
+    const NSRect before = self.frame;
+    [super setFrameSize:size];
+    if (!NSEqualSizes(before.size, size)) queueMoved(self, before);
+}
 - (void)resizeSubviewsWithOldSize:(NSSize)old {
     [super resizeSubviewsWithOldSize:old];
     layoutAfterResize(self, old);
@@ -1631,6 +1644,10 @@ bool syncWindowPort(Runtime &rt, GuestAddr port) {
     mem.writeArray<int16_t>(port + kPortRect, rect, 4);
     return true;
 }
+// A CGContext on the port of a window that is not shown yet was drawn in: the picture stays when the window is shown.
+void notePortDrawing(GuestAddr port) {
+    if (CWindow *w = windowOf(port); w && !w->compositing && !w->window.visible) w->drawnHidden = true;
+}
 bool showCarbonWindowPort(Runtime &rt, GuestAddr port) {
     CWindow *w = windowOf(port);
     if (!w) return false;
@@ -2096,7 +2113,12 @@ GuestAddr mouseEvent(NSView *view, NSEvent *event, uint32_t kind) {
         where = local;
     }
     setPoint(carbon, kMouseLocationParam, where.x, where.y);
-    setPoint(carbon, kWindowMouseLocationParam, local.x, local.y);
+    // From the top left of the window's structure, its title bar and toolbar included, and the part of the window (3, inContent; CarbonEvents.h). Beyond Compare converts the point
+    // from the window to a view, and every press on its toolbar was a title bar too high.
+    const NSRect whole = view.window.frame, inside = view.window ? [view.window contentRectForFrameRect:whole] : NSZeroRect;
+    const CGFloat bar = view.window && view == view.window.contentView ? NSMaxY(whole) - NSMaxY(inside) : 0;
+    setPoint(carbon, kWindowMouseLocationParam, local.x, local.y + bar);
+    if (local.y >= 0) setParam<uint16_t>(carbon, fourCC("wpar"), 3);
     // kEventParamWindowRef, "the window under the mouse" (CarbonEvents.h), which the dispatcher sends it to.
     for (auto &[handle, window] : windows)
         if (window->window == view.window) setParam<uint32_t>(carbon, kWindowRefParam, handle);
@@ -3271,8 +3293,12 @@ void showWindowNow(Call &c, CWindow *w) {
         });
     linkWindows(c);
     if (w && !wasVisible && !w->dialog && !w->panesOnly) {
-        swapUnder(c, w, true);
-        eraseWindowPixels(w);
+        // Not erased when the program has drawn in it already, as a hidden window's picture stayed on a Mac: Tunatic draws its case once, before it shows its window.
+        if (!w->drawnHidden) {
+            swapUnder(c, w, true);
+            eraseWindowPixels(w);
+        }
+        w->drawnHidden = false;
         NSRect g = globalBounds(w);
         invalidate(c, w, int(g.origin.y), int(g.origin.x), int(NSMaxY(g)), int(NSMaxX(g)));
     }
@@ -3288,6 +3314,14 @@ void showWindowNow(Call &c, CWindow *w) {
 }
 // The window that was active has gone: the program's front window is active now, as the Window Manager had it. AppKit does this only for the application in front.
 void activateNext(bool wasKey) {
+    // A test run's background application has no key window: the next one is told it became key, as orderShownWindow's caller does it (B32_ASSUME_ACTIVE).
+    static const bool assume = getenv("B32_ASSUME_ACTIVE") != nullptr;
+    if (assume && !wasKey && !NSApp.keyWindow) {
+        for (NSWindow *ns in NSApp.orderedWindows)
+            for (auto &[handle, w] : windows)
+                if (w->window == ns && ns.visible && !w->overlay) return [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:ns];
+        return;
+    }
     if (!wasKey || NSApp.keyWindow) return;
     for (NSWindow *ns in NSApp.orderedWindows) {
         if (!ns.visible || !ns.canBecomeKeyWindow) continue;
@@ -3809,6 +3843,7 @@ B32_THUNK(_HIViewConvertPoint) {
         result = toView ? turn(toView, [toView convertPoint:turn(content, inContent) fromView:content])
                         : NSMakePoint(inContent.x, inContent.y + bar);
     });
+    if (getenv("B32_TRACE_WINDOWS")) log("HIViewConvertPoint %g,%g from 0x%08x to 0x%08x: %g,%g", p.x, p.y, from ? from->handle : 0, to ? to->handle : 0, result.x, result.y);
     c.mem.write<float>(point, float(result.x));
     c.mem.write<float>(point + 4, float(result.y));
     c.ret(0);
@@ -3823,13 +3858,18 @@ B32_THUNK(_HIViewConvertRect) {
     NSRect r = NSMakeRect(c.mem.read<float>(rect), c.mem.read<float>(rect + 4), c.mem.read<float>(rect + 8), c.mem.read<float>(rect + 12));
     NSView *content = w->content, *fromView = from ? (NSView *)from->view : nil, *toView = to ? (NSView *)to->view : nil;
     __block NSRect result = r;
+    // With no view, from the top of the title bar, as HIViewConvertPoint has it. Without the bar Beyond Compare placed its buttons a title bar too high on the screen, and took no
+    // press for one of theirs.
+    NSWindow *ns = w->window;
+    const bool counted = w->compositing && !(drawingView == w && b32::appkit::portReadInDraw);
     runOnMainThread(^{
+        const CGFloat bar = counted ? ns.frame.size.height - [ns contentRectForFrameRect:ns.frame].size.height : 0;
         // Top-left coordinates in each view, as HIViewConvertPoint.
         auto turn = [](NSView *v, NSRect q) {
             return v.isFlipped ? q : NSMakeRect(q.origin.x, v.bounds.size.height - q.origin.y - q.size.height, q.size.width, q.size.height);
         };
-        NSRect inContent = fromView ? turn(content, [fromView convertRect:turn(fromView, r) toView:content]) : r;
-        result = toView ? turn(toView, [toView convertRect:turn(content, inContent) fromView:content]) : inContent;
+        NSRect inContent = fromView ? turn(content, [fromView convertRect:turn(fromView, r) toView:content]) : NSOffsetRect(r, 0, -bar);
+        result = toView ? turn(toView, [toView convertRect:turn(content, inContent) fromView:content]) : NSOffsetRect(inContent, 0, bar);
     });
     c.mem.write<float>(rect, float(result.origin.x));
     c.mem.write<float>(rect + 4, float(result.origin.y));
@@ -4049,6 +4089,16 @@ void queueWindowDraw(GuestAddr handle) {
     CFRunLoopWakeUp(CFRunLoopGetMain());
 }
 }  // namespace
+static void queueMoved(NSView *view, NSRect before) {
+    NSWindow *ns = view.window;
+    if (!ns || !view.superview || view.hiddenOrHasHiddenAncestor) return;
+    for (auto &[handle, w] : windows) {
+        if (w->window != ns || !w->compositing) continue;
+        queueRectDraw(w, [view.superview convertRect:before toView:w->content]);
+        queueRectDraw(w, [view.superview convertRect:view.frame toView:w->content]);
+        return;
+    }
+}
 // OSStatus HIViewSetNeedsDisplayInShape(HIViewRef, HIShapeRef, Boolean): the whole view, as InRegion.
 B32_THUNK(_HIViewSetNeedsDisplayInShape) {
     CControl *control = controlOf(c.args.ptr());
@@ -4337,6 +4387,7 @@ void placeChanged(CWindow *w, NSRect before) {
         return showWindowPixels(runtime(), w);
     }
     if (!NSEqualPoints(before.origin, now.origin)) {
+        w->drawnHidden = false;
         eraseWindowPixels(w);
     } else {
         const CGFloat wider = now.size.width - before.size.width, taller = now.size.height - before.size.height;
@@ -5726,7 +5777,9 @@ B32_THUNK(_HIViewGetSuperview) {
     runOnMainThread(^{ parent = view.superview; });
     for (NSView *v = parent; v; v = v.superview)
         if (auto it = controlByView.find(v); it != controlByView.end()) return c.ret(it->second->handle);
-    c.ret(control->window ? rootViewOf(c, control->window)->handle : 0);
+    // The root itself is in no view: Beyond Compare goes up from a control until there is none, and never came to an end.
+    CControl *root = control->window ? rootViewOf(c, control->window) : nullptr;
+    c.ret(root && root != control ? root->handle : 0);
 }
 // HIViewRef HIViewGetFirstSubview(HIViewRef), HIViewGetNextView(HIViewRef): the views made here in the view's NSView
 // children, in their order, and the one after a view among its siblings (Qt 4 walks a window's views so: Kakuro
@@ -6016,12 +6069,15 @@ void sendControlBoundsChanged(CControl *control, NSRect before, NSRect after) {
 }  // namespace
 // OSStatus HIViewSetFrame(HIViewRef, const HIRect *), HIViewSetVisible(HIViewRef, Boolean), HIViewSetNeedsDisplay(
 // HIViewRef, Boolean)
+static bool scrollViewFills(NSView *around, CControl *control);
 B32_THUNK(_HIViewSetFrame) {
     CControl *control = controlOf(c.args.ptr());
     GuestAddr r = c.args.ptr();
     if (!control || !control->view || !r) return c.ret(uint32_t(kControlNotFound));
     NSRect frame = NSMakeRect(c.mem.read<float>(r), c.mem.read<float>(r + 4), c.mem.read<float>(r + 8), c.mem.read<float>(r + 12));
     __block NSRect before = NSZeroRect;
+    // The scroll view around it lays it out, whatever the program asks for.
+    if (NSView *around = ((NSView *)control->view).superview; scrollViewFills(around, control)) frame = around.bounds;
     runOnMainThread(^{ changeAndDraw(control, ^{ before = ((NSView *)control->view).frame, ((NSView *)control->view).frame = frame; }); });
     sendControlBoundsChanged(control, before, frame);
     c.ret(0);
@@ -6180,6 +6236,7 @@ void drawViewWithContext(Call &c, CControl *control, NSRect clip) {
     }
     CGColorSpaceRelease(space);
     if (!ctx) return;
+    if (getenv("B32_TRACE_WINDOWS")) log("draw of control 0x%08x at %g,%g %gx%g, part %g,%g %gx%g", control->handle, frame.origin.x, frame.origin.y, frame.size.width, frame.size.height, clip.origin.x, clip.origin.y, clip.size.width, clip.size.height);
     CGContextSaveGState(ctx);
     CGContextResetClip(ctx);
     CGContextConcatCTM(ctx, CGAffineTransformInvert(CGContextGetCTM(ctx)));
@@ -6239,10 +6296,12 @@ void drawViewWithContext(Call &c, CControl *control, NSRect clip) {
     CWindow *const outer = drawingView;
     const GuestAddr controlHandle = control->handle;
     drawingView = w, b32::appkit::portReadInDraw = false;
-    const int32_t drawn = dispatchTo(event, control->target);
+    // To the view alone, not on to the views around it: Beyond Compare's handler passes the event on, and the pane around its editor then drew its header row in the editor.
+    const int32_t drawn = dispatchTo(event, control->target, false);
     drawingView = outer;
-    // A static text that the program's handler draws, and does not pass on, has no drawing of its own: SuperLab's headings were there twice, in blue and in black.
-    if (control->kind == Kind::StaticText && controls.count(controlHandle)) {
+    // A static text or a button that the program's handler draws, and does not pass on, has no drawing of its own: SuperLab's headings were there twice, in blue and in black,
+    // and Beyond Compare's large picture buttons had a plain one over them.
+    if ((control->kind == Kind::StaticText || control->kind == Kind::Button) && controls.count(controlHandle)) {
         const CGFloat alpha = drawn != kEventNotHandled && !events[event]->passedOn ? 0 : 1;
         runOnMainThread(^{
             if (view.alphaValue != alpha) view.alphaValue = alpha;
@@ -7101,6 +7160,7 @@ B32_THUNK(_HIViewIsCompositingEnabled) {
 }
 namespace {
 // The control's view inside the container's, where it is on the screen, and its events' next target the container's. Main thread.
+void viewTree(CControl *control, std::vector<CControl *> &out);
 void embedIn(CControl *control, CControl *container) {
     NSView *view = (NSView *)control->view, *into = (NSView *)container->view;
     if (!view || !into || view.superview == into || [into isDescendantOf:view]) return;
@@ -7111,6 +7171,17 @@ void embedIn(CControl *control, CControl *container) {
     view.frame = frame;
     [view release];
     if (auto it = targets.find(control->target); it != targets.end()) it->second->parent = container->target;
+    // A view made for no window (HITextViewCreate) is in its container's window from here on, with the views inside it: GetControlOwner answered 0 for Twine's text
+    // fields, and wxWidgets then set the keyboard focus of no window.
+    if (!container->window || control->window == container->window) return;
+    std::vector<CControl *> moved;
+    viewTree(control, moved);
+    for (CControl *v : moved) {
+        if (v->window == container->window) continue;
+        if (v->window) std::erase(v->window->controls, v);
+        container->window->controls.push_back(v);
+        v->window = container->window;
+    }
 }
 }  // namespace
 // OSErr EmbedControl(ControlRef, ControlRef container): a radio group takes the control into its view, and in a compositing window a pane does. Elsewhere the controls are drawn
@@ -7234,8 +7305,10 @@ namespace {
 void setKeyboardFocus(Call &c, GuestAddr window, GuestAddr handle, int16_t part) {
     CWindow *w = windowOf(window);
     CControl *control = controlOf(handle);
+    if (getenv("B32_TRACE_WINDOWS")) log("SetKeyboardFocus(0x%08x, 0x%08x %s, %d)", window, handle, control ? class_getName([control->view class]) : "none", part);
     settingFocus = true;
-    if (w && control) [w->window makeFirstResponder:control->view];
+    // A view that accepts no keys leaves AppKit's focus to the window's content, or a text field that had it before would have the typing too (Twine's passage and title).
+    if (w && control) runOnMainThread(^{ [w->window makeFirstResponder:((NSView *)control->view).acceptsFirstResponder ? control->view : w->content]; });
     settingFocus = false;
     GuestAddr previous = keyboardFocus.count(window) ? keyboardFocus[window] : 0;
     if (previous && previous != handle) setFocusPart(c, previous, 0);
@@ -9911,9 +9984,12 @@ B32_THUNK(_RunApplicationEventLoop) {
     queueApplicationUpdates();  // what was made invalid before the loop began
     // The launch's Open Application event, which the loop gave to the program's Apple event handler. A program opens its first
     // window from there (DiskCatalogMaker had neither a window nor menus without it).
+    // It counts as delivered once it goes out: Lazarus runs a loop of its own (ReceiveNextEvent) from an event it posted, and that loop has the event instead. Beyond
+    // Compare had no window.
     if (launchEventDue()) {
-        launchEventDelivered = true;
         CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+            if (!launchEventDue()) return;
+            launchEventDelivered = true;
             Runtime &rt = b32::objc::Bridge::shared()->runtime();
             for (auto key : {std::pair<uint32_t, uint32_t>{'aevt', 'oapp'}, {'aevt', '****'}, {'****', '****'}})
                 if (auto it = appleEventHandlers.find(key); it != appleEventHandlers.end()) {
@@ -13126,14 +13202,30 @@ B32_THUNK(_TXNGetSelection) {
 B32_THUNK(_TXNEchoMode) { c.ret(0); }
 // An HIScrollView. A text view in it fills it, as HIToolbox laid one out (wxWidgets' text fields, 0 points wide in Aria Maestosa's toolbar without this). Another view
 // keeps the size the program gives it.
+// A view of the program's class that answers the scroll view's questions (kEventClassScrollable) fills it as well: Lazarus makes each of its controls so, and Beyond Compare's
+// were at their place twice over and in their first size.
 @interface B32CarbonScrollView : B32HIObjectView
 @end
+namespace {
+bool answersScrollView(CControl *control) {
+    auto found = targets.find(control->target);
+    if (found == targets.end()) return false;
+    for (Handler *h : found->second->handlers)
+        for (auto [cls, kind] : h->types)
+            if (cls == fourCC("scrl")) return true;
+    return false;
+}
+}  // namespace
 @implementation B32CarbonScrollView
 - (void)fill {
     for (NSView *view in self.subviews)
         if ([view isKindOfClass:NSTextView.class] && !NSEqualRects(view.frame, self.bounds) && self.bounds.size.width > 0) {
             ((NSTextView *)view).minSize = self.bounds.size;
             view.frame = self.bounds;
+        } else if (auto it = controlByView.find((void *)view); it != controlByView.end() && !NSEqualRects(view.frame, self.bounds) && self.bounds.size.width > 0 && answersScrollView(it->second)) {
+            const NSRect before = view.frame;
+            view.frame = self.bounds;
+            sendControlBoundsChanged(it->second, before, view.frame);
         }
 }
 - (void)setFrameSize:(NSSize)size {
@@ -13145,6 +13237,9 @@ B32_THUNK(_TXNEchoMode) { c.ret(0); }
     [self fill];
 }
 @end
+static bool scrollViewFills(NSView *around, CControl *control) {
+    return [around isKindOfClass:B32CarbonScrollView.class] && around.bounds.size.width > 0 && answersScrollView(control);
+}
 // OSStatus HIScrollViewCreate(OptionBits, HIViewRef *out): a plain container (its content view scrolls itself).
 B32_THUNK(_HIScrollViewCreate) {
     c.args.u32();
@@ -14104,6 +14199,15 @@ B32_THUNK(_FindControlUnderMouse) {
     int16_t v, h;
     b32::appkit::splitPoint(point, v, h);
     NSPoint p = NSMakePoint(h, v);
+    // The innermost view in front there. The newest control with the point, as below, is another one where views lie in views (Beyond Compare's toolbar buttons did not press).
+    if (w->compositing) {
+        __block NSView *hit = nil;
+        runOnMainThread(^{ hit = deepestControlView(w->content, p); });
+        if (auto it = hit && hit != w->content ? controlByView.find((void *)hit) : controlByView.end(); it != controlByView.end()) {
+            if (part) c.mem.write<int16_t>(part, 1);
+            return c.ret(it->second->handle);
+        }
+    }
     for (auto it = w->controls.rbegin(); it != w->controls.rend(); ++it) {
         NSView *view = (*it)->view;
         __block bool inside = false, shown = false;
@@ -14322,10 +14426,67 @@ B32_THUNK(_HIViewPlaceInSuperviewAt) {
     c.ret(control ? 0 : uint32_t(kControlNotFound));
 }
 // CFIndex HIViewCountSubviews(HIViewRef): the window's controls for its content view, else 0.
-B32_THUNK(_HIViewCountSubviews) {
-    CControl *control = controlOf(c.args.ptr());
-    c.ret(control && control->window && control->view == control->window->content ? uint32_t(control->window->controls.size()) : 0);
+namespace {
+// The controls right inside a view, the one in front first, as HIViewGetFirstSubview and HIViewGetNextView go through them.
+std::vector<GuestAddr> subviewsOf(CControl *control) {
+    __block std::vector<GuestAddr> found;
+    NSView *view = control ? (NSView *)control->view : nil;
+    runOnMainThread(^{
+        for (NSView *sub in view.subviews.reverseObjectEnumerator)
+            if (auto it = controlByView.find((void *)sub); it != controlByView.end()) found.push_back(it->second->handle);
+    });
+    return found;
 }
+}  // namespace
+B32_THUNK(_HIViewCountSubviews) { c.ret(uint32_t(subviewsOf(controlOf(c.args.ptr())).size())); }
+// OSStatus HIViewGetIndexedSubview(HIViewRef, CFIndex from 1, HIViewRef *) (Beyond Compare).
+B32_THUNK(_HIViewGetIndexedSubview) {
+    const std::vector<GuestAddr> views = subviewsOf(controlOf(c.args.ptr()));
+    const uint32_t index = c.args.u32();
+    const GuestAddr out = c.args.ptr();
+    if (index < 1 || index > views.size()) return c.ret(uint32_t(kControlNotFound));
+    if (out) c.mem.write<uint32_t>(out, views[index - 1]);
+    c.ret(0);
+}
+// Boolean HIWindowIsDocumentModalTarget(WindowRef, WindowRef *owner): whether the window has a sheet.
+B32_THUNK(_HIWindowIsDocumentModalTarget) {
+    c.args.ptr();
+    if (const GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(0);
+}
+B32_THUNK(_HIComboBoxIsListVisible) { c.ret(0); }
+// The accessibility of the program's views (AXUIElement.h, HIAccessibility.h): nothing asks the guest for it, so its notices go nowhere and there are no elements (Lazarus sends one
+// for each toolbar button pressed: Beyond Compare).
+B32_THUNK(_AXNotificationHIObjectNotify) {}
+B32_THUNK(_AXUIElementCreateWithHIObjectAndIdentifier) { c.ret(0); }
+B32_THUNK(_AXUIElementGetIdentifier) {
+    c.args.ptr();
+    if (const GuestAddr out = c.args.ptr()) c.mem.write<uint64_t>(out, 0);
+}
+B32_THUNK(_AXUIElementCopyAttributeValue) {
+    c.args.ptr(), c.args.ptr();
+    if (const GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(-25200));  // kAXErrorFailure
+}
+B32_THUNK(_AXValueCreate) { c.ret(0); }
+B32_THUNK(_HIComboBoxSetListVisible) { c.ret(0); }
+// OSStatus QDDisplayWaitCursor(Boolean forceWaitCursor): the pointer stays as it is.
+B32_THUNK(_QDDisplayWaitCursor) { c.ret(0); }
+// Of a printer, there being none: not the default, not remote, idle (3). The print settings and the session accept what is set.
+B32_THUNK(_PMPrinterIsDefault) { c.ret(0); }
+B32_THUNK(_PMPrinterIsRemote) {
+    c.args.ptr();
+    if (const GuestAddr out = c.args.ptr()) c.mem.write<uint8_t>(out, 0);
+    c.ret(0);
+}
+B32_THUNK(_PMPrinterGetState) {
+    c.args.ptr();
+    if (const GuestAddr out = c.args.ptr()) c.mem.write<uint16_t>(out, 3);
+    c.ret(0);
+}
+B32_THUNK(_PMSetCollate) { c.ret(0); }
+B32_THUNK(_PMSessionUseSheets) { c.ret(0); }
+B32_THUNK(_PMSessionSetCurrentPMPrinter) { c.ret(0); }
 // OSStatus HIViewGetOptimalBounds(HIViewRef, HIRect *, float *baseline): the size the view has.
 B32_THUNK(_HIViewGetOptimalBounds) {
     CControl *control = controlOf(c.args.ptr());

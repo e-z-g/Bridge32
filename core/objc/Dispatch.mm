@@ -359,6 +359,10 @@ OverrideRegistry::OverrideRegistry(std::initializer_list<const char *> selectors
 
 // --- host call descriptions ---------------------------------------------------
 
+namespace b32::appkit {
+bool isNavDialog(uint32_t handle);  // carbon_files.mm
+}
+__attribute__((weak)) bool b32::appkit::isNavDialog(uint32_t) { return false; }
 namespace b32::objc {
 
 int guestTerminateDepth = 0;
@@ -656,6 +660,13 @@ void Bridge::msgSend(Call &c, bool stret, SuperKind kind, bool fpret) {
             // Blocks answer copy, retain, release... as their host blocks, and
             // framework globals (&_dispatch_main_q) as the host objects they stand for.
             hostDispatch(c, receiver, sel, nullptr, stret);
+            return;
+        }
+        // A Navigation Services dialog, which was an open or save panel inside from 10.5: a message about its look is left without effect (Beyond Compare's
+        // -setTreatsFilePackagesAsDirectories:).
+        if (!start && b32::appkit::isNavDialog(receiver)) {
+            log("-%s to the Navigation dialog 0x%08x: no effect", selName(sel), receiver);
+            cpu.setResult(0);
             return;
         }
         if (!start) {

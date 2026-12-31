@@ -125,13 +125,17 @@ public:
         return true;
     }
 
-    void unlock() {
+    // False for a recursive mutex that this thread has not locked, which pthread_mutex_unlock answers with EPERM: Free Pascal unlocks a critical section until that fails before
+    // it destroys it, and Beyond Compare never came out of that.
+    bool unlock() {
         std::lock_guard guard(m_);
-        if (count_ == 0) return;
+        if (count_ == 0) return !recursive_;
+        if (recursive_ && owner_ != std::this_thread::get_id()) return false;
         if (--count_ == 0) {
             owner_ = {};
             released_.notify_one();
         }
+        return true;
     }
 
 private:
@@ -444,8 +448,7 @@ B32_THUNK(_pthread_mutex_trylock) { c.ret(mutexAt(c, c.args.ptr()).try_lock() ? 
 B32_THUNK(_pthread_mutex_unlock) {
     GuestAddr m = c.args.ptr();
     if (traceLocks) log("unlock 0x%08x from 0x%08x (thread %p)", m, c.cpu.returnAddress(), (void *)pthread_self());
-    mutexAt(c, m).unlock();
-    c.ret(0);
+    c.ret(mutexAt(c, m).unlock() ? 0 : EPERM);
 }
 
 B32_THUNK(_pthread_mutexattr_init) {

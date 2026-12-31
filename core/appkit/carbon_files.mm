@@ -380,7 +380,7 @@ B32_THUNK(_NavDisposeReply) {
 
 // --- Navigation Services' dialog objects (NavCreateGetFileDialog and the rest, Carbon's later model) -----------------
 // A dialog is a guest handle with a host record of what its creation options gave. NavDialogRun shows the panel modally
-// whatever modality was asked for, records the user's action, and then calls the program's event function with
+// (a sheet's after it has returned), records the user's action, and then calls the program's event function with
 // kNavCBStart, kNavCBUserAction and kNavCBTerminate, as a window-modal dialog would after its sheet closed. Real
 // Studio's framework instead waits for NavDialogGetUserAction to give a non-zero action. NavDialogCreationOptions (66
 // bytes, packed to 2): version 0, optionFlags 2, location 6, clientName 10, windowTitle 14, actionButtonLabel 18,
@@ -396,6 +396,7 @@ struct NavDialog {
     NSString *title = nil, *message = nil, *button = nil, *saveName = nil;
     GuestAddr eventProc = 0, user = 0;
     uint32_t action = 0;  // kNavUserAction...
+    uint32_t modality = 0;  // WindowModality, 3 for a sheet
     uint32_t reason = 0;  // for a dialog about unsaved changes: closing the document (1), quitting (2) or another (0)
     std::vector<std::string> chosen;
     std::string location;  // the folder the panel starts in, from kNavCtlSetLocation
@@ -423,6 +424,7 @@ void createNavDialog(Call &c, NavKind kind, GuestAddr options, GuestAddr eventPr
         dialog->button = creationText(c, options, 18);
         dialog->saveName = creationText(c, options, 26);
         dialog->message = creationText(c, options, 30);
+        dialog->modality = c.mem.read<uint32_t>(options + 42);
     }
     dialog->eventProc = eventProc, dialog->user = user;
     GuestAddr handle = c.heap.calloc(1, 16);
@@ -467,6 +469,9 @@ std::vector<std::string> runNavPanel(NavDialog *dialog) {
     return chosen;
 }
 }  // namespace
+namespace b32::appkit {
+bool isNavDialog(uint32_t handle) { return navDialogOf(handle) != nullptr; }
+}  // namespace b32::appkit
 // NavCreateGetFileDialog(options, NavTypeListHandle, NavEventUPP, NavPreviewUPP, NavObjectFilterUPP, void *, NavDialogRef *)
 B32_THUNK(_NavCreateGetFileDialog) {
     GuestAddr options = c.args.ptr();
@@ -545,10 +550,36 @@ B32_THUNK(_FSUnlockRange) { c.ret(0); }
 // folder under the dialog's file name. B32_AUTO_OPEN=PATH, for test runs, answers an open dialog with that file (a
 // relative path from the folder the dialog starts in); scripted clicks do not reach the open panel, which macOS shows
 // from another process.
+static void runNavDialog(Call &c, GuestAddr handle, NavDialog *dialog);
+// A dialog that is a sheet (kWindowModalityWindowModal, 3) runs on after the call has returned, and the program has the answer from its event procedure. Beyond Compare clears its
+// note of the answer after the call, and waited for one that had come before it.
 B32_THUNK(_NavDialogRun) {
     GuestAddr handle = c.args.ptr();
     NavDialog *dialog = navDialogOf(handle);
     if (!dialog) return c.ret(uint32_t(int32_t(-50)));
+    if (dialog->modality != 3 || !dialog->eventProc) return runNavDialog(c, handle, dialog);
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+        NavDialog *still = navDialogOf(handle);
+        if (!still) return;
+        Runtime &rt = b32::objc::Bridge::shared()->runtime();
+        Cpu &cpu = Runtime::threadCpu();
+        const uint32_t result = cpu.result();
+        Call later{rt, cpu, rt.mem(), rt.heap(), Args(cpu), "NavDialogRun"};
+        runNavDialog(later, handle, still);
+        cpu.setResult(result);
+        // The program can be waiting for an event before it looks at the answer, and a closing sheet brought some: the mouse where it is.
+        NSWindow *front = nil;
+        for (NSWindow *each in NSApp.orderedWindows)
+            if (each.visible && !front) front = each;
+        if (front)
+            [NSApp postEvent:[NSEvent mouseEventWithType:NSEventTypeMouseMoved location:[front convertPointFromScreen:NSEvent.mouseLocation] modifierFlags:0
+                                                timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:front.windowNumber context:nil eventNumber:0 clickCount:0 pressure:0]
+                     atStart:NO];
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+    c.ret(0);
+}
+static void runNavDialog(Call &c, GuestAddr handle, NavDialog *dialog) {
     bool save = dialog->kind == NavKind::putFile;
     const char *autoOpen = getenv("B32_AUTO_OPEN");
     uint32_t action = 0;
@@ -564,6 +595,7 @@ B32_THUNK(_NavDialogRun) {
         c.cpu.call(dialog->eventProc, {message, record, dialog->user});
         c.heap.free(record);
     };
+    if (getenv("B32_TRACE_FILES")) log("NavDialogRun: event procedure 0x%08x, data 0x%08x", dialog->eventProc, dialog->user);
     dialog->started = true;
     tell(2);
     if (dialog->kind == NavKind::askSave) {

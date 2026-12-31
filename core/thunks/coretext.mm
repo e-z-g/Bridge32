@@ -112,10 +112,24 @@ B32_THUNK(_CTFontDescriptorCopyAttribute) {
     auto attribute = ref<CFStringRef>(c);
     c.ret(guest(c, descriptor && attribute ? CTFontDescriptorCopyAttribute(descriptor, attribute) : nullptr));
 }
-B32_THUNK(_CTFontCopyPostScriptName) { c.ret(guest(c, CTFontCopyPostScriptName(ref<CTFontRef>(c)))); }
-B32_THUNK(_CTFontCopyFullName) { c.ret(guest(c, CTFontCopyFullName(ref<CTFontRef>(c)))); }
+namespace {
+// The name of a font for the program. Today's system fonts have names that begin with a dot and that no search finds, where a program of the time read Lucida Grande and looked it
+// up (Beyond Compare, whose text then had no font).
+CFStringRef copyFontName(CTFontRef font, CFStringRef (*copy)(CTFontRef), bool postScript, bool family = false) {
+    if (!font) return nullptr;
+    CFStringRef real = CTFontCopyPostScriptName(font);
+    const bool hidden = real && CFStringHasPrefix(real, CFSTR("."));
+    if (real) CFRelease(real);
+    if (!hidden) return copy(font);
+    const bool bold = !family && (CTFontGetSymbolicTraits(font) & kCTFontTraitBold);
+    return postScript ? (bold ? CFSTR("LucidaGrande-Bold") : CFSTR("LucidaGrande")) : bold ? CFSTR("Lucida Grande Bold") : CFSTR("Lucida Grande");  // constants, which a release leaves
+}
+}  // namespace
+B32_THUNK(_CTFontCopyPostScriptName) { c.ret(guest(c, copyFontName(ref<CTFontRef>(c), CTFontCopyPostScriptName, true))); }
+B32_THUNK(_CTFontCopyFullName) { c.ret(guest(c, copyFontName(ref<CTFontRef>(c), CTFontCopyFullName, false))); }
+B32_THUNK(_CTFontCopyDisplayName) { c.ret(guest(c, copyFontName(ref<CTFontRef>(c), CTFontCopyDisplayName, false))); }
 // CFStringRef CTFontCopyFamilyName(CTFontRef) (10.5; Scrabble3D)
-B32_THUNK(_CTFontCopyFamilyName) { c.ret(guest(c, CTFontCopyFamilyName(ref<CTFontRef>(c)))); }
+B32_THUNK(_CTFontCopyFamilyName) { c.ret(guest(c, copyFontName(ref<CTFontRef>(c), CTFontCopyFamilyName, false, true))); }
 // CGFontRef CTFontGetGraphicsFont(CTFontRef): Tiger's and Leopard's name for what is now
 // CTFontCopyGraphicsFont(font, NULL); the font is the font's own, not a copy the caller owns.
 B32_THUNK(_CTFontGetGraphicsFont) {

@@ -1625,6 +1625,26 @@ uint32_t b32::appkit::atsuFontOfFamily(int16_t family, int16_t style) {
     }
     return 0;
 }
+// CTFontRef CTFontCreateWithQuickdrawInstance(ConstStr255Param name, SInt16 identifier, UInt8 style, CGFloat size): the family by its name, or by its number with none (Beyond
+// Compare's text).
+B32_THUNK(_CTFontCreateWithQuickdrawInstance) {
+    const GuestAddr name = c.args.ptr();
+    int16_t family = int16_t(c.args.u32());
+    const uint8_t style = uint8_t(c.args.u32());
+    const float asked = c.args.f32();
+    const double size = asked > 0 ? asked : 12;
+    if (name && c.mem.read<uint8_t>(name)) {
+        const std::string text(c.mem.ptr<char>(name + 1), c.mem.read<uint8_t>(name));
+        family = int16_t(b32::appkit::quickDrawFamilyNumber(text.c_str()));
+    }
+    CTFontRef font = b32::appkit::copyQuickDrawFont(family, int16_t(std::lround(size)), style);
+    if (font && std::fabs(CTFontGetSize(font) - size) > 0.01) {
+        CTFontRef sized = CTFontCreateCopyWithAttributes(font, size, nullptr, nullptr);
+        CFRelease(font);
+        font = sized;
+    }
+    c.ret(font ? c.rt.bridge().toGuest((id)font) : 0);
+}
 B32_THUNK(_ATSUFONDtoFontID) {
     int16_t family = int16_t(c.args.u32());
     int16_t style = int16_t(c.args.u32() & 0xff);

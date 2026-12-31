@@ -3123,6 +3123,7 @@ bool showPortContext(Runtime &rt, CGContextRef ctx, bool last) {
         if (last && it != portContexts.end() && CFGetRetainCount(ctx) <= 1) portContexts.erase(it);
     }
     CGContextSynchronize(ctx);
+    notePortDrawing(port);
     showCarbonWindowPort(rt, port);
     return true;
 }

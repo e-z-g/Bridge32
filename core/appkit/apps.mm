@@ -100,7 +100,6 @@ const CFunction kText[] = {
     {"CTFontGetUnitsPerEm", "u:o"},
     {"CTFontCopyAttribute", "o:oo"},
     {"CTFontCopyName", "o:oo"},
-    {"CTFontCopyDisplayName", "o:o"},
     {"CTFontCopyGraphicsFont", "o:oO"},
     {"CTFontDescriptorCreateWithAttributes", "o:o"},
     {"CTFontDescriptorCopyLocalizedAttribute", "o:ooO"},
@@ -465,6 +464,23 @@ B32_THUNK(_PtrToXHand) {
 // endian: 'icns' and the size, then for each element its type, its size with these eight bytes, and the data). An empty
 // handle and noIconDataAvailableErr (-2582) when it has none. wxWidgets goes on with the null family that
 // IconRefToIconFamily gives here, and looks at the handles' sizes (Amaya's icons).
+// The 32-bit pictures ('is32', 'il32', 'ih32', 'it32') are packed in the file: the red bytes, then the green and the blue, each in runs. A byte of 128 or more repeats the next
+// one that many times less 125, and a smaller one has that many and one more bytes after it. The call gives them unpacked, four bytes a pixel with the first 0. wxWidgets
+// checks that size, and Twine's alert icon was noise.
+static std::vector<uint8_t> unpackedIcon(uint32_t type, const std::vector<uint8_t> &packed) {
+    const size_t side = type == 'is32' ? 16 : type == 'il32' ? 32 : type == 'ih32' ? 48 : type == 'it32' ? 128 : 0, pixels = side * side;
+    if (!side || packed.empty() || packed.size() == pixels * 4) return packed;
+    std::vector<uint8_t> out(pixels * 4);
+    size_t at = type == 'it32' ? 4 : 0;  // four zero bytes first
+    for (size_t part = 1; part <= 3; part++)
+        for (size_t done = 0; done < pixels && at < packed.size();) {
+            const uint8_t code = packed[at++];
+            const bool run = code >= 128;
+            for (size_t n = run ? code - 125 : code + 1; n && done < pixels && at < packed.size(); n--) out[done++ * 4 + part] = run ? packed[at] : packed[at++];
+            if (run) at++;
+        }
+    return out;
+}
 B32_THUNK(_GetIconFamilyData) {
     GuestAddr family = c.args.ptr();
     const uint32_t type = c.args.u32();
@@ -487,6 +503,7 @@ B32_THUNK(_GetIconFamilyData) {
             at += size;
         }
     }
+    found = unpackedIcon(type, found);
     if (handle) {
         giveBlock(c, handle, uint32_t(found.size()));
         if (!found.empty()) c.mem.copyIn(c.mem.read<uint32_t>(handle), found.data(), found.size());

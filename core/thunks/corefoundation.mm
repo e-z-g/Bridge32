@@ -730,6 +730,12 @@ B32_THUNK(_CFDictionarySetValue) {
     const void *key = hostValue(c, flags & kRawKeys, c.args.ptr());
     CFDictionarySetValue((CFMutableDictionaryRef)dict, key, hostValue(c, flags & kRawValues, c.args.ptr()));
 }
+B32_THUNK(_CFDictionaryReplaceValue) {
+    id dict = bridge(c).toHost(c.args.ptr());
+    int flags = rawFlags(dict);
+    const void *key = hostValue(c, flags & kRawKeys, c.args.ptr());
+    CFDictionaryReplaceValue((CFMutableDictionaryRef)dict, key, hostValue(c, flags & kRawValues, c.args.ptr()));
+}
 B32_THUNK(_CFDictionaryAddValue) {
     id dict = bridge(c).toHost(c.args.ptr());
     int flags = rawFlags(dict);
