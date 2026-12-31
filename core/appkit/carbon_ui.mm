@@ -640,10 +640,25 @@ static bool isPictureWindow(NSWindow *window) { return [window isKindOfClass:[B3
 
 // A Carbon window. AppKit gives the keyboard to a borderless window only when the window accepts it, and a Carbon one
 // took it whatever its frame: one with a text field to type in accepts it (Addition's box for the player's name).
+namespace b32::appkit {
+bool programMovesWindow();  // while MoveWindow, SetWindowBounds and the like are under way
+}
 @interface B32CarbonWindow : NSWindow
 @end
 static void noteFirstResponder(NSWindow *window);
 @implementation B32CarbonWindow
+// AppKit moves a window with a title bar back below the menu bar, also when the program moved it. Outside every screen it is left where the
+// program put it, as the Window Manager left it: old programs hide a window so (Listen's Done moves its Setup to 1000 points above the screen).
+// The window stays there until the program moves it, as AppKit asks again when the windows' order changes.
+- (NSRect)constrainFrameRect:(NSRect)frame toScreen:(NSScreen *)screen {
+    static const char kOutside = 0;
+    if (b32::appkit::programMovesWindow()) {
+        bool seen = false;
+        for (NSScreen *each in NSScreen.screens) seen = seen || NSIntersectsRect(each.frame, frame);
+        objc_setAssociatedObject(self, &kOutside, seen ? nil : @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return objc_getAssociatedObject(self, &kOutside) ? frame : [super constrainFrameRect:frame toScreen:screen];
+}
 static bool hasField(NSView *view) {
     if (view.hidden) return false;
     if ([view isKindOfClass:[NSTextField class]] && ((NSTextField *)view).editable && ((NSTextField *)view).enabled) return true;
@@ -2293,6 +2308,7 @@ void deliverKey(NSView *view, NSEvent *event, uint32_t kind) {
     releaseEvent(rt, carbon);
 }
 }  // namespace
+bool b32::appkit::programMovesWindow() { return programMoving; }
 
 // AppKit opens an untitled document at launch when Info.plist has an NSDocumentClass, and a Carbon program with one there has no
 // such class: DiskCatalogMaker began with "No document could be created." A program's delegate takes this one's place.
