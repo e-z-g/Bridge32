@@ -324,6 +324,9 @@ bool openByCommand(const std::string &command);
 // The launcher and the arguments before the program's own that run `path` in a copy of it, when `path` is a program
 // for the guest's CPU; false for any other (spawn.cpp, Mac guests). -[NSTask launch] uses them.
 bool guestProgramLaunch(const std::string &path, std::string &launcher, std::vector<std::string> &leading);
+// An Apple silicon ffmpeg or ffprobe to start for the x86_64 one at `path`, or an empty string (spawn.cpp).
+// `args`, its name first, are changed where the newer program needs that.
+std::string appleSiliconProgram(const std::string &path, std::vector<std::string> &args);
 // Makes the calling thread a fork child; `resumeParent` returns from fork in the parent (spawn.cpp).
 void beginForkChild(Call &c, std::function<void(Call &, uint32_t pid)> resumeParent);
 

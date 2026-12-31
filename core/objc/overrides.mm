@@ -1393,6 +1393,15 @@ void routeTaskToLauncher(id task) {
     if (!b32::guestProgramLaunch(path.UTF8String, launcher, leading)) {
         // A shell with -c and a script: each command as system() has it (Video Ambush's openssl).
         NSArray *given = [task arguments];
+        std::vector<std::string> words = {path.UTF8String};
+        for (id word in given)
+            if ([word isKindOfClass:[NSString class]]) words.push_back([word UTF8String]);
+        if (const std::string native = b32::appleSiliconProgram(path.UTF8String, words); !native.empty()) {
+            NSMutableArray *arguments = [NSMutableArray array];
+            for (size_t i = 1; i < words.size(); i++) [arguments addObject:@(words[i].c_str())];
+            [task setLaunchPath:@(native.c_str())];
+            return [task setArguments:arguments];
+        }
         if (![@[@"sh", @"bash", @"zsh", @"csh", @"tcsh"] containsObject:path.lastPathComponent]) return;
         for (NSUInteger i = 0; i + 1 < given.count; i++) {
             if (![given[i] isEqual:@"-c"] || ![given[i + 1] isKindOfClass:[NSString class]]) continue;

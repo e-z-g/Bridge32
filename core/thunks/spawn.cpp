@@ -28,6 +28,7 @@
 #include <thread>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
@@ -38,6 +39,9 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <sstream>
+#include <set>
+#include <cctype>
 
 extern char **environ;
 
@@ -87,6 +91,76 @@ bool runsAsGuest(const std::string &path) {
     if (be32(0) == 0x4a6f7921 && be32(4) == 0x70656666 && be32(8) == 0x70777063) return true;
 #endif
     return false;
+}
+
+// Whether macOS runs `path` only under Rosetta: a Mach-O program with x86_64 code and no arm64.
+bool needsRosetta(const std::string &path) {
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    uint8_t head[4096];
+    ssize_t n = ::read(fd, head, sizeof head);
+    ::close(fd);
+    if (n < 8) return false;
+    auto be32 = [&](size_t o) { return uint32_t(head[o]) << 24 | uint32_t(head[o + 1]) << 16 | uint32_t(head[o + 2]) << 8 | head[o + 3]; };
+    constexpr uint32_t kIntel64 = 0x01000007, kArm64 = 0x0100000c;
+    if (be32(0) == 0xcffaedfe) return be32(4) == 0x07000001;  // 64-bit and little-endian, as the file's bytes are
+    if (be32(0) != 0xcafebabe) return false;
+    bool intel = false;
+    const uint32_t count = be32(4);
+    for (uint32_t i = 0; i < count && 8 + 20 * size_t(i) + 20 <= size_t(n); i++) {
+        const uint32_t cpu = be32(8 + 20 * size_t(i));
+        if (cpu == kArm64) return false;
+        intel |= cpu == kIntel64;
+    }
+    return intel;
+}
+
+// The words that a command of `program` prints.
+std::set<std::string> printedWords(const std::string &program, const char *arguments) {
+    std::set<std::string> words;
+    std::string quoted = "'";
+    for (char ch : program) quoted += ch == '\'' ? std::string("'\\''") : std::string(1, ch);
+    FILE *out = ::popen((quoted + "' " + arguments + " 2>/dev/null </dev/null").c_str(), "r");
+    if (!out) return words;
+    char line[4096];
+    while (std::fgets(line, sizeof line, out)) {
+        std::istringstream in(line);
+        for (std::string word; in >> word;) words.insert(word);
+    }
+    ::pclose(out);
+    return words;
+}
+
+// Whether the ffmpeg or ffprobe at `program` has every option and every codec that `args` name. An option may end in a
+// stream (-profile:v), and one that is on or off may begin with "no".
+bool ffmpegAccepts(const std::string &program, const std::vector<std::string> &args) {
+    static std::mutex lock;
+    static std::map<std::string, std::pair<std::set<std::string>, std::set<std::string>>> known;
+    std::lock_guard guard(lock);
+    auto &[options, codecs] = known[program];
+    if (options.empty()) {
+        for (const std::string &word : printedWords(program, "-hide_banner -h full"))
+            if (word.size() > 1 && word[0] == '-') options.insert(word.substr(1, word.find_first_of(":[<", 1) - 1));
+        if (!options.empty()) options.insert({"i", "s"});  // the full help leaves these two out
+        codecs = printedWords(program, "-hide_banner -encoders");
+        codecs.merge(printedWords(program, "-hide_banner -decoders"));
+        codecs.insert("copy");
+    }
+    for (size_t i = 1; i < args.size(); i++) {
+        const std::string &a = args[i];
+        if (a.size() < 2 || a[0] != '-' || !std::isalpha(static_cast<unsigned char>(a[1]))) continue;
+        const std::string option = a.substr(1, a.find(':') == std::string::npos ? std::string::npos : a.find(':') - 1);
+        if (!options.count(option) && !(option.starts_with("no") && options.count(option.substr(2)))) {
+            if (traceSpawn) log("%s has no option %s", program.c_str(), a.c_str());
+            return false;
+        }
+        const bool codec = option == "c" || option == "codec" || option == "acodec" || option == "vcodec" || option == "scodec";
+        if (codec && i + 1 < args.size() && !codecs.count(args[i + 1])) {
+            if (traceSpawn) log("%s has no codec %s", program.c_str(), args[i + 1].c_str());
+            return false;
+        }
+    }
+    return true;
 }
 
 // The program execvp would run for `file`: itself if it names a path, else the first executable
@@ -301,6 +375,7 @@ pid_t start(const std::string &path, const std::vector<std::string> &argv, const
     std::string opened;
     std::vector<std::string> openedArgs;
     bool wrapped = false;
+    std::vector<std::string> nativeArgs = argv;
     // A shell started for the one command (Here Comes Launchman's launcher, REALbasic's Shell class).
     std::vector<std::string> shellOpen, variables;
     if (argv.size() == 3 && argv[1] == "-c" && (path == "/bin/sh" || path == "/bin/bash" || path == "/bin/tcsh" || path == "/bin/csh" || path == "/bin/zsh"))
@@ -320,6 +395,9 @@ pid_t start(const std::string &path, const std::vector<std::string> &argv, const
     } else if (runsAsGuest(path)) {
         program = launcher();
         args = {program, "--b32-exec", path};
+    } else if (std::string native = appleSiliconProgram(path, nativeArgs); !native.empty()) {
+        program = native;
+        args = nativeArgs;
     }
     // open returns at once, and the shell with it: the application is started in the background by a shell of the host's,
     // away from the program's pipes, which REALbasic's Shell reads to the end (the launcher's window stayed open).
@@ -329,7 +407,7 @@ pid_t start(const std::string &path, const std::vector<std::string> &argv, const
         program = "/bin/sh";
         wrapped = true;  // the environment an application it opens gets, below
     }
-    if (opened.empty()) args.insert(args.end(), argv.begin(), argv.end());
+    if (opened.empty() && (args.empty() || program == launcher())) args.insert(args.end(), argv.begin(), argv.end());
     if (args.empty()) args.push_back(path);
     std::vector<char *> argp = pointers(args);
 
@@ -578,6 +656,36 @@ bool b32::openByCommand(const std::string &command) {
 }
 pid_t b32::openApplication(const std::string &bundle) {
     return start("/usr/bin/open", {"/usr/bin/open", bundle}, nullptr, nullptr);
+}
+
+// Leaves out an -an or -vn before the input file when a sound or picture codec for the output follows it. ffmpeg 3.1 had no
+// use for either there, and a later one leaves the sound or the picture out (RoadMovie's exports begin with -an).
+static void withoutMisplacedSwitches(std::vector<std::string> &args) {
+    const auto input = std::find(args.begin(), args.end(), "-i");
+    auto outputHas = [&](std::initializer_list<const char *> names) {
+        return std::any_of(input, args.end(), [&](const std::string &a) { return std::find(names.begin(), names.end(), a) != names.end(); });
+    };
+    const bool sound = outputHas({"-acodec", "-c:a", "-codec:a"}), picture = outputHas({"-vcodec", "-c:v", "-codec:v"});
+    args.erase(std::remove_if(args.begin(), input, [&](const std::string &a) { return (sound && a == "-an") || (picture && a == "-vn"); }), input);
+}
+
+// An Apple silicon program to start for `path` with `args` (its name first, changed where it needs that), or an empty string. Programs of the 2010s have
+// an ffmpeg inside them that is x86_64, which macOS runs under Rosetta, and only up to macOS 27 (RoadMovie). The Mac's
+// ffmpeg does the same work when it has the options and the codecs of the command. B32_OWN_FFMPEG=1 leaves the program's.
+std::string b32::appleSiliconProgram(const std::string &path, std::vector<std::string> &args) {
+    const std::string name = path.substr(path.rfind('/') + 1);
+    if ((name != "ffmpeg" && name != "ffprobe") || !needsRosetta(path)) return {};
+    if (traceSpawn) {
+        std::string line;
+        for (const std::string &a : args) line += " " + a;
+        log("an x86_64 %s:%s", name.c_str(), line.c_str());
+    }
+    if (getenv("B32_OWN_FFMPEG")) return {};
+    const std::string installed = "/opt/homebrew/bin/" + name;
+    if (::access(installed.c_str(), X_OK) || needsRosetta(installed) || !ffmpegAccepts(installed, args)) return {};
+    withoutMisplacedSwitches(args);
+    if (traceSpawn) log("%s: %s is started for it", path.c_str(), installed.c_str());
+    return installed;
 }
 
 bool b32::guestProgramLaunch(const std::string &path, std::string &program, std::vector<std::string> &leading) {
