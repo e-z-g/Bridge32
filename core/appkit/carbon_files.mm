@@ -2051,6 +2051,21 @@ namespace {
 std::unordered_map<uint32_t, CFURLRef> fontContainers;  // the guest's container → its file
 uint32_t nextFontContainer = 0x60000001;
 }
+namespace {
+// Registers a font file for this process, or each font in a folder, which the calls of the time took as well: Transcriva activates its Fonts folder and quits
+// when that fails. True when at least one font of the folder is there to use.
+bool registerFonts(CFURLRef url, CFErrorRef *error) {
+    if (!url) return false;
+    NSNumber *folder = nil;
+    if (![(NSURL *)url getResourceValue:&folder forKey:NSURLIsDirectoryKey error:nil] || !folder.boolValue)
+        return CTFontManagerRegisterFontsForURL(url, kCTFontManagerScopeProcess, error);
+    bool any = false;
+    for (NSURL *font in [NSFileManager.defaultManager contentsOfDirectoryAtURL:(NSURL *)url includingPropertiesForKeys:nil
+                                                                        options:NSDirectoryEnumerationSkipsHiddenFiles error:nil])
+        any = CTFontManagerRegisterFontsForURL((CFURLRef)font, kCTFontManagerScopeProcess, nullptr) || any;
+    return any;
+}
+}  // namespace
 B32_THUNK(_ATSFontActivateFromFileSpecification) {
     GuestAddr spec = c.args.ptr();
     c.args.u32();
@@ -2065,7 +2080,7 @@ B32_THUNK(_ATSFontActivateFromFileSpecification) {
     }
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(nullptr, reinterpret_cast<const UInt8 *>(path.c_str()), path.size(), false);
     CFErrorRef error = nullptr;
-    bool ok = CTFontManagerRegisterFontsForURL(url, kCTFontManagerScopeProcess, &error);
+    bool ok = registerFonts(url, &error);
     if (error) CFRelease(error);
     uint32_t container = 0;
     if (ok) {
@@ -2090,7 +2105,7 @@ B32_THUNK(_ATSFontActivateFromFileReference) {
     }
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(nullptr, reinterpret_cast<const UInt8 *>(path), std::strlen(path), false);
     CFErrorRef error = nullptr;
-    bool ok = CTFontManagerRegisterFontsForURL(url, kCTFontManagerScopeProcess, &error);
+    bool ok = registerFonts(url, &error);
     if (error) CFRelease(error);
     uint32_t container = 0;
     if (ok) {

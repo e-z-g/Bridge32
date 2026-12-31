@@ -3193,6 +3193,18 @@ B32_THUNK(_QTMakeTimeScaled) {
     c.mem.write<int32_t>(out + 8, to);
     c.mem.write<uint32_t>(out + 12, flags);
 }
+// NSString *QTStringFromTime(QTTime): "days:hours:minutes:seconds.frames/scale", with a - before a negative one. Transcriva drops the first two characters
+// (a day of one digit and its colon), splits the rest at . and / and shows the first part.
+B32_THUNK(_QTStringFromTime) {
+    const int64_t value = int64_t(c.args.u64());
+    const int32_t scale = c.args.i32();
+    c.args.u32();
+    const uint64_t size = value < 0 ? uint64_t(0) - uint64_t(value) : uint64_t(value), per = scale > 0 ? uint64_t(scale) : 1, seconds = size / per;
+    NSString *text = [NSString stringWithFormat:@"%s%llu:%02llu:%02llu:%02llu.%02llu/%d", value < 0 ? "-" : "", (unsigned long long)(seconds / 86400),
+                                                (unsigned long long)(seconds / 3600 % 24), (unsigned long long)(seconds / 60 % 60),
+                                                (unsigned long long)(seconds % 60), (unsigned long long)(size % per), scale];
+    c.ret(c.rt.bridge().toGuest(text));
+}
 B32_THUNK(_QTTimeFromString) {
     StructResult out(c, 16);
     NSString *text = c.rt.bridge().toHost(c.args.ptr());

@@ -202,6 +202,23 @@ B32_THUNK(_vDSP_maxmgv) {
     for (uint32_t k = 0; k < n; k++) most = std::fmax(most, std::fabs(c.mem.read<float>(a.at(k))));
     c.mem.write<float>(out, most);
 }
+// vDSP_maxv and vDSP_minv(A, stride, *C, n): the largest and the smallest value, minus and plus infinity for no values.
+B32_THUNK(_vDSP_maxv) {
+    const Vector a(c);
+    const GuestAddr out = c.args.ptr();
+    const uint32_t n = c.args.u32();
+    float most = -INFINITY;
+    for (uint32_t k = 0; k < n; k++) most = std::fmax(most, c.mem.read<float>(a.at(k)));
+    c.mem.write<float>(out, most);
+}
+B32_THUNK(_vDSP_minv) {
+    const Vector a(c);
+    const GuestAddr out = c.args.ptr();
+    const uint32_t n = c.args.u32();
+    float least = INFINITY;
+    for (uint32_t k = 0; k < n; k++) least = std::fmin(least, c.mem.read<float>(a.at(k)));
+    c.mem.write<float>(out, least);
+}
 B32_THUNK(_vDSP_vsadd) {
     const Vector a(c);
     const float add = scalar(c);

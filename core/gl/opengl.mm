@@ -836,13 +836,17 @@ void presentSingle() {
     if (framebuffer == 0) present(context);
 }
 }  // namespace
+// agl.mm's, which the PowerPC core has not.
+__attribute__((weak)) void b32::appkit::copyOffScreen() {}
 B32_THUNK(_glFlush) {
     glFlush();
+    b32::appkit::copyOffScreen();
     presentSingle();
     updateForNewSize(NSOpenGLContext.currentContext);
 }
 B32_THUNK(_glFinish) {
     glFinish();
+    b32::appkit::copyOffScreen();
     presentSingle();
 }
 B32_THUNK(_glDrawBuffer) {

@@ -32,6 +32,7 @@ namespace {
 // Not 1: that's kAudioObjectSystemObject to a guest using the AudioObject calls.
 constexpr uint32_t kDevice = 2;
 constexpr uint32_t kStream = 3;  // the device's one output stream (kAudioDevicePropertyStreams)
+constexpr uint32_t kInputStream = 4;  // and its input stream, when it has one
 constexpr uint32_t kChannels = 2, kFrameBytes = kChannels * sizeof(Float32);
 constexpr uint32_t kMinFrames = 64, kMaxFrames = 4096;
 constexpr OSStatus kUnknownProperty = 'who?', kBadDevice = '!dev', kNotRunning = 'stop';
@@ -98,6 +99,19 @@ void writeTimeStamp(GuestMemory &mem, GuestAddr at, const AudioTimeStamp &s) {
 GuestMemory &guestMemory() { return objc::Bridge::shared()->runtime().mem(); }
 GuestHeap &guestHeap() { return objc::Bridge::shared()->runtime().heap(); }
 
+// Whether the device has an input too, which is silent. It has one for Max/MSP alone (pMix): its driver stops when no device has an input, as each Mac of its time
+// had one, and other programs offer to record when there is one.
+bool hasInput() {
+    static std::atomic<int> known{-1};
+    static std::atomic<size_t> seen{0};
+    if (known.load() == 1) return true;
+    Runtime &rt = objc::Bridge::shared()->runtime();
+    const size_t count = rt.imageCount();
+    for (size_t i = seen.exchange(count); i < count; i++)
+        if (rt.imageAt(i).path.ends_with("/MaxAudioAPI")) known = 1;
+    return known.load() == 1;
+}
+
 OSStatus render(void *, AudioUnitRenderActionFlags *, const AudioTimeStamp *time, UInt32, UInt32 frames, AudioBufferList *io) {
     AudioBuffer &output = io->mBuffers[0];
     if (AudioGetCurrentHostTime() < device.callsFrom.load()) {
@@ -105,10 +119,12 @@ OSStatus render(void *, AudioUnitRenderActionFlags *, const AudioTimeStamp *time
         return noErr;
     }
     uint32_t bytes = frames * kFrameBytes;
-    uint32_t inputList = kTimesSize, outputList = inputList + 4, samples = outputList + 16;
-    if (samples + bytes > device.scratchSize) {
+    const bool input = hasInput();
+    uint32_t inputList = kTimesSize, outputList = inputList + 16, samples = outputList + 16, silence = samples + bytes;
+    const uint32_t needed = silence + (input ? bytes : 0);
+    if (needed > device.scratchSize) {
         if (device.scratch) guestHeap().free(device.scratch);
-        device.scratchSize = (samples + bytes) * 2;
+        device.scratchSize = needed * 2;
         device.scratch = guestHeap().calloc(1, device.scratchSize);
     }
     GuestMemory &mem = guestMemory();
@@ -117,7 +133,13 @@ OSStatus render(void *, AudioUnitRenderActionFlags *, const AudioTimeStamp *time
     stamp.mSampleTime = Float64(device.sampleTime.load());
     stamp.mFlags |= kAudioTimeStampSampleTimeValid;
     for (uint32_t i = 0; i < 3; i++) writeTimeStamp(mem, base + i * uint32_t(sizeof stamp), stamp);
-    mem.write<uint32_t>(base + inputList, 0);
+    mem.write<uint32_t>(base + inputList, input ? 1 : 0);
+    if (input) {
+        mem.write<uint32_t>(base + inputList + 4, kChannels);
+        mem.write<uint32_t>(base + inputList + 8, bytes);
+        mem.write<uint32_t>(base + inputList + 12, base + silence);
+        std::memset(mem.ptr<uint8_t>(base + silence), 0, bytes);
+    }
     mem.write<uint32_t>(base + outputList, 1);
     mem.write<uint32_t>(base + outputList + 4, kChannels);
     mem.write<uint32_t>(base + outputList + 8, bytes);
@@ -253,6 +275,15 @@ bool deviceProperty(Call &c, bool isInput, uint32_t property, std::vector<uint8_
         out.insert(out.end(), maker, maker + sizeof maker);
         return true;
     }
+    case kAudioDevicePropertyAvailableNominalSampleRates:  // 'nsr#': an AudioValueRange for each rate
+        for (const double rate : {44100.0, 48000.0}) put(rate), put(rate);
+        return true;
+    case kAudioDevicePropertyChannelName: {  // 'chnm'
+        if (isInput && !hasInput()) return false;
+        static const char name[] = "Channel";
+        out.insert(out.end(), name, name + sizeof name);
+        return true;
+    }
     case kAudioDevicePropertyNominalSampleRate:
         scalar(device.rate);
         return true;
@@ -271,14 +302,14 @@ bool deviceProperty(Call &c, bool isInput, uint32_t property, std::vector<uint8_
         put(double(kMaxFrames));
         return true;
     case kAudioDevicePropertyPreferredChannelsForStereo:  // left and right are the device's first two
-        if (isInput) return false;
+        if (isInput && !hasInput()) return false;
         words({1, 2});
         return true;
     case kAudioDevicePropertyLatency:
         scalar(uint32_t(0));
         return true;
     case kAudioDevicePropertyStreamFormat:
-        if (isInput) return false;
+        if (isInput && !hasInput()) return false;
         {
             // The 40 bytes of the struct, field by field in the guest's byte order (see writeFormat).
             AudioStreamBasicDescription d = guestFormat();
@@ -289,14 +320,14 @@ bool deviceProperty(Call &c, bool isInput, uint32_t property, std::vector<uint8_
         }
         return true;
     case kAudioDevicePropertyStreamConfiguration: {
-        if (isInput)
+        if (isInput && !hasInput())
             words({0});
         else
             words({1, kChannels, device.frames * kFrameBytes, 0});
         return true;
     }
     case kAudioDevicePropertyStreams:  // 'stm#': one output stream, no input (RtAudio's probe asks it)
-        if (!isInput) words({kStream});
+        if (!isInput || hasInput()) words({isInput ? kInputStream : kStream});
         return true;
     case kAudioDevicePropertyStreamFormats:  // 'sfm#': "an array of AudioStreamBasicDescriptions", the one format
     case kAudioStreamPropertyPhysicalFormats:  // 'pft#', the stream's own list (FMOD 3 asks 'sfm#': Plasma Pong)
@@ -304,14 +335,14 @@ bool deviceProperty(Call &c, bool isInput, uint32_t property, std::vector<uint8_
     case kAudioStreamPropertyPhysicalFormat:  // a stream's formats, physical and virtual ('sfmt', the device's), alike
         return deviceProperty(c, isInput, kAudioDevicePropertyStreamFormat, out);
     case kAudioStreamPropertyStartingChannel:
-        if (isInput) return false;
+        if (isInput && !hasInput()) return false;
         scalar(uint32_t(1));
         return true;
     case kAudioStreamPropertyDirection:  // 0 for output
         scalar(uint32_t(isInput ? 1 : 0));
         return true;
     case kAudioDevicePropertyPreferredChannelLayout: {
-        if (isInput) return false;
+        if (isInput && !hasInput()) return false;
         words({kAudioChannelLayoutTag_Stereo, 0, 0});
         return true;
     }
@@ -352,7 +383,7 @@ B32_THUNK(_AudioHardwareGetProperty) {
     switch (property) {
     case kAudioHardwarePropertyDevices:
     case kAudioHardwarePropertyDefaultOutputDevice: value = kDevice; break;
-    case kAudioHardwarePropertyDefaultInputDevice: value = kAudioDeviceUnknown; break;
+    case kAudioHardwarePropertyDefaultInputDevice: value = hasInput() ? kDevice : uint32_t(kAudioDeviceUnknown); break;
     case kAudioHardwarePropertyRunLoop: value = c.rt.bridge().toGuest((id)CFRunLoopGetMain()); break;
     default:
         logUnknown(property);
@@ -389,7 +420,7 @@ bool objectProperty(Call &c, uint32_t object, GuestAddr address, std::vector<uin
         case kAudioHardwarePropertyDevices:
         case kAudioHardwarePropertyDefaultOutputDevice:
         case kAudioHardwarePropertyDefaultSystemOutputDevice: word(kDevice); return true;
-        case kAudioHardwarePropertyDefaultInputDevice: word(kAudioDeviceUnknown); return true;
+        case kAudioHardwarePropertyDefaultInputDevice: word(hasInput() ? kDevice : uint32_t(kAudioDeviceUnknown)); return true;
         // The HAL's run loop, where it sends its notices: the main thread's (StepMania made no sound without an answer).
         case kAudioHardwarePropertyRunLoop: word(c.rt.bridge().toGuest((id)CFRunLoopGetMain())); return true;
         }
@@ -543,9 +574,9 @@ B32_THUNK(_AudioStreamGetPropertyInfo) {
     uint32_t property = c.args.u32();
     GuestAddr size = c.args.ptr(), writable = c.args.ptr();
     std::vector<uint8_t> value;
-    if (id != kStream) return c.ret(uint32_t(kBadDevice));
+    if (id != kStream && id != kInputStream) return c.ret(uint32_t(kBadDevice));
     std::lock_guard guard(device.lock);
-    if (!deviceProperty(c, false, property, value)) {
+    if (!deviceProperty(c, id == kInputStream, property, value)) {
         logUnknown(property);
         return c.ret(uint32_t(kUnknownProperty));
     }
@@ -559,9 +590,9 @@ B32_THUNK(_AudioStreamGetProperty) {
     uint32_t property = c.args.u32();
     GuestAddr size = c.args.ptr(), out = c.args.ptr();
     std::vector<uint8_t> value;
-    if (id != kStream) return c.ret(uint32_t(kBadDevice));
+    if (id != kStream && id != kInputStream) return c.ret(uint32_t(kBadDevice));
     std::lock_guard guard(device.lock);
-    if (!deviceProperty(c, false, property, value)) {
+    if (!deviceProperty(c, id == kInputStream, property, value)) {
         logUnknown(property);
         return c.ret(uint32_t(kUnknownProperty));
     }
@@ -578,7 +609,7 @@ B32_THUNK(_AudioStreamSetProperty) {
     uint32_t property = c.args.u32();
     c.args.u32();
     GuestAddr data = c.args.ptr();
-    if (id != kStream) return c.ret(uint32_t(kBadDevice));
+    if (id != kStream && id != kInputStream) return c.ret(uint32_t(kBadDevice));
     std::lock_guard guard(device.lock);
     if (property == kAudioDevicePropertyStreamFormat || property == kAudioStreamPropertyPhysicalFormat) {
         device.rate = c.mem.read<Float64>(data);

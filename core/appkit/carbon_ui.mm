@@ -115,6 +115,7 @@ struct CWindow {
     GuestAddr handle, target;
     NSWindow *window;
     NSView *content;
+    bool cocoa = false;  // an NSWindow of the program's, whose -windowRef it took: its content view may be another one later (showWindowPixels)
     std::vector<CControl *> controls;
     GuestAddr refcon;
     bool dialog = false;  // a Dialog Manager window: its items are views, not the screen's pixels
@@ -1543,8 +1544,13 @@ void showWindowPixels(Runtime &rt, CWindow *w) {
     GuestMemory *mem = &rt.mem();
     Runtime *runtime = &rt;
     GuestAddr map = mem->read<uint32_t>(b32::appkit::screenPixMap(rt));
-    NSView *view = w->content;
     dispatch_async(dispatch_get_main_queue(), ^{
+        // The program put another content view in its NSWindow, and AppKit let the first one go (pMix, a Max/MSP program).
+        if (w->cocoa && w->window.contentView && w->content != w->window.contentView) {
+            [w->content autorelease];
+            w->content = [w->window.contentView retain];
+        }
+        NSView *view = w->content;
         NSRect g = globalBounds(w);
         queued->store(false);
         if ([openGLViews() containsObject:view]) return;
@@ -2290,7 +2296,8 @@ GuestAddr windowRefForCocoaWindow(Runtime &rt, NSWindow *ns) {
     // showWindowPixels, with no crash report kept, 4 to 6 s in (8 December 2026). A window at a freed one's
     // address would also have been taken for it.
     window->window = [ns retain];
-    window->content = ns.contentView;
+    window->content = [ns.contentView retain];
+    window->cocoa = true;
     windows[window->handle] = window;
     b32::appkit::syncWindowPort(rt, window->handle);
     // Its place in the screen's pixels starts as the window's own background, there and wherever it is put before it shows. REALbasic

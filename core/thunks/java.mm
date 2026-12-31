@@ -62,6 +62,36 @@ std::string javaProgram() {
 }
 }  // namespace
 
+// Apple's Java was in JavaVM.framework, by version (Versions/1.6/Home/bin/java), and its last ones are gone. The eAdventure programs are scripts in a small
+// launcher (Platypus) that name it so.
+std::string b32::withTodaysJava(const std::string &script) {
+    static const std::string old = "/System/Library/Frameworks/JavaVM.framework/";
+    std::string out;
+    size_t at = 0;
+    for (size_t found; (found = script.find(old, at)) != std::string::npos;) {
+        size_t end = found;
+        while (end < script.size() && !std::strchr(" \t\r\n\"';&|()", script[end])) end++;
+        const std::string path = script.substr(found, end - found);
+        out += script.substr(at, found - at);
+        at = end;
+        static const std::string java = javaProgram();
+        if (java.empty() || path.size() < 5 || path.substr(path.size() - 5) != "/java" || access(path.c_str(), X_OK) == 0) {
+            out += path;
+            continue;
+        }
+        const char before = found ? script[found - 1] : ' ';
+        if (before == '"' || before == '\'') {
+            out += java;
+            continue;
+        }
+        for (const char ch : java) {
+            if (ch == ' ') out += '\\';
+            out += ch;
+        }
+    }
+    return out + script.substr(at);
+}
+
 // int launchJavaApplication(int argc, const char **argv, CFDictionaryRef infoDictionary) (JavaApplicationLauncher,
 // a private framework; the arguments as JavaApplicationStub passes them: main's argc and argv and the main bundle's
 // Info.plist, whose Java dictionary it has found). Returns only if Java can't be started.

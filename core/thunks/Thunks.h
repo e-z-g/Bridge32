@@ -311,6 +311,7 @@ bool timerSignalDue();
 // A shell command for the host's shell: as given, unless its first word names a program for the
 // guest's CPU, which then runs in a copy of the launcher (spawn.cpp, Mac guests).
 std::string hostShellCommand(const std::string &command);
+std::string withTodaysJava(const std::string &script);  // a script with the paths of Apple's Java changed to the installed one's (java.mm)
 std::string hostShellScript(const std::string &script);  // every command of a script, for AppleScript's do shell script
 // Opens an application bundle as `open` would, a guest's one in a copy of the launcher (spawn.cpp, Mac guests).
 pid_t openApplication(const std::string &bundle);

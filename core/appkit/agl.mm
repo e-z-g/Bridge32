@@ -3,6 +3,7 @@
 #include "Carbon.h"
 
 #include "core/Log.h"
+#include "core/objc/Bridge.h"
 #include "core/Runtime.h"
 #include "core/thunks/CTable.h"
 
@@ -263,9 +264,11 @@ B32_THUNK(_aglRecordString) {
     c.ret(string ? c.rt.internString((const char *)string) : 0);
 }
 static void forgetSurface(uint32_t handle);
+static void dropOffScreen(NSOpenGLContext *context);
 B32_THUNK(_aglDestroyContext) {
     uint32_t handle = c.args.u32();
     forgetSurface(handle);
+    dropOffScreen(contextOf(handle));
     if (auto it = aglContexts.find(handle); it != aglContexts.end()) {
         [it->second clearDrawable];
         [it->second release];
@@ -474,6 +477,7 @@ B32_THUNK(_aglUpdateContext) {
 B32_THUNK(_aglSwapBuffers) {
     uint32_t swapHandle = c.args.u32();
     b32::gl::snapshotPresented();
+    b32::appkit::copyOffScreen();
     [contextOf(swapHandle) flushBuffer];
     b32::gl::retinaAfterPresent();
     b32::appkit::pumpForPresent();
@@ -579,6 +583,23 @@ void deleteFramebuffer(PixelBuffer &buffer) {
     buffer.context = nil;
     buffer.framebuffer = buffer.color = buffer.depth = 0;
 }
+void makeFramebuffer(PixelBuffer &buffer, NSOpenGLContext *context, const char *caller) {
+    buffer.context = [context retain];
+    glGenFramebuffersEXT(1, &buffer.framebuffer);
+    glGenRenderbuffersEXT(1, &buffer.color);
+    glGenRenderbuffersEXT(1, &buffer.depth);
+    glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, buffer.color);
+    glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, GL_RGBA8, buffer.width, buffer.height);
+    glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, buffer.depth);
+    glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, GL_DEPTH24_STENCIL8_EXT, buffer.width, buffer.height);
+    glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, 0);
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, buffer.framebuffer);
+    glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_RENDERBUFFER_EXT, buffer.color);
+    glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_DEPTH_ATTACHMENT_EXT, GL_RENDERBUFFER_EXT, buffer.depth);
+    glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_STENCIL_ATTACHMENT_EXT, GL_RENDERBUFFER_EXT, buffer.depth);
+    GLenum status = glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
+    log("%s: %dx%d framebuffer %u, status 0x%x", caller, buffer.width, buffer.height, buffer.framebuffer, status);
+}
 }  // namespace
 B32_THUNK(_aglCreatePBuffer) {
     GLint width = c.args.i32(), height = c.args.i32();
@@ -600,24 +621,86 @@ B32_THUNK(_aglSetPBuffer) {
     NSOpenGLContext *previous = [NSOpenGLContext currentContext];
     [context makeCurrentContext];
     if (!buffer.framebuffer) {
-        buffer.context = [context retain];
-        glGenFramebuffersEXT(1, &buffer.framebuffer);
-        glGenRenderbuffersEXT(1, &buffer.color);
-        glGenRenderbuffersEXT(1, &buffer.depth);
-        glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, buffer.color);
-        glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, GL_RGBA8, buffer.width, buffer.height);
-        glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, buffer.depth);
-        glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, GL_DEPTH24_STENCIL8_EXT, buffer.width, buffer.height);
-        glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, 0);
-        glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, buffer.framebuffer);
-        glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_RENDERBUFFER_EXT, buffer.color);
-        glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_DEPTH_ATTACHMENT_EXT, GL_RENDERBUFFER_EXT, buffer.depth);
-        glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_STENCIL_ATTACHMENT_EXT, GL_RENDERBUFFER_EXT, buffer.depth);
-        GLenum status = glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
-        log("aglSetPBuffer: %dx%d framebuffer %u, status 0x%x", buffer.width, buffer.height, buffer.framebuffer, status);
+        makeFramebuffer(buffer, context, "aglSetPBuffer");
     }
     glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, buffer.framebuffer);
     glViewport(0, 0, buffer.width, buffer.height);
+    if (previous) [previous makeCurrentContext];
+    else [NSOpenGLContext clearCurrentContext];
+    c.ret(1);
+}
+// GLboolean aglSetOffScreen(ctx, width, height, rowbytes, baseaddr): the context draws into the program's memory. It draws into a framebuffer of that size
+// here, which is copied there at each glFlush, glFinish and aglSwapBuffers, the picture's top row first (32-bit pixels, or 16-bit ones when the rows are too
+// short for those). pMix's Max/MSP patches draw their controls so.
+namespace {
+struct OffScreen {
+    PixelBuffer buffer;
+    GuestAddr base = 0;
+    uint32_t rowBytes = 0;
+};
+std::mutex offScreensLock;
+std::unordered_map<CGLContextObj, OffScreen> offScreens;
+}  // namespace
+static void dropOffScreen(NSOpenGLContext *context) {
+    if (!context) return;
+    std::lock_guard guard(offScreensLock);
+    auto it = offScreens.find(context.CGLContextObj);
+    if (it == offScreens.end()) return;
+    deleteFramebuffer(it->second.buffer);
+    offScreens.erase(it);
+}
+void b32::appkit::copyOffScreen() {
+    std::lock_guard guard(offScreensLock);
+    if (offScreens.empty()) return;
+    auto it = offScreens.find(CGLGetCurrentContext());
+    if (it == offScreens.end()) return;
+    const OffScreen &off = it->second;
+    const GLint width = off.buffer.width, height = off.buffer.height;
+    const bool deep = off.rowBytes >= uint32_t(width) * 4;
+    const uint32_t row = uint32_t(width) * (deep ? 4 : 2);
+    std::vector<uint8_t> pixels(size_t(row) * size_t(height));
+    GLint readFrom = 0, alignment = 4, rowLength = 0, packBuffer = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_EXT, &readFrom);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &packBuffer);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &alignment), glGetIntegerv(GL_PACK_ROW_LENGTH, &rowLength);
+    glBindFramebufferEXT(GL_READ_FRAMEBUFFER_EXT, off.buffer.framebuffer);
+    if (packBuffer) glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1), glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+#if defined(B32_GUEST_BIG_ENDIAN)
+    if (deep) glReadPixels(0, 0, width, height, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8, pixels.data());
+    else glReadPixels(0, 0, width, height, GL_BGRA, GL_UNSIGNED_SHORT_1_5_5_5_REV, pixels.data());
+#else
+    glReadPixels(0, 0, width, height, GL_BGRA, deep ? GL_UNSIGNED_INT_8_8_8_8_REV : GL_UNSIGNED_SHORT_1_5_5_5_REV, pixels.data());
+#endif
+    glPixelStorei(GL_PACK_ALIGNMENT, alignment), glPixelStorei(GL_PACK_ROW_LENGTH, rowLength);
+    if (packBuffer) glBindBuffer(GL_PIXEL_PACK_BUFFER, GLuint(packBuffer));
+    glBindFramebufferEXT(GL_READ_FRAMEBUFFER_EXT, GLuint(readFrom));
+    GuestMemory &mem = b32::objc::Bridge::shared()->runtime().mem();
+    for (GLint y = 0; y < height; y++) {
+        const GuestAddr to = off.base + uint32_t(y) * off.rowBytes;
+        if (!mem.isMapped(to) || !mem.isMapped(to + row - 1)) break;
+        std::memcpy(mem.ptr<uint8_t>(to), &pixels[size_t(height - 1 - y) * row], row);
+    }
+}
+B32_THUNK(_aglSetOffScreen) {
+    NSOpenGLContext *context = contextOf(c.args.u32());
+    const GLint width = c.args.i32(), height = c.args.i32();
+    const uint32_t rowBytes = c.args.u32();
+    const GuestAddr base = c.args.ptr();
+    if (!context || width <= 0 || height <= 0 || rowBytes < uint32_t(width) * 2 || !base) return c.ret(0);
+    dropOffScreen(context);
+    NSOpenGLContext *previous = [NSOpenGLContext currentContext];
+    [context makeCurrentContext];
+    OffScreen off;
+    off.buffer.width = width, off.buffer.height = height, off.base = base, off.rowBytes = rowBytes;
+    makeFramebuffer(off.buffer, context, "aglSetOffScreen");
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, off.buffer.framebuffer);
+    glViewport(0, 0, width, height);
+    glScissor(0, 0, width, height);
+    {
+        std::lock_guard guard(offScreensLock);
+        offScreens[context.CGLContextObj] = off;
+    }
     if (previous) [previous makeCurrentContext];
     else [NSOpenGLContext clearCurrentContext];
     c.ret(1);

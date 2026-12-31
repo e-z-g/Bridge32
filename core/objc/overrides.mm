@@ -1326,6 +1326,8 @@ B32_OVERRIDE_WHEN(readsWholeFiles, "inputStreamWithFileAtPath:", "initWithFileAt
 // (core/thunks/spawn.cpp): macOS can't start an i386 or PowerPC program. Goban talks to GNU Go, the gnugo beside it in
 // Contents/MacOS, through an NSTask's pipes, and the task never started.
 #if defined(B32_GUEST_MAC)
+// java.mm's, which the i386 build has.
+__attribute__((weak)) std::string b32::withTodaysJava(const std::string &script) { return script; }
 namespace {
 bool isTask(id receiver) { return [receiver isKindOfClass:[NSTask class]]; }
 void routeTaskToLauncher(id task) {
@@ -1345,6 +1347,16 @@ void routeTaskToLauncher(id task) {
             arguments[i + 1] = @(changed.c_str());
             return [task setArguments:arguments];
         }
+        // A shell with a script's file: the same for its text, which is given with -c when something in it changes, and the file's name as $0.
+        NSString *file = given.count && [given[0] isKindOfClass:[NSString class]] && ![given[0] hasPrefix:@"-"] ? given[0] : nil;
+        NSString *text = file ? [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil] : nil;
+        if (!text.length || text.length > 65536) return;
+        const std::string script = text.UTF8String, changed = b32::withTodaysJava(b32::hostShellScript(script));
+        if (changed == script) return;
+        NSMutableArray *arguments = [[given mutableCopy] autorelease];
+        [arguments insertObject:@(changed.c_str()) atIndex:0];
+        [arguments insertObject:@"-c" atIndex:0];
+        [task setArguments:arguments];
         return;
     }
     NSMutableArray *arguments = [NSMutableArray array];

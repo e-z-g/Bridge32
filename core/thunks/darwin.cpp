@@ -820,19 +820,62 @@ B32_THUNK(_host_page_size) {
 // page-aligned guest heap memory.
 namespace {
 std::mutex vmLock;
-std::unordered_map<GuestAddr, GuestAddr> vmBlocks;  // aligned address -> heap allocation
+// A block of vm_allocate's. A part of it may be given back alone, so it is freed with its last page.
+struct VmBlock {
+    GuestAddr raw;  // the heap allocation behind it
+    uint32_t size, left;
+};
+std::map<GuestAddr, VmBlock> vmBlocks;  // by its aligned address
+// The block that was given back last stays a while. SpiderMonkey 1.8.5 lines its 1 MB chunks up by giving two of them back and asking for the
+// whole one inside at its address (pMix, a Max/MSP program).
+GuestAddr vmGone = 0;
+VmBlock vmGoneBlock{};
+void vmForgetGone(GuestHeap &heap) {
+    if (vmGoneBlock.raw) heap.free(vmGoneBlock.raw);
+    vmGoneBlock = {};
+}
+// Gives back [addr, addr + size). Under vmLock.
+void vmGiveBack(GuestHeap &heap, GuestAddr addr, uint32_t size) {
+    auto it = vmBlocks.upper_bound(addr);
+    if (it == vmBlocks.begin()) return;
+    --it;
+    VmBlock &block = it->second;
+    if (addr - it->first >= block.size) return;
+    size = std::min((size + 4095) & ~4095u, block.size - (addr - it->first));
+    if (size < block.left) {
+        block.left -= size;
+        return;
+    }
+    vmForgetGone(heap);
+    vmGone = it->first, vmGoneBlock = block;
+    vmBlocks.erase(it);
+}
 }  // namespace
 static GuestAddr vmAllocate(Call &c, uint32_t size, uint32_t alignment) {
     GuestAddr raw = c.heap.calloc(1, size + alignment);
     GuestAddr aligned = (raw + alignment - 1) & ~(alignment - 1);
     std::lock_guard guard(vmLock);
-    vmBlocks[aligned] = raw;
+    size = (size + 4095) & ~4095u;
+    vmBlocks[aligned] = {raw, size, size};
     return aligned;
 }
 B32_THUNK(_vm_allocate) {
     c.args.u32();
     GuestAddr out = c.args.ptr();
-    c.mem.write<uint32_t>(out, vmAllocate(c, c.args.u32()));
+    const uint32_t size = c.args.u32(), flags = c.args.u32();
+    if (const GuestAddr at = c.mem.read<uint32_t>(out) & ~4095u; !(flags & 1) && at) {  // no VM_FLAGS_ANYWHERE: at this address
+        std::lock_guard guard(vmLock);
+        const uint32_t whole = (size + 4095) & ~4095u;
+        if (vmGoneBlock.raw && at >= vmGone && uint64_t(at) + whole <= uint64_t(vmGone) + vmGoneBlock.size) {
+            std::memset(c.mem.ptr<char>(at), 0, whole);
+            vmBlocks[at] = {vmGoneBlock.raw, whole, whole};
+            vmGoneBlock = {};
+            c.mem.write<uint32_t>(out, at);
+            return c.ret(KERN_SUCCESS);
+        }
+        if (whole && (c.mem.isMapped(at) || c.mem.isMapped(at + whole - 1))) return c.ret(KERN_NO_SPACE);
+    }
+    c.mem.write<uint32_t>(out, vmAllocate(c, size));
     c.ret(KERN_SUCCESS);
 }
 // kern_return_t host_processor_info(host_t, processor_flavor_t, natural_t *processors, processor_info_array_t *, mach_msg_type_number_t *count): the host's figures
@@ -883,10 +926,7 @@ B32_THUNK(_map_fd) {
         ssize_t n = pread(fd, c.mem.ptr<char>(addr + done), size - done, off_t(offset) + done);
         if (n <= 0) {
             std::lock_guard guard(vmLock);
-            if (auto it = vmBlocks.find(addr); it != vmBlocks.end()) {
-                c.heap.free(it->second);
-                vmBlocks.erase(it);
-            }
+            vmGiveBack(c.heap, addr, 0xFFFFF000u);
             c.ret(KERN_FAILURE);
             return;
         }
@@ -897,12 +937,10 @@ B32_THUNK(_map_fd) {
 }
 B32_THUNK(_vm_deallocate) {
     c.args.u32();
-    GuestAddr addr = c.args.ptr();
+    const GuestAddr addr = c.args.ptr();
+    const uint32_t size = c.args.u32();
     std::lock_guard guard(vmLock);
-    if (auto it = vmBlocks.find(addr); it != vmBlocks.end()) {
-        c.heap.free(it->second);
-        vmBlocks.erase(it);
-    }
+    if (size) vmGiveBack(c.heap, addr, size);
     c.ret(KERN_SUCCESS);
 }
 B32_THUNK(_vm_protect) {

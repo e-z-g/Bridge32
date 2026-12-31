@@ -59,6 +59,7 @@ void ensureCarbonApplication();
 NSView *carbonViewForPort(GuestAddr port);
 // A view an OpenGL context draws in (aglSetDrawable): its window's QuickDraw pixels are not put on its layer.
 void markOpenGLView(NSView *view, bool drawing);
+void copyOffScreen();  // the current context's picture into the memory aglSetOffScreen gave it, if any
 // The pointer of a scripted test run (B32_CLICKS, appkit.mm): where it is on the screen, from the top left of the
 // main display, and whether its button is down. False when no script is running, for the real mouse.
 bool scriptedPointer(double &x, double &y, bool &down);
