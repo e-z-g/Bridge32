@@ -2171,7 +2171,7 @@ B32_THUNK(_GetGraphicsImporterForDataRef) {
         NSURL *url = text ? [NSURL URLWithString:text] : nil;
         if (url) data = [NSData dataWithContentsOfURL:url];
     } else if (refType == 'alis') {
-        std::string path = b32::appkit::movieDataRefPath(ref);
+        std::string path = b32::appkit::movieDataRefPath(c, ref);
         if (!path.empty()) data = [NSData dataWithContentsOfFile:@(path.c_str())];
     }
     if (!data) {
@@ -2369,16 +2369,9 @@ B32_THUNK(_GraphicsImportSetGWorld) {
     c.ret(0);
 }
 // ComponentResult GraphicsImportDraw(GraphicsImportComponent)
-// ComponentResult GraphicsImportGetAsPicture(GraphicsImportComponent, PicHandle *): a version 2 picture holding the
-// importer's file as a QuickTime image (opcode 0x8200), its ImageDescription naming the file's own type, as
-// QuickTime makes one of a compressed image; DrawPicture here draws such an image through ImageIO (Bug Defender).
-B32_THUNK(_GraphicsImportGetAsPicture) {
-    GuestAddr instance = c.args.ptr(), out = c.args.ptr();
-    std::lock_guard guard(importersLock);
-    Importer *imp = importerFor(instance);
-    if (!imp || !decode(*imp) || !out) return c.ret(uint32_t(-8960));  // codecErr
-    int w = int(CGImageGetWidth(imp->image)), h = int(CGImageGetHeight(imp->image));
-    NSData *file = imp->data;
+// A version 2 picture holding a picture file as a QuickTime image (opcode 0x8200), its ImageDescription naming the file's own type, as
+// QuickTime makes one of a compressed image. DrawPicture here draws such an image through ImageIO (Bug Defender).
+GuestAddr b32::appkit::pictureOfFile(Call &c, NSData *file, int w, int h) {
     const uint8_t *fb = static_cast<const uint8_t *>(file.bytes);
     uint32_t type = file.length > 4 && fb[0] == 0x89 && fb[1] == 'P' ? 'png '
                     : file.length > 2 && fb[0] == 0xFF && fb[1] == 0xD8 ? 'jpeg'
@@ -2417,7 +2410,15 @@ B32_THUNK(_GraphicsImportGetAsPicture) {
     GuestAddr master = c.heap.calloc(1, 4), block = c.heap.calloc(1, uint32_t(pict.size()));
     c.mem.copyIn(block, pict.data(), pict.size());
     c.mem.write<uint32_t>(master, block);
-    c.mem.write<uint32_t>(out, master);
+    return master;
+}
+// ComponentResult GraphicsImportGetAsPicture(GraphicsImportComponent, PicHandle *)
+B32_THUNK(_GraphicsImportGetAsPicture) {
+    GuestAddr instance = c.args.ptr(), out = c.args.ptr();
+    std::lock_guard guard(importersLock);
+    Importer *imp = importerFor(instance);
+    if (!imp || !decode(*imp) || !out) return c.ret(uint32_t(-8960));  // codecErr
+    c.mem.write<uint32_t>(out, b32::appkit::pictureOfFile(c, imp->data, int(CGImageGetWidth(imp->image)), int(CGImageGetHeight(imp->image))));
     c.ret(0);
 }
 B32_THUNK(_GraphicsImportDraw) {

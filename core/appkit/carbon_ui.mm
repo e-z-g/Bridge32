@@ -36,6 +36,31 @@ using namespace b32;
 using namespace b32::objc;
 
 namespace {
+// The value of a Carbon checkbox or radio button on an NSButton: 0 off, 1 on, 2 mixed, drawn as a dash (HIButtonViews.h).
+// AppKit takes the radio buttons in a view with the same action as a group, and setting one on sets the others off, in a program's
+// calls too. Carbon's are a group only in a radio group control, and JES Extensifier has two pairs side by side. Each button
+// has a selector of its own for the target's same method.
+void ownAction(NSButton *button) {
+    const char *name = button.action ? sel_getName(button.action) : "";
+    if (!*name || !std::strncmp(name, "b32_own_", 8) || !button.target) return;
+    Method method = class_getInstanceMethod(object_getClass(button.target), button.action);
+    if (!method) return;
+    static uint32_t next = 0;
+    const SEL own = sel_registerName(("b32_own_" + std::to_string(next++) + "_" + name).c_str());
+    class_addMethod(object_getClass(button.target), own, method_getImplementation(method), method_getTypeEncoding(method));
+    button.action = own;
+}
+void showValue(NSButton *button, int32_t value) {
+    ownAction(button);
+    button.allowsMixedState = value == 2;  // allowed only then, as a click switches between on and off
+    button.state = value == 2 ? NSControlStateValueMixed : value ? NSControlStateValueOn : NSControlStateValueOff;
+}
+int32_t shownValue(NSButton *button) {
+    return button.state == NSControlStateValueMixed ? 2 : button.state == NSControlStateValueOn;
+}
+}  // namespace
+
+namespace {
 
 Bridge &bridge(Call &c) { return c.rt.bridge(); }
 id object(Call &c) { return bridge(c).toHost(c.args.ptr()); }
@@ -1055,7 +1080,7 @@ NSView *simpleNibView(Call &c, NSXMLElement *e, NSString *cls, NSRect frame, NSS
             [button setButtonType:NSButtonTypePushOnPushOff];
         }
         button.frame = frame;
-        button.state = control->value ? NSControlStateValueOn : NSControlStateValueOff;
+        showValue(button, control->value);
         return button;
     }
     if ([cls isEqualToString:@"IBCarbonChasingArrows"]) {
@@ -1178,7 +1203,7 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
         if (childText(e, @"initialState")) control->value = [childText(e, @"initialState") intValue] != 0;
         NSButton *box = [NSButton checkboxWithTitle:title ?: @"" target:responder() action:@selector(fire:)];
         box.frame = frame;
-        box.state = control->value ? NSControlStateValueOn : NSControlStateValueOff;
+        showValue(box, control->value);
         view = box;
     } else if ([cls isEqualToString:@"IBCarbonStaticText"]) {
         // AppKit keeps 2 points clear at each side of a label's text, and Carbon none: "KB" in 16 points was "K".
@@ -5638,7 +5663,7 @@ B32_THUNK(_IsWindowContainedInGroup) { c.ret(0); }
 namespace {
 void refreshValue(CControl *control) {
     switch (control->kind) {
-    case Kind::CheckBox: control->value = ((NSButton *)control->view).state == NSControlStateValueOn; break;
+    case Kind::CheckBox: control->value = shownValue((NSButton *)control->view); break;
     case Kind::Popup: control->value = int32_t(((NSPopUpButton *)control->view).indexOfSelectedItem) + 1; break;
     case Kind::Tabs: control->value = int32_t(tabsOf(control).selectedSegment) + 1; break;
     case Kind::Arrows: control->value = ((NSStepper *)control->view).intValue; break;
@@ -5669,7 +5694,7 @@ void placeThumb(CControl *control) {
 }
 void applyValue(CControl *control) {
     switch (control->kind) {
-    case Kind::CheckBox: ((NSButton *)control->view).state = control->value ? NSControlStateValueOn : NSControlStateValueOff; break;
+    case Kind::CheckBox: showValue((NSButton *)control->view, control->value); break;
     case Kind::Popup:
         if (control->value >= 1 && control->value <= NSInteger(((NSPopUpButton *)control->view).numberOfItems))
             [(NSPopUpButton *)control->view selectItemAtIndex:control->value - 1];
@@ -6912,11 +6937,14 @@ B32_THUNK(_SetControlData) {
         }
     }
     constexpr uint32_t kCFStringTag = fourCC("cfst"), kTextTag = fourCC("text"), kUserPaneDraw = fourCC("draw");
-    if (control && [control->view isKindOfClass:[NSTextField class]]) {
+    // A text field's text, or an HITextView's, as GetControlData gives it (the summary of settings in JES Extensifier's drawer).
+    if (control && ([control->view isKindOfClass:[NSTextField class]] || [control->view isKindOfClass:[NSTextView class]])) {
         NSString *text = nil;
         if (plainTextTag(tag) == kCFStringTag) text = bridge(c).toHost(c.mem.read<uint32_t>(data));
         else if (plainTextTag(tag) == kTextTag) text = [[[NSString alloc] initWithBytes:c.mem.ptr<char>(data) length:size encoding:NSMacOSRomanStringEncoding] autorelease];
-        if (text) ((NSTextField *)control->view).stringValue = text;
+        id view = control->view;
+        if (text && [view isKindOfClass:[NSTextField class]]) ((NSTextField *)view).stringValue = text;
+        else if (text) runOnMainThread(^{ ((NSTextView *)view).string = text; });
     }
     if (control && data && tag == fourCC("date") && size >= 28 && [control->view isKindOfClass:NSDatePicker.class])
         if (NSDate *date = readLongDate(c, data)) runOnMainThread(^{ ((NSDatePicker *)control->view).dateValue = date; });
@@ -13650,7 +13678,7 @@ uint32_t b32::appkit::carbonControlFromResource(Call &c, GuestAddr window, int t
             NSButton *button = radio ? [NSButton radioButtonWithTitle:title target:responder() action:@selector(fire:)]
                                      : [NSButton checkboxWithTitle:title target:responder() action:@selector(fire:)];
             button.frame = frame;
-            button.state = value ? NSControlStateValueOn : NSControlStateValueOff;
+            showValue(button, value);
             return button;
         });
         control->value = value ? 1 : 0;
@@ -13770,7 +13798,7 @@ void createToggle(Call &c, bool radio) {
         NSButton *button = radio ? [NSButton radioButtonWithTitle:title target:responder() action:@selector(fire:)]
                                  : [NSButton checkboxWithTitle:title target:responder() action:@selector(fire:)];
         button.frame = frame;
-        button.state = value ? NSControlStateValueOn : NSControlStateValueOff;
+        showValue(button, value);
         return button;
     });
     control->value = value ? 1 : 0;
@@ -13814,7 +13842,7 @@ B32_THUNK(_CreateDisclosureTriangleControl) {
         button.bezelStyle = NSBezelStyleDisclosure;
         [button setButtonType:NSButtonTypePushOnPushOff];
         button.frame = frame;
-        button.state = value ? NSControlStateValueOn : NSControlStateValueOff;
+        showValue(button, value);
         return button;
     });
     control->value = value ? 1 : 0;

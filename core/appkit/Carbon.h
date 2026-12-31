@@ -105,11 +105,16 @@ void announceKeyWindowsOnce();
 GuestAddr windowRefForCocoaWindow(Runtime &rt, NSWindow *window);
 // A new Memory Manager handle of `size` zeroed bytes (carbon_files.mm).
 GuestAddr newHandleOfSize(Call &c, uint32_t size);
+#ifdef __OBJC__
+GuestAddr pictureOfFile(Call &c, NSData *file, int width, int height);  // a PicHandle of a PNG, JPEG, GIF or TIFF file's image
+#endif
 // The file of a data reference of type 'alis' that QTNewDataReferenceFromFSRef or
 // QTNewDataReferenceFromFullPathCFString made, or "" for any other handle (movies.mm).
-std::string movieDataRefPath(GuestAddr dataRef);
+std::string movieDataRefPath(Call &c, GuestAddr dataRef);
+std::string aliasHandlePath(Call &c, GuestAddr handle);
 // A Memory Manager handle resized to `size` bytes, its contents kept and any new bytes zeroed (carbon_files.mm).
 void setHandleSize(Call &c, GuestAddr master, uint32_t size);
+uint32_t handleSizeOf(Call &c, GuestAddr master);
 #ifdef __OBJC__
 NSTextView *hiTextView(GuestAddr object);  // the text view of an HITextView's TXNObject, or nil (carbon_ui.mm)
 NSImage *iconPicture(Call &c, GuestAddr cicon);  // a CIconHandle's picture (qddraw.mm)

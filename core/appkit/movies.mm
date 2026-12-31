@@ -563,10 +563,12 @@ void newPathDataRef(Call &c, const char *utf8, GuestAddr out, GuestAddr type) {
     c.ret(0);
 }
 }  // namespace
-std::string b32::appkit::movieDataRefPath(GuestAddr dataRef) {
-    std::lock_guard guard(moviesLock);
-    auto it = dataRefs.find(dataRef);
-    return it != dataRefs.end() ? it->second : std::string();
+std::string b32::appkit::movieDataRefPath(Call &c, GuestAddr dataRef) {
+    {
+        std::lock_guard guard(moviesLock);
+        if (auto it = dataRefs.find(dataRef); it != dataRefs.end()) return it->second;
+    }
+    return b32::appkit::aliasHandlePath(c, dataRef);  // an alias that the program made (JES Extensifier, with FSNewAlias)
 }
 // OSErr NewMovieFromDataRef(Movie *, short flags, short *id, Handle dataRef, OSType dataRefType): a path's
 // data reference from the call above, picture and all.
@@ -575,11 +577,7 @@ B32_THUNK(_NewMovieFromDataRef) {
     c.args.u32();
     GuestAddr id = c.args.ptr();
     GuestAddr handle = c.args.ptr();
-    std::string path;
-    {
-        std::lock_guard guard(moviesLock);
-        if (auto it = dataRefs.find(handle); it != dataRefs.end()) path = it->second;
-    }
+    const std::string path = b32::appkit::movieDataRefPath(c, handle);
     if (id) c.mem.write<int16_t>(id, 0);
     GuestAddr movie = 0;
     int32_t status = path.empty() ? kFnfErr : openMovie(c.heap, path, true, &movie, "NewMovieFromDataRef");
@@ -865,7 +863,8 @@ B32_THUNK(_GetTrackDuration) {
 // OSErr GetCodecInfo(CodecInfo *, CodecType, CodecComponent). The codes are MacErrors.h's.
 B32_THUNK(_GetMediaHandler) { c.ret(0); }
 // The property calls of movies, components and image descriptions: kQTPropertyNotSupportedErr for each.
-B32_THUNK(_QTGetMovieProperty) { c.ret(uint32_t(-2195)); }
+static void thunk__QTGetTrackProperty(Call &c);
+B32_THUNK(_QTGetMovieProperty) { thunk__QTGetTrackProperty(c); }  // the same one answer (JES Extensifier)
 B32_THUNK(_QTGetMoviePropertyInfo) { c.ret(uint32_t(-2195)); }
 B32_THUNK(_QTGetComponentProperty) { c.ret(uint32_t(-2195)); }
 B32_THUNK(_QTGetComponentPropertyInfo) { c.ret(uint32_t(-2195)); }
@@ -1776,6 +1775,32 @@ B32_THUNK(_GetTrackMatrix) {
     writeMatrix(c, c.args.ptr(), 1, 1, 0, 0);
 }
 B32_THUNK(_SetTrackMatrix) {}
+// RgnHandle GetTrackClipRgn(Track): none, as no track is clipped here. RgnHandle GetTrackMovieBoundsRgn(Track): where the track's picture is
+// in the movie, a region for the program to dispose of.
+B32_THUNK(_GetTrackClipRgn) { c.ret(0); }
+B32_THUNK(_GetTrackMovieBoundsRgn) {
+    const GuestAddr track = c.args.ptr();
+    MoviePicture *p = track > 8 ? pictureOf(track - 8) : nullptr;
+    const std::vector<uint8_t> record = b32::appkit::rectRegionRecord(0, 0, p ? p->height : 0, p ? p->width : 0);
+    const GuestAddr handle = b32::appkit::newHandleOfSize(c, uint32_t(record.size())), region = c.mem.read<uint32_t>(handle);
+    for (uint32_t i = 0; i + 1 < record.size(); i += 2) c.mem.write<uint16_t>(region + i, uint16_t(record[i] << 8 | record[i + 1]));
+    c.ret(handle);
+}
+// OSErr CanQuickTimeOpenDataRef(Handle, OSType, Boolean *asPicture, Boolean *asMovie, Boolean *preferPicture, UInt32 flags): by the file's
+// type, as its name and contents give it.
+B32_THUNK(_CanQuickTimeOpenDataRef) {
+    const std::string path = b32::appkit::movieDataRefPath(c, c.args.ptr());
+    c.args.u32();
+    const GuestAddr picture = c.args.ptr(), movie = c.args.ptr(), prefer = c.args.ptr();
+    if (path.empty()) return c.ret(uint32_t(int32_t(kFnfErr)));
+    NSString *type = [NSWorkspace.sharedWorkspace typeOfFile:@(path.c_str()) error:nil];
+    const bool isPicture = type && [NSWorkspace.sharedWorkspace type:type conformsToType:@"public.image"];
+    const bool isMovie = type && [NSWorkspace.sharedWorkspace type:type conformsToType:@"public.audiovisual-content"];
+    if (picture) c.mem.write<uint8_t>(picture, isPicture);
+    if (movie) c.mem.write<uint8_t>(movie, isMovie);
+    if (prefer) c.mem.write<uint8_t>(prefer, isPicture && !isMovie);
+    c.ret(0);
+}
 // void GetTrackDimensions(Track, Fixed *width, Fixed *height)
 B32_THUNK(_GetTrackDimensions) {
     const GuestAddr track = c.args.ptr(), width = c.args.ptr(), height = c.args.ptr();
@@ -1823,6 +1848,36 @@ B32_THUNK(_SetMovieProgressProc) {}
 B32_THUNK(_HasMovieChanged) { c.ret(0); }
 B32_THUNK(_ClearMovieChanged) {}
 B32_THUNK(_GetMoviePosterTime) { c.ret(0); }
+// PicHandle GetMoviePict(Movie, TimeValue), GetMoviePosterPict(Movie), GetTrackPict(Track, TimeValue): a frame as a picture for the program
+// to dispose of, 0 for a movie with none. The poster is the first frame here.
+namespace {
+GuestAddr framePict(Call &c, GuestAddr movie, double seconds) {
+    const std::string path = b32::appkit::movieSourcePath(movie);
+    if (path.empty()) return 0;
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@(path.c_str())] options:nil];
+    AVAssetImageGenerator *frames = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+    frames.appliesPreferredTrackTransform = YES;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CGImageRef frame = [frames copyCGImageAtTime:CMTimeMakeWithSeconds(seconds, 60000) actualTime:nullptr error:nil];
+#pragma clang diagnostic pop
+    if (!frame) return 0;
+    NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc] initWithCGImage:frame] autorelease];
+    NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    const GuestAddr picture = png ? b32::appkit::pictureOfFile(c, png, int(CGImageGetWidth(frame)), int(CGImageGetHeight(frame))) : 0;
+    CGImageRelease(frame);
+    return picture;
+}
+}  // namespace
+B32_THUNK(_GetMoviePosterPict) { c.ret(framePict(c, c.args.ptr(), 0)); }
+B32_THUNK(_GetMoviePict) {
+    const GuestAddr movie = c.args.ptr();
+    c.ret(framePict(c, movie, c.args.i32() / kTimeScale));
+}
+B32_THUNK(_GetTrackPict) {
+    const GuestAddr track = c.args.ptr();
+    c.ret(track > 8 ? framePict(c, track - 8, c.args.i32() / kTimeScale) : 0);
+}
 B32_THUNK(_SetMoviePosterTime) {}
 B32_THUNK(_SetMovieActiveSegment) {}
 B32_THUNK(_SetMovieSelection) {}
@@ -1871,8 +1926,6 @@ B32_THUNK(_GoToEndOfMovie) {
     setMovieTime(movie, durationOf(movie));
 }
 
-// void GetMediaSampleDescription(Media, long index, SampleDescriptionHandle): the handle stays empty, and OSStatus
-// ICMImageDescriptionGetProperty(ImageDescriptionHandle, class, ID, size, void *, ByteCount *) then has no property to give.
 // void GetMediaSampleDescription(Media, long index, SampleDescriptionHandle): a picture's ImageDescription (ImageCompression.h, 86 bytes):
 // the size 0, the codec 4, the version 16, the vendor 20, the qualities 24 and 28, the width 32 and height 34, 72 dpi as Fixed 36 and 40,
 // the frame count 48, the codec's name (Str31) 50, the depth 82 and the color table 84.
@@ -1887,7 +1940,7 @@ B32_THUNK(_GetMediaSampleDescription) {
     CMFormatDescriptionRef format = (CMFormatDescriptionRef)track.formatDescriptions.firstObject;
     const CGSize natural = track.naturalSize;
 #pragma clang diagnostic pop
-    if (!format) return;
+    if (!format || b32::appkit::writeImageDescription(c, format, handle)) return;
     const CMVideoDimensions coded = CMVideoFormatDescriptionGetDimensions(format);
     const FourCharCode codec = CMFormatDescriptionGetMediaSubType(format);
     b32::appkit::setHandleSize(c, handle, 86);
@@ -1901,11 +1954,6 @@ B32_THUNK(_GetMediaSampleDescription) {
     const char *name = codec == 'avc1' ? "H.264" : codec == 'mp4v' ? "MPEG-4 Video" : codec == 'jpeg' ? "Photo - JPEG" : "";
     c.mem.write<uint8_t>(d + 50, uint8_t(std::strlen(name))), c.mem.copyIn(d + 51, name, std::strlen(name));
     c.mem.write<int16_t>(d + 82, 24), c.mem.write<int16_t>(d + 84, -1);
-}
-B32_THUNK(_ICMImageDescriptionGetProperty) {
-    for (int i = 0; i < 5; i++) c.args.u32();
-    if (GuestAddr used = c.args.ptr()) c.mem.write<uint32_t>(used, 0);
-    c.ret(uint32_t(int32_t(-2195)));  // kQTPropertyNotSupportedErr
 }
 B32_THUNK(_SetMovieBox) {
     GuestAddr movie = c.args.ptr();
@@ -3091,9 +3139,18 @@ B32_THUNK(_MovieAudioExtractionFillBuffer) {
     if (flags) c.mem.write<uint32_t>(flags, frames < wanted ? 1 : 0);  // kQTMovieAudioExtractionComplete
     c.ret(uint32_t(status));
 }
-// OSErr QTGetTrackPropertyInfo, QTGetTrackProperty, QTSetTrackProperty(Track, class, id, ...): a track has none of them here.
+// OSErr QTGetTrackPropertyInfo, QTGetTrackProperty, QTSetTrackProperty(Track, class, id, ...): of a track's properties only whether it has
+// aperture mode dimensions ('visu' 'hamd', a Boolean) has an answer, which is no. A file's own ('tapt') are not read here.
 B32_THUNK(_QTGetTrackPropertyInfo) { c.ret(kNoSuchProperty); }
-B32_THUNK(_QTGetTrackProperty) { c.ret(kNoSuchProperty); }
+B32_THUNK(_QTGetTrackProperty) {
+    c.args.ptr();
+    const uint32_t kind = c.args.u32(), id = c.args.u32(), room = c.args.u32();
+    const GuestAddr out = c.args.ptr(), used = c.args.ptr();
+    if (kind != 'visu' || id != 'hamd' || !out || room < 1) return c.ret(kNoSuchProperty);
+    c.mem.write<uint8_t>(out, 0);
+    if (used) c.mem.write<uint32_t>(used, 1);
+    c.ret(0);
+}
 B32_THUNK(_QTSetTrackProperty) { c.ret(kNoSuchProperty); }
 // QTSoundDescriptionGetProperty(SoundDescriptionHandle, ...) and its Info: no track has a sound description here (GetMediaSampleDescription).
 B32_THUNK(_QTSoundDescriptionGetProperty) { c.ret(kNoSuchProperty); }

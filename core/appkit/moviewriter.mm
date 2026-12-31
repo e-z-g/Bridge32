@@ -509,7 +509,7 @@ B32_THUNK(_CreateMovieFile) {
 }
 // OSErr CreateMovieStorage(Handle dataRef, OSType, OSType creator, ScriptCode, long flags, DataHandler *, Movie *): the data handler is the movie.
 B32_THUNK(_CreateMovieStorage) {
-    const std::string path = b32::appkit::movieDataRefPath(c.args.ptr());
+    const std::string path = b32::appkit::movieDataRefPath(c, c.args.ptr());
     c.args.u32(), c.args.u32(), c.args.u32();
     const uint32_t flags = c.args.u32();
     const GuestAddr handlerOut = c.args.ptr(), out = c.args.ptr();

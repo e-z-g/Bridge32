@@ -3508,14 +3508,9 @@ B32_THUNK(_TempDisposeHandle) {
     c.args.ptr();
     if (GuestAddr error = c.args.ptr()) c.mem.write<int16_t>(error, 0);
 }
-B32_THUNK(_GetHandleSize) {
-    GuestAddr master = c.args.ptr();
-    c.ret(master ? blockSize(c, c.mem.read<uint32_t>(master)) : 0);
-}
-B32_THUNK(_InlineGetHandleSize) {
-    GuestAddr master = c.args.ptr();
-    c.ret(master ? blockSize(c, c.mem.read<uint32_t>(master)) : 0);
-}
+uint32_t b32::appkit::handleSizeOf(Call &c, GuestAddr master) { return master ? uint32_t(blockSize(c, c.mem.read<uint32_t>(master))) : 0; }
+B32_THUNK(_GetHandleSize) { c.ret(b32::appkit::handleSizeOf(c, c.args.ptr())); }
+B32_THUNK(_InlineGetHandleSize) { c.ret(b32::appkit::handleSizeOf(c, c.args.ptr())); }
 // void SetHandleSize(Handle, Size): the bytes kept up to the smaller size, the rest zeroed, in a new block.
 B32_THUNK(_SetHandleSize) {
     GuestAddr master = c.args.ptr();
@@ -3983,16 +3978,28 @@ B32_THUNK(_NewAliasMinimal) {
     newAlias(c, path, out);
     c.ret(0);
 }
+// The file that an alias handle leads to, or "" (a movie's data reference of type 'alis').
+std::string b32::appkit::aliasHandlePath(Call &c, GuestAddr handle) {
+    const GuestAddr alias = handle ? c.mem.read<uint32_t>(handle) : 0;
+    // Version 2, the one that newAlias writes: a QTNewDataReference handle has a path's text.
+    if (!alias || c.mem.read<uint8_t>(alias + 6) != 0 || c.mem.read<uint8_t>(alias + 7) != 2) return "";
+    return resolveAliasPath(c, "", alias);
+}
+// OSErr GetAliasInfo(AliasHandle, AliasInfoType index, Str63): asiAliasName 0 the target's name, 1 and up its folders' names from the
+// inside out to the volume's and then "", asiVolumeName -1, and the server's and the zone's, -2 and -3, "" here (Aliases.h).
 B32_THUNK(_GetAliasInfo) {
     const GuestAddr alias = c.args.ptr();
     int index = int16_t(c.args.u32());
     const GuestAddr out = c.args.ptr();
-    std::string path = resolveAliasPath(c, "", alias);
+    std::string path = b32::appkit::aliasHandlePath(c, alias);
+    if (path.empty()) return c.ret(uint32_t(kFnfErr));
+    const bool mounted = path.rfind("/Volumes/", 0) == 0;
+    const std::string root = mounted ? path.substr(0, path.find('/', 9)) : "/";
+    const std::string volume = mounted ? root.substr(9) : [NSFileManager.defaultManager displayNameAtPath:@"/"].UTF8String;
     std::string name;
-    if (index == -3) name = path.rfind("/Volumes/", 0) == 0 ? path.substr(9, path.find('/', 9) - 9) : "Macintosh HD";
-    for (; index > 0 && path.size() > 1; index--) path = parentOf(path);
-    if (index == 0) name = path.substr(path.find_last_of('/') + 1);
-    if (name.empty()) return c.ret(uint32_t(kParamErr));
+    if (index == -1) name = volume;
+    for (; index > 0 && path != root; index--) path = parentOf(path);
+    if (index == 0) name = path == root ? volume : path.substr(path.find_last_of('/') + 1);
     if (out) {
         NSData *roman = [@(name.c_str()) dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
         const uint32_t length = uint32_t(std::min<NSUInteger>(roman.length, 63));

@@ -3,6 +3,7 @@
 
 #include "core/thunks/Thunks.h"
 
+#include <CoreMedia/CMFormatDescription.h>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -19,6 +20,7 @@ GuestAddr writtenMovieOf(GuestAddr track);
 uint32_t writtenMediaType(GuestAddr track);
 void writtenDimensions(GuestAddr track, int32_t &width, int32_t &height);  // Fixed
 void setWrittenDimensions(GuestAddr track, int32_t width, int32_t height);
+bool writeImageDescription(Call &c, CMFormatDescriptionRef format, GuestAddr handle);  // imagedescription.mm
 GuestAddr newWrittenMovie(Call &c);  // NewMovie, with no file yet
 bool disposeWrittenMovie(Call &c, GuestAddr movie);
 // A sample for a written media: AddMediaSample2's. `when` is its decode time.
