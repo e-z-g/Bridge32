@@ -272,21 +272,90 @@ B32_THUNK(_DragGrayRgn) {
     if (axis == 2) dh = 0;
     c.ret(uint32_t(uint16_t(dv)) << 16 | uint16_t(dh));
 }
-// Boolean GetColor(Point where, ConstStr255Param prompt, const RGBColor *in, RGBColor *out): the system's Colors panel, and the color it has when it closes.
+// The system's Colors panel as the Color Picker showed it, in front of everything until its OK or Cancel button (or its close box, which is Cancel's).
+@interface B32ColorChooser : NSObject {
+@public
+    BOOL chosen;
+    void (^changed)(NSColor *);
+}
+@end
+@implementation B32ColorChooser
+- (void)ok:(id)sender { chosen = YES, [NSApp stopModal]; }
+- (void)cancel:(id)sender { [NSApp stopModal]; }
+- (void)closed:(NSNotification *)note { [NSApp stopModal]; }
+- (void)colorChanged:(NSNotification *)note { if (changed) changed(((NSColorPanel *)note.object).color); }
+@end
+namespace {
+// The color chosen as three parts of 65535, from the ones given. False for Cancel. `follow` has each color on the way.
+bool chooseColor(uint16_t (&parts)[3], void (^follow)(const uint16_t *)) {
+    auto split = [](NSColor *color, uint16_t *out) {
+        NSColor *rgb = [color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+        const double v[3] = {rgb.redComponent, rgb.greenComponent, rgb.blueComponent};
+        for (int i = 0; i < 3; i++) out[i] = uint16_t(std::lround(std::clamp(v[i], 0.0, 1.0) * 65535));
+    };
+    NSColorPanel *panel = NSColorPanel.sharedColorPanel;
+    B32ColorChooser *chooser = [[B32ColorChooser new] autorelease];
+    NSView *row = [[[NSView alloc] initWithFrame:NSMakeRect(0, 0, 220, 40)] autorelease];
+    NSButton *ok = [NSButton buttonWithTitle:@"OK" target:chooser action:@selector(ok:)], *cancel = [NSButton buttonWithTitle:@"Cancel" target:chooser action:@selector(cancel:)];
+    ok.frame = NSMakeRect(124, 6, 90, 28), cancel.frame = NSMakeRect(30, 6, 90, 28);
+    ok.keyEquivalent = @"\r", cancel.keyEquivalent = @"\e";
+    ok.autoresizingMask = cancel.autoresizingMask = NSViewMinXMargin;
+    row.autoresizingMask = NSViewWidthSizable;
+    [row addSubview:cancel];
+    [row addSubview:ok];
+    panel.showsAlpha = NO;
+    panel.color = [NSColor colorWithSRGBRed:parts[0] / 65535.0 green:parts[1] / 65535.0 blue:parts[2] / 65535.0 alpha:1];
+    panel.accessoryView = row;
+    if (follow)
+        chooser->changed = ^(NSColor *color) {
+            uint16_t now[3];
+            split(color, now);
+            follow(now);
+        };
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserver:chooser selector:@selector(closed:) name:NSWindowWillCloseNotification object:panel];
+    [center addObserver:chooser selector:@selector(colorChanged:) name:NSColorPanelColorDidChangeNotification object:panel];
+    [NSApp runModalForWindow:panel];
+    [center removeObserver:chooser];
+    if (chooser->chosen) split(panel.color, parts);
+    [panel orderOut:nil];
+    panel.accessoryView = nil;
+    return chooser->chosen;
+}
+}  // namespace
+// Boolean GetColor(Point where, ConstStr255Param prompt, const RGBColor *in, RGBColor *out).
 B32_THUNK(_GetColor) {
     c.args.u32(), c.args.ptr();
     const GuestAddr in = c.args.ptr(), out = c.args.ptr();
-    NSColorPanel *panel = NSColorPanel.sharedColorPanel;
-    auto part = [&](uint32_t i) { return in ? c.mem.read<uint16_t>(in + i * 2) / 65535.0 : 0.0; };
-    panel.color = [NSColor colorWithSRGBRed:part(0) green:part(1) blue:part(2) alpha:1];
-    id closed = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification object:panel queue:nil usingBlock:^(NSNotification *) { [NSApp stopModal]; }];
-    [NSApp runModalForWindow:panel];
-    [NSNotificationCenter.defaultCenter removeObserver:closed];
-    NSColor *color = [panel.color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
-    if (!out || !color) return c.ret(0);
-    const double parts[3] = {color.redComponent, color.greenComponent, color.blueComponent};
-    for (uint32_t i = 0; i < 3; i++) c.mem.write<uint16_t>(out + i * 2, uint16_t(std::lround(std::clamp(parts[i], 0.0, 1.0) * 65535)));
+    uint16_t parts[3] = {};
+    for (uint32_t i = 0; in && i < 3; i++) parts[i] = c.mem.read<uint16_t>(in + i * 2);
+    if (!chooseColor(parts, nil)) return c.ret(0);
+    for (uint32_t i = 0; out && i < 3; i++) c.mem.write<uint16_t>(out + i * 2, parts[i]);
     c.ret(1);
+}
+// OSStatus NPickColor(NColorPickerInfo *): theColor (a profile, 0 here, and the color at 4) in and out, the colorProc at 34 with its data at 38 for each color on the way, and
+// newColorChosen at 310 (ColorPicker.h under pack(2), 312 bytes). Runtime Revolution's color dialog (SeeColors).
+B32_THUNK(_NewNColorChangedUPP) { c.ret(c.args.ptr()); }
+B32_THUNK(_DisposeNColorChangedUPP) {}
+B32_THUNK(_NPickColor) {
+    const GuestAddr info = c.args.ptr();
+    if (!info) return c.ret(uint32_t(-50));
+    uint16_t parts[3];
+    for (uint32_t i = 0; i < 3; i++) parts[i] = c.mem.read<uint16_t>(info + 4 + i * 2);
+    const GuestAddr proc = c.mem.read<uint32_t>(info + 34), data = c.mem.read<uint32_t>(info + 38);
+    const GuestAddr color = proc ? c.heap.calloc(1, 12) : 0;
+    GuestMemory *mem = &c.mem;
+    void (^follow)(const uint16_t *) = ^(const uint16_t *now) {
+        for (uint32_t i = 0; i < 3; i++) mem->write<uint16_t>(color + 4 + i * 2, now[i]);
+        Runtime::threadCpu().call(proc, {data, color});
+    };
+    if (!proc) follow = nil;
+    const bool chosen = chooseColor(parts, follow);
+    if (color) c.heap.free(color);
+    if (chosen)
+        for (uint32_t i = 0; i < 3; i++) c.mem.write<uint16_t>(info + 4 + i * 2, parts[i]);
+    c.mem.write<uint8_t>(info + 310, chosen ? 1 : 0);
+    c.ret(0);
 }
 // OSStatus CreateEditTextControl(WindowRef, const Rect *, CFStringRef, Boolean isPassword, Boolean useInlineInput, const ControlFontStyleRec *, ControlRef *).
 B32_THUNK(_CreateEditTextControl) {

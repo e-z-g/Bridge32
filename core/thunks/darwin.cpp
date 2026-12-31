@@ -161,6 +161,24 @@ B32_THUNK(_NSCreateObjectFileImageFromMemory) {
     GuestAddr address = c.args.ptr();
     uint32_t size = c.args.u32();
     GuestAddr out = c.args.ptr();
+    // A universal image (big-endian fat_header and fat_arch records, fat.h) has a part for each processor: the one for the guest's. SuperCard's externals are universal bundles.
+    auto big = [&](uint32_t at) {
+        const uint8_t *b = c.mem.ptr<uint8_t>(address + at);
+        return uint32_t(b[0]) << 24 | uint32_t(b[1]) << 16 | uint32_t(b[2]) << 8 | b[3];
+    };
+    if (size >= 8 && big(0) == 0xcafebabe) {
+#if defined(B32_GUEST_BIG_ENDIAN)
+        constexpr uint32_t kProcessor = 18;  // CPU_TYPE_POWERPC
+#else
+        constexpr uint32_t kProcessor = 7;  // CPU_TYPE_X86
+#endif
+        for (uint32_t i = 0, count = big(4); i < count && 28 + uint64_t(i) * 20 <= size; i++) {
+            const uint32_t record = 8 + i * 20, offset = big(record + 8), length = big(record + 12);
+            if (big(record) != kProcessor || uint64_t(offset) + length > size) continue;
+            address += offset, size = length;
+            break;
+        }
+    }
     if (size < 4 || c.mem.read<uint32_t>(address) != 0xfeedface) return c.ret(2);  // NSObjectFileImageInappropriateFile
     const uint8_t *bytes = c.mem.ptr<uint8_t>(address);
     uint64_t sum = 1469598103934665603ull;  // FNV-1a

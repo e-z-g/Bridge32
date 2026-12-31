@@ -105,6 +105,8 @@ public:
     // either a pointer (the address plus `addend`) or, with `jump`, an i386 jump table entry. Whoever
     // listens can bind the place again when a better answer for the symbol turns up.
     std::function<void(const std::string &symbol, GuestAddr target, GuestAddr where, int64_t addend, bool jump)> onImport;
+    // Whether the address found for a symbol is only a stand-in, with nothing behind it.
+    std::function<bool(const std::string &symbol, GuestAddr target)> unserved;
 
     // Called for a weak definition (N_WEAK_DEF: C++ type_info, vtables, inline functions, template instantiations)
     // that the image binds a reference to, with the image's address for it: answers the address every image is to

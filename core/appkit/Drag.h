@@ -15,6 +15,7 @@ b32::GuestAddr dragControlAt(b32::GuestAddr window, double h, double v, const st
 b32::GuestAddr dragControlWindow(b32::GuestAddr control);
 // A kEventClassControl drag event (18 to 21) sent to a control's handlers. `accepts` is its kEventParamControlWouldAcceptDrop.
 int32_t sendDragToControl(uint32_t kind, b32::GuestAddr control, b32::GuestAddr drag, bool &accepts);
+bool dataBrowserDrop(b32::GuestAddr window, double h, double v, b32::GuestAddr drag);  // offered to a Data Browser there (databrowser.mm)
 NSPoint dragPointer();
 NSPoint dragPoint(NSPoint cocoa);  // from a point of the screen as Cocoa counts it
 NSPoint dragScreenPoint(NSPoint guest);  // and back

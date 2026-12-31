@@ -622,6 +622,15 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
             uint32_t ordinal = GET_LIBRARY_ORDINAL(sym.n_desc);
             if (ordinal >= 1 && ordinal <= image.dylibs.size()) ordinalOf.emplace(symbolName(i), ordinal);
         }
+    // The names imported weakly (N_WEAK_REF): null where nothing defines them, and a program tests that before a call. SuperLab's plug-in for a license server
+    // compares three functions of KeyAccess.framework with null, and called one that no library here has.
+    std::unordered_set<std::string> weakReferences;
+    if (unserved)
+        for (uint32_t i = 0; i < symtab.nsyms; i++) {
+            struct nlist sym;
+            sym = fetch<decltype(sym)>(slice + symtab.symoff + i * sizeof sym);
+            if (!(sym.n_type & N_STAB) && (sym.n_type & N_TYPE) == N_UNDF && (sym.n_type & N_EXT) && !sym.n_value && (sym.n_desc & N_WEAK_REF)) weakReferences.insert(symbolName(i));
+        }
     auto targetOf = [&](const std::string &symbol) {
         auto own = defined.find(symbol);
         if (own == defined.end()) {
@@ -636,9 +645,10 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
     auto noteImport = [&](const std::string &symbol, GuestAddr target, GuestAddr where, int64_t addend, bool jump) {
         if (onImport && !defined.count(symbol)) onImport(symbol, target, where, addend, jump);
     };
-    auto bind = [&](GuestAddr where, const std::string &symbol, int64_t addend) {
+    auto bind = [&](GuestAddr where, const std::string &symbol, int64_t addend, bool lazy = false) {
         GuestAddr target = targetOf(symbol);
-        mem_.write<uint32_t>(where, uint32_t(target + addend));
+        const bool absent = !lazy && weakReferences.count(symbol) && unserved(symbol, target);
+        mem_.write<uint32_t>(where, absent ? 0 : uint32_t(target + addend));
         noteImport(symbol, target, where, addend, false);
         image.bindCount++;
     };
@@ -716,7 +726,7 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
                             mem_.write<uint32_t>(where, (sym.n_value + slide) | (sym.n_desc & N_ARM_THUMB_DEF ? 1u : 0u));
                         continue;
                     }
-                    bind(sect.addr + slide + k * 4, symbolName(indirect), 0);
+                    bind(sect.addr + slide + k * 4, symbolName(indirect), 0, type == S_LAZY_SYMBOL_POINTERS);
                 }
             }
         }
@@ -761,7 +771,7 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
     }
 
     // LC_DYLD_INFO bind and lazy-bind opcodes (iOS 4+).
-    auto runBindOpcodes = [&](uint32_t offset, uint32_t size) {
+    auto runBindOpcodes = [&](uint32_t offset, uint32_t size, bool lazy) {
         const uint8_t *p = slice + offset, *end = p + size;
         std::string symbol;
         int64_t addend = 0;
@@ -788,15 +798,15 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
                 break;
             case BIND_OPCODE_ADD_ADDR_ULEB: segOffset += readUleb(p, end); break;
             case BIND_OPCODE_DO_BIND:
-                bind(address(), symbol, addend);
+                bind(address(), symbol, addend, lazy);
                 segOffset += 4;
                 break;
             case BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB:
-                bind(address(), symbol, addend);
+                bind(address(), symbol, addend, lazy);
                 segOffset += 4 + readUleb(p, end);
                 break;
             case BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED:
-                bind(address(), symbol, addend);
+                bind(address(), symbol, addend, lazy);
                 segOffset += 4 + imm * 4;
                 break;
             case BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB: {
@@ -812,8 +822,8 @@ Image MachOLoader::load(const std::string &path, GuestAddr dylibBase) {
         }
     };
     if (haveDyldInfo) {
-        runBindOpcodes(dyldInfo.bind_off, dyldInfo.bind_size);
-        runBindOpcodes(dyldInfo.lazy_bind_off, dyldInfo.lazy_bind_size);
+        runBindOpcodes(dyldInfo.bind_off, dyldInfo.bind_size, false);
+        runBindOpcodes(dyldInfo.lazy_bind_off, dyldInfo.lazy_bind_size, true);
     }
 
     if (routine) image.initializers.push_back(routine + slide);

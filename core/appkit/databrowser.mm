@@ -10,6 +10,7 @@
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/appkit/Carbon.h"
+#include "core/appkit/Drag.h"
 #include "core/objc/Bridge.h"
 #include "core/thunks/Thunks.h"
 
@@ -563,6 +564,7 @@ B32_THUNK(_CreateDataBrowserControl) {
 
 // --- callbacks: { UInt32 version, then the procedures }. The caller sets the version ---------------
 namespace {
+std::set<GuestAddr> dropBrowsers;  // the ones with a callback for drops
 void clearCallbacks(Call &c, int count) {
     GuestAddr at = c.args.ptr();
     for (int i = 0; at && i < count; i++) c.mem.write<uint32_t>(at + 4 + uint32_t(i) * 4, 0);
@@ -580,8 +582,28 @@ void readCallbacks(Call &c, bool custom, bool set) {
     if (!set) c.mem.write<uint32_t>(at, 0);
     if (set && !custom) carbonOnMainThread(^{ changed(*b); });
     c.ret(0);
+    if (set && !custom && b->callbacks[4]) dropBrowsers.insert(b->handle);
 }
 }  // namespace
+// A drop on a Data Browser whose callbacks have the two for it: acceptDragCallback (4), and receiveDragCallback (5) when that returns true, each with the drag and the item under
+// the pointer (kDataBrowserNoItem, 0, beside the items). EdgeSounds RatHole's list is filled that way alone.
+bool b32::appkit::dataBrowserDrop(GuestAddr window, double x, double y, GuestAddr drag) {
+    const GuestAddr handle = dragControlAt(window, x, y, dropBrowsers);
+    Browser *b = handle ? browserOf(handle) : nullptr;
+    if (!b || !b->callbacks[4] || !b->callbacks[5]) return false;
+    __block uint32_t item = 0;
+    NSOutlineView *outline = b->outline;
+    void (^find)(void) = ^{
+        const NSPoint at = [outline convertPoint:[outline.window convertPointFromScreen:dragScreenPoint(NSMakePoint(x, y))] fromView:nil];
+        const NSInteger row = [outline rowAtPoint:at];
+        if (row >= 0) item = ((B32BrowserItem *)[outline itemAtRow:row])->number;
+    };
+    if (NSThread.isMainThread) find();
+    else dispatch_sync(dispatch_get_main_queue(), find);
+    const uint32_t accept = b->callbacks[4], receive = b->callbacks[5];
+    if (!(uint32_t(Runtime::threadCpu().call(accept, {handle, drag, item})) & 0xff)) return false;
+    return (uint32_t(Runtime::threadCpu().call(receive, {handle, drag, item})) & 0xff) != 0;
+}
 B32_THUNK(_InitDataBrowserCallbacks) { clearCallbacks(c, kCallbacks); }
 B32_THUNK(_InitDataBrowserCustomCallbacks) { clearCallbacks(c, kCustomCallbacks); }
 B32_THUNK(_SetDataBrowserCallbacks) { readCallbacks(c, false, true); }

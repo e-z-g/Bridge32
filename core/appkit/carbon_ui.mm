@@ -107,6 +107,7 @@ struct CControl {
     CGContextRef drawContext = nullptr;
     void *drawPixels = nullptr;
     uint32_t features = 0;  // a user pane's, as CreateUserPaneControl was given them
+    int references = 1;     // the creator's; CFRetain adds one and CFRelease takes one
 };
 struct CWindow {
     int references = 1;  // the creator's; RetainWindow and CFRetain add one each, ReleaseWindow and CFRelease take one
@@ -358,7 +359,30 @@ void standardQuit(Runtime &rt);
 // application (CarbonEvents.h). DiskCatalogMaker's document window has the handler for most of its menus.
 GuestAddr commandTarget();
 
+// A menu's event target (GetMenuEventTarget), with what the menu's events go on to after it. A menu with no handlers has none of its own.
+std::unordered_map<GuestAddr, GuestAddr> menuTargets;
+GuestAddr menuTargetFor(GuestAddr menu, GuestAddr next) {
+    auto it = menuTargets.find(menu);
+    if (it == menuTargets.end() || targets[it->second]->handlers.empty()) return next;
+    targets[it->second]->parent = next;
+    return it->second;
+}
+// What a pop-up menu's handlers hear as an item is chosen in it: tracking begins (kEventMenuBeginTracking, 1), the item is under the pointer (kEventMenuTargetItem, 6, with its
+// number), and tracking ends (kEventMenuEndTracking, 2). The NCH programs act on the last with the number from the one before it (Pitch Perfect's instruments).
+void sendMenuTracking(GuestAddr menu, uint16_t item) {
+    const GuestAddr target = menuTargetFor(menu, 0);
+    if (!target) return;
+    Runtime &rt = Bridge::shared()->runtime();
+    for (uint32_t kind : {1u, 6u, 2u}) {
+        GuestAddr event = makeEvent(rt, fourCC("menu"), kind);
+        setParam<uint32_t>(event, kDirectObject, menu);
+        if (kind == 6) setParam<uint16_t>(event, fourCC("item"), item);
+        dispatchTo(event, target);
+        releaseEvent(rt, event);
+    }
+}
 void sendCommand(Runtime &rt, uint32_t command, GuestAddr target, GuestAddr menu = 0, uint16_t item = 0) {
+    if (menu) target = menuTargetFor(menu, target);
     GuestAddr event = makeEvent(rt, kClassCommand, kCommandProcess);
     // HICommand: attributes, commandID, menu ref, menu item index.
     uint8_t hc[16] = {};
@@ -414,6 +438,7 @@ GuestAddr mouseEvent(NSView *view, NSEvent *event, uint32_t kind);
 void clickContent(NSView *view, NSEvent *event, GuestAddr target);
 NSView *deepestControlView(NSView *v, NSPoint p);
 void deliverKey(NSView *view, NSEvent *event, uint32_t kind);
+std::map<GuestAddr, std::vector<uint8_t>> fontStyles;  // a control's ControlFontStyleRec as the program gave it
 void showTabPane(CControl *control);
 NSSegmentedControl *tabsOf(CControl *control);
 }  // namespace
@@ -446,6 +471,8 @@ static void userRaised(NSWindow *ns);
         control->value = int32_t(tabsOf(control).selectedSegment) + 1;
         showTabPane(control);
     }
+    if (control->kind == Kind::Popup && control->menu) sendMenuTracking(control->menu->handle, uint16_t(((NSPopUpButton *)control->view).indexOfSelectedItem + 1));
+    if (!controlByView.count(sender)) return;
     if (control->action) Runtime::threadCpu().call(control->action, {control->handle, 0});
     // kEventControlHit to the control (and on to its window and the application), as the Control Manager sends it when a
     // click ends on a control, the part a push button's (10, kControlButtonPart), a check box's (11) or 1; then the
@@ -587,6 +614,7 @@ static bool isPictureWindow(NSWindow *window) { return [window isKindOfClass:[B3
 // took it whatever its frame: one with a text field to type in accepts it (Addition's box for the player's name).
 @interface B32CarbonWindow : NSWindow
 @end
+static void noteFirstResponder(NSWindow *window);
 @implementation B32CarbonWindow
 static bool hasField(NSView *view) {
     if (view.hidden) return false;
@@ -597,6 +625,11 @@ static bool hasField(NSView *view) {
     return false;
 }
 - (BOOL)canBecomeKeyWindow { return super.canBecomeKeyWindow || hasField(self.contentView); }
+- (BOOL)makeFirstResponder:(NSResponder *)responder {
+    const BOOL made = [super makeFirstResponder:responder];
+    if (made) noteFirstResponder(self);
+    return made;
+}
 @end
 
 // A dialog's picture item with parts it leaves clear: clicks go to what is under it.
@@ -2579,7 +2612,12 @@ B32_THUNK(_CreateWindowFromNib) {
     }
     NSWindow *ns = makeNSWindow(rectOf(childText(e, @"windowRect")), styleFor(e));
     ns.title = childText(e, @"title") ?: @"";
+    // Its themeBrush when that is a plain color (-1 black, -2 white; the system's window color serves for the rest). Pitch Perfect's window is black, with white labels.
+    const int brush = [childText(e, @"themeBrush") intValue];
+    if (brush == -1 || brush == -2) ns.backgroundColor = brush == -1 ? NSColor.blackColor : NSColor.whiteColor;
     CWindow *window = registerWindow(c, ns);
+    if (brush == -1) window->contentColor = 0x000000;
+    if (getenv("B32_TRACE_WINDOWS")) log("CreateWindowFromNib: '%s', theme brush %d, content color %06x", ns.title.UTF8String, brush, window->contentColor);
     bool compositing = [[childText(e, @"compositing") uppercaseString] isEqualToString:@"TRUE"];
     window->compositing = compositing;
     // A nib's window has the standard handler: Xcode's Carbon template shows one and runs the event loop with no more,
@@ -2683,6 +2721,7 @@ NSRect frameBounds(CWindow *w) {
     const NSPoint corner = quartzToDesk(NSMakePoint(f.origin.x, screenTop() - NSMaxY(f)));
     return NSMakeRect(corner.x, corner.y, f.size.width, f.size.height);
 }
+void queueRectDraw(CWindow *window, NSRect place);
 void exposeUnder(Call &c, CWindow *gone) {
     if (!gone) return;
     swapUnder(c, gone, false);
@@ -2691,6 +2730,9 @@ void exposeUnder(Call &c, CWindow *gone) {
         if (w == gone || !w->window.visible) continue;
         NSRect both = NSIntersectionRect(r, globalBounds(w));
         if (NSIsEmptyRect(both)) continue;
+        // A compositing window's views are drawn again there once the other window has gone: SuperLab's window stayed gray where its Block Editor had been.
+        const NSRect place = globalBounds(w);
+        queueRectDraw(w, NSOffsetRect(both, -place.origin.x, -place.origin.y));
         invalidate(c, w, int(NSMinY(both)), int(NSMinX(both)), int(NSMaxY(both)), int(NSMaxX(both)));
         if (!w->dialog && !w->panesOnly && !w->overlay) b32::appkit::showCarbonWindowPort(c.rt, handle);
     }
@@ -3102,12 +3144,20 @@ B32_THUNK(_GetWindowRetainCount) {
 }
 // CFRetain and CFRelease of a window (core/thunks/coregraphics.mm): as RetainWindow and ReleaseWindow. Views and menus
 // are left as they are, their lives DisposeControl's and DisposeMenu's.
+namespace { void disposeControl(Call &c, GuestAddr handle); }
 void b32::appkit::retainCarbonObject(Call &c, uint32_t handle) {
     if (CWindow *w = windowOf(handle)) w->references++;
+    else if (CControl *control = controlOf(handle)) control->references++;
 }
 void b32::appkit::releaseCarbonObject(Call &c, uint32_t handle) {
-    if (CWindow *w = windowOf(handle))
+    if (CWindow *w = windowOf(handle)) {
         if (--w->references <= 0) disposeWindow(c, handle);
+        return;
+    }
+    // A view's parent does not retain it (HIViewAddSubview, HIView.h), so the creator's release is its end. wxWidgets disposes of every control so, and SuperLab's
+    // license window had both the panels it threw away and the ones it made after them.
+    if (CControl *control = controlOf(handle))
+        if (--control->references <= 0) disposeControl(c, handle);
 }
 namespace {
 void disposeWindow(Call &c, GuestAddr handle) {
@@ -3118,6 +3168,7 @@ void disposeWindow(Call &c, GuestAddr handle) {
         for (CControl *control : w->controls) {
             controlByView.erase(control->view);
             controls.erase(control->handle);
+            fontStyles.erase(control->handle);
         }
         windows.erase(handle);
         std::lock_guard guard(windowOrderLock);
@@ -3646,13 +3697,23 @@ CGFloat structureBar(CWindow *w, uint32_t region) {
     runOnMainThread(^{ bar = ns.frame.size.height - [ns contentRectForFrameRect:ns.frame].size.height; });
     return bar;
 }
+// The title bar's rectangle (kWindowTitleBarRgn, 0), 22 points as GetWindowRegion has it, above the content and a toolbar. The NCH programs add its height to their window's, and
+// with the content for it Pitch Perfect's window was twice as high as what it shows.
+NSRect titleBarOf(CWindow *w) {
+    __block bool titled = false;
+    NSWindow *ns = w->window;
+    runOnMainThread(^{ titled = (ns.styleMask & NSWindowStyleMaskTitled) != 0; });
+    const NSRect content = globalBounds(w), whole = NSMakeRect(content.origin.x, content.origin.y - structureBar(w, 32), content.size.width, 22);
+    if (!titled) return NSMakeRect(content.origin.x, content.origin.y, 0, 0);
+    return w->compositing ? whole : NSMakeRect(content.origin.x, content.origin.y - 22, content.size.width, 22);
+}
 NSRect withBar(NSRect content, CGFloat bar) { return NSMakeRect(content.origin.x, content.origin.y - bar, content.size.width, content.size.height + bar); }
 }  // namespace
 B32_THUNK(_GetWindowBounds) {
     CWindow *w = windowOf(c.args.ptr());
     const uint32_t region = c.args.u32() & 0xFFFF;
     GuestAddr out = c.args.ptr();
-    if (w) writeRect(c, out, withBar(globalBounds(w), structureBar(w, region)));
+    if (w) writeRect(c, out, region == 0 ? titleBarOf(w) : withBar(globalBounds(w), structureBar(w, region)));
     c.ret(0);
 }
 // OSStatus ConstrainWindowToScreen(WindowRef, WindowRegionCode, WindowConstrainOptions, const Rect *screen, Rect
@@ -4465,7 +4526,7 @@ B32_THUNK(_HIWindowGetBounds) {
     c.args.u32();
     GuestAddr out = c.args.ptr();
     if (w && out) {
-        NSRect r = withBar(globalBounds(w), structureBar(w, region));
+        NSRect r = region == 0 ? titleBarOf(w) : withBar(globalBounds(w), structureBar(w, region));
         c.mem.write<float>(out, float(r.origin.x)), c.mem.write<float>(out + 4, float(r.origin.y));
         c.mem.write<float>(out + 8, float(r.size.width)), c.mem.write<float>(out + 12, float(r.size.height));
     }
@@ -4787,7 +4848,13 @@ void b32::appkit::classicControlHit(Call &c, GuestAddr control, int part) {
     dispatchTo(event, target);
     releaseEvent(c.rt, event);
 }
-B32_THUNK(_GetMenuEventTarget) { c.ret(appTarget(c)); }
+B32_THUNK(_GetMenuEventTarget) {
+    const GuestAddr menu = c.args.ptr();
+    if (!menus.count(menu)) return c.ret(appTarget(c));
+    GuestAddr &target = menuTargets[menu];
+    if (!target) target = makeTarget(c, appTarget(c));
+    c.ret(target);
+}
 B32_THUNK(_GetApplicationEventTarget) { c.ret(appTarget(c)); }
 // EventTargetRef GetEventMonitorTarget(void): a target of its own, which no event reaches: events while another
 // application is in front aren't watched here (Qt 4 installs a handler on it: QtMutatris).
@@ -5715,6 +5782,11 @@ B32_THUNK(_HIViewIsVisible) {
     runOnMainThread(^{ visible = view.window && view.window.visible && !view.hiddenOrHasHiddenAncestor; });
     c.ret(visible ? 1 : 0);
 }
+// Boolean HIViewIsLatentlyVisible(HIViewRef): its visibility without its parents'.
+B32_THUNK(_HIViewIsLatentlyVisible) {
+    CControl *control = controlOf(c.args.ptr());
+    c.ret(control && control->view && !((NSView *)control->view).hidden ? 1 : 0);
+}
 // OSStatus HIViewGetFeatures(HIViewRef, HIViewFeatures *): none, as GetControlFeatures (a UInt64 on i386).
 B32_THUNK(_HIViewGetFeatures) {
     GuestAddr handle = c.args.ptr(), out = c.args.ptr();
@@ -6165,9 +6237,17 @@ void drawViewWithContext(Call &c, CControl *control, NSRect clip) {
     });
     b32::appkit::syncWindowPort(c.rt, handle);
     CWindow *const outer = drawingView;
+    const GuestAddr controlHandle = control->handle;
     drawingView = w, b32::appkit::portReadInDraw = false;
-    dispatchTo(event, control->target);
+    const int32_t drawn = dispatchTo(event, control->target);
     drawingView = outer;
+    // A static text that the program's handler draws, and does not pass on, has no drawing of its own: SuperLab's headings were there twice, in blue and in black.
+    if (control->kind == Kind::StaticText && controls.count(controlHandle)) {
+        const CGFloat alpha = drawn != kEventNotHandled && !events[event]->passedOn ? 0 : 1;
+        runOnMainThread(^{
+            if (view.alphaValue != alpha) view.alphaValue = alpha;
+        });
+    }
     if (windowOf(handle) == w) {  // unless the handler closed the window
         b32::appkit::editPortState(handle, [&](b32::appkit::PortState &p) {
             p.originH = before.originH, p.originV = before.originV, p.clip = before.clip;
@@ -6423,7 +6503,8 @@ B32_THUNK(_HideControl) {
 // Boolean IsControlVisible(ControlRef)
 B32_THUNK(_IsControlVisible) {
     GuestAddr handle = c.args.ptr();
-    if (CControl *control = controlOf(handle)) return c.ret(((NSView *)control->view).hidden ? 0 : 1);
+    // Its effective visibility, its parents' included (Controls.h).
+    if (CControl *control = controlOf(handle)) return c.ret(((NSView *)control->view).hiddenOrHasHiddenAncestor ? 0 : 1);
     c.ret(b32::appkit::classicControlVisible(c, handle) ? 1 : 0);
 }
 namespace {
@@ -6434,6 +6515,7 @@ void disposeControl(Call &c, GuestAddr handle) {
         if (CWindow *w = control->window) std::erase(w->controls, control);
         controlByView.erase(control->view);
         controls.erase(handle);
+        fontStyles.erase(handle);
         runOnMainThread(^{ ((NSView *)control->view).hidden = YES, control->label.hidden = YES; });
         return;
     }
@@ -6490,7 +6572,13 @@ B32_THUNK(_SetControlBounds) {
     GuestAddr handle = c.args.ptr();
     CControl *control = controlOf(handle);
     GuestAddr rect = c.args.ptr();
-    if (control && rect) ((NSView *)control->view).frame = readRect(c, rect);
+    if (control && rect) {
+        // With kEventControlBoundsChanged after it, as HIViewSetFrame has: Pitch Perfect places its strings from that event.
+        const NSRect frame = readRect(c, rect);
+        __block NSRect before = NSZeroRect;
+        runOnMainThread(^{ changeAndDraw(control, ^{ before = ((NSView *)control->view).frame, ((NSView *)control->view).frame = frame; }); });
+        if (!NSEqualRects(before, frame)) sendControlBoundsChanged(control, before, frame);
+    }
     else if (rect && b32::appkit::classicIsControl(handle))
         b32::appkit::classicSetControlRect(c, handle, c.mem.read<int16_t>(rect), c.mem.read<int16_t>(rect + 2), c.mem.read<int16_t>(rect + 4),
                                            c.mem.read<int16_t>(rect + 6));
@@ -6578,6 +6666,11 @@ namespace {
 // on a text field: the font, face, size, color and justification that its flags name. Other controls keep the
 // system font.
 void applyFontStyle(Call &c, CControl *control, GuestAddr rec) {
+    if (control && rec) {
+        std::vector<uint8_t> bytes(24);
+        for (uint32_t i = 0; i < 24; i++) bytes[i] = c.mem.read<uint8_t>(rec + i);
+        fontStyles[control->handle] = bytes;
+    }
     if (!control || !rec || ![control->view isKindOfClass:[NSTextField class]]) return;
     auto word = [&](uint32_t at) { return c.mem.read<int16_t>(rec + at); };
     const int flags = uint16_t(word(0));
@@ -6590,6 +6683,9 @@ void applyFontStyle(Call &c, CControl *control, GuestAddr rec) {
     }
     NSColor *color = (flags & kUseForeColor) ? [NSColor colorWithSRGBRed:uint16_t(word(12)) / 65535.0 green:uint16_t(word(14)) / 65535.0
                                                                     blue:uint16_t(word(16)) / 65535.0 alpha:1] : nil;
+    if (getenv("B32_TRACE_WINDOWS"))
+        log("applyFontStyle(0x%08x): flags 0x%x font %d size %d style %d mode %d just %d color %04x %04x %04x back %04x %04x %04x", control->handle, flags, word(2), word(4),
+            word(6), word(8), word(10), uint16_t(word(12)), uint16_t(word(14)), uint16_t(word(16)), uint16_t(word(18)), uint16_t(word(20)), uint16_t(word(22)));
     const int just = word(10);  // teJustLeft 0, teJustCenter 1, teJustRight -1, teFlushLeft -2 (TextEdit.h)
     runOnMainThread(^{
         if (font) field.font = font;
@@ -6861,6 +6957,15 @@ B32_THUNK(_GetControlData) {
         if (actual) c.mem.write<uint32_t>(actual, 4);
         return c.ret(0);
     }
+    // The font style last given, or a record with no flags. The NCH programs read it, set the color and give it back, and what was left of the stack in it gave their labels
+    // flags and sizes of chance.
+    if (control && tag == fourCC("font")) {
+        auto given = fontStyles.find(handle);
+        const std::vector<uint8_t> bytes = given == fontStyles.end() ? std::vector<uint8_t>(24) : given->second;
+        if (out) c.mem.copyIn(out, bytes.data(), std::min<uint32_t>(size, 24));
+        if (actual) c.mem.write<uint32_t>(actual, 24);
+        return c.ret(0);
+    }
     if (control && tag == fourCC("date") && [control->view isKindOfClass:NSDatePicker.class]) {
         __block NSDate *date = nil;
         runOnMainThread(^{ date = [((NSDatePicker *)control->view).dateValue retain]; });
@@ -7104,21 +7209,34 @@ B32_THUNK(_HIViewSubtreeContainsFocus) {
 // OSErr SetKeyboardFocus(WindowRef, ControlRef, ControlFocusPart): a view made first responder; a custom control
 // (CreateCustomControl's) told by kEventControlSetFocusPart (7), the control that had the focus first with no part (0).
 namespace {
-void setFocusPart(Call &c, GuestAddr control, int16_t part) {
-    auto it = definedControlTargets.find(control);
-    if (it == definedControlTargets.end()) return;
-    GuestAddr event = makeEvent(c.rt, kClassControl, 7);
+void setFocusPart(Runtime &rt, GuestAddr control, int16_t part) {
+    GuestAddr target = 0;
+    if (auto it = definedControlTargets.find(control); it != definedControlTargets.end()) target = it->second;
+    else if (CControl *own = controlOf(control)) target = own->target;
+    if (!target) return;
+    GuestAddr event = makeEvent(rt, kClassControl, 7);
     setParam<uint32_t>(event, kDirectObject, control);
     setParam<int16_t>(event, fourCC("cprt"), part);
-    dispatchTo(event, it->second);
-    releaseEvent(c.rt, event);
+    dispatchTo(event, target, false);
+    releaseEvent(rt, event);
+    // kEventControlFocusPartChanged (164, from 10.5) after it, with the part before and the part now. wxWidgets makes its focus events from this one.
+    GuestAddr after = makeEvent(rt, kClassControl, 164);
+    setParam<uint32_t>(after, kDirectObject, control);
+    setParam<int16_t>(after, fourCC("copc"), part ? 0 : 1);
+    setParam<int16_t>(after, fourCC("cnpc"), part);
+    dispatchTo(after, target, false);
+    releaseEvent(rt, after);
 }
+void setFocusPart(Call &c, GuestAddr control, int16_t part) { setFocusPart(c.rt, control, part); }
+bool settingFocus = false;  // SetKeyboardFocus is at work, which tells the controls itself
 }  // namespace
 namespace {
 void setKeyboardFocus(Call &c, GuestAddr window, GuestAddr handle, int16_t part) {
     CWindow *w = windowOf(window);
     CControl *control = controlOf(handle);
+    settingFocus = true;
     if (w && control) [w->window makeFirstResponder:control->view];
+    settingFocus = false;
     GuestAddr previous = keyboardFocus.count(window) ? keyboardFocus[window] : 0;
     if (previous && previous != handle) setFocusPart(c, previous, 0);
     if (handle && part) {
@@ -7197,6 +7315,29 @@ B32_THUNK(_HIViewAdvanceFocus) {
         else [window selectNextKeyView:nil];
     });
     c.ret(0);
+}
+// A click or a Tab gives an AppKit view the focus without the program: the control it belongs to has the keyboard focus from then on, and its handlers are told, as a Mac's
+// controls did it. The part is the edit text's (5), the Data Browser's (24) or the next one (-1). SuperLab makes a new block, trial or event by the list that has the focus.
+static void noteFirstResponder(NSWindow *window) {
+    if (settingFocus) return;
+    CWindow *w = nullptr;
+    for (auto &[handle, each] : windows)
+        if (each->window == window) w = each;
+    if (!w) return;
+    id responder = window.firstResponder;
+    if ([responder isKindOfClass:NSText.class] && ((NSText *)responder).isFieldEditor) responder = ((NSText *)responder).delegate;
+    if (![responder isKindOfClass:NSView.class] || responder == w->content) return;
+    CControl *control = nullptr;
+    for (NSView *view = responder; view && view != w->content && !control; view = view.superview)
+        if (auto it = controlByView.find((void *)view); it != controlByView.end()) control = it->second;
+    if (!control || control->window != w) return;
+    const GuestAddr handle = control->handle, inWindow = w->handle, previous = keyboardFocus.count(w->handle) ? keyboardFocus[w->handle] : 0;
+    if (previous == handle) return;
+    const int16_t part = control->kind == Kind::EditText ? 5 : [(NSView *)control->view isKindOfClass:NSClassFromString(@"B32BrowserView")] ? 24 : -1;
+    keyboardFocus[inWindow] = handle, keyboardFocusPart[inWindow] = part;
+    if (getenv("B32_TRACE_WINDOWS")) log("the keyboard focus of 0x%08x: control 0x%08x (%s), part %d", inWindow, handle, class_getName([control->view class]), part);
+    if (previous) setFocusPart(runtime(), previous, 0);
+    if (controlOf(handle)) setFocusPart(runtime(), handle, part);
 }
 B32_THUNK(_SetKeyboardFocus) {
     GuestAddr window = c.args.ptr(), handle = c.args.ptr();
@@ -7397,7 +7538,7 @@ CMenu *appMenu(Runtime &rt) {
         std::memcpy(hc + 8, &menuGuest, 4);
         std::memcpy(hc + 12, &itemGuest, 2);
         setParamBytes(event, kDirectObject, hc, sizeof hc);
-        int32_t result = applicationTarget ? dispatchTo(event, commandTarget()) : kEventNotHandled;
+        int32_t result = applicationTarget ? dispatchTo(event, menuTargetFor(applicationMenu->handle, commandTarget())) : kEventNotHandled;
         releaseEvent(runtime(), event);
         if (result != kEventNotHandled) return;
         switch (command) {
@@ -7427,7 +7568,7 @@ CMenu *appMenu(Runtime &rt) {
                 std::memcpy(hc + 8, &menuGuest, 4);
                 std::memcpy(hc + 12, &itemGuest, 2);
                 setParamBytes(event, kDirectObject, hc, sizeof hc);
-                int32_t result = dispatchTo(event, commandTarget());
+                int32_t result = dispatchTo(event, menuTargetFor(handle, commandTarget()));
                 releaseEvent(runtime(), event);
                 if (result != kEventNotHandled) return;
             }
@@ -8920,6 +9061,27 @@ B32_THUNK(_GetEventParameter) {
             for (uint32_t &word : words) word = GuestMemory::inGuestOrder(word);
             bytes.assign(reinterpret_cast<const uint8_t *>(words), reinterpret_cast<const uint8_t *>(words) + 8);
         }
+    }
+    // A rectangle too: a QuickDraw one's four shorts (top, left, bottom, right) or an HIRect's four floats (x, y, width, height). Pitch Perfect reads a
+    // view's new bounds as an HIRect.
+    if (desired == fourCC("hirc") && stored.size() == 8) {
+        int16_t q[4];
+        std::memcpy(q, stored.data(), 8);
+        for (int16_t &v : q) v = GuestMemory::inGuestOrder(v);
+        const float values[4] = {float(q[1]), float(q[0]), float(q[3] - q[1]), float(q[2] - q[0])};
+        uint32_t words[4];
+        std::memcpy(words, values, 16);
+        for (uint32_t &word : words) word = GuestMemory::inGuestOrder(word);
+        bytes.assign(reinterpret_cast<const uint8_t *>(words), reinterpret_cast<const uint8_t *>(words) + 16);
+    } else if (desired == fourCC("qdrt") && stored.size() == 16) {
+        uint32_t words[4];
+        std::memcpy(words, stored.data(), 16);
+        for (uint32_t &word : words) word = GuestMemory::inGuestOrder(word);
+        float f[4];
+        std::memcpy(f, words, 16);
+        const int16_t q[4] = {GuestMemory::inGuestOrder(int16_t(f[1])), GuestMemory::inGuestOrder(int16_t(f[0])),
+                              GuestMemory::inGuestOrder(int16_t(f[1] + f[3])), GuestMemory::inGuestOrder(int16_t(f[0] + f[2]))};
+        bytes.assign(reinterpret_cast<const uint8_t *>(q), reinterpret_cast<const uint8_t *>(q) + 8);
     }
 #if !defined(B32_GUEST_BIG_ENDIAN)
     // Typed characters as typeUTF16ExternalRepresentation have a byte-order mark before them, which that type requires
@@ -11492,6 +11654,7 @@ B32_THUNK(_SetDialogItem) {
 bool b32::appkit::carbonSetControlHidden(GuestAddr handle, bool hidden) {
     CControl *control = controlOf(handle);
     if (!control) return false;
+    if (getenv("B32_TRACE_WINDOWS")) log("control 0x%08x (%s) %s", handle, class_getName([control->view class]), hidden ? "hidden" : "shown");
     runOnMainThread(^{ changeAndDraw(control, ^{ ((NSView *)control->view).hidden = hidden, control->label.hidden = hidden; }); });
     return true;
 }
@@ -11856,6 +12019,9 @@ void loadDefaultItems(Call &c, CToolbar *toolbar) {
                 item->toolbar = toolbar->handle;
                 toolbar->items.push_back(item);
             }
+    // A list with nothing in it is not the last word: the NCH programs set the toolbar first, name its items afterwards, and hide and show it to have them asked for
+    // (Pitch Perfect and Meo had an empty toolbar).
+    if (toolbar->items.empty()) toolbar->itemsKnown = false;
     [list release];
 }
 NSString *shownIdentifier(CToolbarItem *item) {
@@ -12356,6 +12522,10 @@ B32_THUNK(_ShowHideWindowToolbar) {
     bool show = c.args.u32() & 0xFF;
     if (!window) return c.ret(uint32_t(int32_t(-5600)));
     NSWindow *ns = window->window;
+    if (auto found = windowToolbars.find(window); show && found != windowToolbars.end() && !found->second->itemsKnown) {
+        loadDefaultItems(c, found->second);
+        if (!found->second->items.empty()) showToolbarOn(c, window, found->second);
+    }
     runOnMainThread(^{
         ns.toolbar.visible = show;
         [ns layoutIfNeeded];

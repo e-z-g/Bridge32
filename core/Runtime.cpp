@@ -582,6 +582,9 @@ MachOLoader Runtime::makeLoader() {
         bool stub = target >= layout::kStubBase && target - layout::kStubBase < layout::kStubRegionSize;
         if (stub && !ThunkRegistry::find(symbol)) pendingImports_[symbol].push_back({where, addend, jump});
     };
+    loader.unserved = [](const std::string &symbol, GuestAddr target) {
+        return target >= layout::kStubBase && target - layout::kStubBase < layout::kStubRegionSize && !ThunkRegistry::find(symbol);
+    };
     return loader;
 }
 

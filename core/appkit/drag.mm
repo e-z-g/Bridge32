@@ -135,6 +135,7 @@ bool drop(Drag *drag) {
         for (auto h = handlers.rbegin(); h != handlers.rend() && !taken; ++h)
             if (!h->window || h->window == window)
                 taken = int16_t(Runtime::threadCpu().call(h->procedure, {window, h->refcon, drag->handle})) == 0;
+    if (window && !taken) taken = dataBrowserDrop(window, drag->pinned.x, drag->pinned.y, drag->handle);
     leave(drag);
     for (const DragHandler &h : std::vector<DragHandler>(trackers))
         if (drag->entered.count({h.procedure, h.refcon})) Runtime::threadCpu().call(h.procedure, {5, 0, h.refcon, drag->handle});
@@ -157,6 +158,8 @@ Drag *dragFrom(NSPasteboard *board) {
         Item item{++number, {}, {}};
         item.flavors.push_back(Flavor{'hfs ', identifierForType('hfs '), 0, {}, url.fileSystemRepresentation, false});
         addText(item, 'furl', [url.absoluteString dataUsingEncoding:NSUTF8StringEncoding]);
+        // One more after the URL, as the Finder's drags have (com.apple.finder.node). RatHole goes through the flavors by a number one too low, and looks at all but the last.
+        item.flavors.push_back(Flavor{'fndr', "com.apple.finder.node", 0, std::vector<uint8_t>(4), {}, false});
         drag->board->items.push_back(std::move(item));
     }
     if (NSString *text = number ? nil : [board stringForType:NSPasteboardTypeString]) {
