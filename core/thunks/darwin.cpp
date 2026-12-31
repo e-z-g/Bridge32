@@ -34,6 +34,7 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <complex>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -1420,6 +1421,39 @@ B32_THUNK(_mblen) {
     GuestCtype ctype;
     c.ret(uint32_t(mblen(s ? c.mem.ptr<char>(s) : nullptr, n)));
 }
+// The compiler's helpers for 64-bit values: a shift right with the sign, and a comparison (0 less, 1 equal, 2 greater).
+B32_THUNK(___ashrdi3) {
+    const int64_t value = int64_t(c.args.u64());
+    c.ret64(uint64_t(value >> (c.args.u32() & 63)));
+}
+B32_THUNK(___cmpdi2) {
+    const int64_t a = int64_t(c.args.u64()), b = int64_t(c.args.u64());
+    c.ret(a < b ? 0 : a == b ? 1 : 2);
+}
+B32_THUNK(___powisf2) {
+    const float x = c.args.f32();
+    c.retF32(float(std::pow(double(x), double(c.args.i32()))));
+}
+// double complex casinh(double complex), and its like: 16 bytes in, 16 bytes out by the hidden pointer. The float ones are 8 bytes, which
+// come back in two registers.
+#define B32_COMPLEX(name, function)                                                     \
+    B32_THUNK(_##name) {                                                                \
+        StructResult out(c, 16);                                                        \
+        const double re = c.args.f64(), im = c.args.f64();                              \
+        const std::complex<double> z = std::function(std::complex<double>(re, im));     \
+        c.mem.write<double>(out, z.real()), c.mem.write<double>(out + 8, z.imag());     \
+    }                                                                                   \
+    B32_THUNK(_##name##f) {                                                             \
+        const float re = c.args.f32(), im = c.args.f32();                               \
+        const std::complex<float> z = std::function(std::complex<float>(re, im));       \
+        const float parts[2] = {z.real(), z.imag()};                                    \
+        uint64_t both;                                                                  \
+        std::memcpy(&both, parts, 8);                                                   \
+        c.ret64(both);                                                                  \
+    }
+B32_COMPLEX(casinh, asinh)
+B32_COMPLEX(cacosh, acosh)
+B32_COMPLEX(catanh, atanh)
 // double __powidf2(double, int): compiler-rt's x to an integer power, as the compiler's own helper does it.
 B32_THUNK(___powidf2) {
     double x = c.args.f64();

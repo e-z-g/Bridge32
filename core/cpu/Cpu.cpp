@@ -2,6 +2,8 @@
 
 #include "core/Log.h"
 
+#include <csignal>
+#include <cstdlib>
 #include <mach/mach.h>
 #include <signal.h>
 
@@ -43,7 +45,33 @@ bool Cpu::guestHandlesFaults() { return faultHandlers; }
 
 void Cpu::longjmpTo(GuestAddr buf, uint32_t value) { fatal("longjmp to 0x%08x: no setjmp on this guest", buf); }
 
+namespace {
+// A stack for the signal handler of a thread that has run out of its: without one the process ends with nothing said, which
+// app/mac/main.mm sets up for the main thread (quadrium2's drawing threads).
+struct HandlerStack {
+    void *memory = nullptr;
+    HandlerStack() {
+        stack_t now = {};
+        if (sigaltstack(nullptr, &now) != 0 || !(now.ss_flags & SS_DISABLE)) return;
+        constexpr size_t kSize = 128 * 1024;
+        memory = std::malloc(kSize);
+        stack_t mine = {};
+        mine.ss_sp = memory, mine.ss_size = kSize;
+        if (memory) sigaltstack(&mine, nullptr);
+    }
+    ~HandlerStack() {
+        if (!memory) return;
+        stack_t none = {};
+        none.ss_flags = SS_DISABLE;
+        sigaltstack(&none, nullptr);
+        std::free(memory);
+    }
+};
+}  // namespace
+
 void Cpu::bindToCurrentThread() {
+    static thread_local HandlerStack handlerStack;
+    (void)handlerStack;
     // mach_thread_self adds a send right each call; this one is kept while bound.
     thread_ = mach_thread_self();
     static const bool trace = getenv("B32_TRACE_THREADS") != nullptr;

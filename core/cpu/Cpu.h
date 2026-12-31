@@ -45,6 +45,9 @@ public:
     // above): whether it does, and the value of the n-th such register.
     virtual bool floatArgsInRegisters() const { return false; }
     virtual double floatArg(int n) const { return 0; }
+    // The n-th vector argument (xmm0 on, i386), 16 bytes, and a vector result. False where the architecture's are not read here.
+    virtual bool vectorArg(int, uint8_t *) const { return false; }
+    virtual bool setVectorResult(const uint8_t *) { return false; }
     virtual uint32_t sp() const = 0;
     virtual void setSp(uint32_t value) = 0;
     virtual uint32_t pc() const = 0;

@@ -299,9 +299,14 @@ B32_OVERRIDE("countByEnumeratingWithState:objects:count:") {
     if (mem.read<uint32_t>(state) == 0) {
         Snapshot s;
         s.held = [[NSMutableArray alloc] init];
-        for (id item in (id<NSFastEnumeration>)o.receiver) {
-            if (item) [s.held addObject:item];
-            s.items.push_back(o.bridge.toGuest(item));
+        if ([o.receiver isKindOfClass:NSArray.class] && (rawCollectionFlags(o.receiver) & 1)) {
+            for (CFIndex i = 0, n = CFArrayGetCount((CFArrayRef)o.receiver); i < n; i++)
+                s.items.push_back(GuestAddr(uintptr_t(CFArrayGetValueAtIndex((CFArrayRef)o.receiver, i))));
+        } else {
+            for (id item in (id<NSFastEnumeration>)o.receiver) {
+                if (item) [s.held addObject:item];
+                s.items.push_back(o.bridge.toGuest(item));
+            }
         }
         if (auto old = snapshots.find(state); old != snapshots.end()) [old->second.held autorelease];
         snapshots[state] = std::move(s);

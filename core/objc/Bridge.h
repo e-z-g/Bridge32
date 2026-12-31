@@ -329,6 +329,7 @@ private:
     std::unordered_map<GuestAddr, ClassInfo *> classes_;      // guest class_t -> info
     std::unordered_map<Class, ClassInfo *> byHostClass_;       // host or shadow class -> info
     std::unordered_map<std::string, ClassInfo *> stubsByName_;
+    std::unordered_map<std::string, std::vector<GuestAddr>> waitingRefs_;  // references to classes that no image had yet
     std::unordered_map<GuestAddr, std::vector<GuestAddr>> guestClassProtocols_;
     std::vector<std::pair<ClassInfo *, GuestAddr>> loadMethods_;  // (class, IMP)
 

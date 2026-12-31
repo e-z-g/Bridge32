@@ -88,5 +88,8 @@ struct OverrideRegistry {
 // How deep the guest is in -[NSApplication terminate:] (core/appkit/appkit.mm). AppKit runs the run loop there and
 // draws windows; a guest view's -drawRect: is not sent on meanwhile (Dispatch.mm's trampolineEntry).
 extern int guestTerminateDepth;
+// The control whose cell a guest is setting on this thread (core/appkit/appkit.mm's -setCell:): AppKit asks for its -cell meanwhile, and is
+// given the stored one, not a guest override's.
+extern thread_local id controlBeingSetUp;
 
 }  // namespace b32::objc

@@ -1778,6 +1778,16 @@ B32_THUNK(_CGPathGetPathBoundingBox) {
     StructResult out(c, 16);
     writeRectTo(c, out, CGPathGetPathBoundingBox(ref<CGPathRef>(c)));
 }
+// CGAffineTransform CGPDFPageGetDrawingTransform(CGPDFPageRef, CGPDFBox, CGRect, int rotate, bool preserveAspectRatio)
+B32_THUNK(_CGPDFPageGetDrawingTransform) {
+    StructResult out(c, 24);
+    auto page = ref<CGPDFPageRef>(c);
+    const auto box = CGPDFBox(c.args.i32());
+    const CGRect into = rect(c);
+    const int rotate = c.args.i32();
+    const bool keep = c.args.u32() & 0xff;
+    writeTransform(c, out, page ? CGPDFPageGetDrawingTransform(page, box, into, rotate, keep) : CGAffineTransformIdentity);
+}
 B32_THUNK(_CGPDFPageGetBoxRect) {
     StructResult out(c, 16);
     auto page = ref<CGPDFPageRef>(c);

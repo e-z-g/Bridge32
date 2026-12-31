@@ -705,6 +705,10 @@ uint16_t UnicornCpu::fptag() const {
 // The x87 stack grows down through the eight physical registers; TOP is
 // bits 11-13 of the status word, and the tag word has two bits per physical
 // register (11 = empty).
+bool UnicornCpu::vectorArg(int n, uint8_t *out) const {
+    return n >= 0 && n < 8 && uc_reg_read(uc_, UC_X86_REG_XMM0 + n, out) == UC_ERR_OK;
+}
+bool UnicornCpu::setVectorResult(const uint8_t *value) { return uc_reg_write(uc_, UC_X86_REG_XMM0, value) == UC_ERR_OK; }
 void UnicornCpu::pushX87(double value) {
     uint16_t sw = fpsw();
     uint32_t top = ((sw >> 11) + 7) & 7;

@@ -2818,6 +2818,7 @@ B32_DATA(_NSZeroPoint, 8) {}
 B32_DATA(_NSZeroSize, 8) {}
 B32_DATA(_NSZeroRect, 16) {}
 B32_DATA(_kCFTypeArrayCallBacks, 20) {}
+B32_DATA(_kCFTypeSetCallBacks, 24) {}
 // Boolean IOBluetoothLocalDeviceAvailable(void): no Bluetooth for a guest (a game's Wii remote support stays off)
 B32_THUNK(_IOBluetoothLocalDeviceAvailable) { c.ret(0); }
 
@@ -3102,3 +3103,59 @@ B32_THUNK(_SKIndexCopyDocumentRefsForDocumentIDs) {
 B32_THUNK(_SKIndexCopyDocumentURLsForDocumentIDs) {
     copyForIdentifiers(c, [](SKIndexRef i, CFIndex n, SKDocumentID *ids, CFTypeRef *out) { SKIndexCopyDocumentURLsForDocumentIDs(i, n, ids, (CFURLRef *)out); });
 }
+
+// NSUInteger NSExtraRefCount(id), void NSIncrementExtraRefCount(id) and BOOL NSDecrementExtraRefCountWasZero(id): Foundation's counts beside
+// an object, for a class with a -retain of its own (OmniFoundation).
+namespace {
+std::mutex extraCountsLock;
+std::unordered_map<GuestAddr, uint32_t> extraCounts;
+}  // namespace
+B32_THUNK(_NSExtraRefCount) {
+    std::lock_guard guard(extraCountsLock);
+    auto it = extraCounts.find(c.args.ptr());
+    c.ret(it == extraCounts.end() ? 0 : it->second);
+}
+B32_THUNK(_NSIncrementExtraRefCount) {
+    std::lock_guard guard(extraCountsLock);
+    extraCounts[c.args.ptr()]++;
+}
+B32_THUNK(_NSDecrementExtraRefCountWasZero) {
+    std::lock_guard guard(extraCountsLock);
+    auto it = extraCounts.find(c.args.ptr());
+    if (it == extraCounts.end()) return c.ret(1);
+    if (!--it->second) extraCounts.erase(it);
+    c.ret(0);
+}
+// CFCharacterSetRef CFCharacterSetCreateWithCharactersInRange(CFAllocatorRef, CFRange), and void CFCharacterSetRemoveCharactersInRange(
+// CFMutableCharacterSetRef, CFRange)
+B32_THUNK(_CFCharacterSetCreateWithCharactersInRange) {
+    c.args.ptr();
+    const int32_t at = c.args.i32(), count = c.args.i32();
+    c.ret(bridge(c).toGuest((id)CFCharacterSetCreateWithCharactersInRange(nullptr, CFRangeMake(at, count))));
+}
+B32_THUNK(_CFCharacterSetRemoveCharactersInRange) {
+    auto set = (CFMutableCharacterSetRef)bridge(c).toHost(c.args.ptr());
+    const int32_t at = c.args.i32(), count = c.args.i32();
+    if (set) CFCharacterSetRemoveCharactersInRange(set, CFRangeMake(at, count));
+}
+// int64_t CGEventGetIntegerValueField(CGEventRef, CGEventField)
+B32_THUNK(_CGEventGetIntegerValueField) {
+    auto event = (CGEventRef)bridge(c).toHost(c.args.ptr());
+    const auto field = CGEventField(c.args.u32());
+    c.ret64(event ? uint64_t(CGEventGetIntegerValueField(event, field)) : 0);
+}
+// kern_return_t thread_switch(thread, int option, mach_msg_timeout_t): the thread gives its turn away, for a while with an option.
+B32_THUNK(_thread_switch) {
+    c.args.u32();
+    const uint32_t option = c.args.u32(), milliseconds = c.args.u32();
+    if (option && milliseconds) usleep(std::min(milliseconds, 1000u) * 1000);
+    else sched_yield();
+    c.ret(0);
+}
+// MenuRef _NSGetCarbonMenu(NSMenu *): no Carbon menu stands behind one.
+B32_THUNK(__NSGetCarbonMenu) { c.ret(0); }
+
+// NSGraphics.h's grays, a CGFloat each.
+B32_DATA(_NSWhite, 4) { rt.mem().write<float>(addr, 1.0f); }
+B32_DATA(_NSLightGray, 4) { rt.mem().write<float>(addr, 2.0f / 3.0f); }
+B32_DATA(_NSDarkGray, 4) { rt.mem().write<float>(addr, 1.0f / 3.0f); }

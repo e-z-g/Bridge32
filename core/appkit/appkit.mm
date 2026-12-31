@@ -3420,3 +3420,33 @@ B32_OVERRIDE_WHEN(isURL, "startAccessingSecurityScopedResource") {
     [(NSURL *)o.receiver startAccessingSecurityScopedResource];
     o.c.ret(1);
 }
+
+// +[NSBundle allFrameworks]: macOS's, which are the host's, and the ones loaded with the program. OmniDazzle's plug-ins need its
+// OmniDazzle framework to be in the list.
+B32_OVERRIDE_WHEN(isBundleClass, "allFrameworks") {
+    NSMutableArray<NSBundle *> *all = [NSMutableArray array];
+    b32::Runtime &rt = o.bridge.runtime();
+    for (size_t i = 1; i < rt.imageCount(); i++) {
+        NSString *path = @(rt.imageAt(i).path.c_str()).stringByStandardizingPath;
+        const NSRange end = [path rangeOfString:@".framework/" options:NSBackwardsSearch];
+        NSBundle *bundle = end.length ? [NSBundle bundleWithPath:[path substringToIndex:NSMaxRange(end) - 1]] : nil;
+        if (bundle && ![all containsObject:bundle]) [all addObject:bundle];
+    }
+    for (NSBundle *bundle in NSBundle.allFrameworks)
+        if (![all containsObject:bundle]) [all addObject:bundle];
+    o.c.ret(o.bridge.toGuest(all));
+}
+
+// -[NSControl setCell:]: a control that makes its cell in an override of -cell, and stores it from there, was asked for it again inside
+// -setCell:, without end (quadrium2's expander buttons).
+static bool isControl(id receiver) { return [receiver isKindOfClass:NSControl.class]; }
+B32_OVERRIDE_WHEN_SUPER(isControl, "setCell:") {
+    NSCell *cell = o.bridge.toHost(o.args.ptr());
+    id before = b32::objc::controlBeingSetUp;
+    b32::objc::controlBeingSetUp = o.receiver;
+    SEL sel = @selector(setCell:);
+    Class from = o.superClass ?: NSControl.class;
+    if (o.superClass) reinterpret_cast<void (*)(id, SEL, id)>(class_getMethodImplementation(from, sel))(o.receiver, sel, cell);
+    else [(NSControl *)o.receiver setCell:cell];
+    b32::objc::controlBeingSetUp = before;
+}

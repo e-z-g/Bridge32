@@ -19,6 +19,8 @@ public:
     uint32_t reg(int n) const override;
     void setReg(int n, uint32_t value) override;
     void pushX87(double value) override;
+    bool vectorArg(int n, uint8_t *out) const override;
+    bool setVectorResult(const uint8_t *value) override;
     double popX87() override;
     std::vector<uint8_t> saveState() override;
     void restoreState(const std::vector<uint8_t> &state) override;

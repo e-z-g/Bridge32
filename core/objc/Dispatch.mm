@@ -375,6 +375,7 @@ __attribute__((weak)) bool b32::appkit::isNavDialog(uint32_t) { return false; }
 namespace b32::objc {
 
 int guestTerminateDepth = 0;
+thread_local id controlBeingSetUp = nil;
 
 struct HostCall {
     Signature sig;
@@ -1470,6 +1471,13 @@ void trampolineEntry(ffi_cif *cif, void *ret, void **args, void *user) {
             return;
         }
     }
+    if (controlBeingSetUp && controlBeingSetUp == *static_cast<id *>(args[0]) && t->call->sig.ret.code == '@' && t->call->sig.args.size() == 2 &&
+        std::strcmp(bridge.selName(t->sel), "cell") == 0) {
+        static Class control = objc_getClass("NSControl");
+        static SEL cell = sel_registerName("cell");
+        *static_cast<id *>(ret) = reinterpret_cast<id (*)(id, SEL)>(class_getMethodImplementation(control, cell))(controlBeingSetUp, cell);
+        return;
+    }
     // A guest view's -drawRect: while the guest's -[NSApplication terminate:] runs is left out: AppKit waits there
     // for the saved window state, running the run loop, which draws the windows. Sam & Max Season 3's -[MyOpenGLView
     // drawRect:] runs the game until it quits and then calls terminate: itself, so each draw there began the game
@@ -1536,7 +1544,14 @@ void trampolineEntry(ffi_cif *cif, void *ret, void **args, void *user) {
     words.push_back(t->sel);
     std::vector<Bounce> bounces;
     std::vector<double> floats;  // for a guest with registers for them
+    // Foundation's record of an object's observers, which a class that has a field for it stores and gives back: a token for the guest
+    // (OmniFoundation's OFObject).
+    const bool observers = sig.args.size() == 3 && !std::strcmp(bridge.selName(t->sel), "setObservationInfo:");
     for (size_t i = 2; i < sig.args.size(); i++) {
+        if (observers) {
+            words.push_back(hostHandle(*static_cast<void **>(args[i])));
+            continue;
+        }
         const Type &type = sig.args[i];
 #if defined(B32_GUEST_PPC) || defined(B32_GUEST_MAC)
         // A CGL context or pixel format the host passes (a CAOpenGLLayer subclass's -copyCGLContextForPixelFormat:
@@ -1607,6 +1622,12 @@ void trampolineEntry(ffi_cif *cif, void *ret, void **args, void *user) {
         return;
     }
 #endif
+    if (rt_.code == '^' && sig.args.size() == 2 && !std::strcmp(bridge.selName(t->sel), "observationInfo")) {
+        const uint32_t token = gload<uint32_t>(guest);
+        void *info = token && isHostHandle(token) ? hostPointer(token) : nullptr;
+        std::memcpy(ret, &info, sizeof info);
+        return;
+    }
     alignas(16) uint8_t host[256] = {};
     bridge.toHostValue(rt_, guest, host);
     // libffi wants small integer results widened to a full ffi_arg.

@@ -301,6 +301,14 @@ int main(int argc, char **argv) {
         alternate.ss_sp = handlerStack;
         alternate.ss_size = sizeof handlerStack;
         sigaltstack(&alternate, nullptr);
+        // B32_TRACE_EXIT=1: the host's stack when something ends the process by exit(), for a run that stops with nothing said.
+        if (getenv("B32_TRACE_EXIT")) std::atexit([] {
+            void *frames[64];
+            int n = backtrace(frames, 64);
+            char **names = backtrace_symbols(frames, n);
+            b32::log("exit(): the host's stack:");
+            for (int i = 0; i < n; i++) b32::log("  %s", names ? names[i] : "?");
+        });
         // SIGTRAP is how the host's libraries stop on a failed check of theirs. It and the four after it ended a run with no
         // line in the log.
         for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGSYS, SIGPIPE, SIGXCPU, SIGXFSZ}) {

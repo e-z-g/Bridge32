@@ -14,6 +14,7 @@
 #include <CFNetwork/CFNetwork.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 
 #include <algorithm>
@@ -196,6 +197,54 @@ B32_OVERRIDE_WHEN(isRawArray, "objectAtIndex:") {
     const uint32_t index = o.args.u32();
     const CFIndex count = CFArrayGetCount((CFArrayRef)o.receiver);
     o.c.ret(CFIndex(index) < count ? guestValue(o.c, rawFlags(o.receiver) & kRawValues, CFArrayGetValueAtIndex((CFArrayRef)o.receiver, index)) : 0);
+}
+// The other messages of an array that keeps its objects without retaining them, as OmniDazzle's list of its display contexts is. They
+// are found by address: a member can be gone, so none is sent -isEqual:.
+namespace {
+CFArrayRef rawArray(b32::objc::OverrideCall &o) { return (CFArrayRef)o.receiver; }
+CFMutableArrayRef rawMutable(b32::objc::OverrideCall &o) { return (CFMutableArrayRef)o.receiver; }
+const void *plain(GuestAddr value) { return reinterpret_cast<const void *>(uintptr_t(value)); }
+CFIndex rawIndex(b32::objc::OverrideCall &o, GuestAddr value) {
+    return CFArrayGetFirstIndexOfValue(rawArray(o), CFRangeMake(0, CFArrayGetCount(rawArray(o))), plain(value));
+}
+NSArray *objectsOf(b32::objc::OverrideCall &o) {
+    NSMutableArray *all = [NSMutableArray array];
+    for (CFIndex i = 0, n = CFArrayGetCount(rawArray(o)); i < n; i++)
+        if (id one = o.bridge.toHost(GuestAddr(uintptr_t(CFArrayGetValueAtIndex(rawArray(o), i))))) [all addObject:one];
+    return all;
+}
+}  // namespace
+B32_OVERRIDE_WHEN(isRawArray, "addObject:") { CFArrayAppendValue(rawMutable(o), plain(o.args.ptr())); }
+B32_OVERRIDE_WHEN(isRawArray, "insertObject:atIndex:") {
+    const GuestAddr value = o.args.ptr();
+    CFArrayInsertValueAtIndex(rawMutable(o), std::min<CFIndex>(o.args.u32(), CFArrayGetCount(rawArray(o))), plain(value));
+}
+B32_OVERRIDE_WHEN(isRawArray, "replaceObjectAtIndex:withObject:") {
+    const uint32_t index = o.args.u32();
+    if (CFIndex(index) < CFArrayGetCount(rawArray(o))) CFArraySetValueAtIndex(rawMutable(o), index, plain(o.args.ptr()));
+}
+B32_OVERRIDE_WHEN(isRawArray, "removeObject:", "removeObjectIdenticalTo:") {
+    const GuestAddr value = o.args.ptr();
+    for (CFIndex at = rawIndex(o, value); at >= 0; at = rawIndex(o, value)) CFArrayRemoveValueAtIndex(rawMutable(o), at);
+}
+B32_OVERRIDE_WHEN(isRawArray, "indexOfObject:", "indexOfObjectIdenticalTo:") {
+    const CFIndex at = rawIndex(o, o.args.ptr());
+    o.c.ret(at < 0 ? 0x7fffffffu : uint32_t(at));  // NSNotFound
+}
+B32_OVERRIDE_WHEN(isRawArray, "containsObject:") { o.c.ret(rawIndex(o, o.args.ptr()) >= 0 ? 1 : 0); }
+B32_OVERRIDE_WHEN(isRawArray, "lastObject") {
+    const CFIndex count = CFArrayGetCount(rawArray(o));
+    o.c.ret(count ? GuestAddr(uintptr_t(CFArrayGetValueAtIndex(rawArray(o), count - 1))) : 0);
+}
+B32_OVERRIDE_WHEN(isRawArray, "objectEnumerator") { o.c.ret(o.bridge.toGuest([objectsOf(o) objectEnumerator])); }
+B32_OVERRIDE_WHEN(isRawArray, "reverseObjectEnumerator") { o.c.ret(o.bridge.toGuest([objectsOf(o) reverseObjectEnumerator])); }
+B32_OVERRIDE_WHEN(isRawArray, "copy", "mutableCopy") {
+    NSArray *all = objectsOf(o);
+    o.c.ret(o.bridge.toGuest(!strcmp(o.name, "copy") ? (id)[all copy] : (id)[all mutableCopy]));
+}
+B32_OVERRIDE_WHEN(isRawArray, "makeObjectsPerformSelector:") {
+    SEL sel = sel_registerName(o.bridge.selName(o.args.u32()));
+    for (id one in objectsOf(o)) reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(one, sel);
 }
 
 // CFArrayRef CFArrayCreate(CFAllocatorRef, const void **values, CFIndex count, const CFArrayCallBacks *)
@@ -420,11 +469,22 @@ B32_THUNK(_CFURLCopyFileSystemPath) {
     c.ret(path ? bridge(c).toGuest((id)path) : 0);
 }
 
+namespace {
+// Whether an array's or a set's callbacks { version, retain, release, copyDescription, equal, hash } leave its values as plain ones: none
+// given, or a record with a description at most, as OmniFoundation's arrays of integers have (OmniDazzle appended a 0).
+bool plainCallbacks(Call &c, GuestAddr callbacks, uint32_t words) {
+    if (!callbacks) return true;
+    for (uint32_t i = 1; i < words; i++)
+        if (i != 3 && c.mem.read<uint32_t>(callbacks + i * 4)) return false;
+    return callbacks != c.rt.dataSymbol("_kCFTypeArrayCallBacks") && callbacks != c.rt.dataSymbol("_kCFTypeSetCallBacks") &&
+           callbacks != c.rt.dataSymbol("_kCFCopyStringSetCallBacks");
+}
+}  // namespace
 B32_THUNK(_CFArrayCreate) {
     c.args.ptr();
     GuestAddr values = c.args.ptr();
     int32_t count = c.args.i32();
-    bool raw = c.args.ptr() == 0;
+    bool raw = plainCallbacks(c, c.args.ptr(), 5);
     std::vector<const void *> items(size_t(std::max(count, 0)));
     for (int32_t i = 0; i < count; i++) items[size_t(i)] = hostValue(c, raw, c.mem.read<uint32_t>(values + uint32_t(i) * 4));
     CFArrayRef array = CFArrayCreate(nullptr, items.data(), count, raw ? nullptr : &kCFTypeArrayCallBacks);
@@ -438,7 +498,7 @@ B32_THUNK(_CFSetCreate) {
     c.args.ptr();
     GuestAddr values = c.args.ptr();
     int32_t count = c.args.i32();
-    bool raw = c.args.ptr() == 0;
+    bool raw = plainCallbacks(c, c.args.ptr(), 6);
     std::vector<const void *> items(size_t(std::max(count, 0)));
     for (int32_t i = 0; i < count; i++) items[size_t(i)] = hostValue(c, raw, c.mem.read<uint32_t>(values + uint32_t(i) * 4));
     CFSetRef set = CFSetCreate(nullptr, items.data(), count, raw ? nullptr : &kCFTypeSetCallBacks);
@@ -460,7 +520,7 @@ B32_THUNK(_CFSetGetValues) {
 B32_THUNK(_CFArrayCreateMutable) {
     c.args.ptr();
     CFIndex capacity = c.args.i32();
-    bool raw = c.args.ptr() == 0;
+    bool raw = plainCallbacks(c, c.args.ptr(), 5);
     CFMutableArrayRef array = CFArrayCreateMutable(nullptr, capacity, raw ? nullptr : &kCFTypeArrayCallBacks);
     markRaw((id)array, raw ? kRawValues : 0);
     c.ret(bridge(c).toGuest((id)array));

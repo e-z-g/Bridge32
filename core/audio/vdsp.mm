@@ -2,6 +2,7 @@
 // (Royal Envoy's music) and transforms in place with fft_zip. Declared in the 10.4u SDK's vDSP.h, each under its old name
 // and its vDSP_ one. A guest DSPSplitComplex is { float *realp, float *imagp }, and lengths and strides are 32 bits.
 // The guest's values are read into the host's arrays and written back, so either byte order works.
+#include "core/Log.h"
 #include "core/thunks/CTable.h"
 #include "core/thunks/Thunks.h"
 
@@ -221,4 +222,61 @@ B32_THUNK(_vDSP_vclip) {
     const Vector out(c);
     const uint32_t n = c.args.u32();
     for (uint32_t k = 0; k < n; k++) c.mem.write<float>(out.at(k), std::fmin(std::fmax(c.mem.read<float>(a.at(k)), low), high));
+}
+
+// vecLib's functions of four numbers at once (vfp.h, 10.4u SDK): vFloat vsinf(vFloat) and the like, each argument and the result in a
+// vector register. quadrium2 draws its fractals with them.
+namespace {
+void four(Call &c, int count, float (*compute)(float, float)) {
+    float a[4] = {}, b[4] = {};
+    if (!c.cpu.vectorArg(0, reinterpret_cast<uint8_t *>(a)) || (count > 1 && !c.cpu.vectorArg(1, reinterpret_cast<uint8_t *>(b))))
+        fatal("%s: this processor's vector registers are not read", c.name);
+    for (int i = 0; i < 4; i++) a[i] = compute(a[i], b[i]);
+    c.cpu.setVectorResult(reinterpret_cast<const uint8_t *>(a));
+}
+}  // namespace
+#define B32_VFP1(name, function) \
+    B32_THUNK(_##name) { four(c, 1, [](float x, float) { return function(x); }); }
+#define B32_VFP2(name, function) \
+    B32_THUNK(_##name) { four(c, 2, [](float x, float y) { return function(x, y); }); }
+B32_VFP1(vsinf, sinf)
+B32_VFP1(vcosf, cosf)
+B32_VFP1(vtanf, tanf)
+B32_VFP1(vasinf, asinf)
+B32_VFP1(vacosf, acosf)
+B32_VFP1(vatanf, atanf)
+B32_VFP1(vsinhf, sinhf)
+B32_VFP1(vcoshf, coshf)
+B32_VFP1(vtanhf, tanhf)
+B32_VFP1(vasinhf, asinhf)
+B32_VFP1(vacoshf, acoshf)
+B32_VFP1(vatanhf, atanhf)
+B32_VFP1(vexpf, expf)
+B32_VFP1(vexpm1f, expm1f)
+B32_VFP1(vlogf, logf)
+B32_VFP1(vlog1pf, log1pf)
+B32_VFP1(vlog10f, log10f)
+B32_VFP1(vsqrtf, sqrtf)
+B32_VFP1(vrsqrtf, 1.0f / sqrtf)
+B32_VFP1(vfabsf, fabsf)
+B32_VFP1(vfabf, fabsf)
+B32_VFP1(vfloorf, floorf)
+B32_VFP1(vceilf, ceilf)
+B32_VFP1(vtruncf, truncf)
+B32_VFP1(vnintf, nearbyintf)
+B32_VFP1(vlogbf, logbf)
+B32_VFP2(vatan2f, atan2f)
+B32_VFP2(vpowf, powf)
+B32_VFP2(vfmodf, fmodf)
+B32_VFP2(vremainderf, remainderf)
+B32_VFP2(vcopysignf, copysignf)
+B32_VFP2(vnextafterf, nextafterf)
+B32_THUNK(_vdivf) { four(c, 2, [](float x, float y) { return x / y; }); }
+// vUInt32 vclassifyf(vFloat): FP_NAN 1, FP_INFINITE 2, FP_ZERO 3, FP_NORMAL 4 and FP_SUBNORMAL 5, as <math.h> has them.
+B32_THUNK(_vclassifyf) {
+    float a[4] = {};
+    if (!c.cpu.vectorArg(0, reinterpret_cast<uint8_t *>(a))) fatal("vclassifyf: this processor's vector registers are not read");
+    uint32_t kinds[4];
+    for (int i = 0; i < 4; i++) kinds[i] = uint32_t(std::fpclassify(a[i]));
+    c.cpu.setVectorResult(reinterpret_cast<const uint8_t *>(kinds));
 }

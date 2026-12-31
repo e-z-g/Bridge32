@@ -314,7 +314,13 @@ void Bridge::setupLegacyImage(const Image &image) {
     for (const Module &m : list)
         for (uint32_t i = 0; i < m.classes; i++) {
             GuestAddr cls = mem.read<uint32_t>(m.defs + i * 4);
-            legacyClasses_[mem.cstr(mem.read<uint32_t>(cls + kName))] = cls;
+            const std::string name = mem.cstr(mem.read<uint32_t>(cls + kName));
+            legacyClasses_[name] = cls;
+            // A framework can name a class that the program loaded after it defines (quadrium2's qui).
+            if (auto waiting = waitingRefs_.find(name); waiting != waitingRefs_.end()) {
+                for (GuestAddr at : waiting->second) mem.write<uint32_t>(at, cls);
+                waitingRefs_.erase(waiting);
+            }
         }
     // Selector and class references, before any class is realized: the host may message a class
     // as soon as it exists (to ask +isSubclassOfClass:, which a framework's category can take
@@ -333,6 +339,7 @@ void Bridge::setupLegacyImage(const Image &image) {
                 }
                 ClassInfo *cls = classNamed(name);
                 if (!cls) cls = stubForName(name);
+                if (!cls->host && !cls->isGuest) waitingRefs_[name].push_back(s.addr + off);
                 mem.write<uint32_t>(s.addr + off, cls->addr);
             }
     }

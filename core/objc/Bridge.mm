@@ -1156,6 +1156,10 @@ bool sameShape(const char *host, const std::string &guest) {
     if (h.numberOfArguments != g.numberOfArguments) return false;
     auto isObject = [](const char *type) { return type[0] == '@' || type[0] == '#'; };
     if (isObject(h.methodReturnType) != isObject(g.methodReturnType)) return false;
+    // Nor is a pointer a number: a host protocol has a -gamma that returns a table, and quadrium2's -gamma is a float.
+    auto isNumber = [](const char *type) { return type[0] && std::strchr("cCsSiIlLqQfdB", type[0]) != nullptr; };
+    auto isPointer = [](const char *type) { return type[0] == '^' || type[0] == '*'; };
+    if ((isPointer(h.methodReturnType) && isNumber(g.methodReturnType)) || (isNumber(h.methodReturnType) && isPointer(g.methodReturnType))) return false;
     for (NSUInteger i = 2; i < h.numberOfArguments; i++)
         if (isObject([h getArgumentTypeAtIndex:i]) != isObject([g getArgumentTypeAtIndex:i])) return false;
     return true;
