@@ -1967,6 +1967,8 @@ void copyClip(Call &c, GuestAddr port, GuestAddr handle) {
 B32_THUNK(_SetOrigin) {
     int h = int16_t(c.args.i32()), v = int16_t(c.args.i32());
     GuestAddr port = b32::appkit::currentQuickDrawPort();
+    static const bool traceShapes = getenv("B32_TRACE_SHAPES") != nullptr;
+    if (traceShapes) log("SetOrigin(%d, %d) in port 0x%08x", h, v, port);
     if (!port) return;
     if (b32::appkit::syncWindowPort(c.rt, port)) {
         // The visible region moves with the coordinates, and with it the update region an update draws in. The clip region

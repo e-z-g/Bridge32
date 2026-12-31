@@ -688,6 +688,8 @@ int trackControl(Call &c, GuestAddr ctl, int v, int h, GuestAddr action) {
         int procID = controls.count(ctl) ? controls[ctl].procID : 0;
         if (procID == 371) c.mem.write<int16_t>(p + kValue, c.mem.read<int16_t>(p + kValue) ? 0 : 1);
         if (procID == 372) c.mem.write<int16_t>(p + kValue, 1);
+    } else if (now && kind == kTriangleKind && (variant & 2)) {  // and the triangle (66, 67): Belle Nuit Subtitler's four sections
+        b32::appkit::classicSetControlValue(c, ctl, 0, c.mem.read<int16_t>(p + kValue) ? 0 : 1);
     }
     c.mem.write<uint8_t>(p + kHilite, 0);
     drawControl(c, ctl, 0);
@@ -1350,6 +1352,11 @@ B32_THUNK(_HandleControlClick) {
     GuestAddr action = c.args.ptr();
     int part = controls.count(ctl) ? trackControl(c, ctl, v, h, action) : trackView(c, ctl, action);
     if (part) b32::appkit::classicControlHit(c, ctl, part);
+    if (getenv("B32_TRACE_WINDOWS")) {
+        const GuestAddr p = controls.count(ctl) ? ctlRec(c, ctl) : 0;
+        log("HandleControlClick(%d,%d) on 0x%08x, procID %d \"%s\": part %d", h, v, ctl, p ? controls[ctl].procID : -1,
+            p ? pstring(c.mem, p + kTitle).c_str() : "", part);
+    }
     c.ret(uint32_t(part));
 }
 // OSErr SetBevelButtonContentInfo(ControlRef, ControlButtonContentInfoPtr): ControlButtonContentInfo (Controls.h,

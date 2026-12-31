@@ -6341,15 +6341,15 @@ void drawViewWithContext(Call &c, CControl *control, NSRect clip) {
     // The program's origin stays: Revolution scrolls its menu bar out of the window with SetOrigin, and TexFinderX was drawn 20 points
     // too low, with a white strip at its top.
     const int originV = before.originV, originH = before.originH;
-    const int16_t clipBox[5] = {10, int16_t(NSMinY(part) + frame.origin.y + originV), int16_t(NSMinX(part) + frame.origin.x + originH),
-                                int16_t(NSMaxY(part) + frame.origin.y + originV), int16_t(NSMaxX(part) + frame.origin.x + originH)};
+    // The part limits the drawing as an update's region does, and the clip region is open: REALbasic keeps the clip it finds at its first
+    // drawing in a window and puts it back in each later one, so Belle Nuit Subtitler drew its lists and labels only where its splash
+    // window had been.
+    const std::vector<uint8_t> partRegion = b32::appkit::rectRegionRecord(int(NSMinY(part) + frame.origin.y + originV), int(NSMinX(part) + frame.origin.x + originH),
+                                                                          int(NSMaxY(part) + frame.origin.y + originV), int(NSMaxX(part) + frame.origin.x + originH));
     b32::appkit::editPortState(handle, [&](b32::appkit::PortState &p) {
         p.originH = int16_t(originH), p.originV = int16_t(originV);
-        p.clip.resize(sizeof clipBox);
-        for (size_t i = 0; i < 5; i++) {  // a region's words, in the guest's byte order
-            int16_t word = GuestMemory::inGuestOrder(clipBox[i]);
-            std::memcpy(&p.clip[i * 2], &word, 2);
-        }
+        p.clip.clear();
+        p.updateClip = before.updateClip.empty() ? partRegion : b32::appkit::combineRegionRecords(1 /* kB32RegionSect */, before.updateClip, partRegion);
     });
     b32::appkit::syncWindowPort(c.rt, handle);
     CWindow *const outer = drawingView;
@@ -6368,7 +6368,7 @@ void drawViewWithContext(Call &c, CControl *control, NSRect clip) {
     }
     if (windowOf(handle) == w) {  // unless the handler closed the window
         b32::appkit::editPortState(handle, [&](b32::appkit::PortState &p) {
-            p.originH = before.originH, p.originV = before.originV, p.clip = before.clip;
+            p.originH = before.originH, p.originV = before.originV, p.clip = before.clip, p.updateClip = before.updateClip;
         });
         b32::appkit::syncWindowPort(c.rt, handle);
     }
@@ -9477,6 +9477,10 @@ PumpedEvent pumpQueued(double seconds) {
     return event;
 }
 // The next event of the types asked (any, with none), within `seconds`.
+}  // namespace
+static bool takeMenuChoice(PumpedEvent &event);
+static bool takeMenuPress(PumpedEvent &event, double &seconds);
+namespace {
 PumpedEvent pumpTyped(Call &c, const std::vector<std::pair<uint32_t, uint32_t>> &types, double seconds) {
     if (types.empty()) return pumpQueued(seconds);
     auto asked = [&](const PumpedEvent &event) { return std::find(types.begin(), types.end(), classAndKind(event)) != types.end(); };
@@ -9545,7 +9549,13 @@ B32_THUNK(_ReceiveNextEvent) {
     }
     // What the user did, else a window to be updated (kEventWindowUpdate, its window the direct object: REALbasic
     // draws its windows on it), else wait.
-    PumpedEvent event = pumpTyped(c, types, 0);
+    PumpedEvent event;
+    // The Mac's menu bar, as for WaitNextEvent. REALbasic's programs read their events so and call MenuSelect.
+    const bool takesPresses = pull && out && !menuBar.empty() && asks(kClassMouse, kMouseDown);
+    if (takesPresses) menusByPress.pressed = false;
+    if (!takesPresses || !takeMenuChoice(event)) event = pumpTyped(c, types, 0);
+    if (takesPresses && !event.valid && !event.mouse) takeMenuPress(event, timeout);
+    else if (takesPresses && !menusByPress.pressed) menusByPress.stale = true, menusByPress.lastEvent = NSProcessInfo.processInfo.systemUptime;
     uint32_t updating = 0;
     if (!event.valid && !event.mouse && takesUpdates && takeUpdateEvent(c, updating)) {
         GuestAddr handle = makeEvent(c.rt, kClassWindow, kWindowUpdate);
@@ -9600,9 +9610,7 @@ B32_THUNK(_ReceiveNextEvent) {
     }
     uint32_t modifiers = event.modifiers;
     setParam(handle, kModifiersParam, modifiers);
-    // A QDPoint: vertical, then horizontal.
-    const int16_t point[2] = {GuestMemory::inGuestOrder(int16_t(event.where.y)), GuestMemory::inGuestOrder(int16_t(event.where.x))};
-    setParamBytes(handle, kMouseLocationParam, point, 4);
+    setPoint(handle, kMouseLocationParam, event.where.x, event.where.y);  // an HIPoint, as in every mouse event here
     setParam<uint16_t>(handle, kMouseButtonParam, 1);
     if (!pull) {
         event.mouse = handle;  // the read to come has the same event
@@ -9631,31 +9639,59 @@ bool takeActivation(PumpedEvent &event) {
     }
     return false;
 }
+// A choice in the Mac's menu bar: a mouse-down in the program's menu bar, for MenuSelect to answer.
+static bool takeMenuChoice(PumpedEvent &event) {
+    const uint32_t choice = pendingMenuChoice.exchange(0);
+    if (!choice) return false;
+    lastMenuChoice = choice;
+    event.valid = true, event.what = 1, event.where = NSMakePoint(1, 1);
+    menusByPress.pressed = true, menusByPress.nothing = false, menusByPress.changed = 0;
+    return true;
+}
+// Whether a menu in the bar has items and each is dimmed. A program that enables its items as the bar is pressed may start so, and then no
+// first choice shows that it does: Belle Nuit Subtitler, whose Save stayed dim.
+static bool someMenuAllDim() {
+    for (GuestAddr handle : menuBar) {
+        auto it = menus.find(handle);
+        if (it == menus.end()) continue;
+        int items = 0, enabled = 0;
+        for (NSMenuItem *item in it->second->menu.itemArray)
+            if (!item.isSeparatorItem && !item.submenu && item.title.length) items++, enabled += item.enabled;
+        if (items >= 3 && !enabled) return true;
+    }
+    return false;
+}
+// A press in the menu bar with no choice (menusByPress), when one is due. Up to three are tried on a program with a menu that is all dim.
+static bool takeMenuPress(PumpedEvent &event, double &seconds) {
+    static int tries = 0;
+    const double now = NSProcessInfo.processInfo.systemUptime;
+    if (!menusByPress.on) {
+        if (tries >= 3 || now - menusByPress.lastPress < 2 || (pressedButtons() & 1) || modalDialogUp() || !NSApp.isActive ||
+            !(NSApp.keyWindow ?: NSApp.mainWindow) || !someMenuAllDim())
+            return false;
+        tries++;
+        menusByPress.stale = true, menusByPress.lastEvent = 0;
+    }
+    const bool atMenuBar = NSEvent.mouseLocation.y > screenTop() - 24 && NSApp.isActive && now - menusByPress.lastPress > 1;
+    if (((menusByPress.stale && now - menusByPress.lastEvent > 0.3) || atMenuBar) && !(pressedButtons() & 1) && !modalDialogUp()) {
+        menusByPress.stale = false, menusByPress.lastPress = now;
+        menusByPress.pressed = true, menusByPress.nothing = true, menusByPress.changed = 0;
+        lastMenuChoice = 0;
+        if (getenv("B32_TRACE_EVENTS")) log("a press in the menu bar with no choice");
+        event.valid = true, event.what = 1, event.where = NSMakePoint(1, 1);
+        return true;
+    }
+    if (menusByPress.stale) seconds = std::min(seconds, 0.1);
+    return false;
+}
 PumpedEvent pumpClassic(Call &c, double seconds) {
     PumpedEvent event;
-    // A choice in the Mac's menu bar: a mouse-down in the program's menu bar, for MenuSelect to answer.
-    if (uint32_t choice = pendingMenuChoice.exchange(0)) {
-        lastMenuChoice = choice;
-        event.valid = true, event.what = 1, event.where = NSMakePoint(1, 1);
-        menusByPress.pressed = true, menusByPress.nothing = false, menusByPress.changed = 0;
-        return event;
-    }
+    if (takeMenuChoice(event)) return event;
     if (takeActivation(event)) return event;
     // What the user did, else an update event.
     event = pumpQueued(0);
     if (event.valid || event.mouse) return event;
-    if (menusByPress.on) {
-        const double now = NSProcessInfo.processInfo.systemUptime;
-        const bool atMenuBar = NSEvent.mouseLocation.y > screenTop() - 24 && NSApp.isActive && now - menusByPress.lastPress > 1;
-        if (((menusByPress.stale && now - menusByPress.lastEvent > 0.3) || atMenuBar) && !(pressedButtons() & 1) && !modalDialogUp()) {
-            menusByPress.stale = false, menusByPress.lastPress = now;
-            menusByPress.pressed = true, menusByPress.nothing = true, menusByPress.changed = 0;
-            lastMenuChoice = 0;
-            event.valid = true, event.what = 1, event.where = NSMakePoint(1, 1);
-            return event;
-        }
-        if (menusByPress.stale) seconds = std::min(seconds, 0.1);
-    }
+    if (takeMenuPress(event, seconds)) return event;
     // A window with the standard window handler has its update answered by it (kEventWindowUpdate to the window, else
     // kEventWindowDrawContent, the update region emptied as EndUpdate does), and WaitNextEvent never returns it: Jane's
     // Hotel has no BeginUpdate or EndUpdate, and its loop took the same update event 7,500 times a second and never
@@ -10823,6 +10859,7 @@ B32_THUNK(_FindWindow) {
     int16_t v, h;
     b32::appkit::splitPoint(packed, v, h);
     if (out) c.mem.write<uint32_t>(out, 0);
+    if (menusByPress.pressed && v == 1 && h == 1) return c.ret(1);  // inMenuBar, whatever window is at the screen's corner
     NSArray<NSWindow *> *ordered = NSApp.orderedWindows;
     NSPoint cocoa = guestToCocoa(h, v);
     for (NSWindow *ns in ordered) {

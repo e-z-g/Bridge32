@@ -384,7 +384,7 @@ B32_THUNK(_ucnv_convertEx) {
 
 // PCRE 8 (libpcre.dylib), which macOS still has and its SDK has no header for: a compiled pattern is a handle, and the text and the offsets
 // of the matches are in guest memory. The Mac's default tables are used whatever tables a program gives, and pcre_study adds nothing.
-// Mandelbrot, a Free Pascal program, looks each of these up by name.
+// Mandelbrot, a Delphi program, looks each of these up by name as it starts, and ends when one is missing.
 namespace {
 void *pcre(const char *name) {
     static void *library = dlopen("/usr/lib/libpcre.dylib", RTLD_NOW);
@@ -475,6 +475,119 @@ B32_THUNK(_pcre_get_stringnumber) {
     const GuestAddr name = c.args.ptr();
     c.ret(uint32_t(number && pattern && name ? number(pattern, c.mem.cstr(name)) : -7));
 }
+// The substrings of a match (pcreapi(3), "Extracting captured substrings by number"): number n is between offsets 2n and 2n + 1. The copies
+// end with a zero, and a result is the length, or -6 (PCRE_ERROR_NOMEMORY) or -7 (PCRE_ERROR_NOSUBSTRING).
+namespace {
+int substringLength(Call &c, GuestAddr offsets, int count, int number, GuestAddr &start) {
+    if (!offsets || number < 0 || number >= count) return -7;
+    const int32_t from = c.mem.read<int32_t>(offsets + uint32_t(number) * 8), to = c.mem.read<int32_t>(offsets + uint32_t(number) * 8 + 4);
+    start += from < 0 ? 0 : uint32_t(from);
+    return from < 0 ? 0 : std::max(0, to - from);
+}
+int stringNumber(uint32_t handle, const char *name) {
+    static auto number = reinterpret_cast<int (*)(const void *, const char *)>(pcre("pcre_get_stringnumber"));
+    void *pattern = patternAt(handle);
+    return number && pattern ? number(pattern, name) : -7;
+}
+void copySubstring(Call &c, bool named) {
+    const uint32_t pattern = named ? c.args.u32() : 0;
+    GuestAddr text = c.args.ptr();
+    const GuestAddr offsets = c.args.ptr();
+    const int count = c.args.i32(), number = named ? stringNumber(pattern, c.mem.cstr(c.args.ptr())) : c.args.i32();
+    const GuestAddr buffer = c.args.ptr();
+    const int size = c.args.i32(), length = substringLength(c, offsets, count, number, text);
+    if (length < 0) return c.ret(uint32_t(length));
+    if (!buffer || size < length + 1) return c.ret(uint32_t(-6));
+    std::memmove(c.mem.ptr<char>(buffer), c.mem.ptr<char>(text), size_t(length));
+    c.mem.write<uint8_t>(buffer + uint32_t(length), 0);
+    c.ret(uint32_t(length));
+}
+void getSubstring(Call &c, bool named) {
+    const uint32_t pattern = named ? c.args.u32() : 0;
+    GuestAddr text = c.args.ptr();
+    const GuestAddr offsets = c.args.ptr();
+    const int count = c.args.i32(), number = named ? stringNumber(pattern, c.mem.cstr(c.args.ptr())) : c.args.i32();
+    const GuestAddr out = c.args.ptr();
+    const int length = substringLength(c, offsets, count, number, text);
+    if (length < 0) return c.ret(uint32_t(length));
+    const GuestAddr copy = c.heap.calloc(1, uint32_t(length) + 1);
+    std::memcpy(c.mem.ptr<char>(copy), c.mem.ptr<char>(text), size_t(length));
+    if (out) c.mem.write<uint32_t>(out, copy);
+    c.ret(uint32_t(length));
+}
+void freeCopy(Call &c) {
+    if (const GuestAddr copy = c.args.ptr()) c.heap.freeFromGuest(copy);
+}
+}  // namespace
+B32_THUNK(_pcre_copy_substring) { copySubstring(c, false); }
+B32_THUNK(_pcre_copy_named_substring) { copySubstring(c, true); }
+B32_THUNK(_pcre_get_substring) { getSubstring(c, false); }
+B32_THUNK(_pcre_get_named_substring) { getSubstring(c, true); }
+B32_THUNK(_pcre_free_substring) { freeCopy(c); }
+B32_THUNK(_pcre_free_substring_list) { freeCopy(c); }
+// int pcre_get_substring_list(const char *subject, int *offsets, int count, const char ***list): the pointers, a null one, then the texts, in
+// one block.
+B32_THUNK(_pcre_get_substring_list) {
+    const GuestAddr subject = c.args.ptr(), offsets = c.args.ptr();
+    const int count = std::clamp(c.args.i32(), 0, 65536);
+    const GuestAddr out = c.args.ptr();
+    uint32_t size = uint32_t(count + 1) * 4;
+    for (int i = 0; i < count; i++) {
+        GuestAddr text = subject;
+        size += uint32_t(std::max(0, substringLength(c, offsets, count, i, text))) + 1;
+    }
+    const GuestAddr list = c.heap.calloc(1, size);
+    GuestAddr at = list + uint32_t(count + 1) * 4;
+    for (int i = 0; i < count; i++) {
+        GuestAddr text = subject;
+        const int length = std::max(0, substringLength(c, offsets, count, i, text));
+        c.mem.write<uint32_t>(list + uint32_t(i) * 4, at);
+        std::memcpy(c.mem.ptr<char>(at), c.mem.ptr<char>(text), size_t(length));
+        at += uint32_t(length) + 1;
+    }
+    if (out) c.mem.write<uint32_t>(out, list);
+    c.ret(0);
+}
+// int pcre_get_stringtable_entries(const pcre *, const char *name, char **first, char **last): not served, as if there were no such name.
+B32_THUNK(_pcre_get_stringtable_entries) { c.ret(uint32_t(-7)); }
+// int pcre_info(const pcre *, int *options, int *firstChar): the older form, which gives the number of groups.
+B32_THUNK(_pcre_info) {
+    static auto info = reinterpret_cast<int (*)(const void *, const void *, int, void *)>(pcre("pcre_fullinfo"));
+    void *pattern = patternAt(c.args.u32());
+    const GuestAddr optionsOut = c.args.ptr(), firstOut = c.args.ptr();
+    if (!info || !pattern) return c.ret(uint32_t(-2));
+    uint64_t options = 0;
+    int32_t groups = 0, first = -1;
+    info(pattern, nullptr, 0, &options), info(pattern, nullptr, 2, &groups), info(pattern, nullptr, 4, &first);
+    if (optionsOut) c.mem.write<uint32_t>(optionsOut, uint32_t(options));
+    if (firstOut) c.mem.write<int32_t>(firstOut, first);
+    c.ret(uint32_t(groups));
+}
+// int pcre_refcount(pcre *, int change): the count itself is in the host's pattern.
+B32_THUNK(_pcre_refcount) {
+    static auto change = reinterpret_cast<int (*)(void *, int)>(pcre("pcre_refcount"));
+    void *pattern = patternAt(c.args.u32());
+    c.ret(uint32_t(change && pattern ? change(pattern, c.args.i32()) : -2));
+}
+// int pcre_dfa_exec(const pcre *, const pcre_extra *, const char *, int length, int start, int options, int *offsets, int count, int *workspace,
+//                   int workspaceCount)
+B32_THUNK(_pcre_dfa_exec) {
+    using Exec = int (*)(const void *, const void *, const char *, int, int, int, int *, int, int *, int);
+    static auto exec = reinterpret_cast<Exec>(pcre("pcre_dfa_exec"));
+    void *pattern = patternAt(c.args.u32());
+    c.args.u32();
+    const GuestAddr subject = c.args.ptr();
+    const int length = c.args.i32(), start = c.args.i32(), options = c.args.i32();
+    const GuestAddr offsetsAt = c.args.ptr();
+    const int count = std::clamp(c.args.i32(), 0, 65536);
+    c.args.ptr();
+    std::vector<int> offsets(size_t(count) + 1, -1), workspace(size_t(std::clamp(c.args.i32(), 1000, 1 << 20)));
+    if (!exec || !pattern || !subject) return c.ret(uint32_t(-2));
+    const int result = exec(pattern, nullptr, c.mem.ptr<char>(subject), length, start, options, offsets.data(), offsetsAt ? count : 0,
+                            workspace.data(), int(workspace.size()));
+    for (int i = 0; offsetsAt && i < count; i++) c.mem.write<int32_t>(offsetsAt + uint32_t(i) * 4, offsets[size_t(i)]);
+    c.ret(uint32_t(result));
+}
 // void (*pcre_free)(void *) and void *(*pcre_malloc)(size_t), variables: a program frees a pattern through the first.
 B32_THUNK(__b32_pcre_free) {
     const uint32_t handle = c.args.u32();
@@ -489,3 +602,5 @@ B32_THUNK(__b32_pcre_free) {
 B32_DATA(_pcre_free, 4) { rt.mem().write<uint32_t>(addr, rt.thunks().stubFor("__b32_pcre_free")); }
 B32_DATA(_pcre_malloc, 4) { rt.mem().write<uint32_t>(addr, rt.thunks().stubFor("_malloc")); }
 B32_DATA(_pcre_callout, 4) {}
+B32_DATA(_pcre_stack_malloc, 4) { rt.mem().write<uint32_t>(addr, rt.thunks().stubFor("_malloc")); }
+B32_DATA(_pcre_stack_free, 4) { rt.mem().write<uint32_t>(addr, rt.thunks().stubFor("_free")); }

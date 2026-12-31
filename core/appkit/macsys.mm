@@ -3284,3 +3284,16 @@ B32_THUNK(_CFTreeInsertSibling) {
 }
 B32_THUNK(_CFTreeRemove) { CFTreeRemove(treeArg(c)); }
 B32_THUNK(_CFTreeRemoveAllChildren) { CFTreeRemoveAllChildren(treeArg(c)); }
+
+// OSStatus UCConvertCFAbsoluteTimeToUTCDateTime(CFAbsoluteTime, UTCDateTime *out): 8 bytes, the high 16 bits of the seconds since 1904, the low 32 and the fraction in 16.
+B32_THUNK(_UCConvertCFAbsoluteTimeToUTCDateTime) {
+    const double time = c.args.f64();
+    const GuestAddr out = c.args.ptr();
+    UTCDateTime date{};
+    const OSStatus status = UCConvertCFAbsoluteTimeToUTCDateTime(time, &date);
+    if (out && status == noErr) {
+        c.mem.write<uint16_t>(out, date.highSeconds), c.mem.write<uint32_t>(out + 2, date.lowSeconds);
+        c.mem.write<uint16_t>(out + 6, date.fraction);
+    }
+    c.ret(uint32_t(status));
+}

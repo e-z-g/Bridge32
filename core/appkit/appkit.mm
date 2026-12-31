@@ -1137,11 +1137,13 @@ B32_OVERRIDE_WHEN_SUPER(isView, "setFrame:") {
     if (Class superClass = o.superClass) reinterpret_cast<void (*)(id, SEL, NSRect)>(class_getMethodImplementation(superClass, o.sel))(o.receiver, o.sel, r);
     else [(NSView *)o.receiver setFrame:r];
 }
-B32_OVERRIDE_WHEN(isView, "getRectsBeingDrawn:count:") {
+B32_OVERRIDE_WHEN_SUPER(isView, "getRectsBeingDrawn:count:") {
     GuestAddr rectsOut = o.args.ptr(), countOut = o.args.ptr();
     const NSRect *rects = nullptr;
     NSInteger count = 0;
-    [(NSView *)o.receiver getRectsBeingDrawn:&rects count:&count];
+    // To super too: Mandelbrot's FireMonkey view has its own method, which starts with NSView's.
+    const Class lookup = o.superClass ? o.superClass : object_getClass(o.receiver);
+    reinterpret_cast<void (*)(id, SEL, const NSRect **, NSInteger *)>(class_getMethodImplementation(lookup, o.sel))(o.receiver, o.sel, &rects, &count);
     static std::mutex lock;
     static GuestAddr block = 0;
     static uint32_t capacity = 0;
