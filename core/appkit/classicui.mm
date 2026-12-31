@@ -2095,10 +2095,34 @@ B32_THUNK(_TXNSetBackground) { c.ret(0); }
 // OSStatus TXNSetTypeAttributes(TXNObject, ItemCount, const TXNTypeAttributes[], TXNOffset start, TXNOffset end): the
 // font by name ('fntn', a Str255) or number ('font'), the size ('size', Fixed) and the style ('face'), for the whole
 // text; { tag, size, data } of 12 bytes each.
+namespace {
+struct TextLook {  // an HITextView's font as the program set it, for its next attribute and its questions
+    int16_t font = 0, size = 12, face = 0;
+};
+std::unordered_map<GuestAddr, TextLook> textLooks;
+}  // namespace
 B32_THUNK(_TXNSetTypeAttributes) {
     GuestAddr object = c.args.ptr();
     uint32_t count = c.args.u32();
     GuestAddr attributes = c.args.ptr();
+    if (NSTextView *view = b32::appkit::hiTextView(object)) {
+        TextLook &look = textLooks[object];
+        for (uint32_t i = 0; i < count && attributes; i++) {
+            const uint32_t tag = c.mem.read<uint32_t>(attributes + i * 12), data = c.mem.read<uint32_t>(attributes + i * 12 + 8);
+            if (tag == 'font') look.font = int16_t(data);
+            else if (tag == 'size' && data != 0xFFFFFFFF) look.size = int16_t(std::max<uint32_t>(1, data >> 16));
+            else if (tag == 'face' && (data & 0xFF) != 0xFF) look.face = int16_t(data & 0xFF);
+            else if (tag == 'fntn' && data) {
+                std::string name = pstring(c.mem, data);
+                NSString *text = [[[NSString alloc] initWithBytes:name.data() length:name.size() encoding:NSMacOSRomanStringEncoding] autorelease];
+                if (int16_t number = b32::appkit::quickDrawFamilyNumber(text.UTF8String ?: "")) look.font = number;
+            }
+        }
+        CTFontRef font = b32::appkit::copyQuickDrawFont(look.font, look.size, look.face);
+        if (font) b32::appkit::onMainThread(^{ view.font = (NSFont *)font; });
+        if (font) CFRelease(font);
+        return c.ret(0);
+    }
     Txn *t = txnOf(c, object);
     if (!t) return c.ret(uint32_t(int32_t(-50)));
     for (uint32_t i = 0; i < count && attributes; i++) {
@@ -2125,7 +2149,13 @@ B32_THUNK(_TXNGetContinuousTypeAttributes) {
     GuestAddr object = c.args.ptr(), flags = c.args.ptr();
     uint32_t count = c.args.u32();
     GuestAddr attributes = c.args.ptr();
+    Txn shown;
     Txn *t = txnOf(c, object);
+    if (!t && b32::appkit::hiTextView(object)) {
+        const TextLook &look = textLooks[object];
+        shown.font = look.font, shown.size = look.size, shown.face = look.face;
+        t = &shown;
+    }
     if (!t) return c.ret(uint32_t(int32_t(-50)));
     if (flags) c.mem.write<uint32_t>(flags, 0xF);  // font, size, style and colour continuous
     for (uint32_t i = 0; i < count && attributes; i++) {

@@ -376,6 +376,7 @@ namespace b32::objc {
 
 int guestTerminateDepth = 0;
 thread_local id controlBeingSetUp = nil;
+thread_local int guestDrawDepth = 0;
 
 struct HostCall {
     Signature sig;
@@ -1529,6 +1530,11 @@ void trampolineEntry(ffi_cif *cif, void *ret, void **args, void *user) {
             }
         }
     }
+    struct Drawing {
+        bool counts;
+        explicit Drawing(bool draws) : counts(draws) { guestDrawDepth += counts; }
+        ~Drawing() { guestDrawDepth -= counts; }
+    } drawing(t->call->sig.ret.code == 'v' && std::strcmp(bridge.selName(t->sel), "drawRect:") == 0);
     Runtime &rt = bridge.runtime();
     Cpu *cpu = &Runtime::threadCpu();
     const Signature &sig = t->call->sig;

@@ -304,7 +304,17 @@ CTFontRef copyQuickDrawFont(int16_t family, int16_t size, int16_t face) {
     return copyFace(id, points, (face & 2) != 0);
 }
 
+// Fonts.h's fixed numbers for the first Macs' fonts (kFontIDGeneva and the others), as this Mac's family of that name. Other numbers are
+// given back as they are.
+int16_t familyOfClassicNumber(int16_t family) {
+    static const std::unordered_map<int16_t, const char *> names = {{2, "New York"}, {3, "Geneva"}, {4, "Monaco"}, {20, "Times"},
+                                                                    {21, "Helvetica"}, {22, "Courier"}, {23, "Symbol"}};
+    auto it = names.find(family);
+    const int16_t found = it == names.end() ? family : quickDrawFamilyNumber(it->second);
+    return found ? found : family;
+}
 std::string quickDrawFamilyName(int16_t family) {
+    family = familyOfClassicNumber(family);
     if (family == 0 || family == 1) {
         CTFontRef font = CTFontCreateUIFontForLanguage(family == 0 ? kCTFontUIFontSystem : kCTFontUIFontApplication, 12, nullptr);
         std::string name = utf8([(NSString *)CTFontCopyFamilyName(font) autorelease]);
@@ -772,10 +782,12 @@ B32_THUNK(_FMGetFontFromFontFamilyInstance) {
     GuestAddr fontOut = c.args.ptr(), intrinsicOut = c.args.ptr();
     if (family == 0) family = b32::appkit::quickDrawFamilyNumber("Lucida Grande");
     if (family == 1) family = b32::appkit::quickDrawFamilyNumber("Geneva");
+    family = b32::appkit::familyOfClassicNumber(family);
     std::lock_guard guard(fontsLock);
     int16_t intrinsic = 0;
     uint32_t font = isFamily(uint32_t(family)) ? familyFace(uint32_t(family), style, &intrinsic) : 0;
     if (!font) {
+        log("FMGetFontFromFontFamilyInstance: no font family %d, style %d", family, style);
         c.ret(uint32_t(kInvalidFamilyStatus));
         return;
     }

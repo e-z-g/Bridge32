@@ -17,6 +17,7 @@
 #include "core/thunks/CTable.h"
 
 #import <AppKit/AppKit.h>
+#include <set>
 #include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -721,6 +722,32 @@ static void queueMoved(NSView *view, NSRect before);
     layoutAfterResize(self, old);
 }
 @end
+// A group box of a compositing window's nib with its controls in it: the box is behind them, in a view that moves with them (JES
+// Deinterlacer puts whole groups of one window in another).
+@interface B32CarbonGroup : B32CarbonUserPane {
+@public
+    NSBox *box;
+}
+- (instancetype)initWithFrame:(NSRect)frame title:(NSString *)title;
+@property (nonatomic, copy) NSString *title;
+@end
+@implementation B32CarbonGroup
+- (instancetype)initWithFrame:(NSRect)frame title:(NSString *)title {
+    if ((self = [super initWithFrame:frame])) {
+        box = [[NSBox alloc] initWithFrame:self.bounds];
+        box.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        self.title = title;
+        [self addSubview:box];
+        [box release];
+    }
+    return self;
+}
+- (NSString *)title { return box.title; }
+- (void)setTitle:(NSString *)title {
+    box.title = title ?: @"";
+    box.titlePosition = title.length ? NSAtTop : NSNoTitle;
+}
+@end
 namespace {
 B32CarbonResponder *responder();
 }  // namespace
@@ -872,7 +899,7 @@ CMenu *buildMenu(Call &c, NSXMLDocument *doc, NSXMLElement *e) {
             continue;
         }
         NSString *title = childText(itemElement, @"title") ?: @"";
-        NSString *key = [childText(itemElement, @"keyEquivalent") lowercaseString] ?: @"";
+        NSString *key = [[childText(itemElement, @"keyEquivalent") lowercaseString] stringByReplacingOccurrencesOfString:@"\uE01B" withString:@"\e"] ?: @"";
         NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:@selector(menuFired:) keyEquivalent:key];
         item.target = responder();
         NSString *command = childText(itemElement, @"command");
@@ -891,6 +918,8 @@ CMenu *buildMenu(Call &c, NSXMLDocument *doc, NSXMLElement *e) {
 }
 
 void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, NSPoint origin, bool compositing, NSView *into);
+NSView *nibTextView(Call &c, CControl *control, NSRect frame);
+NSView *nibScrollView(NSRect frame);
 // The control made for each of a nib's objects, by its number in the file, while a window is made from it.
 std::map<std::string, CControl *> nibControls;
 
@@ -1239,10 +1268,15 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
             ((NSButton *)group.subviews[NSUInteger(control->value - 1)]).state = NSControlStateValueOn;
     } else if ([cls isEqualToString:@"IBCarbonGroupBox"]) {
         control->kind = Kind::Box;
-        NSBox *box = [[NSBox alloc] initWithFrame:frame];
-        box.title = title ?: @"";
-        box.titlePosition = title.length ? NSAtTop : NSNoTitle;
-        view = box;
+        if (compositing && child(e, @"subviews").childCount > 0) {
+            control->holdsControls = true;
+            view = [[B32CarbonGroup alloc] initWithFrame:frame title:title];
+        } else {
+            NSBox *box = [[NSBox alloc] initWithFrame:frame];
+            box.title = title ?: @"";
+            box.titlePosition = title.length ? NSAtTop : NSNoTitle;
+            view = box;
+        }
     } else if ([cls isEqualToString:@"IBCarbonSeparator"]) {
         control->kind = Kind::Separator;
         NSBox *line = [[NSBox alloc] initWithFrame:frame];
@@ -1304,6 +1338,15 @@ void addControl(Call &c, NSXMLDocument *doc, NSXMLElement *e, CWindow *window, N
         NSImageView *image = [[NSImageView alloc] initWithFrame:frame];
         image.imageScaling = NSImageScaleAxesIndependently;
         view = image;
+    } else if ([cls isEqualToString:@"IBCarbonTextView"]) {
+        control->kind = Kind::Image;
+        view = nibTextView(c, control, frame);
+        ((NSTextView *)view).editable = !isTrue(e, @"readOnly");
+        ((NSTextView *)view).selectable = !isTrue(e, @"noSelection");
+    } else if ([cls isEqualToString:@"IBCarbonScrollView"]) {
+        control->kind = Kind::Image;
+        control->holdsControls = true;
+        view = nibScrollView(frame);
     } else {
         // The program draws in a user pane, a custom control and an HIView of its own. Another class (a scroll bar, a clock) is an empty
         // place: as a pane it showed the screen's pixels, black.
@@ -2569,6 +2612,12 @@ void createNibReference(b32::Call &c, NSString *name, GuestAddr out, NSBundle *b
     // They also hold raw control characters (key equivalents), which XML forbids.
     static NSRegularExpression *control = [[NSRegularExpression regularExpressionWithPattern:@"[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F]" options:0 error:nil] retain];
     if (text) text = [control stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0, text.length) withTemplate:@""];
+    // And ones written as numbers, which are no better to the parser. The Escape key of a menu item is &#27; (JES Deinterlacer), and goes
+    // through the parser as a private character, U+E01B.
+    text = [text stringByReplacingOccurrencesOfString:@"&#27;" withString:@"\uE01B"];
+    static NSRegularExpression *numbered = [[NSRegularExpression regularExpressionWithPattern:@"&#(?:0*(?:[0-8]|1[124-9]|2[0-9]|3[01])|x0*(?:[0-8bBcCeEfF]|1[0-9a-fA-F]));"
+                                                                                      options:0 error:nil] retain];
+    if (text) text = [numbered stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0, text.length) withTemplate:@""];
     NSXMLDocument *doc = text ? [[NSXMLDocument alloc] initWithXMLString:text options:0 error:nil] : nil;
     if (!doc) {
         log("CreateNibReference(%s): no readable objects.xib", name.UTF8String);
@@ -2642,6 +2691,7 @@ B32_THUNK(_CreateWindowFromNib) {
     if (getenv("B32_TRACE_WINDOWS")) log("CreateWindowFromNib: '%s', theme brush %d, content color %06x", ns.title.UTF8String, brush, window->contentColor);
     bool compositing = [[childText(e, @"compositing") uppercaseString] isEqualToString:@"TRUE"];
     window->compositing = compositing;
+    if (NSString *kind = childText(e, @"carbonWindowClass")) window->windowClass = uint32_t(kind.intValue);
     // A nib's window has the standard handler: Xcode's Carbon template shows one and runs the event loop with no more,
     // and a nib has no setting for it. Pac the Man X's window draws in kEventWindowDrawContent alone.
     window->standardHandler = true;
@@ -5914,6 +5964,15 @@ B32_THUNK(_HIViewFindByID) {
                 if (out) c.mem.write<uint32_t>(out, control->handle);
                 return c.ret(0);
             }
+    static std::set<std::pair<uint32_t, int32_t>> said;
+    if (said.insert({signature, identifier}).second)
+        log("HIViewFindByID: no control '%c%c%c%c' %d in the window %s", signature >> 24, signature >> 16, signature >> 8, signature, identifier,
+            start && start->window ? "of the view given" : "(the view given has none)");
+    if (getenv("B32_TRACE_WINDOWS") && start && start->window) {
+        std::string all;
+        for (CControl *k : start->window->controls) all += " " + std::to_string(k->identifier);
+        log("  '%s' has %zu:%s", start->window->window.title.UTF8String, start->window->controls.size(), all.c_str());
+    }
     if (out) c.mem.write<uint32_t>(out, 0);
     c.ret(uint32_t(kControlNotFound));
 }
@@ -13237,6 +13296,18 @@ bool answersScrollView(CControl *control) {
     [self fill];
 }
 @end
+namespace {
+// An HITextView and an HIScrollView of a nib, as HITextViewCreate and HIScrollViewCreate make them (JES Extensifier's messages).
+NSView *nibTextView(Call &c, CControl *control, NSRect frame) {
+    NSTextView *text = [[NSTextView alloc] initWithFrame:frame];
+    text.richText = NO;
+    const GuestAddr object = newHandle(c);
+    hiTextObjects[object] = text;
+    hiTextObjectOfView[control->handle] = object;
+    return text;
+}
+NSView *nibScrollView(NSRect frame) { return [[B32CarbonScrollView alloc] initWithFrame:frame]; }
+}  // namespace
 static bool scrollViewFills(NSView *around, CControl *control) {
     return [around isKindOfClass:B32CarbonScrollView.class] && around.bounds.size.width > 0 && answersScrollView(control);
 }
@@ -14514,11 +14585,86 @@ B32_THUNK(_IsWindowCollapsable) {
     CWindow *w = windowOf(c.args.ptr());
     c.ret(w && (w->window.styleMask & NSWindowStyleMaskMiniaturizable) ? 1 : 0);
 }
-// Drawers: OSStatus SetDrawerParent(WindowRef, WindowRef), SetDrawerPreferredEdge(WindowRef, OptionBits) and
-// SetDrawerOffsets(WindowRef, float, float). A drawer is a window of its own here.
-B32_THUNK(_SetDrawerParent) { c.ret(0); }
-B32_THUNK(_SetDrawerPreferredEdge) { c.ret(0); }
-B32_THUNK(_SetDrawerOffsets) { c.ret(0); }
+// Drawers (MacWindows.h): a drawer is a window beside its parent here, moved with it, at the edge the program prefers (1 top, 2 left, 4 bottom,
+// 8 right, 0 the default). A drawer at a side is as high as its parent, less the offsets at its ends (JES Extensifier's settings).
+namespace {
+struct Drawer {
+    GuestAddr parent = 0;
+    uint32_t preferred = 0, edge = 0;
+    float leading = 0, trailing = 0;
+};
+std::unordered_map<GuestAddr, Drawer> drawers;
+constexpr uint32_t kDrawerOpen = 2, kDrawerClosed = 4;
+void openDrawer(Call &c, GuestAddr handle, uint32_t edge) {
+    CWindow *w = windowOf(handle);
+    if (!w) return c.ret(uint32_t(-5600));  // errInvalidWindowRef
+    Drawer &d = drawers[handle];
+    CWindow *parent = windowOf(d.parent);
+    d.edge = edge ? edge : d.preferred ? d.preferred : 8;
+    if (parent) runOnMainThread(^{
+            const NSRect p = parent->window.frame, content = [parent->window contentRectForFrameRect:p];
+            NSRect f = w->window.frame;
+            if (d.edge & (2 | 8)) {
+                f.size.height = std::max<CGFloat>(40, content.size.height - d.leading - d.trailing);
+                f.origin = NSMakePoint(d.edge & 2 ? NSMinX(p) - f.size.width : NSMaxX(p), NSMaxY(content) - d.leading - f.size.height);
+            } else {
+                f.size.width = std::max<CGFloat>(40, p.size.width - d.leading - d.trailing);
+                f.origin = NSMakePoint(NSMinX(p) + d.leading, d.edge & 1 ? NSMaxY(p) : NSMinY(p) - f.size.height);
+            }
+            [w->window setFrame:f display:NO];
+        });
+    showWindowNow(c, w);
+    if (parent) runOnMainThread(^{ [parent->window addChildWindow:w->window ordered:NSWindowAbove]; });
+    c.ret(0);
+}
+void closeDrawer(Call &c, GuestAddr handle) {
+    CWindow *w = windowOf(handle);
+    if (!w) return c.ret(uint32_t(-5600));
+    runOnMainThread(^{ [w->window.parentWindow removeChildWindow:w->window]; });
+    hideWindowNow(c, w);
+    c.ret(0);
+}
+bool drawerIsOpen(GuestAddr handle) {
+    CWindow *w = windowOf(handle);
+    return w && w->window.visible;
+}
+}  // namespace
+B32_THUNK(_SetDrawerParent) {
+    const GuestAddr drawer = c.args.ptr();
+    drawers[drawer].parent = c.args.ptr();
+    c.ret(0);
+}
+B32_THUNK(_GetDrawerParent) { c.ret(drawers[c.args.ptr()].parent); }
+B32_THUNK(_SetDrawerPreferredEdge) {
+    const GuestAddr drawer = c.args.ptr();
+    drawers[drawer].preferred = c.args.u32();
+    c.ret(0);
+}
+B32_THUNK(_GetDrawerPreferredEdge) { c.ret(drawers[c.args.ptr()].preferred); }
+B32_THUNK(_GetDrawerCurrentEdge) { c.ret(drawers[c.args.ptr()].edge); }
+B32_THUNK(_SetDrawerOffsets) {
+    Drawer &d = drawers[c.args.ptr()];
+    d.leading = std::max(0.0f, c.args.f32()), d.trailing = std::max(0.0f, c.args.f32());
+    c.ret(0);
+}
+B32_THUNK(_GetDrawerOffsets) {
+    const Drawer &d = drawers[c.args.ptr()];
+    for (float value : {d.leading, d.trailing})
+        if (const GuestAddr out = c.args.ptr()) c.mem.write<float>(out, value);
+    c.ret(0);
+}
+B32_THUNK(_GetDrawerState) { c.ret(drawerIsOpen(c.args.ptr()) ? kDrawerOpen : kDrawerClosed); }
+// OSStatus OpenDrawer(WindowRef, OptionBits edge, Boolean async), CloseDrawer(WindowRef, Boolean async), ToggleDrawer(WindowRef)
+B32_THUNK(_OpenDrawer) {
+    const GuestAddr drawer = c.args.ptr();
+    openDrawer(c, drawer, c.args.u32());
+}
+B32_THUNK(_CloseDrawer) { closeDrawer(c, c.args.ptr()); }
+B32_THUNK(_ToggleDrawer) {
+    const GuestAddr drawer = c.args.ptr();
+    if (drawerIsOpen(drawer)) closeDrawer(c, drawer);
+    else openDrawer(c, drawer, 0);
+}
 // OSStatus FlushSpecificEventsFromQueue(EventQueueRef, EventComparatorUPP, void *): no event waits in a queue here.
 B32_THUNK(_FlushSpecificEventsFromQueue) { c.ret(0); }
 // EventRef FindSpecificEventInQueue(EventQueueRef, EventComparatorUPP, void *): none, as above. Qt 4's Cocoa builds look

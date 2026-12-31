@@ -3450,3 +3450,46 @@ B32_OVERRIDE_WHEN_SUPER(isControl, "setCell:") {
     else [(NSControl *)o.receiver setCell:cell];
     b32::objc::controlBeingSetUp = before;
 }
+
+// A view marked for display from a -drawRect:, as programs do that draw without end, was drawn again in the pass after. Today's AppKit
+// draws it again in the same pass, until it throws "more Display Window passes than there are views in the window" and ends the program
+// (Metadata Hootenanny, Tuna Pitch). The mark waits for the pass to end.
+static bool isMarkedWhileDrawing(id receiver) {
+    return b32::objc::guestDrawDepth > 0 && pthread_main_np() && [receiver isKindOfClass:NSView.class];
+}
+static void afterThisPass(dispatch_block_t block) {
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, block);
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+B32_OVERRIDE_WHEN(isMarkedWhileDrawing, "setNeedsDisplay:") {
+    const bool needs = o.args.u32() & 0xff;
+    NSView *view = o.receiver;
+    if (needs) afterThisPass(^{ view.needsDisplay = YES; });
+    else view.needsDisplay = NO;
+}
+B32_OVERRIDE_WHEN(isMarkedWhileDrawing, "setNeedsDisplayInRect:") {
+    const float x = o.args.structFloat(), y = o.args.structFloat(), w = o.args.structFloat(), h = o.args.structFloat();
+    NSView *view = o.receiver;
+    afterThisPass(^{ [view setNeedsDisplayInRect:NSMakeRect(x, y, w, h)]; });
+}
+
+// A window of the textured style with a slider in its toolbar never comes to rest in today's AppKit: to size the texture's strips it measures the
+// opaque views, a slider brings its parts up to date as it is measured, and that marks it for display again, until AppKit throws (Tuna
+// Pitch). What is marked while the strips are measured is left unmarked.
+static thread_local int measuringTexture = 0;
+[[maybe_unused]] static const bool textureMeasured = [] {
+    Class frame = objc_getClass("NSThemeFrame");
+    SEL measure = sel_registerName("_texturedComputeHeightOfTop:bottom:"), mark = @selector(setNeedsDisplayInRect:);
+    Method m = frame ? class_getInstanceMethod(frame, measure) : nullptr, n = class_getInstanceMethod(NSView.class, mark);
+    if (!m || !n || std::strcmp(method_getTypeEncoding(m), "v24@0:8B16B20") != 0) return false;
+    static IMP measureHost = method_getImplementation(m), markHost = method_getImplementation(n);
+    method_setImplementation(m, imp_implementationWithBlock(^(id self, bool top, bool bottom) {
+        measuringTexture++;
+        reinterpret_cast<void (*)(id, SEL, bool, bool)>(measureHost)(self, measure, top, bottom);
+        measuringTexture--;
+    }));
+    method_setImplementation(n, imp_implementationWithBlock(^(NSView *self, NSRect rect) {
+        if (!measuringTexture) reinterpret_cast<void (*)(id, SEL, NSRect)>(markHost)(self, mark, rect);
+    }));
+    return true;
+}();

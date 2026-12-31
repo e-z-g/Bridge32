@@ -207,11 +207,40 @@
 // B32_TRACE_THROWN=1 logs each Objective-C exception as it is raised, those that AppKit catches itself among them (a nib that cannot be read).
 namespace {
 objc_exception_preprocessor nextPreprocessor = nullptr;
+// B32_TRACE_NEEDS=n: the host's stack at each request after the n-th to display a window again, for a window that never comes to rest.
+[[maybe_unused]] const bool needsTraced = [] {
+    const char *after = getenv("B32_TRACE_NEEDS");
+    Method m = after ? class_getInstanceMethod(NSWindow.class, sel_registerName("_postWindowNeedsDisplay")) : nullptr;
+    if (!m) return false;
+    static const int from = atoi(after);
+    static IMP original = method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^(NSWindow *window) {
+        static int count = 0;
+        if (++count > from) {
+            b32::log("window '%s' needs display, request %d:", window.title.UTF8String, count);
+            NSArray<NSString *> *frames = NSThread.callStackSymbols;
+            for (NSUInteger i = 1; i < frames.count && i < 20; i++) b32::log("    %s", frames[i].UTF8String);
+        }
+        reinterpret_cast<void (*)(id, SEL)>(original)(window, sel_registerName("_postWindowNeedsDisplay"));
+    }));
+    return true;
+}();
 [[maybe_unused]] const bool exceptionsTraced = [] {
     if (!getenv("B32_TRACE_THROWN")) return false;
     nextPreprocessor = objc_setExceptionPreprocessor([](id exception) -> id {
         if ([exception isKindOfClass:NSException.class])
             b32::log("exception raised: %s: %s", ((NSException *)exception).name.UTF8String, ((NSException *)exception).reason.UTF8String);
+        // For "more Display Window passes than there are views": the views still marked, which is where the passes come from.
+        if ([[exception description] containsString:@"Display Window pass"])
+            for (NSWindow *window in NSApp.windows) {
+                NSMutableArray<NSView *> *views = [NSMutableArray array];
+                if (NSView *top = window.contentView.superview ?: window.contentView) [views addObject:top];
+                for (NSUInteger i = 0; i < views.count; i++) {
+                    [views addObjectsFromArray:views[i].subviews];
+                    if (views[i].needsDisplay) b32::log("  marked: %s %s in '%s', superview %s", object_getClassName(views[i]),
+                                                   NSStringFromRect(views[i].frame).UTF8String, window.title.UTF8String, object_getClassName(views[i].superview));
+                }
+            }
         return nextPreprocessor ? nextPreprocessor(exception) : exception;
     });
     return true;

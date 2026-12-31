@@ -24,6 +24,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 
+#include <sys/stat.h>
 #include <AudioToolbox/AudioToolbox.h>
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl.h>
@@ -3299,4 +3300,149 @@ B32_THUNK(_GetComponentPublicResource) {
     for (uint32_t i = 0; i < 3; i++) c.mem.write<uint32_t>(data + i * 4, formats[i]);
     c.mem.write<uint32_t>(out, handle);
     c.ret(0);
+}
+
+// What a program reads about a movie's samples and sizes (Metadata Hootenanny's list and information pages). A picture's samples are taken
+// as evenly spaced, by the track's frame rate, and the times are in the Movie Toolbox's scale here.
+namespace {
+double sampleSeconds(GuestAddr media) {
+    AVAssetTrack *track = media > 8 ? videoTrackOf(media - 8) : nil;
+    return track && track.nominalFrameRate > 0 ? 1.0 / track.nominalFrameRate : 0;
+}
+struct SampleAt {
+    int64_t number, time, duration;
+};
+SampleAt sampleAtTime(GuestAddr media, int64_t time) {
+    const double each = sampleSeconds(media) * kTimeScale;
+    if (each <= 0) return {1, 0, std::max(1, durationOf(media > 8 ? media - 8 : media))};
+    const int64_t n = int64_t(std::max<double>(0, double(time) / each + 1e-6));
+    return {n + 1, llround(double(n) * each), std::max<int64_t>(1, llround(each))};
+}
+int64_t dataSizeOf(GuestAddr movie) {
+    std::string path = b32::appkit::movieSourcePath(movie);
+    struct stat st;
+    return !path.empty() && ::stat(path.c_str(), &st) == 0 ? st.st_size : 0;
+}
+int64_t shareOf(GuestAddr movie, int64_t whole, int32_t duration) {
+    const int32_t all = durationOf(movie);
+    return all > 0 && duration > 0 && duration < all ? whole * duration / all : whole;
+}
+}  // namespace
+// void MediaTimeToSampleNum(Media, TimeValue, long *number, TimeValue *time, TimeValue *duration), void SampleNumToMediaTime(Media, long number,
+// TimeValue *time, TimeValue *duration), and the 64-bit ones of QuickTime 7
+B32_THUNK(_MediaTimeToSampleNum) {
+    const GuestAddr media = c.args.ptr();
+    const SampleAt s = sampleAtTime(media, c.args.i32());
+    for (int64_t value : {s.number, s.time, s.duration})
+        if (const GuestAddr out = c.args.ptr()) c.mem.write<int32_t>(out, int32_t(value));
+}
+B32_THUNK(_SampleNumToMediaTime) {
+    const GuestAddr media = c.args.ptr();
+    const int32_t number = c.args.i32();
+    const SampleAt s = sampleAtTime(media, llround((number - 1) * sampleSeconds(media) * kTimeScale));
+    for (int64_t value : {s.time, s.duration})
+        if (const GuestAddr out = c.args.ptr()) c.mem.write<int32_t>(out, int32_t(value));
+}
+B32_THUNK(_MediaDecodeTimeToSampleNum) {
+    const GuestAddr media = c.args.ptr();
+    const SampleAt s = sampleAtTime(media, int64_t(c.args.u64()));
+    for (int64_t value : {s.number, s.time, s.duration})
+        if (const GuestAddr out = c.args.ptr()) c.mem.write<int64_t>(out, value);
+}
+B32_THUNK(_MediaDisplayTimeToSampleNum) {
+    const GuestAddr media = c.args.ptr();
+    const SampleAt s = sampleAtTime(media, int64_t(c.args.u64()));
+    for (int64_t value : {s.number, s.time, s.duration})
+        if (const GuestAddr out = c.args.ptr()) c.mem.write<int64_t>(out, value);
+}
+// long GetTrackDataSize(Track, TimeValue start, TimeValue duration), OSErr GetTrackDataSize64(Track, TimeValue, TimeValue, wide *) and
+// GetMovieDataSize64(Movie, ...): the file's size for the whole of it
+B32_THUNK(_GetTrackDataSize) {
+    const GuestAddr track = c.args.ptr();
+    c.args.i32();
+    const GuestAddr movie = track > 8 ? track - 8 : 0;
+    c.ret(uint32_t(shareOf(movie, dataSizeOf(movie), c.args.i32())));
+}
+namespace {
+void dataSize64(Call &c, GuestAddr movie) {
+    c.args.i32();
+    const int64_t size = shareOf(movie, dataSizeOf(movie), c.args.i32());
+    if (const GuestAddr out = c.args.ptr()) c.mem.write<int64_t>(out, size);
+    c.ret(0);
+}
+}  // namespace
+B32_THUNK(_GetTrackDataSize64) {
+    const GuestAddr track = c.args.ptr();
+    dataSize64(c, track > 8 ? track - 8 : 0);
+}
+B32_THUNK(_GetMovieDataSize64) { dataSize64(c, c.args.ptr()); }
+// OSErr GetMediaDataRefCount(Media, short *): one, the movie's file. OSErr GetMediaDataRef(Media, short, Handle *, OSType *, long *attributes)
+B32_THUNK(_GetMediaDataRefCount) {
+    c.args.ptr();
+    if (const GuestAddr out = c.args.ptr()) c.mem.write<int16_t>(out, 1);
+    c.ret(0);
+}
+B32_THUNK(_GetMediaDataRef) {
+    c.args.ptr(), c.args.u32();
+    if (const GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(-2050));  // badDataRefIndex: the reference itself is not made
+}
+// Track GetTrackAlternate(Track): the track alone. void SelectMovieAlternates(Movie), SetMovieLanguage(Movie, long) and SetTrackAlternate(Track,
+// Track): there are none to choose from.
+B32_THUNK(_GetTrackAlternate) { c.ret(c.args.ptr()); }
+B32_THUNK(_SetTrackAlternate) { c.ret(0); }
+B32_THUNK(_SelectMovieAlternates) {}
+B32_THUNK(_SetMovieLanguage) {}
+B32_THUNK(_GetMediaPlayHints) {
+    c.args.ptr();
+    if (const GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+}
+// long GetNextUserDataType(UserData, OSType): 0, no more. OSErr CopyMovieUserData(Movie, Movie, OSType): none to copy.
+B32_THUNK(_GetNextUserDataType) { c.ret(0); }
+B32_THUNK(_CopyMovieUserData) { c.ret(0); }
+B32_THUNK(_DisposeUserData) { c.ret(0); }
+// OSStatus GetTrackAudioGain(Track, Float32 *gain, UInt32 flags): 1, as recorded. The movie's level meters stay at 0.
+B32_THUNK(_GetTrackAudioGain) {
+    c.args.ptr();
+    if (const GuestAddr out = c.args.ptr()) c.mem.write<float>(out, 1.0f);
+    c.ret(0);
+}
+B32_THUNK(_SetMovieAudioFrequencyMeteringNumBands) { c.ret(0); }
+B32_THUNK(_SetMovieAudioVolumeMeteringEnabled) { c.ret(0); }
+B32_THUNK(_GetMovieAudioFrequencyLevels) { c.ret(uint32_t(-50)); }
+// ComponentResult MediaGetGraphicsMode(MediaHandler, long *mode, RGBColor *): a plain copy
+B32_THUNK(_MediaGetGraphicsMode) {
+    c.args.ptr();
+    if (const GuestAddr mode = c.args.ptr()) c.mem.write<int32_t>(mode, 0);
+    if (const GuestAddr color = c.args.ptr())
+        for (uint32_t i = 0; i < 3; i++) c.mem.write<uint16_t>(color + i * 2, 0);
+    c.ret(0);
+}
+// OSErr AutoSleepControl(SInt16), Boolean IsAutoSlpControlDisabled(void): the display's sleep is the user's to set.
+B32_THUNK(_AutoSleepControl) { c.ret(0); }
+B32_THUNK(_IsAutoSlpControlDisabled) { c.ret(0); }
+// short WideCompare(const wide *, const wide *): 1, 0 or -1
+B32_THUNK(_WideCompare) {
+    const GuestAddr a = c.args.ptr(), b = c.args.ptr();
+    auto wide = [&](GuestAddr at) { return int64_t(c.mem.read<uint64_t>(at)); };
+    c.ret(uint32_t(int32_t(wide(a) > wide(b) ? 1 : wide(a) < wide(b) ? -1 : 0)));
+}
+// Boolean TransformRect(const MatrixRecord *, Rect *, FixedPoint corners[4]): the rectangle around the four corners, moved by the matrix, and
+// whether they still make one.
+B32_THUNK(_TransformRect) {
+    const GuestAddr matrix = c.args.ptr(), rect = c.args.ptr(), corners = c.args.ptr();
+    if (!matrix || !rect) return c.ret(0);
+    double m[9];
+    for (uint32_t i = 0; i < 9; i++) m[i] = c.mem.read<int32_t>(matrix + i * 4) / (i % 3 == 2 ? 1073741824.0 : 65536.0);
+    const double top = c.mem.read<int16_t>(rect), left = c.mem.read<int16_t>(rect + 2), bottom = c.mem.read<int16_t>(rect + 4), right = c.mem.read<int16_t>(rect + 6);
+    const double at[4][2] = {{left, top}, {right, top}, {right, bottom}, {left, bottom}};
+    double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    for (uint32_t i = 0; i < 4; i++) {
+        const double x = m[0] * at[i][0] + m[3] * at[i][1] + m[6], y = m[1] * at[i][0] + m[4] * at[i][1] + m[7];
+        x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+        if (corners) c.mem.write<int32_t>(corners + i * 8, int32_t(llround(x * 65536))), c.mem.write<int32_t>(corners + i * 8 + 4, int32_t(llround(y * 65536)));
+    }
+    const double sides[4] = {y0, x0, y1, x1};
+    for (uint32_t i = 0; i < 4; i++) c.mem.write<int16_t>(rect + i * 2, int16_t(llround(std::clamp(sides[i], -32767.0, 32767.0))));
+    c.ret((m[1] == 0 && m[3] == 0) || (m[0] == 0 && m[4] == 0) ? 1 : 0);
 }

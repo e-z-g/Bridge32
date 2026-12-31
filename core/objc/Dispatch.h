@@ -91,5 +91,7 @@ extern int guestTerminateDepth;
 // The control whose cell a guest is setting on this thread (core/appkit/appkit.mm's -setCell:): AppKit asks for its -cell meanwhile, and is
 // given the stored one, not a guest override's.
 extern thread_local id controlBeingSetUp;
+// How deep this thread is in a guest view's -drawRect:.
+extern thread_local int guestDrawDepth;
 
 }  // namespace b32::objc
