@@ -868,13 +868,9 @@ B32_THUNK(_GetTrackDuration) {
 // OSType, long, short), HandlerError TCGetCurrentTimeCode, TCGetCurrentFrameAndTimeCodeDef, TCTimeCodeToString (MediaHandler first), and
 // OSErr GetCodecInfo(CodecInfo *, CodecType, CodecComponent). The codes are MacErrors.h's.
 B32_THUNK(_GetMediaHandler) { c.ret(0); }
-// The property calls of movies, components and image descriptions: kQTPropertyNotSupportedErr for each.
+// The property calls of movies and image descriptions (soundsettings.mm has those of components): kQTPropertyNotSupportedErr for each.
 B32_THUNK(_QTGetMoviePropertyInfo) { c.ret(uint32_t(-2195)); }
-B32_THUNK(_QTGetComponentProperty) { c.ret(uint32_t(-2195)); }
-B32_THUNK(_QTGetComponentPropertyInfo) { c.ret(uint32_t(-2195)); }
-B32_THUNK(_QTSetComponentProperty) { c.ret(uint32_t(-2195)); }
 B32_THUNK(_ICMImageDescriptionGetPropertyInfo) { c.ret(uint32_t(-2195)); }
-B32_THUNK(_MovieExportGetSettingsAsAtomContainer) { c.ret(0x80008001); }  // badComponentInstance
 B32_THUNK(_TCGetTimeCodeAtTime) { c.ret(0x80008001); }
 B32_THUNK(_FlattenMovieDataToDataRef) { c.ret(0); }  // no movie made
 B32_THUNK(_DisposeTrackMedia) {}
@@ -3058,14 +3054,8 @@ B32_THUNK(_CVPixelBufferPoolRelease) {
     if (id pool = c.rt.bridge().toHost(c.args.ptr())) CFRelease((CFTypeRef)pool);
 }
 
-// QuickTime's atom containers, which hold the parameters of its video effects, and its effects: there are none here. A
+// QuickTime's video effects: there are none here. A
 // program that finds none draws a transition itself (Runtime Revolution's wipe between pages: Killing Time).
-// OSErr QTNewAtomContainer(QTAtomContainer *), QTInsertChild(...): invalidAtomContainerErr (MacErrors.h).
-B32_THUNK(_QTNewAtomContainer) {
-    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
-    c.ret(uint32_t(-2107));
-}
-B32_THUNK(_QTInsertChild) { c.ret(uint32_t(-2107)); }
 // OSErr MakeImageDescriptionForEffect(OSType, ImageDescriptionHandle *): noCodecErr.
 B32_THUNK(_MakeImageDescriptionForEffect) {
     c.args.u32();
@@ -3340,8 +3330,6 @@ B32_THUNK(_GetMovieAudioBalance) {
 B32_THUNK(_SetMovieAudioBalance) { c.ret(0); }
 B32_THUNK(_SetMediaLanguage) {}
 B32_THUNK(_SetMediaDataRefAttributes) { c.ret(0); }
-B32_THUNK(_QTLockContainer) { c.ret(0); }
-B32_THUNK(_QTUnlockContainer) { c.ret(0); }
 // OSErr GetMaxLoadedTimeInMovie(Movie, TimeValue *): all of it. OSErr QTMovieNeedsTimeTable(Movie, Boolean *): a movie in a file does not.
 B32_THUNK(_GetMaxLoadedTimeInMovie) {
     const GuestAddr movie = c.args.ptr();

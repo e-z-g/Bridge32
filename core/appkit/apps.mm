@@ -789,7 +789,6 @@ B32_THUNK(_GetQuickTimePreference) {
     if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
     c.ret(status(kParamErr));
 }
-B32_THUNK(_QTFindChildByID) { c.ret(0); }
 B32_THUNK(_QTDisposeAtomContainer) { c.ret(0); }
 
 // --- scripting ----------------------------------------------------------------------------------

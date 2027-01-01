@@ -3,6 +3,7 @@
 
 #include "core/thunks/Thunks.h"
 
+#include <CoreAudioTypes/CoreAudioTypes.h>
 #include <CoreMedia/CMFormatDescription.h>
 #include <cstdint>
 #include <string>
@@ -61,7 +62,12 @@ std::string movieSourcePath(GuestAddr movie);  // the file an opened movie came 
 // qddraw.mm's: a PixMap's pixels under a rectangle (all of it for 0) as R, G, B triples.
 bool readPixMapRGB(Call &c, GuestAddr pixMapHandle, GuestAddr rect, std::vector<uint8_t> &rgb, int &width, int &height);
 bool endCompressSequence(uint32_t sequence);
-// The standard compression component ('scdi'), as an instance for OpenDefaultComponent.
-GuestAddr newCompressionComponent(Call &c);
+// The standard compression component ('scdi') or the movie exporter ('spit'), as an instance for OpenDefaultComponent.
+GuestAddr newCompressionComponent(Call &c, uint32_t type, uint32_t subtype);
 bool closeCompressionComponent(GuestAddr instance);
+bool isCompressionComponent(GuestAddr instance);
+// soundsettings.mm: the sound format an instance is set to
+void forgetSoundSettings(GuestAddr instance);
+AudioStreamBasicDescription soundFormat(GuestAddr instance);
+void setSoundFormat(GuestAddr instance, const AudioStreamBasicDescription &format);
 }  // namespace b32::appkit

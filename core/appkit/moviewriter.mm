@@ -6,6 +6,7 @@
 // Pictures are compressed as Photo - JPEG, PNG or raw. For any other compressor asked for, the frame is stored as Photo - JPEG and its
 // description says so: the other compressors were QuickTime's, and today's players read JPEG.
 #include "core/appkit/moviewriter.h"
+#include "core/appkit/atoms.h"
 
 #include "core/Log.h"
 #include "core/Runtime.h"
@@ -318,6 +319,7 @@ struct Compressor {
     SoundSettings sound;
     Sequence sequence;
     GuestAddr data = 0;
+    bool hasVideo = true, hasSound = false;
 };
 std::unordered_map<uint32_t, Sequence> compressing;
 uint32_t nextSequence = 0x10001;  // clear of the decompression sequences' numbers
@@ -509,13 +511,20 @@ void compressionSettings(GuestAddr component, uint32_t &quality, double &frameRa
     quality = it->second.settings.quality, frameRate = it->second.settings.frameRate / 65536.0, keyInterval = it->second.settings.keyRate;
 }
 bool endCompressSequence(uint32_t sequence) { std::lock_guard guard(lock); return compressing.erase(sequence) != 0; }
-GuestAddr newCompressionComponent(Call &c) {
+GuestAddr newCompressionComponent(Call &c, uint32_t type, uint32_t subtype) {
     std::lock_guard guard(lock);
     const GuestAddr instance = c.heap.calloc(1, 16);
-    compressors[instance] = {};
+    Compressor &k = compressors[instance];
+    k = {};
+    k.hasSound = type == 'spit' || subtype == 'audi' || subtype == 'soun', k.hasVideo = type == 'spit' || !k.hasSound;
     return instance;
 }
+bool isCompressionComponent(GuestAddr instance) {
+    std::lock_guard guard(lock);
+    return compressors.count(instance) != 0;
+}
 bool closeCompressionComponent(GuestAddr instance) {
+    forgetSoundSettings(instance);
     std::lock_guard guard(lock);
     return compressors.erase(instance) != 0;
 }
@@ -900,4 +909,90 @@ B32_THUNK(_QTGetPixelFormatDepthForImageDescription) {
     const uint32_t format = c.args.u32();
     c.ret(format == 32 || format == 'BGRA' || format == 'RGBA' || format == 'ABGR' ? 32 : 24);
 }
-B32_THUNK(_SCSetSettingsFromAtomContainer) { c.ret(0); }
+
+// ComponentResult SCGetSettingsAsAtomContainer(ComponentInstance, QTAtomContainer *), SCSetSettingsFromAtomContainer(ComponentInstance, QTAtomContainer), and the
+// movie exporter's MovieExportGetSettingsAsAtomContainer and MovieExportSetSettingsFromAtomContainer: a 'vide' atom with the SCSpatialSettings and
+// SCTemporalSettings, and a 'soun' atom with the sound's kind, rate, size and channels, as SCGetInfo has them and in big-endian order. 'osbd' (this program's)
+// has the sound's whole AudioStreamBasicDescription.
+namespace {
+struct BigEndian {
+    std::vector<uint8_t> bytes;
+    size_t at = 0;
+    BigEndian &put(uint32_t v, int size = 4) {
+        for (int i = size - 1; i >= 0; i--) bytes.push_back(uint8_t(v >> (8 * i)));
+        return *this;
+    }
+    uint32_t get(int size = 4) {
+        uint32_t v = 0;
+        for (int i = 0; i < size; i++) v = v << 8 | (at < bytes.size() ? bytes[at++] : 0);
+        return v;
+    }
+};
+void getSettings(Call &c) {
+    const GuestAddr instance = c.args.ptr(), out = c.args.ptr();
+    const AudioStreamBasicDescription format = b32::appkit::soundFormat(instance);
+    std::lock_guard guard(lock);
+    auto it = compressors.find(instance);
+    if (it == compressors.end() || !out) return c.ret(uint32_t(kParamErr));
+    const Compressor &k = it->second;
+    const Settings &s = k.settings;
+    using b32::appkit::insertAtom;
+    const GuestAddr container = b32::appkit::newAtomContainer(c);
+    if (k.hasVideo) {
+        const uint32_t video = insertAtom(c, container, 0, 'vide', 1);
+        insertAtom(c, container, video, 'sptl', 1, BigEndian().put(s.type).put(0).put(uint16_t(s.depth), 2).put(s.quality).bytes);
+        insertAtom(c, container, video, 'tprl', 1, BigEndian().put(s.temporal).put(uint32_t(s.frameRate)).put(uint32_t(s.keyRate)).bytes);
+    }
+    if (k.hasSound) {
+        const uint32_t sound = insertAtom(c, container, 0, 'soun', 1);
+        insertAtom(c, container, sound, 'ssct', 1, BigEndian().put(k.sound.type).bytes);
+        insertAtom(c, container, sound, 'ssrt', 1, BigEndian().put(k.sound.rate).bytes);
+        insertAtom(c, container, sound, 'ssss', 1, BigEndian().put(k.sound.bits, 2).bytes);
+        insertAtom(c, container, sound, 'sscc', 1, BigEndian().put(k.sound.channels, 2).bytes);
+        BigEndian whole;
+        whole.put(uint32_t(format.mSampleRate)).put(format.mFormatID).put(format.mFormatFlags).put(format.mBytesPerPacket).put(format.mFramesPerPacket);
+        whole.put(format.mBytesPerFrame).put(format.mChannelsPerFrame).put(format.mBitsPerChannel);
+        insertAtom(c, container, sound, 'osbd', 1, whole.bytes);
+    }
+    c.mem.write<uint32_t>(out, container);
+    c.ret(0);
+}
+void setSettings(Call &c) {
+    const GuestAddr instance = c.args.ptr(), container = c.args.ptr();
+    using b32::appkit::findAtom;
+    auto read = [&](uint32_t parent, uint32_t type, BigEndian &to) {
+        const uint32_t atom = parent ? findAtom(c, container, parent, type) : 0;
+        if (atom) to.bytes = b32::appkit::atomData(c, container, atom);
+        return !to.bytes.empty();
+    };
+    BigEndian spatial, temporal, kind, rate, bits, channels, whole;
+    if (const uint32_t sound = findAtom(c, container, 0, 'soun')) {
+        read(sound, 'ssct', kind), read(sound, 'ssrt', rate), read(sound, 'ssss', bits), read(sound, 'sscc', channels);
+        if (read(sound, 'osbd', whole)) {
+            AudioStreamBasicDescription f = {};
+            f.mSampleRate = whole.get(), f.mFormatID = whole.get(), f.mFormatFlags = whole.get(), f.mBytesPerPacket = whole.get(), f.mFramesPerPacket = whole.get();
+            f.mBytesPerFrame = whole.get(), f.mChannelsPerFrame = whole.get(), f.mBitsPerChannel = whole.get();
+            b32::appkit::setSoundFormat(instance, f);
+        }
+    }
+    std::lock_guard guard(lock);
+    auto it = compressors.find(instance);
+    if (it == compressors.end()) return c.ret(uint32_t(kParamErr));
+    Settings &s = it->second.settings;
+    const uint32_t video = findAtom(c, container, 0, 'vide');
+    if (read(video, 'sptl', spatial)) {
+        s.type = spatial.get() ?: 'jpeg', spatial.get(), s.depth = int16_t(spatial.get(2)), s.quality = spatial.get();
+    }
+    if (read(video, 'tprl', temporal)) s.temporal = temporal.get(), s.frameRate = int32_t(temporal.get()), s.keyRate = int32_t(temporal.get());
+    SoundSettings &sound = it->second.sound;
+    if (!kind.bytes.empty()) sound.type = kind.get();
+    if (!rate.bytes.empty()) sound.rate = rate.get();
+    if (!bits.bytes.empty()) sound.bits = uint16_t(bits.get(2));
+    if (!channels.bytes.empty()) sound.channels = uint16_t(channels.get(2));
+    c.ret(0);
+}
+}  // namespace
+B32_THUNK(_SCGetSettingsAsAtomContainer) { getSettings(c); }
+B32_THUNK(_SCSetSettingsFromAtomContainer) { setSettings(c); }
+B32_THUNK(_MovieExportGetSettingsAsAtomContainer) { getSettings(c); }
+B32_THUNK(_MovieExportSetSettingsFromAtomContainer) { setSettings(c); }

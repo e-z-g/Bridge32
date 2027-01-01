@@ -70,9 +70,7 @@ B32_THUNK(_ConvertMovieToDataRef) {
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@(from.c_str())] options:nil];
     c.ret(b32::appkit::exportMovie(asset, to, type) ? 0 : uint32_t(kCannotConvert));
 }
-// ComponentResult MovieExportSetSettingsFromAtomContainer(MovieExportComponent, QTAtomContainer), MovieExportGetCreatorType(MovieExportComponent, OSType *):
-// QuickTime Player's.
-B32_THUNK(_MovieExportSetSettingsFromAtomContainer) { c.ret(0); }
+// ComponentResult MovieExportGetCreatorType(MovieExportComponent, OSType *): QuickTime Player's.
 B32_THUNK(_MovieExportGetCreatorType) {
     c.args.ptr();
     if (const GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 'TVOD');

@@ -16,7 +16,7 @@ OUT     ?= ../../build/guest-i386
 CFLAGS  := -arch i386 -target i386-apple-macos10.13 -mdynamic-no-pic -fno-asynchronous-unwind-tables \
            -fno-unwind-tables -O1 -Wall -Wno-unused-command-line-argument
 LINK    := python3 ../../tools/i386-link.py
-TESTS   := hello rbtree threads ipc stdio bench smc hostinfo order sse fault abi objcabi cxx classic libclassic.dylib objc objclegacy quickdraw carbon forwarded AppKitTest.app
+TESTS   := hello rbtree threads ipc stdio bench smc hostinfo order sse fault abi objcabi cxx classic libclassic.dylib objc objclegacy quickdraw atoms carbon forwarded AppKitTest.app
 
 .PHONY: all clean
 all: $(addprefix $(OUT)/,$(TESTS))

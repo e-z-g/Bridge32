@@ -240,6 +240,17 @@ void watchOutputSource() {
     changed(0, nullptr);
 }
 
+const CFStringRef kDeviceUID = CFSTR("Bridge32Output");
+// kAudioHardwarePropertyDeviceForUID: an AudioValueTranslation { void *in, UInt32 size, void *out, UInt32 size } with the place of a CFStringRef and of an
+// AudioDeviceID, which is kAudioDeviceUnknown for a UID of another device (iShowU HD).
+bool deviceForUID(Call &c, GuestAddr translation) {
+    const GuestAddr in = translation ? c.mem.read<uint32_t>(translation) : 0, out = translation ? c.mem.read<uint32_t>(translation + 8) : 0;
+    if (!in || !out) return false;
+    id uid = c.rt.bridge().toHost(c.mem.read<uint32_t>(in));
+    c.mem.write<uint32_t>(out, [uid isKindOfClass:NSString.class] && [uid isEqual:(__bridge id)kDeviceUID] ? kDevice : uint32_t(kAudioDeviceUnknown));
+    return true;
+}
+
 // The property's value in guest form, or empty if there's no such property.
 bool deviceProperty(Call &c, bool isInput, uint32_t property, std::vector<uint8_t> &out) {
     // Each value is appended in the guest's byte order.
@@ -264,6 +275,9 @@ bool deviceProperty(Call &c, bool isInput, uint32_t property, std::vector<uint8_
         return true;
     case kAudioDevicePropertyDeviceNameCFString:
         scalar(c.rt.bridge().toGuest((__bridge id)CFSTR("Default Output")));
+        return true;
+    case kAudioDevicePropertyDeviceUID:
+        scalar(c.rt.bridge().toGuest((__bridge id)kDeviceUID));
         return true;
     case kAudioDevicePropertyDeviceName: {  // the same name as a C string
         static const char name[] = "Default Output";
@@ -366,12 +380,12 @@ B32_THUNK(_AudioHardwareGetPropertyInfo) {
     uint32_t property = c.args.u32();
     GuestAddr size = c.args.ptr(), writable = c.args.ptr();
     if (property != kAudioHardwarePropertyDevices && property != kAudioHardwarePropertyDefaultOutputDevice &&
-        property != kAudioHardwarePropertyDefaultInputDevice) {
+        property != kAudioHardwarePropertyDefaultInputDevice && property != kAudioHardwarePropertyDeviceForUID) {
         logUnknown(property);
         c.ret(uint32_t(kUnknownProperty));
         return;
     }
-    if (size) c.mem.write<uint32_t>(size, 4);
+    if (size) c.mem.write<uint32_t>(size, property == kAudioHardwarePropertyDeviceForUID ? 16 : 4);
     if (writable) c.mem.write<uint8_t>(writable, 0);
     c.ret(0);
 }
@@ -380,6 +394,7 @@ B32_THUNK(_AudioHardwareGetProperty) {
     uint32_t property = c.args.u32();
     GuestAddr size = c.args.ptr(), out = c.args.ptr();
     uint32_t value;
+    if (property == kAudioHardwarePropertyDeviceForUID) return c.ret(deviceForUID(c, out) ? 0 : uint32_t(kUnknownProperty));
     switch (property) {
     case kAudioHardwarePropertyDevices:
     case kAudioHardwarePropertyDefaultOutputDevice: value = kDevice; break;
@@ -421,6 +436,7 @@ bool objectProperty(Call &c, uint32_t object, GuestAddr address, std::vector<uin
         case kAudioHardwarePropertyDefaultOutputDevice:
         case kAudioHardwarePropertyDefaultSystemOutputDevice: word(kDevice); return true;
         case kAudioHardwarePropertyDefaultInputDevice: word(hasInput() ? kDevice : uint32_t(kAudioDeviceUnknown)); return true;
+        case kAudioHardwarePropertyDeviceForUID: value.resize(16); return true;
         // The HAL's run loop, where it sends its notices: the main thread's (StepMania made no sound without an answer).
         case kAudioHardwarePropertyRunLoop: word(c.rt.bridge().toGuest((id)CFRunLoopGetMain())); return true;
         }
@@ -450,6 +466,8 @@ B32_THUNK(_AudioObjectGetPropertyData) {
     c.args.u32(), c.args.ptr();
     GuestAddr size = c.args.ptr(), out = c.args.ptr();
     std::vector<uint8_t> value;
+    if (address && object == kAudioObjectSystemObject && c.mem.read<uint32_t>(address) == kAudioHardwarePropertyDeviceForUID)
+        return c.ret(deviceForUID(c, out) ? 0 : uint32_t(kUnknownProperty));
     std::lock_guard guard(device.lock);
     if (!address || !objectProperty(c, object, address, value)) {
         c.ret(uint32_t(object == kAudioObjectSystemObject || object == kDevice ? kUnknownProperty : kBadDevice));
@@ -680,6 +698,9 @@ B32_THUNK(_AudioObjectSetPropertyData) {
 // changes (above).
 B32_THUNK(_AudioObjectAddPropertyListener) { c.ret(0); }
 B32_THUNK(_AudioObjectRemovePropertyListener) { c.ret(0); }
+// The same with a dispatch queue and a block in place of the procedure and its data (10.7, iShowU HD).
+B32_THUNK(_AudioObjectAddPropertyListenerBlock) { c.ret(0); }
+B32_THUNK(_AudioObjectRemovePropertyListenerBlock) { c.ret(0); }
 
 // OSStatus AudioDeviceAddIOProc(device, proc, client)
 B32_THUNK(_AudioDeviceAddIOProc) {

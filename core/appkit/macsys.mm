@@ -103,6 +103,9 @@ B32_THUNK(_CGDisplayBounds) {
 // The display's size is the emulated mode's while one is in force (appkit::setEmulatedDisplayMode).
 // boolean_t CGDisplayIsActive(CGDirectDisplayID), CGDisplayIsAsleep.
 B32_THUNK(_CGDisplayIsActive) { c.ret(CGDisplayIsActive(c.args.u32())); }
+B32_THUNK(_CGDisplayIsOnline) { c.ret(CGDisplayIsOnline(c.args.u32())); }
+B32_THUNK(_CGDisplayIsInMirrorSet) { c.ret(CGDisplayIsInMirrorSet(c.args.u32())); }
+B32_THUNK(_CGOpenGLDisplayMaskToDisplayID) { c.ret(CGOpenGLDisplayMaskToDisplayID(c.args.u32())); }
 B32_THUNK(_CGDisplayIsAsleep) { c.ret(CGDisplayIsAsleep(c.args.u32())); }
 B32_THUNK(_CGDisplayPixelsWide) {
     CGDirectDisplayID display = c.args.u32();
