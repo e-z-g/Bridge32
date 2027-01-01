@@ -22,6 +22,7 @@
 
 #include <cstring>
 
+#include <set>
 #include <string>
 #include <vector>
 
@@ -62,48 +63,49 @@ bool hasArm64(NSString *path) {
     return false;
 }
 
-// Whether a jar holds a Mac library, from the names in its central directory (Blocks That Matter's natives-mac.jar). One with
+// Adds the Mac libraries in a jar, from the names in its central directory (Blocks That Matter's natives-mac.jar). One with
 // arm64 or aarch64 in its path is for Apple silicon and does not count.
-bool jarHasIntelLibrary(NSString *path) {
+void addJarLibraries(NSString *path, std::set<std::string> &found) {
     NSData *jar = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedAlways error:nil];
     const uint8_t *b = static_cast<const uint8_t *>(jar.bytes);
     const size_t size = jar.length;
-    if (size < 22) return false;
+    if (size < 22) return;
     auto le16 = [&](size_t o) { return uint32_t(b[o]) | uint32_t(b[o + 1]) << 8; };
     auto le32 = [&](size_t o) { return le16(o) | le16(o + 2) << 16; };
     size_t end = size - 22;  // the end record, before a comment of up to 65535 bytes
     while (end > 0 && size - end < 65557 && le32(end) != 0x06054b50) end--;
-    if (le32(end) != 0x06054b50) return false;
+    if (le32(end) != 0x06054b50) return;
     size_t at = le32(end + 16);
     for (uint32_t left = le16(end + 10); left && at + 46 <= size && le32(at) == 0x02014b50; left--) {
         const size_t length = le16(at + 28);
         if (at + 46 + length > size) break;
         const std::string name(reinterpret_cast<const char *>(b + at + 46), length);
         if ((name.ends_with(".jnilib") || name.ends_with(".dylib")) && name.find("arm64") == std::string::npos && name.find("aarch64") == std::string::npos)
-            return true;
+            found.insert(name.substr(name.rfind('/') + 1));
         at += 46 + length + le16(at + 30) + le16(at + 32);
     }
-    return false;
 }
 
-// Whether a folder of the program's has a Mac library with no arm64 code, which an Apple silicon Java cannot load. Folders
-// inside the bundle are read to the bottom, and others only at their top, as one can be a folder of many programs.
-bool hasIntelLibraries(NSString *folder, NSString *bundle) {
+// Adds the names of the Mac libraries in a folder of the program's that have no arm64 code, which an Apple silicon Java cannot
+// load. Folders inside the bundle are read to the bottom, and others only at their top, as one can be a folder of many programs.
+void addIntelLibraries(NSString *folder, NSString *bundle, std::set<std::string> &found) {
     NSFileManager *files = NSFileManager.defaultManager;
     folder = folder.stringByStandardizingPath;
-    if ([folder hasPrefix:@"/System/"] || [folder hasPrefix:@"/Library/"]) return false;
+    if ([folder hasPrefix:@"/System/"] || [folder hasPrefix:@"/Library/"]) return;
     const bool inside = [[folder stringByAppendingString:@"/"] hasPrefix:[bundle.stringByStandardizingPath stringByAppendingString:@"/"]];
     folder = folder.stringByResolvingSymlinksInPath;  // the opener's copies have links to the program's folders
     NSDirectoryEnumerator *names = [files enumeratorAtPath:folder];
     int left = 20000;
     for (NSString *name in names) {
-        if (!left--) return true;
+        if (!left--) {
+            found.insert("(too many files)");
+            return;
+        }
         if (!inside) [names skipDescendants];
         NSString *kind = name.pathExtension.lowercaseString, *path = [folder stringByAppendingPathComponent:name];
-        if (([kind isEqual:@"jnilib"] || [kind isEqual:@"dylib"]) && !hasArm64(path)) return true;
-        if ([kind isEqual:@"jar"] && jarHasIntelLibrary(path)) return true;
+        if (([kind isEqual:@"jnilib"] || [kind isEqual:@"dylib"]) && !hasArm64(path)) found.insert(name.lastPathComponent.UTF8String);
+        if ([kind isEqual:@"jar"]) addJarLibraries(path, found);
     }
-    return false;
 }
 
 // bin/java in the folder that java_home prints with `options`, or an empty string.
@@ -135,6 +137,21 @@ std::string javaProgram(bool intelLibraries) {
     return fitting.empty() ? javaHomeProgram("") : fitting;
 }
 
+// The folder of LWJGL 2 for Apple silicon when a program's Intel libraries are all LWJGL's, or an empty string. Its jars and
+// libraries (2.9.4) have the classes of the games' 2.7 and 2.8. B32_OWN_LWJGL=1 leaves the game's.
+std::string appleSiliconLwjgl(const std::set<std::string> &found) {
+    static const std::set<std::string> parts = {"liblwjgl.jnilib", "liblwjgl.dylib", "openal.dylib", "libopenal.dylib", "libjinput-osx.jnilib", "libjinput-osx.dylib"};
+    const char *home = getenv("B32_JAVA_HOME") ?: getenv("B32_ARM64_JAVA_HOME");
+    if (!home || !*home || getenv("B32_OWN_LWJGL")) return "";
+    if (!found.count("liblwjgl.jnilib") && !found.count("liblwjgl.dylib")) return "";
+    for (const std::string &name : found)
+        if (!parts.count(name)) return "";
+    const std::string folder = std::string(home) + "/lib/lwjgl";
+    for (const char *file : {"/lwjgl.jar", "/lwjgl_util.jar", "/liblwjgl.dylib", "/openal.dylib"})
+        if (access((folder + file).c_str(), R_OK)) return "";
+    return folder;
+}
+
 // Whether the program of a script has Intel libraries: the folder of the jar after -jar, in the bundle's Resources, beside
 // the bundle or in a folder beside it (the eAdventure programs). A jar that is not found counts as one that has.
 bool scriptHasIntelLibraries(const std::string &script) {
@@ -149,7 +166,11 @@ bool scriptHasIntelLibraries(const std::string &script) {
     NSMutableArray *folders = [NSMutableArray arrayWithObjects:[bundle stringByAppendingPathComponent:@"Contents/Resources"], beside, nil];
     for (NSString *name in [files contentsOfDirectoryAtPath:beside error:nil]) [folders addObject:[beside stringByAppendingPathComponent:name]];
     for (NSString *folder in folders)
-        if ([files fileExistsAtPath:[folder stringByAppendingPathComponent:jar]]) return hasIntelLibraries(folder, bundle);
+        if ([files fileExistsAtPath:[folder stringByAppendingPathComponent:jar]]) {
+            std::set<std::string> found;
+            addIntelLibraries(folder, bundle, found);
+            return !found.empty();
+        }
     return true;
 }
 }  // namespace
@@ -212,9 +233,14 @@ B32_THUNK(_launchJavaApplication) {
         if ([option hasPrefix:@"-Djava.library.path="])
             for (NSString *part in [[option substringFromIndex:20] componentsSeparatedByString:@":"])
                 if (part.absolutePath) [folders addObject:part];
-    bool intelLibraries = false;
-    for (NSString *folder in folders) intelLibraries = intelLibraries || hasIntelLibraries(folder, bundle);
-    log("launchJavaApplication: %s", intelLibraries ? "the program has Intel libraries" : "the program has no Intel libraries");
+    std::set<std::string> found;
+    for (NSString *folder in folders) addIntelLibraries(folder, bundle, found);
+    // The arm64 Java's folder can have LWJGL 2 for Apple silicon (lib/lwjgl), which takes the place of a game's.
+    const std::string lwjgl = found.empty() ? "" : appleSiliconLwjgl(found);
+    const bool intelLibraries = !found.empty() && lwjgl.empty();
+    std::string names;
+    for (const std::string &name : found) names += " " + name;
+    log("launchJavaApplication: Intel libraries:%s%s", names.empty() ? " none" : names.c_str(), lwjgl.empty() ? "" : ", with LWJGL for Apple silicon in their place");
     std::string program = javaProgram(intelLibraries);
     if (program.empty()) {
         log("launchJavaApplication: no Java installed (/usr/libexec/java_home found none)");
@@ -229,6 +255,12 @@ B32_THUNK(_launchJavaApplication) {
             if (word.length && ![word isEqualToString:@"-d32"]) args.push_back(word.UTF8String);
     NSMutableArray *classPath = [NSMutableArray array];
     for (NSString *entry in strings(java[@"ClassPath"])) [classPath addObject:expand(entry, java, bundle)];
+    if (!lwjgl.empty()) {
+        args.push_back("-Dorg.lwjgl.librarypath=" + lwjgl);
+        args.push_back("-Dnet.java.games.input.librarypath=" + lwjgl);
+        [classPath insertObject:@((lwjgl + "/lwjgl_util.jar").c_str()) atIndex:0];
+        [classPath insertObject:@((lwjgl + "/lwjgl.jar").c_str()) atIndex:0];
+    }
     if (classPath.count) {
         args.push_back("-cp");
         args.push_back([classPath componentsJoinedByString:@":"].UTF8String);
@@ -251,7 +283,7 @@ B32_THUNK(_launchJavaApplication) {
         }
     // A game with LWJGL has a view to draw in, which its library looks for and today's Java does not give (app/mac/java_view.m).
     NSString *view = [NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"libB32JavaView.dylib"];
-    if ([[classPath componentsJoinedByString:@":"] rangeOfString:@"lwjgl" options:NSCaseInsensitiveSearch].length &&
+    if (lwjgl.empty() && [[classPath componentsJoinedByString:@":"] rangeOfString:@"lwjgl" options:NSCaseInsensitiveSearch].length &&
         [NSFileManager.defaultManager fileExistsAtPath:view])
         args.push_back(std::string("-agentpath:") + view.fileSystemRepresentation);
     args.push_back(mainClass.UTF8String);
