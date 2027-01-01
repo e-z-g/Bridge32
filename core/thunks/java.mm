@@ -47,8 +47,13 @@ NSArray<NSString *> *strings(id value) {
     return out;
 }
 
-// The installed Java's program: java_home's answer, then bin/java.
+// The installed Java's program: java_home's answer, then bin/java. B32_JAVA_HOME names another Java's home folder.
 std::string javaProgram() {
+    if (const char *given = getenv("B32_JAVA_HOME"); given && *given) {
+        const std::string java = std::string(given) + "/bin/java";
+        if (access(java.c_str(), X_OK) == 0) return java;
+        log("B32_JAVA_HOME: no bin/java in %s", given);
+    }
     FILE *p = popen("/usr/libexec/java_home 2>/dev/null", "r");
     if (!p) return "";
     char line[1024] = "";
