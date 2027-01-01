@@ -2,7 +2,7 @@
 //
 // A Java application bundle of the 2000s is Apple's stub program and the program's jars (Contents/Resources/Java),
 // described by the Info.plist's Java dictionary. The stub runs here as guest code; launchJavaApplication then runs the
-// installed Java (Oracle's Java 8 on the maintainer's Mac, x86_64, under Rosetta) as the program itself, by exec:
+// installed Java (an Apple silicon Java 8, or an x86_64 one for a program with Intel libraries) as the program itself, by exec:
 // the Java classes and their x86_64 native libraries (LWJGL in Puppy Games' games) run natively, with nothing
 // emulated. The maintainer chose this on 11 December 2026 for the 14 such programs on ADDL6TB.
 //
@@ -47,14 +47,68 @@ NSArray<NSString *> *strings(id value) {
     return out;
 }
 
-// The installed Java's program: java_home's answer, then bin/java. B32_JAVA_HOME names another Java's home folder.
-std::string javaProgram() {
-    if (const char *given = getenv("B32_JAVA_HOME"); given && *given) {
-        const std::string java = std::string(given) + "/bin/java";
-        if (access(java.c_str(), X_OK) == 0) return java;
-        log("B32_JAVA_HOME: no bin/java in %s", given);
+// Whether the Mach-O file at `path` has arm64 code.
+bool hasArm64(NSString *path) {
+    FILE *f = fopen(path.fileSystemRepresentation, "rb");
+    if (!f) return false;
+    uint8_t head[1024];
+    const size_t n = fread(head, 1, sizeof head, f);
+    fclose(f);
+    auto be32 = [&](size_t o) { return o + 4 <= n ? uint32_t(head[o]) << 24 | uint32_t(head[o + 1]) << 16 | uint32_t(head[o + 2]) << 8 | head[o + 3] : 0; };
+    if (be32(0) == 0xcffaedfe) return be32(4) == 0x0c000001;  // little-endian, as the file's bytes are
+    if (be32(0) != 0xcafebabe) return false;
+    for (uint32_t i = 0; i < be32(4) && 8 + 20 * size_t(i) + 20 <= n; i++)
+        if (be32(8 + 20 * size_t(i)) == 0x0100000c) return true;
+    return false;
+}
+
+// Whether a jar holds a Mac library, from the names in its central directory (Blocks That Matter's natives-mac.jar). One with
+// arm64 or aarch64 in its path is for Apple silicon and does not count.
+bool jarHasIntelLibrary(NSString *path) {
+    NSData *jar = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedAlways error:nil];
+    const uint8_t *b = static_cast<const uint8_t *>(jar.bytes);
+    const size_t size = jar.length;
+    if (size < 22) return false;
+    auto le16 = [&](size_t o) { return uint32_t(b[o]) | uint32_t(b[o + 1]) << 8; };
+    auto le32 = [&](size_t o) { return le16(o) | le16(o + 2) << 16; };
+    size_t end = size - 22;  // the end record, before a comment of up to 65535 bytes
+    while (end > 0 && size - end < 65557 && le32(end) != 0x06054b50) end--;
+    if (le32(end) != 0x06054b50) return false;
+    size_t at = le32(end + 16);
+    for (uint32_t left = le16(end + 10); left && at + 46 <= size && le32(at) == 0x02014b50; left--) {
+        const size_t length = le16(at + 28);
+        if (at + 46 + length > size) break;
+        const std::string name(reinterpret_cast<const char *>(b + at + 46), length);
+        if ((name.ends_with(".jnilib") || name.ends_with(".dylib")) && name.find("arm64") == std::string::npos && name.find("aarch64") == std::string::npos)
+            return true;
+        at += 46 + length + le16(at + 30) + le16(at + 32);
     }
-    FILE *p = popen("/usr/libexec/java_home 2>/dev/null", "r");
+    return false;
+}
+
+// Whether a folder of the program's has a Mac library with no arm64 code, which an Apple silicon Java cannot load. Folders
+// inside the bundle are read to the bottom, and others only at their top, as one can be a folder of many programs.
+bool hasIntelLibraries(NSString *folder, NSString *bundle) {
+    NSFileManager *files = NSFileManager.defaultManager;
+    folder = folder.stringByStandardizingPath;
+    if ([folder hasPrefix:@"/System/"] || [folder hasPrefix:@"/Library/"]) return false;
+    const bool inside = [[folder stringByAppendingString:@"/"] hasPrefix:[bundle.stringByStandardizingPath stringByAppendingString:@"/"]];
+    folder = folder.stringByResolvingSymlinksInPath;  // the opener's copies have links to the program's folders
+    NSDirectoryEnumerator *names = [files enumeratorAtPath:folder];
+    int left = 20000;
+    for (NSString *name in names) {
+        if (!left--) return true;
+        if (!inside) [names skipDescendants];
+        NSString *kind = name.pathExtension.lowercaseString, *path = [folder stringByAppendingPathComponent:name];
+        if (([kind isEqual:@"jnilib"] || [kind isEqual:@"dylib"]) && !hasArm64(path)) return true;
+        if ([kind isEqual:@"jar"] && jarHasIntelLibrary(path)) return true;
+    }
+    return false;
+}
+
+// bin/java in the folder that java_home prints with `options`, or an empty string.
+std::string javaHomeProgram(const char *options) {
+    FILE *p = popen((std::string("/usr/libexec/java_home ") + options + " 2>/dev/null").c_str(), "r");
     if (!p) return "";
     char line[1024] = "";
     bool got = fgets(line, sizeof line, p) != nullptr;
@@ -64,6 +118,39 @@ std::string javaProgram() {
     while (!home.empty() && (home.back() == '\n' || home.back() == '\r')) home.pop_back();
     std::string java = home + "/bin/java";
     return access(java.c_str(), X_OK) == 0 ? java : "";
+}
+
+// The Java for a program. One with Intel libraries has an x86_64 Java, under Rosetta. Any other has Java 8 for Apple silicon,
+// from B32_ARM64_JAVA_HOME (the opener's) or as installed, and needs no Rosetta. Without the one that fits, it is the Java that
+// java_home prints. B32_JAVA_HOME sets another Java's home folder for every program.
+std::string javaProgram(bool intelLibraries) {
+    for (const char *setting : {"B32_JAVA_HOME", "B32_ARM64_JAVA_HOME"}) {
+        const char *home = getenv(setting);
+        if (!home || !*home || (intelLibraries && !std::strcmp(setting, "B32_ARM64_JAVA_HOME"))) continue;
+        const std::string java = std::string(home) + "/bin/java";
+        if (access(java.c_str(), X_OK) == 0) return java;
+        log("%s: no bin/java in %s", setting, home);
+    }
+    const std::string fitting = javaHomeProgram(intelLibraries ? "-F -a x86_64" : "-F -v 1.8 -a arm64");
+    return fitting.empty() ? javaHomeProgram("") : fitting;
+}
+
+// Whether the program of a script has Intel libraries: the folder of the jar after -jar, in the bundle's Resources, beside
+// the bundle or in a folder beside it (the eAdventure programs). A jar that is not found counts as one that has.
+bool scriptHasIntelLibraries(const std::string &script) {
+    const size_t option = script.find("-jar ");
+    if (option == std::string::npos) return true;
+    size_t from = option + 5, to = from;
+    while (to < script.size() && !std::strchr(" \t\r\n\"';&|()", script[to])) to++;
+    NSString *jar = @(script.substr(from, to - from).c_str()).lastPathComponent, *bundle = NSBundle.mainBundle.bundlePath;
+    if (!jar.length) return true;
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSString *beside = bundle.stringByDeletingLastPathComponent;
+    NSMutableArray *folders = [NSMutableArray arrayWithObjects:[bundle stringByAppendingPathComponent:@"Contents/Resources"], beside, nil];
+    for (NSString *name in [files contentsOfDirectoryAtPath:beside error:nil]) [folders addObject:[beside stringByAppendingPathComponent:name]];
+    for (NSString *folder in folders)
+        if ([files fileExistsAtPath:[folder stringByAppendingPathComponent:jar]]) return hasIntelLibraries(folder, bundle);
+    return true;
 }
 }  // namespace
 
@@ -79,7 +166,7 @@ std::string b32::withTodaysJava(const std::string &script) {
         const std::string path = script.substr(found, end - found);
         out += script.substr(at, found - at);
         at = end;
-        static const std::string java = javaProgram();
+        static const std::string java = javaProgram(scriptHasIntelLibraries(script));
         if (java.empty() || path.size() < 5 || path.substr(path.size() - 5) != "/java" || access(path.c_str(), X_OK) == 0) {
             out += path;
             continue;
@@ -111,7 +198,24 @@ B32_THUNK(_launchJavaApplication) {
         log("launchJavaApplication: no Java dictionary with a MainClass in the Info.plist");
         return c.ret(1);
     }
-    std::string program = javaProgram();
+    // The folders with the program's Java classes and libraries.
+    NSMutableSet *folders = [NSMutableSet setWithObject:[bundle stringByAppendingPathComponent:@"Contents/Resources"]];
+    for (NSString *entry in strings(java[@"ClassPath"]))
+        for (NSString *part in [expand(entry, java, bundle) componentsSeparatedByString:@":"])
+            if (part.absolutePath) [folders addObject:part.pathExtension.length ? part.stringByDeletingLastPathComponent : part];
+    NSMutableArray *options = [NSMutableArray array];
+    for (NSString *option in strings(java[@"VMOptions"]))
+        [options addObjectsFromArray:[expand(option, java, bundle) componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet]];
+    if ([java[@"Properties"] isKindOfClass:[NSDictionary class]] && [java[@"Properties"][@"java.library.path"] isKindOfClass:[NSString class]])
+        [options addObject:[@"-Djava.library.path=" stringByAppendingString:expand(java[@"Properties"][@"java.library.path"], java, bundle)]];
+    for (NSString *option in options)
+        if ([option hasPrefix:@"-Djava.library.path="])
+            for (NSString *part in [[option substringFromIndex:20] componentsSeparatedByString:@":"])
+                if (part.absolutePath) [folders addObject:part];
+    bool intelLibraries = false;
+    for (NSString *folder in folders) intelLibraries = intelLibraries || hasIntelLibraries(folder, bundle);
+    log("launchJavaApplication: %s", intelLibraries ? "the program has Intel libraries" : "the program has no Intel libraries");
+    std::string program = javaProgram(intelLibraries);
     if (program.empty()) {
         log("launchJavaApplication: no Java installed (/usr/libexec/java_home found none)");
         return c.ret(1);
