@@ -204,6 +204,32 @@ std::string b32::asText(const std::string &formatted) {
 }
 int b32::objc::rawCollectionFlags(id collection) { return rawFlags(collection); }
 void b32::objc::markRawCollection(id collection, int flags) { markRaw(collection, flags); }
+// A dictionary or array of guest addresses, made with NULL callbacks, as a host call outside CoreFoundation is given it: a copy of the
+// objects the addresses stand for, when every one is an object (Picture2Icon's thumbnail options). Any other collection is returned.
+id b32::objc::asObjects(Bridge &bridge, id collection) {
+    if (!anyRaw || !collection || object_isClass(collection)) return collection;
+    const CFTypeID type = CFGetTypeID((CFTypeRef)collection);
+    const bool dictionary = type == CFDictionaryGetTypeID();
+    if (!dictionary && type != CFArrayGetTypeID()) return collection;
+    const int flags = rawFlags(collection);
+    if (!flags) return collection;
+    const CFIndex count = dictionary ? CFDictionaryGetCount((CFDictionaryRef)collection) : CFArrayGetCount((CFArrayRef)collection);
+    std::vector<const void *> keys(size_t(count), nullptr), values(size_t(count), nullptr);
+    if (dictionary) CFDictionaryGetKeysAndValues((CFDictionaryRef)collection, keys.data(), values.data());
+    else CFArrayGetValues((CFArrayRef)collection, CFRangeMake(0, count), values.data());
+    auto toObjects = [&](std::vector<const void *> &list) {
+        for (const void *&one : list) {
+            const GuestAddr address = GuestAddr(uintptr_t(one));
+            if (!bridge.knowsObject(address) && !bridge.isConstantString(address)) return false;
+            if (!(one = (const void *)bridge.toHost(address))) return false;
+        }
+        return true;
+    };
+    if ((flags & kRawValues) && !toObjects(values)) return collection;
+    if (dictionary && (flags & kRawKeys) && !toObjects(keys)) return collection;
+    return dictionary ? [(id)CFDictionaryCreate(nullptr, keys.data(), values.data(), count, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) autorelease]
+                      : [(id)CFArrayCreate(nullptr, values.data(), count, &kCFTypeArrayCallBacks) autorelease];
+}
 // A CFDictionary or CFArray of plain pointers, made with NULL callbacks, answers messages with those pointers (MixMeister BPM Analyzer reads its own pointer from a
 // notification's userInfo with -objectForKey:). The condition comes with each such message, so it asks for the flags only once one was made.
 namespace {

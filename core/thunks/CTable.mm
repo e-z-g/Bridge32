@@ -3,6 +3,7 @@
 #include "core/Log.h"
 #include "core/Runtime.h"
 #include "core/objc/Bridge.h"
+#include "core/objc/Dispatch.h"
 
 #include <dlfcn.h>
 #include <pthread.h>
@@ -60,6 +61,7 @@ struct Prepared {
     ffi_cif cif;
     std::vector<ffi_type *> types;
     bool registers = false;  // called through callInRegisters
+    bool coreFoundation = false;  // a CF function, which works on a collection of plain pointers as it is
 };
 
 #if defined(__arm64__)
@@ -98,6 +100,7 @@ Prepared &prepare(Call &c) {
     auto *p = new Prepared;
     p->ret = d.function->sig[0];
     p->args = d.function->sig + 2;
+    p->coreFoundation = std::strncmp(d.function->name, "CF", 2) == 0;
     p->fn = dlsym(d.library(), d.function->name);
     if (!p->fn) fatal("the host library has no %s", d.function->name);
     for (char a : p->args) p->types.push_back(ffiFor(a));
@@ -226,7 +229,11 @@ void cThunk(Call &c) {
                 v.ptr = reinterpret_cast<void *>(uintptr_t(word));
             }
             break;
-        case 'o': v.ptr = (void *)c.rt.bridge().toHost(word); break;
+        case 'o': {
+            id object = c.rt.bridge().toHost(word);
+            v.ptr = (void *)(p.coreFoundation ? object : b32::objc::asObjects(c.rt.bridge(), object));
+            break;
+        }
         case 'O': case 'H': {
             outSlots[k] = word;
             if (word) {

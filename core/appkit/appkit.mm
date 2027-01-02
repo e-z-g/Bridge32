@@ -2009,6 +2009,25 @@ B32_OVERRIDE_WHEN(isViewWhenWindowed, "enterFullScreenMode:withOptions:") {
     log("B32_WINDOWED: -enterFullScreenMode:withOptions: of a view in no visible window: shown in a window of %gx%g", screen.size.width, screen.size.height);
     o.c.ret(1u);
 }
+// ImageKit's browser draws nothing when it was filled while hidden and is then shown, until it is filled again. The view shown has each
+// browser in it drawn again (MagicShow's templates).
+static void browsersIn(NSView *view, void (^each)(NSView *)) {
+    static Class browser = Nil;
+    if (!browser) browser = NSClassFromString(@"IKImageBrowserView");
+    if (!browser) return;
+    if ([view isKindOfClass:browser]) return each(view);
+    for (NSView *inner in [[view.subviews copy] autorelease]) browsersIn(inner, each);
+}
+static bool isHiddenView(id view) { return !object_isClass(view) && [view isKindOfClass:NSView.class] && [(NSView *)view isHidden]; }
+B32_OVERRIDE_WHEN(isHiddenView, "setHidden:") {
+    NSView *view = (NSView *)o.receiver;
+    const bool hidden = (o.args.u32() & 0xFF) != 0;
+    [view setHidden:hidden];
+    if (hidden || view.hiddenOrHasHiddenAncestor) return;
+    browsersIn(view, ^(NSView *browser) {
+        [browser setNeedsDisplay:YES];
+    });
+}
 B32_OVERRIDE_WHEN(isViewShownFull, "isInFullScreenMode") { o.c.ret(1u); }
 B32_OVERRIDE_WHEN(isViewShownFull, "exitFullScreenModeWithOptions:") {
     NSView *view = o.receiver;

@@ -386,6 +386,9 @@ if(B32_HAVE_ENGINE AND B32_GUEST_ARCH STREQUAL "i386")
         # A sample of the calls generated from the SDK headers (core/thunks/forwarded_calls.mm).
         add_test(NAME run-forwarded COMMAND b32-run "${B32_GUEST_DIR}/forwarded")
         set_tests_properties(run-forwarded PROPERTIES PASS_REGULAR_EXPRESSION "forwarded passed")
+        # CoreGraphics calls with arguments the table forwarder does not convert.
+        add_test(NAME run-coregraphics COMMAND b32-run "${B32_GUEST_DIR}/coregraphics")
+        set_tests_properties(run-coregraphics PROPERTIES PASS_REGULAR_EXPRESSION "coregraphics passed")
         # Opens a window for a moment, so it needs a logged-in session.
         add_test(NAME wrap-appkit COMMAND sh "${CMAKE_SOURCE_DIR}/tools/make-app.sh" "${B32_GUEST_DIR}/AppKitTest.app")
         set_tests_properties(wrap-appkit PROPERTIES FIXTURES_SETUP AppKitTestApp)

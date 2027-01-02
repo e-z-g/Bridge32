@@ -2548,6 +2548,8 @@ __attribute__((constructor)) void watchRunLoopTurns() {
 }
 }  // namespace
 void pumpForPresent() {
+    // A view drawn with GL swaps from its draw handler, and the events let in there had the same handler run inside itself (Model2Icon).
+    if (drawingView) return;
     if (NSProcessInfo.processInfo.systemUptime - lastGuestPull < 1) return;
     if (NSProcessInfo.processInfo.systemUptime - lastOuterTurn < 0.5) return;
     presentPumping = true;

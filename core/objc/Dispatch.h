@@ -37,6 +37,7 @@ bool isRawHashTable(id table);
 // What a CF collection the guest made holds as plain guest values rather than objects: 1 for its
 // values, 2 for its keys, 0 for neither (core/thunks/corefoundation.mm).
 int rawCollectionFlags(id collection);
+id asObjects(Bridge &bridge, id collection);
 // Marks a CF collection made on the host as holding plain values, as CFArrayCreate with NULL callbacks does (1 values,
 // 2 keys): HIToolbarCopyItems's array of toolbar items.
 void markRawCollection(id collection, int flags);

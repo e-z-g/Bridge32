@@ -1408,12 +1408,8 @@ B32_THUNK(_HGetFInfo) {
 // flags asked for (kLSRequestBasicFlagsOnly 4, AppTypeFlags 8, AllFlags 0x10): plain file 1, package 2, application
 // 4, container 8, symlink 0x20 (with alias file 0x10), invisible 0x40 (a name with a dot first), native application
 // 0x80; the type and creator (TypeCreator 2) from the Finder info; the extension (Extension 1).
-B32_THUNK(_LSCopyItemInfoForRef) {
-    GuestAddr ref = c.args.ptr();
-    uint32_t wanted = c.args.u32();
-    GuestAddr out = c.args.ptr();
-    char path[1024];
-    if (!ref || FSRefMakePath(fsRef(c, ref), reinterpret_cast<uint8_t *>(path), sizeof path) != noErr) return c.ret(uint32_t(kFnfErr));
+namespace {
+void copyItemInfo(Call &c, const char *path, uint32_t wanted, GuestAddr out) {
     struct stat st{}, lst{};
     if (::stat(path, &st) != 0) return c.ret(uint32_t(kFnfErr));
     ::lstat(path, &lst);
@@ -1447,6 +1443,42 @@ B32_THUNK(_LSCopyItemInfoForRef) {
     if ((wanted & 1) && extension.length) c.mem.write<uint32_t>(out + 12, c.rt.bridge().toGuest([extension copy]));
     c.ret(0);
 }
+}  // namespace
+B32_THUNK(_LSCopyItemInfoForRef) {
+    GuestAddr ref = c.args.ptr();
+    uint32_t wanted = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    char path[1024];
+    if (!ref || FSRefMakePath(fsRef(c, ref), reinterpret_cast<uint8_t *>(path), sizeof path) != noErr) return c.ret(uint32_t(kFnfErr));
+    copyItemInfo(c, path, wanted, out);
+}
+// OSStatus LSCopyItemInfoForURL(CFURLRef, LSRequestedInfo, LSItemInfoRecord *): the same for a file URL (MagicShow).
+B32_THUNK(_LSCopyItemInfoForURL) {
+    NSURL *url = c.rt.bridge().toHost(c.args.ptr());
+    uint32_t wanted = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    if (!url.fileURL || !url.path.length) return c.ret(uint32_t(kFnfErr));
+    const std::string path = url.path.fileSystemRepresentation;
+    copyItemInfo(c, path.c_str(), wanted, out);
+}
+// OSStatus LSOpenApplication(const LSApplicationParameters *, ProcessSerialNumber *): the application at the FSRef, opened as
+// LSOpenFSRef opens it. LSApplicationParameters (LSOpen.h) is version, flags, the FSRef's address, asyncRefCon, environment,
+// argv and initialEvent, and the last three are not passed on.
+B32_THUNK(_LSOpenApplication) {
+    const GuestAddr parameters = c.args.ptr(), psn = c.args.ptr();
+    if (psn) c.mem.write<uint64_t>(psn, 0);
+    const GuestAddr ref = parameters ? c.mem.read<uint32_t>(parameters + 8) : 0;
+    if (!ref) return c.ret(uint32_t(-50));
+    c.ret(uint32_t(c.cpu.call(c.rt.thunks().stubFor("_LSOpenFSRef"), {ref, 0})));
+}
+// OSStatus LSInit(LSInitializeFlags), LSTerm(void), LSRegisterFSRef(const FSRef *, Boolean): nothing to do. OSStatus
+// LSSetItemAttribute(const FSRef *, LSRolesMask, CFStringRef name, CFTypeRef value) and LSSetExtensionHiddenForURL(CFURLRef,
+// Boolean): whether the Finder hides the extension, which is left as it is.
+B32_THUNK(_LSInit) { c.ret(0); }
+B32_THUNK(_LSTerm) { c.ret(0); }
+B32_THUNK(_LSRegisterFSRef) { c.ret(0); }
+B32_THUNK(_LSSetItemAttribute) { c.ret(0); }
+B32_THUNK(_LSSetExtensionHiddenForURL) { c.ret(0); }
 // OSErr FSpGetFInfo(const FSSpec *, FInfo *): fdType 0, fdCreator 4, fdFlags 8, fdLocation 10, fdFldr 14, each in the
 // program's byte order (the Finder info's are big-endian).
 B32_THUNK(_FSpGetFInfo) {

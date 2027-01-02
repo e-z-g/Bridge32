@@ -105,7 +105,11 @@ B32_THUNK(_CGContextSelectFont) {
     GuestAddr name = c.args.ptr();
     CGFloat size = cgf(c);
     CGTextEncoding encoding = CGTextEncoding(c.args.u32());
-    CGContextSelectFont(ctx, name ? c.mem.cstr(name) : "", size, encoding);
+    std::string font = name ? c.mem.cstr(name) : "";
+    // macOS's system font has a private name (.AppleSystemUIFont) that selects nothing here, and the text was not drawn (PDFStamp's stamps,
+    // in the font NSFont gave it). Helvetica is used for it, since the program clips to the width NSFont measured and Lucida Grande is wider.
+    if (font.rfind(".", 0) == 0) font = font.find("Bold") != std::string::npos ? "Helvetica-Bold" : "Helvetica";
+    CGContextSelectFont(ctx, font.c_str(), size, encoding);
 #if defined(B32_GUEST_MAC)
     // A window's views drew in one context before Mac OS X 10.14, and its text matrix kept the scale of the text AppKit had
     // drawn last, in a flipped text field. Rousseau selects its music font at size 1.5 on top of that, and its notes were
@@ -386,6 +390,21 @@ B32_THUNK(_CGColorSpaceCreateCalibratedRGB) {
                                                             in[3] ? values[3] : nullptr);
     c.ret(c.rt.bridge().toGuest((id)space));
 }
+// CGColorSpaceRef CGColorSpaceCreateCalibratedGray(const CGFloat whitePoint[3], const CGFloat blackPoint[3], CGFloat gamma) and
+// CGColorSpaceCreateLab(whitePoint[3], blackPoint[3], const CGFloat range[4]).
+namespace {
+CGColorSpaceRef spaceFromPoints(Call &c, bool lab) {
+    const GuestAddr white = c.args.ptr(), black = c.args.ptr();
+    if (!white) return nullptr;
+    const std::vector<CGFloat> w = components(c, white, 3), b = black ? components(c, black, 3) : std::vector<CGFloat>();
+    if (!lab) return CGColorSpaceCreateCalibratedGray(w.data(), black ? b.data() : nullptr, cgf(c));
+    const GuestAddr range = c.args.ptr();
+    const std::vector<CGFloat> r = range ? components(c, range, 4) : std::vector<CGFloat>();
+    return CGColorSpaceCreateLab(w.data(), black ? b.data() : nullptr, range ? r.data() : nullptr);
+}
+}  // namespace
+B32_THUNK(_CGColorSpaceCreateCalibratedGray) { c.ret(c.rt.bridge().toGuest((id)spaceFromPoints(c, false))); }
+B32_THUNK(_CGColorSpaceCreateLab) { c.ret(c.rt.bridge().toGuest((id)spaceFromPoints(c, true))); }
 B32_THUNK(_CGColorSpaceRelease) { CGColorSpaceRelease(ref<CGColorSpaceRef>(c)); }
 B32_THUNK(_CGImageGetWidth) { c.ret(uint32_t(CGImageGetWidth(ref<CGImageRef>(c)))); }
 B32_THUNK(_CGImageGetHeight) { c.ret(uint32_t(CGImageGetHeight(ref<CGImageRef>(c)))); }
@@ -518,7 +537,8 @@ constexpr CFunction kCoreGraphics[] = {
     {"CFCharacterSetInvert", "v:o"}, {"CFRunLoopCopyAllModes", "o:o"}, {"CFSetAddValue", "v:oo"},
     {"CFSetContainsValue", "B:oo"}, {"CGContextReplacePathWithStrokedPath", "v:o"},
     {"CGImageCreateWithMask", "o:oo"},    {"CGPDFDocumentCreateWithProvider", "o:o"}, {"CGPDFDocumentGetPage", "o:oz"},
-    {"CGPDFDocumentRelease", "v:o"}, {"CGPDFDocumentRetain", "o:o"}, {"CGContextDrawPDFPage", "v:oo"},
+    {"CGPDFArrayGetObject", "C:hZH"}, {"CGPDFDictionaryGetObject", "C:hpH"},
+    {"CGPDFObjectGetType", "i:h"}, {"CGPDFStreamCopyData", "o:hp"}, {"CGPDFDocumentRelease", "v:o"}, {"CGPDFDocumentRetain", "o:o"}, {"CGContextDrawPDFPage", "v:oo"},
 };
 }  // namespace
 
@@ -796,18 +816,34 @@ B32_THUNK(_CGPatternCreate) {
 }
 // void CGContextSetFillPattern(CGContextRef, CGPatternRef, const CGFloat components[]): a coloured pattern's
 // components are its alpha alone; an uncoloured one's are the base space's and alpha, up to five read (CMYK).
+static bool patternHasColor(CGPatternRef pattern) {
+    std::lock_guard guard(patternLock);
+    auto it = patternColored.find(pattern);
+    return it == patternColored.end() || it->second;
+}
 B32_THUNK(_CGContextSetFillPattern) {
     auto ctx = ref<CGContextRef>(c);
     auto pattern = ref<CGPatternRef>(c);
     GuestAddr in = c.args.ptr();
     if (!ctx || !pattern || !in) return;
-    bool colored = true;
-    {
-        std::lock_guard guard(patternLock);
-        if (auto it = patternColored.find(pattern); it != patternColored.end()) colored = it->second;
-    }
-    std::vector<CGFloat> values = components(c, in, colored ? 1 : 5);
+    std::vector<CGFloat> values = components(c, in, patternHasColor(pattern) ? 1 : 5);
     CGContextSetFillPattern(ctx, pattern, values.data());
+}
+// void CGContextSetStrokePattern(CGContextRef, CGPatternRef, const CGFloat components[]), and CGColorRef
+// CGColorCreateWithPattern(CGColorSpaceRef, CGPatternRef, const CGFloat components[]).
+B32_THUNK(_CGContextSetStrokePattern) {
+    auto ctx = ref<CGContextRef>(c);
+    auto pattern = ref<CGPatternRef>(c);
+    GuestAddr in = c.args.ptr();
+    if (!ctx || !pattern || !in) return;
+    CGContextSetStrokePattern(ctx, pattern, components(c, in, patternHasColor(pattern) ? 1 : 5).data());
+}
+B32_THUNK(_CGColorCreateWithPattern) {
+    auto space = ref<CGColorSpaceRef>(c);
+    auto pattern = ref<CGPatternRef>(c);
+    GuestAddr in = c.args.ptr();
+    if (!space || !pattern || !in) return c.ret(0);
+    c.ret(c.rt.bridge().toGuest((id)CGColorCreateWithPattern(space, pattern, components(c, in, patternHasColor(pattern) ? 1 : 5).data())));
 }
 B32_THUNK(_CGContextRotateCTM) {
     auto ctx = ref<CGContextRef>(c);
@@ -968,6 +1004,12 @@ B32_THUNK(_CGPathAddLineToPoint) {
     CGPathAddLineToPoint(path, has ? &t : nullptr, x, cgf(c));
 }
 // bool CGPathContainsPoint(CGPathRef, const CGAffineTransform *, CGPoint, bool eoFill)
+// bool CGContextPathContainsPoint(CGContextRef, CGPoint, CGPathDrawingMode): Model2Icon.
+B32_THUNK(_CGContextPathContainsPoint) {
+    auto ctx = ref<CGContextRef>(c);
+    CGPoint p = point(c);
+    c.ret(ctx && CGContextPathContainsPoint(ctx, p, CGPathDrawingMode(c.args.u32())) ? 1u : 0u);
+}
 B32_THUNK(_CGPathContainsPoint) {
     auto path = ref<CGPathRef>(c);
     CGAffineTransform t;
@@ -1390,6 +1432,21 @@ B32_THUNK(_CGContextShowGlyphsWithAdvances) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     CGContextShowGlyphsWithAdvances(ctx, hostGlyphs.data(), advances.data(), count);
+#pragma clang diagnostic pop
+}
+// void CGContextShowGlyphsAtPositions(CGContextRef, const CGGlyph[], const CGPoint[], size_t count)
+B32_THUNK(_CGContextShowGlyphsAtPositions) {
+    auto ctx = ref<CGContextRef>(c);
+    const GuestAddr glyphs = c.args.ptr(), places = c.args.ptr();
+    const size_t count = c.args.u32();
+    if (!ctx || !count) return;
+    std::vector<CGGlyph> hostGlyphs = c.mem.readArray<CGGlyph>(glyphs, count);
+    const std::vector<CGFloat> xy = components(c, places, count * 2);
+    std::vector<CGPoint> positions(count);
+    for (size_t i = 0; i < count; i++) positions[i] = CGPointMake(xy[i * 2], xy[i * 2 + 1]);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CGContextShowGlyphsAtPositions(ctx, hostGlyphs.data(), positions.data(), count);
 #pragma clang diagnostic pop
 }
 // void CGContextShowGlyphs(CGContextRef, const CGGlyph glyphs[], size_t count): from the text
@@ -1978,4 +2035,105 @@ B32_THUNK(_CGContextFlush) {
     CGContextFlush(ctx);
     if (b32::appkit::showPortContext(c.rt, ctx, false)) return;
     if (b32::contextFlushHook) b32::contextFlushHook(ctx);
+}
+
+// --- PDF -------------------------------------------------------------------------------------------
+
+// void CGContextDrawPDFDocument(CGContextRef, CGRect, CGPDFDocumentRef, int page): the page's media box fitted to the rect.
+// CGRect CGPDFDocumentGetMediaBox(CGPDFDocumentRef, int page) and the calls for the other boxes. Pages count from 1.
+B32_THUNK(_CGContextDrawPDFDocument) {
+    auto ctx = ref<CGContextRef>(c);
+    const CGRect to = rect(c);
+    auto document = ref<CGPDFDocumentRef>(c);
+    CGPDFPageRef page = document ? CGPDFDocumentGetPage(document, c.args.u32()) : nullptr;
+    if (!ctx || !page) return;
+    const CGRect box = CGPDFPageGetBoxRect(page, kCGPDFMediaBox);
+    if (CGRectIsEmpty(box)) return;
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx, to.origin.x, to.origin.y);
+    CGContextScaleCTM(ctx, to.size.width / box.size.width, to.size.height / box.size.height);
+    CGContextTranslateCTM(ctx, -box.origin.x, -box.origin.y);
+    CGContextClipToRect(ctx, box);
+    CGContextDrawPDFPage(ctx, page);
+    CGContextRestoreGState(ctx);
+}
+namespace {
+void pageBox(Call &c, CGPDFBox which) {
+    StructResult out(c, 16);
+    auto document = ref<CGPDFDocumentRef>(c);
+    CGPDFPageRef page = document ? CGPDFDocumentGetPage(document, c.args.u32()) : nullptr;
+    retRect(c, out, page ? CGPDFPageGetBoxRect(page, which) : CGRectZero);
+}
+}  // namespace
+B32_THUNK(_CGPDFDocumentGetMediaBox) { pageBox(c, kCGPDFMediaBox); }
+B32_THUNK(_CGPDFDocumentGetCropBox) { pageBox(c, kCGPDFCropBox); }
+B32_THUNK(_CGPDFDocumentGetBleedBox) { pageBox(c, kCGPDFBleedBox); }
+B32_THUNK(_CGPDFDocumentGetTrimBox) { pageBox(c, kCGPDFTrimBox); }
+B32_THUNK(_CGPDFDocumentGetArtBox) { pageBox(c, kCGPDFArtBox); }
+
+// The values in a PDF file's dictionaries and arrays. CGPDFInteger (long) and CGPDFReal (CGFloat) are four bytes each in the guest.
+// bool CGPDFDictionaryGetInteger(CGPDFDictionaryRef, const char *key, CGPDFInteger *), CGPDFArrayGetInteger(CGPDFArrayRef, size_t index,
+// CGPDFInteger *), the same for Number and Name (const char *), bool CGPDFObjectGetValue(CGPDFObjectRef, CGPDFObjectType, void *), and void
+// CGPDFDictionaryApplyFunction(CGPDFDictionaryRef, void (*)(const char *key, CGPDFObjectRef, void *info), void *info).
+namespace {
+CGPDFObjectRef pdfEntry(Call &c, bool dictionary) {
+    void *from = hostPointer(c.args.u32());
+    const uint32_t key = c.args.u32();
+    CGPDFObjectRef object = nullptr;
+    if (!from || (dictionary && !key)) return nullptr;
+    const bool found = dictionary ? CGPDFDictionaryGetObject(CGPDFDictionaryRef(from), c.mem.ptr<char>(key), &object)
+                                  : CGPDFArrayGetObject(CGPDFArrayRef(from), key, &object);
+    return found ? object : nullptr;
+}
+bool pdfValue(Call &c, CGPDFObjectRef object, CGPDFObjectType type, GuestAddr out) {
+    if (!object) return false;
+    if (type == kCGPDFObjectTypeNull) return CGPDFObjectGetValue(object, type, nullptr);
+    if (type == kCGPDFObjectTypeBoolean) {
+        CGPDFBoolean value = 0;
+        if (!CGPDFObjectGetValue(object, type, &value)) return false;
+        if (out) c.mem.write<uint8_t>(out, value);
+    } else if (type == kCGPDFObjectTypeInteger) {
+        CGPDFInteger value = 0;
+        if (!CGPDFObjectGetValue(object, type, &value)) return false;
+        if (out) c.mem.write<int32_t>(out, int32_t(value));
+    } else if (type == kCGPDFObjectTypeReal) {
+        CGPDFReal value = 0;
+        if (!CGPDFObjectGetValue(object, type, &value)) return false;
+        if (out) c.mem.write<float>(out, float(value));
+    } else if (type == kCGPDFObjectTypeName) {
+        const char *value = nullptr;
+        if (!CGPDFObjectGetValue(object, type, &value)) return false;
+        if (out) c.mem.write<uint32_t>(out, value ? c.rt.internString(value) : 0);
+    } else {
+        void *value = nullptr;
+        if (!CGPDFObjectGetValue(object, type, &value)) return false;
+        if (out) c.mem.write<uint32_t>(out, hostHandle(value));
+    }
+    return true;
+}
+void pdfEntryValue(Call &c, bool dictionary, CGPDFObjectType type) {
+    CGPDFObjectRef object = pdfEntry(c, dictionary);
+    c.ret(pdfValue(c, object, type, c.args.ptr()) ? 1u : 0u);
+}
+}  // namespace
+B32_THUNK(_CGPDFDictionaryGetInteger) { pdfEntryValue(c, true, kCGPDFObjectTypeInteger); }
+B32_THUNK(_CGPDFDictionaryGetNumber) { pdfEntryValue(c, true, kCGPDFObjectTypeReal); }
+B32_THUNK(_CGPDFDictionaryGetName) { pdfEntryValue(c, true, kCGPDFObjectTypeName); }
+B32_THUNK(_CGPDFArrayGetInteger) { pdfEntryValue(c, false, kCGPDFObjectTypeInteger); }
+B32_THUNK(_CGPDFArrayGetNumber) { pdfEntryValue(c, false, kCGPDFObjectTypeReal); }
+B32_THUNK(_CGPDFArrayGetName) { pdfEntryValue(c, false, kCGPDFObjectTypeName); }
+B32_THUNK(_CGPDFObjectGetValue) {
+    auto object = CGPDFObjectRef(hostPointer(c.args.u32()));
+    const auto type = CGPDFObjectType(c.args.u32());
+    c.ret(pdfValue(c, object, type, c.args.ptr()) ? 1u : 0u);
+}
+B32_THUNK(_CGPDFDictionaryApplyFunction) {
+    auto dictionary = CGPDFDictionaryRef(hostPointer(c.args.u32()));
+    const GuestAddr function = c.args.ptr(), info = c.args.u32();
+    if (!dictionary || !function) return;
+    std::vector<std::pair<std::string, CGPDFObjectRef>> entries;
+    CGPDFDictionaryApplyFunction(dictionary, [](const char *key, CGPDFObjectRef value, void *list) {
+        static_cast<decltype(entries) *>(list)->push_back({key, value});
+    }, &entries);
+    for (auto &[key, value] : entries) c.cpu.call(function, {c.rt.internString(key), hostHandle((void *)value), info});
 }
