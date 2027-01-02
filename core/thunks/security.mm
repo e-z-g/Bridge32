@@ -373,6 +373,29 @@ B32_THUNK(_SecKeychainItemFreeContent) {
     freeContent(c, data);
     c.ret(0);
 }
+// OSStatus SecCertificateCreateFromData(const CSSM_DATA *data, CSSM_CERT_TYPE, CSSM_CERT_ENCODING, SecCertificateRef *certificate): X.509 in DER, the
+// one kind that macOS reads. CSSM_DATA is the length and the address.
+B32_THUNK(_SecCertificateCreateFromData) {
+    const GuestAddr data = c.args.ptr();
+    c.args.u32(), c.args.u32();
+    const GuestAddr out = c.args.ptr();
+    const uint32_t size = data ? c.mem.read<uint32_t>(data) : 0;
+    const GuestAddr bytes = data ? c.mem.read<uint32_t>(data + 4) : 0;
+    if (!out || !size || !bytes) return c.ret(uint32_t(errSecParam));
+    NSData *der = [NSData dataWithBytes:c.mem.ptr<uint8_t>(bytes) length:size];
+    SecCertificateRef certificate = SecCertificateCreateWithData(nullptr, (__bridge CFDataRef)der);
+    c.mem.write<uint32_t>(out, certificate ? c.rt.bridge().toGuest((id)certificate) : 0);
+    c.ret(certificate ? 0u : uint32_t(errSecUnknownFormat));
+}
+// OSStatus SecCertificateCopyCommonName(SecCertificateRef, CFStringRef *name)
+B32_THUNK(_SecCertificateCopyCommonName) {
+    SecCertificateRef certificate = (SecCertificateRef)c.rt.bridge().toHost(c.args.ptr());
+    const GuestAddr out = c.args.ptr();
+    CFStringRef name = nullptr;
+    const OSStatus status = certificate && out ? SecCertificateCopyCommonName(certificate, &name) : errSecParam;
+    if (out) c.mem.write<uint32_t>(out, name ? c.rt.bridge().toGuest((id)name) : 0);
+    c.ret(uint32_t(status));
+}
 // OSStatus SecCertificateGetData(SecCertificateRef, CSSM_DATA_PTR): the certificate's DER bytes, copied into the
 // guest ({ uint32 Length; uint8 *Data } on i386), from the host's certificate behind the guest's reference.
 B32_THUNK(_SecCertificateGetData) {
@@ -467,6 +490,18 @@ B32_THUNK(_SecStaticCodeCheckValidity) {
     SecRequirementRef requirement = (SecRequirementRef)c.rt.bridge().toHost(c.args.ptr());
     OSStatus status = code ? SecStaticCodeCheckValidity(code, flags, requirement) : errSecCSInvalidObjectRef;
     b32::log("SecStaticCodeCheckValidity = %d", int(status));
+    c.ret(uint32_t(status));
+}
+// OSStatus SecCodeCopySigningInformation(SecStaticCodeRef code, SecCSFlags flags, CFDictionaryRef *information)
+B32_THUNK(_SecCodeCopySigningInformation) {
+    SecStaticCodeRef code = (SecStaticCodeRef)c.rt.bridge().toHost(c.args.ptr());
+    const SecCSFlags flags = c.args.u32();
+    const GuestAddr out = c.args.ptr();
+    CFDictionaryRef information = nullptr;
+    const OSStatus status = code ? SecCodeCopySigningInformation(code, flags, &information) : errSecCSInvalidObjectRef;
+    b32::log("SecCodeCopySigningInformation = %d", int(status));
+    if (out) c.mem.write<uint32_t>(out, information ? c.rt.bridge().toGuest((id)information) : 0);
+    else if (information) CFRelease(information);
     c.ret(uint32_t(status));
 }
 // OSStatus SecStaticCodeCheckValidityWithErrors(SecStaticCodeRef, SecCSFlags, SecRequirementRef, CFErrorRef *), and

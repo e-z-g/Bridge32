@@ -976,6 +976,26 @@ B32_THUNK(_QLThumbnailImageCreate) {
     CGImageRef image = create && url ? create(kCFAllocatorDefault, url, most, options) : nullptr;
     c.ret(image ? c.rt.bridge().toGuest((__bridge id)image) : 0);
 }
+// ServiceManagement's jobs and login items. The helper a program starts at login is a 32-bit one in its bundle, which macOS cannot run, so no
+// job is there and none is added (Command-F looks for its helper's as its preferences open).
+// CFArrayRef SMCopyAllJobDictionaries(CFStringRef domain), CFDictionaryRef SMJobCopyDictionary(CFStringRef domain, CFStringRef label)
+B32_THUNK(_SMCopyAllJobDictionaries) { c.ret(c.rt.bridge().toGuest([[NSArray alloc] init])); }
+B32_THUNK(_SMJobCopyDictionary) { c.ret(0); }
+namespace {
+void refuseJob(Call &c, const char *name, GuestAddr errorOut) {
+    b32::log("%s: not done", name);
+    if (errorOut) c.mem.write<uint32_t>(errorOut, 0);
+    c.ret(0);
+}
+}  // namespace
+// Boolean SMLoginItemSetEnabled(CFStringRef identifier, Boolean), SMJobSubmit(CFStringRef domain, CFDictionaryRef job, AuthorizationRef, CFErrorRef *),
+// SMJobRemove(CFStringRef domain, CFStringRef label, AuthorizationRef, Boolean wait, CFErrorRef *), SMJobBless(CFStringRef domain, CFStringRef label,
+// AuthorizationRef, CFErrorRef *)
+B32_THUNK(_SMLoginItemSetEnabled) { refuseJob(c, "SMLoginItemSetEnabled", 0); }
+B32_THUNK(_SMJobSubmit) { c.args.u32(), c.args.u32(), c.args.u32(); refuseJob(c, "SMJobSubmit", c.args.ptr()); }
+B32_THUNK(_SMJobRemove) { c.args.u32(), c.args.u32(), c.args.u32(), c.args.u32(); refuseJob(c, "SMJobRemove", c.args.ptr()); }
+B32_THUNK(_SMJobBless) { c.args.u32(), c.args.u32(), c.args.u32(); refuseJob(c, "SMJobBless", c.args.ptr()); }
+
 // LSSharedFileListItemRef LSSharedFileListInsertItemURL(list, after, CFStringRef name, IconRef, CFURLRef, CFDictionaryRef set,
 // CFArrayRef clear): a login item or a Favorite of the Finder's. Held back in a test run, where it would stay on the Mac afterwards.
 B32_THUNK(_LSSharedFileListInsertItemURL) {

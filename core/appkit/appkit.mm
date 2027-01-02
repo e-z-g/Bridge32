@@ -2980,9 +2980,37 @@ B32_THUNK(_NSRectFill) {
     NSRectFill(r);
     if (fillIsClear()) b32::appkit::clearedInView(r);
 }
+// The window's opaque background was under all that a view drew, so "source atop" and "source in" drew the whole picture. Each view has a clear
+// layer of its own now, and nothing is drawn there with either. In a view of an opaque window both are a plain drawing (DMG Architect's
+// background picture).
+static NSCompositingOperation overWindow(uint32_t operation) {
+    const auto asked = NSCompositingOperation(operation);
+    if (asked != NSCompositingOperationSourceAtop && asked != NSCompositingOperationSourceIn) return asked;
+    return b32::appkit::isViewContext(NSGraphicsContext.currentContext.CGContext) && NSView.focusView.window.opaque ? NSCompositingOperationSourceOver : asked;
+}
+static bool isImageForView(id receiver) { return [receiver isKindOfClass:[NSImage class]] && NSView.focusView; }
+static NSRect rectOf(OverrideCall &o) {
+    const float x = o.args.f32(), y = o.args.f32(), w = o.args.f32(), h = o.args.f32();
+    return NSMakeRect(x, y, w, h);
+}
+static NSPoint pointOf(OverrideCall &o) {
+    const float x = o.args.f32(), y = o.args.f32();
+    return NSMakePoint(x, y);
+}
+B32_OVERRIDE_WHEN(isImageForView, "drawInRect:fromRect:operation:fraction:") {
+    const NSRect to = rectOf(o), from = rectOf(o);
+    const uint32_t operation = o.args.u32();
+    [(NSImage *)o.receiver drawInRect:to fromRect:from operation:overWindow(operation) fraction:o.args.f32()];
+}
+B32_OVERRIDE_WHEN(isImageForView, "drawAtPoint:fromRect:operation:fraction:") {
+    const NSPoint to = pointOf(o);
+    const NSRect from = rectOf(o);
+    const uint32_t operation = o.args.u32();
+    [(NSImage *)o.receiver drawAtPoint:to fromRect:from operation:overWindow(operation) fraction:o.args.f32()];
+}
 B32_THUNK(_NSRectFillUsingOperation) {
     NSRect r = rectArg(c);
-    const auto operation = NSCompositingOperation(c.args.u32());
+    const auto operation = overWindow(c.args.u32());
     NSRectFillUsingOperation(r, operation);
     if (operation == NSCompositingOperationClear || (operation == NSCompositingOperationCopy && fillIsClear())) b32::appkit::clearedInView(r);
 }
