@@ -2122,7 +2122,7 @@ B32_THUNK(_system) {
         }
     }
     if (openByCommand(text)) {
-        log("system(\"%s\"): the application opened", text.c_str());
+        log("system(\"%s\"): opened", text.c_str());
         return c.ret(0);
     }
     log("system(\"%s\") ignored", text.c_str());

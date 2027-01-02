@@ -319,7 +319,8 @@ std::string withTodaysJava(const std::string &script);  // a script with the pat
 std::string hostShellScript(const std::string &script);  // every command of a script, for AppleScript's do shell script
 // Opens an application bundle as `open` would, a guest's one in a copy of the launcher (spawn.cpp, Mac guests).
 pid_t openApplication(const std::string &bundle);
-// A shell command that is one `open` of an application this guest's CPU runs, done as openApplication; false for any other.
+// A shell command that is one `open` of an application this guest's CPU runs (done as openApplication) or of a web
+// address; false for any other.
 bool openByCommand(const std::string &command);
 // The launcher and the arguments before the program's own that run `path` in a copy of it, when `path` is a program
 // for the guest's CPU; false for any other (spawn.cpp, Mac guests). -[NSTask launch] uses them.

@@ -652,6 +652,12 @@ bool b32::openByCommand(const std::string &command) {
     std::vector<std::string> words = openWords(command), args;
     std::string program;
     bool wrapped = false;
+    // One web address goes to the browser (Galcon Fusion's Buy Game button). A test run only logs it, as ICLaunchURL does.
+    if (words.size() == 2 && (words[1].compare(0, 7, "http://") == 0 || words[1].compare(0, 8, "https://") == 0)) {
+        if (!getenv("B32_SANDBOX")) return start(words[0], words, nullptr, nullptr) > 0;
+        log("%s: not opened in a test run", words[1].c_str());
+        return true;
+    }
     return !words.empty() && openedGuestApp(words[0], words, program, args, wrapped) && start(words[0], words, nullptr, nullptr) > 0;
 }
 pid_t b32::openApplication(const std::string &bundle) {

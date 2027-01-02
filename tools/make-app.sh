@@ -124,7 +124,7 @@ if [ -d "$input/Contents" ]; then
         name=$(basename "$file")
         case "$name" in
         # .DS_Store too: only the Finder's view of the folder, and codesign refuses one that is a link (Gold Miner Joe).
-        Info.plist | PkgInfo | CodeResources | version.plist | .DS_Store) ;;
+        [Ii]nfo.[Pp]list | PkgInfo | CodeResources | version.plist | .DS_Store) ;;  # Info.Plist: Dreamscape Mystery
         *) clone "$file" "$out/Contents/B32Guest/$name"
            [ -e "$out/Contents/$name" ] || ln -s "B32Guest/$name" "$out/Contents/$name" ;;
         esac
@@ -149,9 +149,10 @@ if [ -d "$input/Contents" ]; then
     if [ -n "${B32_KEEP_ORIGINAL:-}" ] && [ -d "$guest/Contents/_MASReceipt" ]; then
         mkdir -p "$out/Contents/B32Original"
         ditto "$guest" "$out/Contents/B32Original/$(basename "$guest")"
-        /usr/libexec/PlistBuddy -c "Add :B32OriginalApp string Contents/B32Original/$(basename "$guest")" "$out/Contents/Info.plist"
+        # plutil, as PlistBuddy reads an apostrophe in a name as an opening quote (Dominic Crane's Dreamscape Mystery).
+        plutil -replace B32OriginalApp -string "Contents/B32Original/$(basename "$guest")" "$out/Contents/Info.plist"
     else
-        original=$(cd "$guest" 2>/dev/null && pwd -P) && /usr/libexec/PlistBuddy -c "Add :B32OriginalApp string $original" "$out/Contents/Info.plist"
+        original=$(cd "$guest" 2>/dev/null && pwd -P) && plutil -replace B32OriginalApp -string "$original" "$out/Contents/Info.plist"
     fi
     if [ -z "$link" ]; then
     # Resource forks go alongside as plain files, since signing can't take them.
@@ -199,7 +200,9 @@ if [ -d "$input/Contents" ]; then
             [ -e "$out/Contents/MacOS/$name" ] || ln "$out/Contents/MacOS/$shell_exec" "$out/Contents/MacOS/$name" || true
         done
     }
-    # codesign refuses a bundle with extended attributes, which old apps have.
+    # Signing fails on a bundle with extended attributes, which old apps have. Removing them from a read-only file
+    # fails too (Super Splatters' Cg library), so the copy is made writable first.
+    chmod -R u+w "$out"
     xattr -crs "$out"  # -s: on links themselves (a Steam copy's dangling data link: DEFCON)
     codesign --force --sign - "$out"
     if [ -n "$link" ]; then
@@ -228,7 +231,7 @@ if [ -d "$input/Contents" ]; then
             name=$(basename "$file")
             case "$name" in
             # .DS_Store too: only the Finder's view of the folder, and codesign refuses one that is a link (Gold Miner Joe).
-            Info.plist | PkgInfo | CodeResources | version.plist | .DS_Store) ;;
+            [Ii]nfo.[Pp]list | PkgInfo | CodeResources | version.plist | .DS_Store) ;;  # Info.Plist: Dreamscape Mystery
             *) ln -s "$file" "$out/Contents/B32Guest/$name"
                [ -e "$out/Contents/$name" ] || ln -s "B32Guest/$name" "$out/Contents/$name" ;;
             esac
