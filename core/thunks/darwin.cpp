@@ -1925,12 +1925,14 @@ B32_THUNK(_notify_register_dispatch) {
 }
 B32_THUNK(_notify_cancel) { c.ret(0); }
 
+#if !defined(B32_GUEST_MAC)  // the Mac has the calls in posix.cpp
 // No extended attributes on the guest's files.
 B32_THUNK(_getxattr) {
     setGuestErrno(c, ENOATTR);
     c.ret(uint32_t(-1));
 }
 B32_THUNK(_removexattr) { c.ret(0); }
+#endif
 // ssize_t fgetxattr(int, const char *name, void *value, size_t, u_int32_t position, int options), fsetxattr: an open file's, the Mac's.
 B32_THUNK(_fgetxattr) {
     const int fd = c.args.i32();

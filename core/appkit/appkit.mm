@@ -3523,3 +3523,7 @@ static thread_local int measuringTexture = 0;
     }));
     return true;
 }();
+
+bool b32::appkit::isViewContext(CGContextRef context) {
+    return context && NSView.focusView && NSGraphicsContext.currentContext.CGContext == context;
+}

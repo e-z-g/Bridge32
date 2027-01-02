@@ -395,8 +395,10 @@ B32_THUNK(_statfs) {
 }
 #endif
 
+#if !defined(B32_GUEST_MAC)  // the Mac has the calls in posix.cpp
 // Used for "don't back up" flags; nothing to back up from here.
 B32_THUNK(_setxattr) { c.ret(0); }
+#endif
 
 // int sigaction(int sig, const struct sigaction *act, struct sigaction *oact):
 // the guest's struct is { handler, sa_mask, sa_flags }. Handlers are only

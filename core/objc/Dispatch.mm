@@ -1476,6 +1476,15 @@ void trampolineEntry(ffi_cif *cif, void *ret, void **args, void *user) {
             return;
         }
     }
+    // AppKit sends an NSOpenGLView -reshape as it is added to a view that is in no window, and again when it enters one.
+    // The first is left out: PixelShop's -reshape sizes a layer that it makes after -addSubview: returns.
+    if (t->call->sig.ret.code == 'v' && std::strcmp(bridge.selName(t->sel), "reshape") == 0) {
+        static Class openGLView = objc_getClass("NSOpenGLView");
+        id view = *static_cast<id *>(args[0]);
+        if (openGLView && [view isKindOfClass:openGLView] &&
+            !reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(view, sel_registerName("window")))
+            return;
+    }
     if (controlBeingSetUp && controlBeingSetUp == *static_cast<id *>(args[0]) && t->call->sig.ret.code == '@' && t->call->sig.args.size() == 2 &&
         std::strcmp(bridge.selName(t->sel), "cell") == 0) {
         static Class control = objc_getClass("NSControl");

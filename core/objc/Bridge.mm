@@ -2106,6 +2106,10 @@ void Bridge::toGuestValue(const Type &t, const uint8_t *h, uint8_t *g) {
             gstore<uint32_t>(g, mem.guestAddrOf(p));
         else if (t.code == '*')
             gstore<uint32_t>(g, guestCString(static_cast<const char *>(p), nil));
+        // An object where the guest's method declares a plain pointer: the sender of an action in Delphi's FireMonkey
+        // programs (PixelShop).
+        else if (t.code == '^' && looksLikeObject(p))
+            gstore<uint32_t>(g, toGuest(static_cast<id>(p)));
         else
             fatal("host pointer %p (type '%c') can't be given to the guest", p, t.code);
         break;

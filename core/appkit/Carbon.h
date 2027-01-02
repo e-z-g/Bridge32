@@ -184,6 +184,8 @@ bool isCarbonObject(uint32_t handle);
 // (carbon_ui.mm).
 void retainCarbonObject(Call &c, uint32_t handle);
 void releaseCarbonObject(Call &c, uint32_t handle);
+// Whether `context` is the one AppKit draws the focused view in.
+bool isViewContext(CGContextRef context);
 // A Quartz context CreateCGContextForPort made over a port's pixels: the port shown again (false for any other
 // context); `last` for a release, which forgets it once its last reference goes.
 bool showPortContext(Runtime &rt, CGContextRef ctx, bool last);

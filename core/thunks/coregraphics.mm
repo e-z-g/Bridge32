@@ -17,6 +17,7 @@
 
 #include <dlfcn.h>
 
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -56,6 +57,7 @@ B32_THUNK(_CFRetain) {
 // A context over a QuickDraw port (CreateCGContextForPort) shows what was drawn into it when it is released, flushed or
 // synchronized (core/appkit/qddraw.mm).
 __attribute__((weak)) bool b32::appkit::showPortContext(b32::Runtime &, CGContextRef, bool) { return false; }
+__attribute__((weak)) bool b32::appkit::isViewContext(CGContextRef) { return false; }
 __attribute__((weak)) void b32::appkit::clearedInContext(CGContextRef, CGRect) {}
 B32_THUNK(_CFRelease) {
     GuestAddr obj = c.args.ptr();
@@ -104,6 +106,15 @@ B32_THUNK(_CGContextSelectFont) {
     CGFloat size = cgf(c);
     CGTextEncoding encoding = CGTextEncoding(c.args.u32());
     CGContextSelectFont(ctx, name ? c.mem.cstr(name) : "", size, encoding);
+#if defined(B32_GUEST_MAC)
+    // A window's views drew in one context before Mac OS X 10.14, and its text matrix kept the scale of the text AppKit had
+    // drawn last, in a flipped text field. Rousseau selects its music font at size 1.5 on top of that, and its notes were
+    // dots. A font under 4 pixels with no matrix set gets the system font's 13 points.
+    const CGAffineTransform m = CGContextGetTextMatrix(ctx), ctm = CGContextGetCTM(ctx);
+    const bool identity = m.a == 1 && m.b == 0 && m.c == 0 && m.d == 1;
+    if (ctx && identity && size > 0 && size * std::hypot(ctm.c, ctm.d) < 4 && b32::appkit::isViewContext(ctx))
+        CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(13, -13));
+#endif
 }
 // CGContextShowTextAtPoint(ctx, CGFloat x, CGFloat y, const char *string, size_t length)
 B32_THUNK(_CGContextShowTextAtPoint) {

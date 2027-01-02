@@ -9,6 +9,7 @@
 
 #include <list>
 #include <getopt.h>
+#include <sys/xattr.h>
 #include <sys/attr.h>
 #include "core/Log.h"
 #include "core/Runtime.h"
@@ -334,6 +335,48 @@ B32_THUNK(_rename) {
     std::string from = hfsName(c.mem.cstr(c.args.ptr()));
     retErrno(c, std::rename(from.c_str(), hfsName(c.mem.cstr(c.args.ptr())).c_str()));
 }
+#if defined(B32_GUEST_MAC)
+// The extended attributes of a file by its path, and the lists of them: ssize_t getxattr(const char *path, const char *name,
+// void *value, size_t, u_int32_t position, int options), ssize_t listxattr(const char *path, char *names, size_t, int
+// options), and the same for an open file (Lossless Photo Squeezer copies a picture's to the one it makes).
+B32_THUNK(_getxattr) {
+    const std::string path = hfsName(c.mem.cstr(c.args.ptr())), name = c.mem.cstr(c.args.ptr());
+    const GuestAddr value = c.args.ptr();
+    const uint32_t size = c.args.u32(), position = c.args.u32();
+    const int options = c.args.i32();
+    retErrno(c, int(::getxattr(path.c_str(), name.c_str(), value ? c.mem.ptr<void>(value) : nullptr, size, position, options)));
+}
+B32_THUNK(_setxattr) {
+    const std::string path = hfsName(c.mem.cstr(c.args.ptr())), name = c.mem.cstr(c.args.ptr());
+    const GuestAddr value = c.args.ptr();
+    const uint32_t size = c.args.u32(), position = c.args.u32();
+    const int options = c.args.i32();
+    retErrno(c, ::setxattr(path.c_str(), name.c_str(), value ? c.mem.ptr<void>(value) : nullptr, size, position, options));
+}
+B32_THUNK(_listxattr) {
+    const std::string path = hfsName(c.mem.cstr(c.args.ptr()));
+    const GuestAddr names = c.args.ptr();
+    const uint32_t size = c.args.u32();
+    const int options = c.args.i32();
+    retErrno(c, int(::listxattr(path.c_str(), names ? c.mem.ptr<char>(names) : nullptr, size, options)));
+}
+B32_THUNK(_flistxattr) {
+    const int file = c.args.i32();
+    const GuestAddr names = c.args.ptr();
+    const uint32_t size = c.args.u32();
+    const int options = c.args.i32();
+    retErrno(c, int(::flistxattr(file, names ? c.mem.ptr<char>(names) : nullptr, size, options)));
+}
+B32_THUNK(_removexattr) {
+    const std::string path = hfsName(c.mem.cstr(c.args.ptr())), name = c.mem.cstr(c.args.ptr());
+    retErrno(c, ::removexattr(path.c_str(), name.c_str(), c.args.i32()));
+}
+B32_THUNK(_fremovexattr) {
+    const int file = c.args.i32();
+    const std::string name = c.mem.cstr(c.args.ptr());
+    retErrno(c, ::fremovexattr(file, name.c_str(), c.args.i32()));
+}
+#endif
 B32_THUNK(_truncate) {
     std::string hostName = hfsName(c.mem.cstr(c.args.ptr()));
     const char *path = hostName.c_str();

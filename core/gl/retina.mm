@@ -140,6 +140,10 @@ std::mutex listsLock;
 std::unordered_map<GLuint, ListBoxes> boxesByList;
 // The list being compiled, if any, with a box the program gives now: recorded with the scale it goes in at.
 void recordListBox(GLenum which, const GLint box[4]) {
+    // A core-profile context has no lists, and the query raises GL_INVALID_ENUM there, which the program finds with
+    // glGetError (PixelShop raised an exception of its own for it).
+    const char *version = reinterpret_cast<const char *>(glGetString(GL_VERSION));
+    if (!version || version[0] >= '3') return;
     GLint list = 0;
     glGetIntegerv(GL_LIST_INDEX, &list);
     if (!list) return;
