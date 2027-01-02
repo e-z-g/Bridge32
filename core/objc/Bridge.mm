@@ -119,6 +119,20 @@ NSMethodSignature *shadowMethodSignature(id self, SEL _cmd, SEL sel) {
 
 // Host KVC falls back to this when a key matches no method or host ivar.
 // Guest ivars live in guest memory, so outlets connected to them land here.
+// +allocWithZone: of a program's class that has an +initialize: the bridge runs +initialize at the program's first message to the
+// class (ensureInitialized), and the host can make an instance before that. A nib creates its objects, then sets their
+// bindings, which look for a value transformer that +initialize registers (DotMatrix). The host's +initialize is no
+// place for it: looking up a method sends that one while the program's classes are being set up.
+id shadowAllocWithZone(Class self, SEL _cmd, NSZone *zone) {
+    Bridge &bridge = *Bridge::shared();
+    bridge.ensureInitialized(bridge.classOf(bridge.toGuest((id)self)));
+    Class above = self;  // the first class without this method, whose allocation is the one wanted
+    while (above && class_getMethodImplementation(object_getClass(above), _cmd) == reinterpret_cast<IMP>(shadowAllocWithZone))
+        above = class_getSuperclass(above);
+    struct objc_super super = {(id)self, object_getClass(above)};
+    return ((id(*)(struct objc_super *, SEL, NSZone *))objc_msgSendSuper)(&super, _cmd, zone);
+}
+
 void shadowSetValueForUndefinedKey(id self, SEL _cmd, id value, NSString *key) {
     Bridge &bridge = *Bridge::shared();
     GuestAddr guestSelf = bridge.toGuest(self);
@@ -1141,6 +1155,8 @@ void Bridge::createShadowClass(ClassInfo *cls, GuestAddr ro) {
     // The bridge runs +initialize itself (ensureInitialized), so the host's runtime doesn't get one.
     for (auto &[sel, method] : cls->meta->methods)
         if (selName(sel) != std::string("initialize")) installTrampoline(object_getClass(shadow), sel, method, cls->meta);
+    if (cls->meta->methods.count(guestSel("initialize")) && !cls->meta->methods.count(guestSel("allocWithZone:")))
+        class_addMethod(object_getClass(shadow), @selector(allocWithZone:), reinterpret_cast<IMP>(shadowAllocWithZone), "@@:^v");
     if (cls->methods.count(guestSel("forwardInvocation:")) && !cls->methods.count(guestSel("methodSignatureForSelector:")))
         class_addMethod(shadow, @selector(methodSignatureForSelector:), reinterpret_cast<IMP>(shadowMethodSignature), "@@::");
 #if defined(B32_GUEST_MAC)

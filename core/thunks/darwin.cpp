@@ -1897,6 +1897,9 @@ B32_THUNK(___vsprintf_chk) {
 B32_THUNK(_asl_open) { c.ret(1); }
 B32_THUNK(_asl_new) { c.ret(1); }
 B32_THUNK(_asl_free) {}
+B32_THUNK(_asl_close) {}
+B32_THUNK(_asl_send) { c.ret(0); }   // int asl_send(aslclient, aslmsg)
+B32_THUNK(_asl_key) { c.ret(0); }    // const char *asl_key(aslmsg, uint32_t n): a message has no keys here
 B32_THUNK(_asl_set_filter) { c.ret(0); }
 B32_THUNK(_asl_add_output_file) { c.ret(0); }
 B32_THUNK(_asl_set) { c.ret(0); }
@@ -1912,6 +1915,17 @@ B32_THUNK(_asl_log) {
     c.args.i32();
     std::string s = formatGuest(c, c.mem.cstr(c.args.ptr()), c.args);
     log("asl: %s", s.c_str());
+    c.ret(0);
+}
+
+// int asl_vlog(aslclient, aslmsg, int level, const char *format, va_list)
+B32_THUNK(_asl_vlog) {
+    c.args.u32();
+    c.args.u32();
+    c.args.i32();
+    const char *format = c.mem.cstr(c.args.ptr());
+    Args va = Args::fromVaList(c.cpu, c.args.ptr());
+    log("asl: %s", formatGuest(c, format, va).c_str());
     c.ret(0);
 }
 

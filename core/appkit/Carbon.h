@@ -243,6 +243,17 @@ bool viewControlContains(GuestAddr control, int v, int h);
 void viewControlPressed(GuestAddr control, bool pressed);
 void viewControlReleased(GuestAddr control);  // inside: a control made with autoToggle changes its value
 void classicControlHit(Call &c, GuestAddr control, int part);
+int paneHitTest(GuestAddr control, int v, int h);  // TestControl on a pane
+// MLTE's work in a window whose text object has the focus: a press in it moves the insertion point, and typed text (UTF-16) goes in
+// it. False when the window has no such object.
+bool mlteClick(Call &c, GuestAddr window);
+bool mlteKeys(Call &c, GuestAddr window, const std::vector<uint16_t> &typed);
+// A plain MLTE object's text and selection (TXNNewObject's; an HITextView's are its view's). Offsets as the program gives them:
+// 0xFFFFFFFF is the selection and 0x7FFFFFFF the end. False, or nil, when the object is not one.
+NSString *mlteText(Call &c, GuestAddr object, uint32_t start, uint32_t end);
+bool mlteSetText(Call &c, GuestAddr object, uint32_t start, uint32_t end, NSString *text);
+bool mlteSelection(Call &c, GuestAddr object, uint32_t &start, uint32_t &end);
+bool mlteSelect(Call &c, GuestAddr object, uint32_t start, uint32_t end);
 // A Carbon control's reference (GetControlReference, SetControlReference): false when the handle is not one, which
 // leaves a classic control's record to classicui.mm. A Carbon control has no record behind its handle (carbon_ui.mm).
 bool carbonControlReference(GuestAddr control, uint32_t &refcon);

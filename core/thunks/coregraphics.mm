@@ -1834,6 +1834,15 @@ B32_THUNK(_CGPathGetBoundingBox) {
     StructResult out(c, 16);
     writeRectTo(c, out, CGPathGetBoundingBox(ref<CGPathRef>(c)));
 }
+// bool CGPathIsRect(CGPathRef, CGRect *rect): the rectangle is written only when the path is one (Found).
+B32_THUNK(_CGPathIsRect) {
+    CGPathRef path = ref<CGPathRef>(c);
+    GuestAddr out = c.args.ptr();
+    CGRect rect;
+    const bool is = path && CGPathIsRect(path, &rect);
+    if (is && out) writeRectTo(c, out, rect);
+    c.ret(is);
+}
 B32_THUNK(_CGPathGetPathBoundingBox) {
     StructResult out(c, 16);
     writeRectTo(c, out, CGPathGetPathBoundingBox(ref<CGPathRef>(c)));

@@ -562,6 +562,38 @@ B32_THUNK(_SecKeychainCopyDefault) {
     if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
     c.ret(uint32_t(errSecNoDefaultKeychain));
 }
+// Passwords in a keychain. The program has none here, as SecKeychainCopyDefault answers, and yours is left alone. A search
+// finds nothing and a password cannot be added (Found).
+// OSStatus SecKeychainFindGenericPassword(CFTypeRef, UInt32, const char *service, UInt32, const char *account,
+// UInt32 *length, void **data, SecKeychainItemRef *) and SecKeychainFindInternetPassword(CFTypeRef, UInt32, const char
+// *server, UInt32, const char *domain, UInt32, const char *account, UInt32, const char *path, UInt16 port,
+// SecProtocolType, SecAuthenticationType, UInt32 *length, void **data, SecKeychainItemRef *)
+namespace {
+void noPassword(Call &c, int before) {
+    while (before--) c.args.u32();
+    for (int i = 0; i < 3; i++)
+        if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, 0);
+    c.ret(uint32_t(errSecItemNotFound));
+}
+}  // namespace
+B32_THUNK(_SecKeychainFindGenericPassword) { noPassword(c, 5); }
+B32_THUNK(_SecKeychainFindInternetPassword) { noPassword(c, 12); }
+B32_THUNK(_SecKeychainAddGenericPassword) { c.ret(uint32_t(errSecNoDefaultKeychain)); }
+B32_THUNK(_SecKeychainAddInternetPassword) { c.ret(uint32_t(errSecNoDefaultKeychain)); }
+B32_THUNK(_SecKeychainItemCreateFromContent) { c.ret(uint32_t(errSecNoDefaultKeychain)); }
+B32_THUNK(_SecKeychainItemDelete) { c.ret(uint32_t(errSecInvalidItemRef)); }
+B32_THUNK(_SecKeychainItemModifyAttributesAndData) { c.ret(uint32_t(errSecInvalidItemRef)); }
+B32_THUNK(_SecKeychainItemModifyContent) { c.ret(uint32_t(errSecInvalidItemRef)); }
+B32_THUNK(_SecKeychainItemCopyAttributesAndData) { c.ret(uint32_t(errSecInvalidItemRef)); }
+B32_THUNK(_SecKeychainItemFreeAttributesAndData) { c.ret(errSecSuccess); }
+B32_THUNK(_SecKeychainUnlock) { c.ret(uint32_t(errSecNoSuchKeychain)); }
+B32_THUNK(_SecKeychainLock) { c.ret(uint32_t(errSecNoSuchKeychain)); }
+B32_THUNK(_SecKeychainLockAll) { c.ret(errSecSuccess); }
+// OSStatus SecKeychainCopySearchList(CFArrayRef *): an empty list
+B32_THUNK(_SecKeychainCopySearchList) {
+    if (GuestAddr out = c.args.ptr()) c.mem.write<uint32_t>(out, c.rt.bridge().toGuest([[NSArray alloc] init]));
+    c.ret(errSecSuccess);
+}
 // OSStatus SecIdentitySearchCreate(CFTypeRef keychainOrArray, CSSM_KEYUSE keyUsage, SecIdentitySearchRef *search):
 // an empty search, an object the guest releases when it's done.
 B32_THUNK(_SecIdentitySearchCreate) {

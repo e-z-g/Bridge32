@@ -1123,6 +1123,17 @@ B32_THUNK(_SetThemeBackground) {
         b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](b32::appkit::PortState &s) { s.back = {red, green, blue}; });
     c.ret(0);
 }
+// OSStatus SetThemePen(ThemeBrush, SInt16 depth, Boolean color): the pen draws in the brush's color, black when macOS has none
+// for it (SpeakToMe's text field, and 69 more programs import it).
+B32_THUNK(_SetThemePen) {
+    uint16_t red = 0, green = 0, blue = 0;
+    b32::appkit::themeBrushColour(c.args.i32(), red, green, blue);
+    b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](b32::appkit::PortState &s) {
+        s.fore = {red, green, blue}, s.penPixPat = 0;
+        std::fill(s.penPattern, s.penPattern + 8, 0xFF);
+    });
+    c.ret(0);
+}
 // OSStatus ApplyThemeBackground(ThemeBackgroundKind, const Rect *bounds, ThemeDrawState, SInt16 depth, Boolean
 // isColorDev): SetThemeBackground's background, the bounds only placing its pattern (Appearance.h), so the same white.
 // REALbasic calls it as it draws a window after a click (Motor Pants!'s OK), and its absence ended the run.

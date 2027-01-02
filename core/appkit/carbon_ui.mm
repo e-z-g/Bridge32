@@ -463,7 +463,7 @@ void setCoveringWindow(NSWindow *w) {
 bool handingEventToGuest = false;
 void deliverMouse(NSView *view, NSEvent *event, uint32_t kind);
 GuestAddr mouseEvent(NSView *view, NSEvent *event, uint32_t kind);
-void clickContent(NSView *view, NSEvent *event, GuestAddr target);
+bool clickContent(NSView *view, NSEvent *event, GuestAddr target);
 NSView *deepestControlView(NSView *v, NSPoint p);
 void deliverKey(NSView *view, NSEvent *event, uint32_t kind);
 std::map<GuestAddr, std::vector<uint8_t>> fontStyles;  // a control's ControlFontStyleRec as the program gave it
@@ -2182,11 +2182,11 @@ void clickView(NSView *content, NSEvent *event) {
 // window kEventWindowClickContentRgn (37), unless the window is compositing (CarbonEvents.h), with the parameters the
 // header lists. Flash Player 10's projector (Don't Look Back, Windosill) answers a click there and nowhere else: its
 // kEventMouseDown handler reads the place and returns eventNotHandledErr, and before this no click reached the film.
-void clickContent(NSView *view, NSEvent *event, GuestAddr target) {
-    if (view != view.window.contentView) return;
+bool clickContent(NSView *view, NSEvent *event, GuestAddr target) {
+    if (view != view.window.contentView) return false;
     for (auto &[handle, w] : windows) {
         if (w->window != view.window || w->target != target) continue;
-        if (w->compositing) return clickView(view, event);
+        if (w->compositing) return clickView(view, event), false;
         Runtime &rt = runtime();
         GuestAddr click = makeEvent(rt, kClassWindow, 37);
         NSPoint local = [view convertPoint:event.locationInWindow fromView:nil], where = globalMouse();
@@ -2203,13 +2203,15 @@ void clickContent(NSView *view, NSEvent *event, GuestAddr target) {
         setParam<uint32_t>(click, kMouseChordParam, buttonsAt(event, kMouseDown));
         // Left alone, it is followed by kEventWindowHandleContentClick (85) with the same parameters, for the click a
         // window's content has itself (CarbonEvents.h). Apeiron X's menu answers that one alone.
-        if (dispatchTo(click, target) == kEventNotHandled) {
+        int32_t result = dispatchTo(click, target);
+        if (result == kEventNotHandled) {
             events[click]->kind = 85;
-            dispatchTo(click, target);
+            result = dispatchTo(click, target);
         }
         releaseEvent(rt, click);
-        return;
+        return result != kEventNotHandled;
     }
+    return false;
 }
 // The Carbon mouse event for an AppKit one in `view`.
 GuestAddr mouseEvent(NSView *view, NSEvent *event, uint32_t kind) {
@@ -5204,6 +5206,9 @@ B32_THUNK(_GetNativeWindowFromWindowRef) {
     }
     c.ret(uint32_t(number));
 }
+// CGError CGSSetWindowShadowAndRimParameters(CGSConnectionID, CGSWindowID, float deviation, float density, int dx, int dy,
+// unsigned flags): the shape of a window's shadow. Every window has the shadow macOS gives it (Disco).
+B32_THUNK(_CGSSetWindowShadowAndRimParameters) { c.ret(0); }
 B32_THUNK(_CGSSetWindowAlpha) {
     c.args.u32();
     NSInteger number = NSInteger(c.args.u32());
@@ -7251,6 +7256,25 @@ B32_THUNK(_CreateScrollingTextBoxControl) {
 }
 // OSStatus CreateUserPaneControl(WindowRef, const Rect *, UInt32 features, ControlRef *): a pane as a nib's, drawn by
 // the program through its draw procedure or the window's pixels (iXiangQi, AlterAeon).
+// TestControl on a pane: the part its handler for kEventControlHitTest (3) answers, 0 with none. The point is the one the
+// program gave, in the window's port or, when the window is compositing, in the view. REALbasic asks each of its controls this
+// way after a click (SpeakToMe's text box).
+int b32::appkit::paneHitTest(GuestAddr handle, int v, int h) {
+    CControl *control = controlOf(handle);
+    if (!control || control->kind != Kind::Pane || !control->target) return 0;
+    GuestAddr event = makeEvent(runtime(), kClassControl, 3);
+    setParam<uint32_t>(event, kDirectObject, handle);
+    setPoint(event, kMouseLocationParam, h, v);
+    setParam<uint32_t>(event, kWindowRefParam, control->window ? control->window->handle : 0);
+    int16_t part = 0;
+    if (dispatchTo(event, control->target, false) != kEventNotHandled)
+        if (auto &bytes = events[event]->params[fourCC("cprt")]; bytes.size() >= 2) {
+            std::memcpy(&part, bytes.data(), 2);
+            part = int16_t(GuestMemory::inGuestOrder(part));
+        }
+    releaseEvent(runtime(), event);
+    return part;
+}
 B32_THUNK(_CreateUserPaneControl) {
     CWindow *w = windowOf(c.args.ptr());
     GuestAddr rect = c.args.ptr();
@@ -9390,6 +9414,20 @@ B32_THUNK(_SendEventToEventTarget) {
     int32_t result = kEventNotHandled;
     if (toFocus && target != dispatcherTarget) result = dispatchTo(event, dispatcherTarget, false);
     if (result == kEventNotHandled) result = dispatchTo(event, target);
+    // A press the handlers leave, in a window with the standard window handler: the click in the content that handler sends, as
+    // for a program in RunApplicationEventLoop (SpeakToMe's text box takes the focus there). Then MLTE's turn.
+    if (toFocus && result == kEventNotHandled && it->second->cls == kClassMouse && it->second->kind == kMouseDown)
+        for (auto &[handle, window] : windows) {
+            if (window->target != target || !window->standardHandler) continue;
+            const GuestAddr pressed = handle;
+            NSEvent *press = NSApp.currentEvent;
+            if (press.type == NSEventTypeLeftMouseDown && press.window == window->window &&
+                NSPointInRect(press.locationInWindow, window->window.contentLayoutRect) && clickContent(window->window.contentView, press, target))
+                result = kNoErr;
+            if (b32::appkit::mlteClick(c, pressed)) result = kNoErr;
+            it = events.find(event);
+            break;
+        }
     // An Apple event no handler took: the standard application handler gives it to the Apple Event Manager, which
     // calls the program's handler for its class and ID.
     if (result == kEventNotHandled && it->second->cls == kClassAppleEvent && it->second->kind == 1) {
@@ -9435,6 +9473,16 @@ B32_THUNK(_SendEventToEventTarget) {
                     GuestAddr its = control ? control->target : 0;
                     if (auto defined = definedControlTargets.find(focus->second); !its && defined != definedControlTargets.end()) its = defined->second;
                     if (its) textResult = dispatchTo(text, its, false);
+                    break;
+                }
+            // Then MLTE, for the text object with the focus in that window.
+            if (textResult == kEventNotHandled)
+                for (auto &[handle, window] : windows) {
+                    if (window->target != target) continue;
+                    std::vector<uint16_t> typed(unicodes->second.size() / 2);
+                    std::memcpy(typed.data(), unicodes->second.data(), typed.size() * 2);
+                    for (uint16_t &unit : typed) unit = GuestMemory::inGuestOrder(unit);
+                    if (b32::appkit::mlteKeys(c, handle, typed)) textResult = kNoErr;
                     break;
                 }
             if (getenv("B32_TRACE_EVENTS")) log("text input event for the dispatched key: %d", textResult);
@@ -13314,11 +13362,11 @@ B32_THUNK(_HITextViewGetTXNObject) {
 // OSStatus TXNSetData(TXNObject, TXNDataType, const void *data, ByteCount, TXNOffset start, TXNOffset end): the
 // range replaced by the text, UTF-16 ('utxt') or Mac Roman ('TEXT').
 B32_THUNK(_TXNSetData) {
-    NSTextView *view = hiText(c.args.ptr());
+    const GuestAddr object = c.args.ptr();
+    NSTextView *view = hiText(object);
     uint32_t type = c.args.u32();
     GuestAddr data = c.args.ptr();
     uint32_t size = c.args.u32(), start = c.args.u32(), end = c.args.u32();
-    if (!view) return c.ret(uint32_t(kTXNInvalidTXNObjectErr));
     NSString *text = @"";
     if (data && size) {
         NSData *bytes = [NSData dataWithBytes:c.mem.ptr<void>(data) length:size];
@@ -13327,6 +13375,7 @@ B32_THUNK(_TXNSetData) {
         else
             text = [[NSString alloc] initWithData:bytes encoding:NSMacOSRomanStringEncoding] ?: @"";
     }
+    if (!view) return c.ret(b32::appkit::mlteSetText(c, object, start, end, text) ? 0 : uint32_t(kTXNInvalidTXNObjectErr));
     runOnMainThread(^{
         NSRange range = txnRange(view, start, end);
         [view.textStorage replaceCharactersInRange:range withString:text];
@@ -13335,12 +13384,13 @@ B32_THUNK(_TXNSetData) {
 }
 // OSStatus TXNGetData(TXNObject, TXNOffset, TXNOffset, Handle *): the range as UTF-16 in a new handle.
 B32_THUNK(_TXNGetData) {
-    NSTextView *view = hiText(c.args.ptr());
+    const GuestAddr object = c.args.ptr();
+    NSTextView *view = hiText(object);
     uint32_t start = c.args.u32(), end = c.args.u32();
     GuestAddr out = c.args.ptr();
-    if (!view) return c.ret(uint32_t(kTXNInvalidTXNObjectErr));
-    __block NSString *part = nil;
-    runOnMainThread(^{ part = [view.string substringWithRange:txnRange(view, start, end)]; });
+    __block NSString *part = view ? nil : b32::appkit::mlteText(c, object, start, end);
+    if (!view && !part) return c.ret(uint32_t(kTXNInvalidTXNObjectErr));
+    if (view) runOnMainThread(^{ part = [view.string substringWithRange:txnRange(view, start, end)]; });
     NSData *bytes = [part dataUsingEncoding:NSUTF16LittleEndianStringEncoding];
     GuestAddr handle = b32::appkit::newHandleOfSize(c, uint32_t(bytes.length));
     if (bytes.length) c.mem.copyIn(c.mem.read<uint32_t>(handle), bytes.bytes, bytes.length);
@@ -13349,9 +13399,11 @@ B32_THUNK(_TXNGetData) {
 }
 // ByteCount TXNDataSize(TXNObject): the text's size as UTF-16.
 B32_THUNK(_TXNDataSize) {
-    NSTextView *view = hiText(c.args.ptr());
+    const GuestAddr object = c.args.ptr();
+    NSTextView *view = hiText(object);
     __block NSUInteger length = 0;
     if (view) runOnMainThread(^{ length = view.string.length; });
+    else length = b32::appkit::mlteText(c, object, 0, 0x7FFFFFFF).length;
     c.ret(uint32_t(length * 2));
 }
 // Boolean TXNCanUndoAction(TXNObject, CFStringRef *name), TXNCanRedoAction, void TXNUndo(TXNObject), TXNRedo, OSStatus TXNClearUndo: the text view's undo manager.
@@ -13382,29 +13434,34 @@ B32_THUNK(_TXNUpdate) {
 }
 // OSStatus TXNGetLineCount(TXNObject, ItemCount *): lines as the text's line breaks divide it.
 B32_THUNK(_TXNGetLineCount) {
-    NSTextView *view = hiText(c.args.ptr());
+    const GuestAddr object = c.args.ptr();
+    NSTextView *view = hiText(object);
     GuestAddr out = c.args.ptr();
-    if (!view) return c.ret(uint32_t(kTXNInvalidTXNObjectErr));
+    NSString *plain = view ? nil : b32::appkit::mlteText(c, object, 0, 0x7FFFFFFF);
+    if (!view && !plain) return c.ret(uint32_t(kTXNInvalidTXNObjectErr));
     __block uint32_t lines = 0;
     runOnMainThread(^{
-        [view.string enumerateLinesUsingBlock:^(NSString *, BOOL *) { lines++; }];
+        [(view ? view.string : plain) enumerateLinesUsingBlock:^(NSString *, BOOL *) { lines++; }];
     });
     if (out) c.mem.write<uint32_t>(out, std::max<uint32_t>(lines, 1));
     c.ret(0);
 }
 // OSStatus TXNSetSelection(TXNObject, TXNOffset, TXNOffset); void TXNGetSelection(TXNObject, TXNOffset *, TXNOffset *)
 B32_THUNK(_TXNSetSelection) {
-    NSTextView *view = hiText(c.args.ptr());
+    const GuestAddr object = c.args.ptr();
+    NSTextView *view = hiText(object);
     uint32_t start = c.args.u32(), end = c.args.u32();
-    if (!view) return c.ret(uint32_t(kTXNInvalidTXNObjectErr));
+    if (!view) return c.ret(b32::appkit::mlteSelect(c, object, start, end) ? 0 : uint32_t(kTXNInvalidTXNObjectErr));
     runOnMainThread(^{ view.selectedRange = txnRange(view, start, end); });
     c.ret(0);
 }
 B32_THUNK(_TXNGetSelection) {
-    NSTextView *view = hiText(c.args.ptr());
+    const GuestAddr object = c.args.ptr();
+    NSTextView *view = hiText(object);
     GuestAddr startOut = c.args.ptr(), endOut = c.args.ptr();
     __block NSRange range = NSMakeRange(0, 0);
     if (view) runOnMainThread(^{ range = view.selectedRange; });
+    else if (uint32_t from, to; b32::appkit::mlteSelection(c, object, from, to)) range = NSMakeRange(from, to - from);
     if (startOut) c.mem.write<uint32_t>(startOut, uint32_t(range.location));
     if (endOut) c.mem.write<uint32_t>(endOut, uint32_t(NSMaxRange(range)));
 }
@@ -13815,6 +13872,24 @@ B32_THUNK(_CreateStaticTextControl) {
     applyFontStyle(c, made, style);
     giveControl(c, out, made);
 }
+// The frame of a Carbon text field is outside its bounds, 3 pixels away (kThemeMetricEditTextFrameOutset), and an AppKit field's is
+// inside: text in a field 16 pixels high was cut off (SpeakToMe). A field that low has no frame of AppKit's, and this view
+// around it.
+@interface B32FieldFrame : NSView
+@end
+@implementation B32FieldFrame
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+- (void)drawRect:(NSRect)dirty {
+    const NSRect outer = self.bounds, inner = NSInsetRect(outer, 3, 3);
+    NSBezierPath *ring = [NSBezierPath bezierPathWithRect:outer];
+    [ring appendBezierPathWithRect:inner];
+    ring.windingRule = NSWindingRuleEvenOdd;
+    [NSColor.textBackgroundColor set];
+    [ring fill];
+    [NSColor.separatorColor set];
+    NSFrameRect(outer);
+}
+@end
 // OSStatus CreateEditUnicodeTextControl(WindowRef, const Rect *, CFStringRef text, Boolean isPassword,
 // const ControlFontStyleRec *, ControlRef *): a text field, a secure one for a password.
 B32_THUNK(_CreateEditUnicodeTextControl) {
@@ -13828,6 +13903,14 @@ B32_THUNK(_CreateEditUnicodeTextControl) {
     CControl *made = madeControl(c, w, Kind::EditText, ^NSView *{
         NSTextField *field = password ? [NSSecureTextField textFieldWithString:text] : [NSTextField textFieldWithString:text];
         field.frame = frame;
+        if (frame.size.height > 0 && frame.size.height < 20) {
+            field.bezeled = NO, field.bordered = NO;
+            field.drawsBackground = YES;
+            field.clipsToBounds = NO;
+            B32FieldFrame *around = [[[B32FieldFrame alloc] initWithFrame:NSInsetRect(field.bounds, -3, -3)] autorelease];
+            around.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            [field addSubview:around];
+        }
         return field;
     });
     applyFontStyle(c, made, style);
@@ -14573,12 +14656,13 @@ B32_THUNK(_GetMenuItemKeyGlyph) {
     c.ret(item ? 0 : uint32_t(-5604));
 }
 
-// OSErr GetSuperControl(ControlRef, ControlRef *): the controls of a window are one flat list here, so no control has
-// one above it, errNoRootControl (-30586).
+// OSErr GetSuperControl(ControlRef, ControlRef *): the control around it in a compositing window, and in any window whose root
+// control the program has asked for (SpeakToMe checks a click against the bounds of each control around the one clicked).
+// Elsewhere the controls of a window are one flat list, so none has one above it, errNoRootControl (-30586).
 B32_THUNK(_GetSuperControl) {
     CControl *control = controlOf(c.args.ptr());
     GuestAddr out = c.args.ptr(), found = 0;
-    if (control && control->window && control->window->compositing && control->view) {
+    if (control && control->window && (control->window->compositing || rootViews.count(control->window->handle)) && control->view) {
         NSView *view = control->view, *content = control->window->content;
         __block NSView *above = nil;
         runOnMainThread(^{

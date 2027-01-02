@@ -1308,7 +1308,7 @@ B32_THUNK(_TestControl) {
     GuestAddr ctl = c.args.ptr();
     int16_t v, h;
     controlPoint(c, ctl, c.args.u32(), v, h);
-    c.ret(uint32_t(testControl(c, ctl, v, h)));
+    c.ret(uint32_t(controls.count(ctl) ? testControl(c, ctl, v, h) : b32::appkit::paneHitTest(ctl, v, h)));
 }
 // The press followed in a control that is an AppKit view, until the button comes up: its part when that is inside it. A program that
 // reads events itself is given the press, not the view (Praat's buttons did nothing).
@@ -1845,6 +1845,7 @@ namespace {
 struct Txn {
     GuestAddr window = 0;
     int16_t font = 1, size = 12, face = 0;
+    b32::appkit::QDColor color{0, 0, 0};  // MLTE's text has a color apart from the one the port draws in
 };
 std::unordered_map<GuestAddr, Txn> txns;
 Txn *txnOf(Call &c, GuestAddr object) {
@@ -1858,7 +1859,7 @@ void inTxn(Call &c, GuestAddr object, const std::function<void()> &work) {
     InPort in(c, t->window);
     GuestAddr port = b32::appkit::currentQuickDrawPort();
     PortState saved = b32::appkit::portState(port);
-    b32::appkit::editPortState(port, [&](PortState &s) { s.textFont = t->font, s.textSize = t->size, s.textFace = t->face; });
+    b32::appkit::editPortState(port, [&](PortState &s) { s.textFont = t->font, s.textSize = t->size, s.textFace = t->face, s.fore = t->color; });
     int ascent, descent, leading;
     b32::appkit::qdFontMetrics(c, ascent, descent, leading);
     GuestAddr p = teRec(c, object);
@@ -1866,7 +1867,7 @@ void inTxn(Call &c, GuestAddr object, const std::function<void()> &work) {
     c.mem.write<int16_t>(p + kFontAscent, int16_t(ascent));
     c.mem.write<uint32_t>(p + kInPort, t->window);
     work();
-    b32::appkit::editPortState(port, [&](PortState &s) { s.textFont = saved.textFont, s.textSize = saved.textSize, s.textFace = saved.textFace; });
+    b32::appkit::editPortState(port, [&](PortState &s) { s.textFont = saved.textFont, s.textSize = saved.textSize, s.textFace = saved.textFace, s.fore = saved.fore; });
 }
 void txnDraw(Call &c, GuestAddr object) { inTxn(c, object, [&] { teUpdate(c, object); }); }
 std::string selectedText(Call &c, GuestAddr object) {
@@ -1931,6 +1932,81 @@ B32_THUNK(_TXNClick) {
         b32_getMouseLocal(c, point);
         teClickAt(c, object, c.mem.read<int16_t>(point), c.mem.read<int16_t>(point + 2));
     });
+}
+// MLTE takes presses and typing itself, with Carbon event handlers of its own, for the object TXNFocus gave the focus
+// (MacTextEditor.h: Carbon events are always used from 10.1). SpeakToMe (REALbasic) never calls TXNClick or TXNKeyDown.
+namespace {
+GuestAddr focusedTxn(Call &c, GuestAddr window) {
+    for (auto &[object, t] : txns)
+        if (window && t.window == window && teRec(c, object) && c.mem.read<int16_t>(teRec(c, object) + kActive)) return object;
+    return 0;
+}
+}  // namespace
+bool b32::appkit::mlteClick(Call &c, GuestAddr window) {
+    GuestAddr object = focusedTxn(c, window);
+    bool inside = false;
+    if (object) inTxn(c, object, [&] {
+        static GuestAddr point = c.heap.calloc(1, 4);
+        b32_getMouseLocal(c, point);
+        const int v = c.mem.read<int16_t>(point), h = c.mem.read<int16_t>(point + 2);
+        R r = readR(c.mem, teRec(c, object) + kView);
+        if (v < r.top || v >= r.bottom || h < r.left || h >= r.right) return;
+        inside = true;
+        teClickAt(c, object, v, h);
+    });
+    return inside;
+}
+bool b32::appkit::mlteKeys(Call &c, GuestAddr window, const std::vector<uint16_t> &typed) {
+    GuestAddr object = focusedTxn(c, window);
+    if (!object || typed.empty()) return false;
+    NSString *text = [NSString stringWithCharacters:typed.data() length:typed.size()];
+    NSData *roman = [text dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
+    const std::string keys((const char *)roman.bytes, roman.length);
+    inTxn(c, object, [&] { for (char key : keys) teKey(c, object, uint8_t(key)); });
+    return true;
+}
+namespace {
+std::pair<int, int> txnRange(Call &c, GuestAddr object, uint32_t start, uint32_t end) {
+    const GuestAddr p = teRec(c, object);
+    const uint32_t length = uint32_t(teText(c, object).size());
+    if (start == 0xFFFFFFFF) start = uint32_t(c.mem.read<int16_t>(p + kSelStart)), end = uint32_t(c.mem.read<int16_t>(p + kSelEnd));
+    start = std::min(start, length), end = std::clamp(end, start, length);
+    return {int(start), int(end)};
+}
+}  // namespace
+NSString *b32::appkit::mlteText(Call &c, GuestAddr object, uint32_t start, uint32_t end) {
+    if (!txnOf(c, object)) return nil;
+    const auto [from, to] = txnRange(c, object, start, end);
+    const std::string text = teText(c, object).substr(size_t(from), size_t(to - from));
+    return [[[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSMacOSRomanStringEncoding] autorelease];
+}
+bool b32::appkit::mlteSetText(Call &c, GuestAddr object, uint32_t start, uint32_t end, NSString *text) {
+    if (!txnOf(c, object)) return false;
+    const auto range = txnRange(c, object, start, end);
+    NSData *roman = [text dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES];
+    inTxn(c, object, [&] {
+        const GuestAddr p = teRec(c, object);
+        c.mem.write<int16_t>(p + kSelStart, int16_t(range.first));
+        c.mem.write<int16_t>(p + kSelEnd, int16_t(range.second));
+        teReplaceSelection(c, object, std::string((const char *)roman.bytes, roman.length));
+        teUpdate(c, object);
+    });
+    return true;
+}
+bool b32::appkit::mlteSelection(Call &c, GuestAddr object, uint32_t &start, uint32_t &end) {
+    if (!txnOf(c, object)) return false;
+    const auto range = txnRange(c, object, 0xFFFFFFFF, 0xFFFFFFFF);
+    start = uint32_t(range.first), end = uint32_t(range.second);
+    return true;
+}
+bool b32::appkit::mlteSelect(Call &c, GuestAddr object, uint32_t start, uint32_t end) {
+    if (!txnOf(c, object)) return false;
+    const auto range = txnRange(c, object, start, end);
+    const GuestAddr p = teRec(c, object);
+    c.mem.write<int16_t>(p + kSelStart, int16_t(range.first));
+    c.mem.write<int16_t>(p + kSelEnd, int16_t(range.second));
+    txnDraw(c, object);
+    return true;
 }
 // void TXNIdle(TXNObject), TXNFocus(TXNObject, Boolean); UInt32 TXNGetSleepTicks(TXNObject): the caret's blink.
 B32_THUNK(_TXNIdle) {
@@ -2150,6 +2226,8 @@ B32_THUNK(_TXNSetTypeAttributes) {
             t->size = int16_t(std::max<uint32_t>(1, data >> 16));
         } else if (tag == 'face' && (data & 0xFF) != 0xFF) {
             t->face = int16_t(data & 0xFF);
+        } else if (tag == 'klor' && data) {  // kTXNQDFontColorAttribute: an RGBColor at the address
+            t->color = {c.mem.read<uint16_t>(data), c.mem.read<uint16_t>(data + 2), c.mem.read<uint16_t>(data + 4)};
         }
     }
     txnDraw(c, object);

@@ -1031,14 +1031,16 @@ B32_THUNK(_getdomainname) {
     c.ret(0);
 }
 B32_THUNK(_atexit) { c.ret(0); }     // the process exits without running guest atexit handlers
-// void (*signal(int, void (*)(int)))(int): only a handler for the end of a child is kept (spawn.cpp); others answer SIG_DFL.
+// void (*signal(int, void (*)(int)))(int): the handler is recorded as sigaction records it, for a signal the program sends
+// itself (SpeakToMe raises SIGUSR1 to run its handler) and for the end of a child (spawn.cpp). One for a crash is left out
+// and answers SIG_DFL, so that the crash is reported here.
 namespace b32 { void watchChildEnds(Runtime &rt); }
 B32_THUNK(_signal) {
     const int sig = c.args.i32();
     const GuestAddr handler = c.args.ptr();
-    if (sig != SIGCHLD) return c.ret(0);
+    if (sig == SIGSEGV || sig == SIGBUS) return c.ret(0);
     const auto old = Cpu::setSignalAction(sig, {handler, 0, 0});
-    if (handler > 1) b32::watchChildEnds(c.rt);
+    if (sig == SIGCHLD && handler > 1) b32::watchChildEnds(c.rt);
     c.ret(old.handler);
 }
 // int siginterrupt(int sig, int flag): whether the signal interrupts a system call. No guest signal arrives during a
