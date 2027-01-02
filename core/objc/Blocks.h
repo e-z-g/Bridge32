@@ -39,6 +39,8 @@ bool isGuestBlock(Bridge &bridge, GuestAddr object);
 
 // Whether `object` is a guest block still on the stack (never copied).
 bool isGuestStackBlock(Bridge &bridge, GuestAddr object);
+// Gives a stack block made by hand the isa that isGuestStackBlock knows.
+void markStackBlock(Bridge &bridge, GuestAddr object);
 
 // The host block for a guest block (+0: cached, or autoreleased when new), or
 // nil if `object` isn't a guest block.

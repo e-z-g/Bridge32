@@ -1837,6 +1837,10 @@ id Bridge::toHost(GuestAddr addr) {
         // data import (a constant or variable) was bound as a function.
         // Making a host block can run guest code (a block's copy helper), so not under the lock.
         guard.unlock();
+        // A stack block made by hand, as Mono does (InstaCalc), has the class __NSStackBlock for its isa and not
+        // _NSConcreteStackBlock.
+        if (GuestMemory &m = rt_.mem(); addr && m.isMapped(addr))
+            if (ClassInfo *isa = classInfo(m.read<uint32_t>(addr)); isa && isa->name.rfind("__NSStackBlock", 0) == 0) blocks::markStackBlock(*this, addr);
         if (id block = blocks::toHost(*this, addr)) return block;
         guard.lock();
         if ((addr & 0xff000000) == 0xef000000)

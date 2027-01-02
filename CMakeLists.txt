@@ -254,7 +254,7 @@ if(B32_MAC)
         message(FATAL_ERROR "The AppKit shell is the Mac guests' and needs Unicorn in external/unicorn")
     endif()
     target_sources(b32core PRIVATE core/objc/foundation.mm core/objc/legacytables.mm core/objc/nxmaptable.mm core/appkit/appkit.mm core/appkit/compat.mm
-        core/appkit/macsys.mm core/appkit/testpanels.mm core/appkit/carbon.mm core/appkit/carbon_ui.mm core/appkit/databrowser.mm core/appkit/icons.mm core/appkit/toolbox2.mm core/appkit/qdtheme.mm core/appkit/drag.mm core/appkit/pasteboard.mm core/appkit/carbon_files.mm core/appkit/quickdraw.mm core/appkit/qddraw.mm core/appkit/listmgr.mm core/appkit/classicui.mm core/appkit/ats.mm core/appkit/appleevents.mm core/appkit/apps.mm core/appkit/hitheme.mm core/appkit/agl.mm core/appkit/glut.mm core/appkit/movies.mm core/appkit/moviewriter.mm core/appkit/moviecompress.mm core/appkit/movieexport.mm core/appkit/soundconverter.mm core/appkit/soundsettings.mm core/appkit/atoms.mm core/appkit/imagedescription.mm core/appkit/movieedit.mm core/appkit/controller.mm core/gl/opengl.mm core/gl/retina.mm core/gl/anaglyph.mm core/audio/hal.mm core/audio/qtmusic.mm core/audio/vdsp.mm core/audio/midi.mm)
+        core/appkit/macsys.mm core/appkit/testpanels.mm core/appkit/carbon.mm core/appkit/carbon_ui.mm core/appkit/databrowser.mm core/appkit/icons.mm core/appkit/toolbox2.mm core/appkit/qdtheme.mm core/appkit/drag.mm core/appkit/pasteboard.mm core/appkit/carbon_files.mm core/appkit/quickdraw.mm core/appkit/qddraw.mm core/appkit/listmgr.mm core/appkit/classicui.mm core/appkit/ats.mm core/appkit/appleevents.mm core/appkit/apps.mm core/appkit/hitheme.mm core/appkit/agl.mm core/appkit/glut.mm core/appkit/movies.mm core/appkit/moviewriter.mm core/appkit/moviecompress.mm core/appkit/movieexport.mm core/appkit/soundconverter.mm core/appkit/soundsettings.mm core/appkit/atoms.mm core/appkit/imagedescription.mm core/appkit/movieedit.mm core/appkit/speech.mm core/appkit/graphicsexport.mm core/appkit/controller.mm core/gl/opengl.mm core/gl/retina.mm core/gl/anaglyph.mm core/audio/hal.mm core/audio/qtmusic.mm core/audio/vdsp.mm core/audio/midi.mm)
     # The PowerPC guest's values are converted to and from big-endian field by field; its sample data passes as
     # it is, in the byte order its stream format names.
     target_sources(b32core PRIVATE core/audio/audiounit.mm core/audio/audioqueue.mm core/audio/openal.mm core/audio/soundmanager.mm)
@@ -374,6 +374,10 @@ if(B32_HAVE_ENGINE AND B32_GUEST_ARCH STREQUAL "i386")
         # QuickDraw's regions, which the Mac shell's Carbon has from Graphite.
         add_test(NAME run-atoms COMMAND b32-run "${B32_GUEST_DIR}/atoms")
         set_tests_properties(run-atoms PROPERTIES PASS_REGULAR_EXPRESSION "atoms passed")
+        # A muted run, whose speech goes into a file in the build's test home.
+        add_test(NAME run-exports COMMAND b32-run "${B32_GUEST_DIR}/exports")
+        set_tests_properties(run-exports PROPERTIES PASS_REGULAR_EXPRESSION "exports passed"
+            ENVIRONMENT "B32_MUTE=1;CFFIXED_USER_HOME=${CMAKE_BINARY_DIR}/test-home")
         add_test(NAME run-quickdraw COMMAND b32-run "${B32_GUEST_DIR}/quickdraw")
         set_tests_properties(run-quickdraw PROPERTIES PASS_REGULAR_EXPRESSION "quickdraw passed")
         # A Carbon control's reference, TimeString and the local clock (a window made, never shown).

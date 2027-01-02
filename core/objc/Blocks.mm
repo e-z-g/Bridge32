@@ -348,6 +348,8 @@ bool blocks::isGuestStackBlock(Bridge &bridge, GuestAddr object) {
     return isGuestBlock(bridge, object) && bridge.runtime().mem().read<uint32_t>(object) == guestClasses().stack;
 }
 
+void blocks::markStackBlock(Bridge &bridge, GuestAddr object) { bridge.runtime().mem().write<uint32_t>(object, guestClasses().stack); }
+
 blocks::HostSendScope::HostSendScope(const char *selector) : previous(hostSendSelector) { hostSendSelector = selector; }
 blocks::HostSendScope::~HostSendScope() { hostSendSelector = previous; }
 

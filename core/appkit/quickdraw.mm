@@ -13,6 +13,7 @@
 #include "core/appkit/Carbon.h"
 #include "core/appkit/Fonts.h"
 #include "core/appkit/QuickDraw.h"
+#include "core/appkit/graphicsexport.h"
 #include "core/graphite-bridge/Graphite.h"
 #include "core/thunks/Thunks.h"
 
@@ -2010,7 +2011,7 @@ bool isScriptingComponent(GuestAddr instance) {
 
 const bool importerHookSet = [] {
     b32::closeComponentHook = [](GuestAddr instance) {
-        if (b32::appkit::closeCompressionComponent(instance)) return true;
+        if (b32::appkit::closeCompressionComponent(instance) || b32::appkit::closeGraphicsExporter(instance)) return true;
         std::lock_guard guard(importersLock);
         if (dataHandlers.erase(instance) || scriptingComponents.erase(instance)) return true;
         Importer *imp = importerFor(instance);
@@ -2086,6 +2087,8 @@ B32_THUNK(_OpenDefaultComponent) {
     if (GuestAddr music = b32::openMusicComponent(c.rt, type)) return c.ret(music);
     if (type == kOSAComponentType && (subtype == 'ascr' || subtype == 0)) return c.ret(newScriptingComponent(c));
     if (type == 'scdi' || type == 'spit') return c.ret(b32::appkit::newCompressionComponent(c, type, subtype));  // 'spit' exports a movie (movieexport.mm)
+    if (type == 'grex')
+        if (const GuestAddr exporter = b32::appkit::newGraphicsExporter(c, subtype)) return c.ret(exporter);
     if (type != kGraphicsImporterType) {
         log("OpenDefaultComponent: no '%.4s' '%.4s' component", (char *)&type, (char *)&subtype);
         c.ret(0);
@@ -2102,6 +2105,7 @@ B32_THUNK(_OpenADefaultComponent) {
     if (!instance && type == kGraphicsImporterType) instance = newImporter(c);
     if (!instance && type == kOSAComponentType && (subtype == 'ascr' || subtype == 0)) instance = newScriptingComponent(c);
     if (!instance && (type == 'scdi' || type == 'spit')) instance = b32::appkit::newCompressionComponent(c, type, subtype);
+    if (!instance && type == 'grex') instance = b32::appkit::newGraphicsExporter(c, subtype);
     if (!instance) log("OpenADefaultComponent: no '%.4s' '%.4s' component", (char *)&type, (char *)&subtype);
     if (out) c.mem.write<uint32_t>(out, instance);
     c.ret(instance ? 0 : uint32_t(-2005));
@@ -2283,6 +2287,11 @@ B32_THUNK(_GraphicsImportGetNaturalBounds) {
 }
 // ComponentResult GraphicsImportCreateCGImage(GraphicsImportComponent, CGImageRef *, UInt32 flags): the decoded
 // image, retained for the caller (Angband's tile pictures).
+CGImageRef b32::appkit::importedImage(GuestAddr importer) {
+    std::lock_guard guard(importersLock);
+    Importer *imp = importerFor(importer);
+    return imp && decode(*imp) ? CGImageRetain(imp->image) : nullptr;
+}
 B32_THUNK(_GraphicsImportCreateCGImage) {
     GuestAddr instance = c.args.ptr(), out = c.args.ptr();
     std::lock_guard guard(importersLock);

@@ -290,10 +290,12 @@ constexpr QuickTimeComponent kQuickTime[] = {
     {'imco', 'avc1', 'appl', "Apple H.264"}, {'eat ', 'mpg4', 'vide', "MPEG-4"}, {'eat ', 'MPG3', 'soun', "MP3"}, {'eat ', 'WAVE', 'soun', "Wave"},
     {'eat ', 'AIFF', 'soun', "AIFF"}, {'eat ', 'M4A ', 'soun', "AAC Audio"}, {'eat ', 'Midi', 'musi', "Standard MIDI"}, {'grip', 'JPEG', 'appl', "JPEG"},
     {'grip', 'PNGf', 'appl', "PNG"}, {'grip', 'TIFF', 'appl', "TIFF"}, {'grip', 'GIFf', 'appl', "GIF"}, {'grip', 'BMPf', 'appl', "BMP"},
-    {'grip', '8BPS', 'appl', "Photoshop"}};
+    {'grip', '8BPS', 'appl', "Photoshop"}, {'grex', 'BMPf', 'appl', "BMP"}, {'grex', 'JPEG', 'appl', "JPEG"}, {'grex', 'jp2 ', 'appl', "JPEG 2000"},
+    {'grex', '8BPS', 'appl', "Photoshop"}, {'grex', 'PNGf', 'appl', "PNG"}, {'grex', 'TIFF', 'appl', "TIFF"}, {'grex', 'TPIC', 'appl', "TGA"},
+    {'grex', 'GIFf', 'appl', "GIF"}};
 constexpr uint32_t kFirstQuickTime = 0x7E000001, kQuickTimeCount = sizeof kQuickTime / sizeof *kQuickTime;
 bool isQuickTime(uint32_t component) { return component >= kFirstQuickTime && component < kFirstQuickTime + kQuickTimeCount; }
-bool quickTimeType(uint32_t type) { return type == 'imdc' || type == 'imco' || type == 'eat ' || type == 'grip'; }
+bool quickTimeType(uint32_t type) { return type == 'imdc' || type == 'imco' || type == 'eat ' || type == 'grip' || type == 'grex'; }
 uint32_t nextQuickTime(uint32_t after, const AudioComponentDescription &desc) {
     for (uint32_t i = isQuickTime(after) ? after - kFirstQuickTime + 1 : 0; i < kQuickTimeCount; i++) {
         const QuickTimeComponent &q = kQuickTime[i];
@@ -302,6 +304,14 @@ uint32_t nextQuickTime(uint32_t after, const AudioComponentDescription &desc) {
             return kFirstQuickTime + i;
     }
     return 0;
+}
+}  // namespace
+namespace {
+// The instance of a graphics importer or exporter in the list, or 0 for the other kinds.
+uint32_t openPictureComponent(Call &c, uint32_t component) {
+    const QuickTimeComponent &q = kQuickTime[component - kFirstQuickTime];
+    if (q.type != 'grip' && q.type != 'grex') return 0;
+    return uint32_t(c.cpu.call(c.rt.thunks().stubFor("_OpenDefaultComponent"), {q.type, q.subtype}));
 }
 }  // namespace
 B32_THUNK(_FindNextComponent) {
@@ -325,11 +335,12 @@ B32_THUNK(_FindNextComponent) {
     c.ret(found ? hostHandle(found) : 0);
 }
 B32_THUNK(_OpenAComponent) {
-    // QuickTime's components are only in the list: badComponentType, and no instance (RealPlayer Converter then leaves out the H.264
+    // QuickTime's components but the picture ones are only in the list: badComponentType, and no instance (RealPlayer Converter then leaves out the H.264
     // compressor's settings).
     if (!isQuickTime(c.cpu.arg(0))) return thunk__AudioComponentInstanceNew(c);
-    if (const GuestAddr out = c.cpu.arg(1)) c.mem.write<uint32_t>(out, 0);
-    c.ret(uint32_t(-2005));
+    const uint32_t instance = openPictureComponent(c, c.cpu.arg(0));
+    if (const GuestAddr out = c.cpu.arg(1)) c.mem.write<uint32_t>(out, instance);
+    c.ret(instance ? 0 : uint32_t(-2005));
 }
 // long CallComponentVersion(ComponentInstance): the component's version (OpenAL's Mac framework checks the
 // default output's); 0 for an instance not known here.
@@ -345,7 +356,7 @@ B32_THUNK(_GetComponentVersion) { thunk__CallComponentVersion(c); }
 // ComponentInstance OpenComponent(Component): OpenAComponent's older form, the instance returned (0 on failure)
 // (OpenAL's Mac framework opens its default output this way).
 B32_THUNK(_OpenComponent) {
-    if (isQuickTime(c.cpu.arg(0))) return c.ret(0);
+    if (isQuickTime(c.cpu.arg(0))) return c.ret(openPictureComponent(c, c.cpu.arg(0)));
     auto component = static_cast<AudioComponent>(hostPointer(c.args.u32()));
     AudioComponentInstance instance = nullptr;
     if (!component || AudioComponentInstanceNew(component, &instance) != noErr) {
