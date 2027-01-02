@@ -54,6 +54,9 @@ bool writeSoundDescription(Call &c, CMAudioFormatDescriptionRef format, uint32_t
 // A sample for a written media: AddMediaSample2's. `when` is its decode time.
 int32_t addWrittenSample(Call &c, GuestAddr media, GuestAddr data, uint32_t size, uint32_t duration, int32_t shown, GuestAddr descriptionHandle, uint32_t count,
                          bool sync, int64_t *when);
+// A picture, as R, G, B triples, at the end of the movie's picture track, which the first one makes. 0, or a QuickTime error.
+int32_t addMovieImage(GuestHeap &heap, GuestAddr movie, const std::vector<uint8_t> &rgb, int width, int height, int64_t duration, int32_t scale, uint32_t type,
+                      uint32_t quality, int32_t trackScale);
 void compressionSettings(GuestAddr component, uint32_t &quality, double &frameRate, int32_t &keyInterval);
 // movies.mm's: a reference number for a movie's file, the file of one, and a movie opened from a path.
 int16_t newMovieFileRef(const std::string &path);

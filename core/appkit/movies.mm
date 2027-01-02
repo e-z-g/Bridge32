@@ -2816,6 +2816,35 @@ B32_THUNK(_GetMediaLanguage) {
     if (!path.length) return [self b32InitToWrite:"/" error:error];
     return [self b32InitToWrite:path.fileSystemRepresentation error:error];
 }
+// The image at its size in points, over black.
+- (void)addImage:(NSImage *)image forDuration:(B32QTTime)duration withAttributes:(NSDictionary *)attributes {
+    const int width = int(std::lround(image.size.width)), height = int(std::lround(image.size.height));
+    if (!written_ || width < 1 || height < 1 || width > 16384 || height > 16384)
+        return log("-[QTMovie addImage:]: %s", written_ ? "no image" : "the movie is not one to write to");
+    std::vector<uint8_t> pixels(size_t(width) * size_t(height) * 4), rgb(size_t(width) * size_t(height) * 3);
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef context = CGBitmapContextCreate(pixels.data(), size_t(width), size_t(height), 8, size_t(width) * 4, space, uint32_t(kCGImageAlphaNoneSkipLast));
+    CGColorSpaceRelease(space);
+    if (!context) return;
+    CGContextSetRGBFillColor(context, 0, 0, 0, 1);
+    CGContextFillRect(context, CGRectMake(0, 0, width, height));
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:context flipped:NO];
+    [image drawInRect:NSMakeRect(0, 0, width, height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1];
+    [NSGraphicsContext restoreGraphicsState];
+    CGContextRelease(context);
+    for (size_t i = 0, n = rgb.size() / 3; i < n; i++) std::memcpy(&rgb[i * 3], &pixels[i * 4], 3);
+    // The codec is a string of its four letters, or a number.
+    id codec = attributes[@"QTAddImageCodecType"];
+    uint32_t type = 0;
+    if ([codec isKindOfClass:[NSString class]] && [codec length] == 4)
+        for (NSUInteger i = 0; i < 4; i++) type = type << 8 | ([codec characterAtIndex:i] & 0xFF);
+    else if ([codec isKindOfClass:[NSNumber class]]) type = [codec unsignedIntValue];
+    NSNumber *quality = attributes[@"QTAddImageCodecQuality"], *scale = attributes[@"QTTrackTimeScaleAttribute"];
+    const int32_t status = b32::appkit::addMovieImage(objc::Bridge::shared()->runtime().heap(), quickTimeMovie_, rgb, width, height,
+                                                      int64_t(uint64_t(duration.valueHigh) << 32 | duration.valueLow), duration.timeScale, type, quality ? quality.unsignedIntValue : 0x200, scale.intValue);
+    if (status) log("-[QTMovie addImage:]: error %d", status);
+}
 - (id)b32InitToWrite:(std::string)path error:(NSError **)error {
     if (!(self = [super init])) return nil;
     const GuestAddr movie = b32::appkit::newWritableMovie(objc::Bridge::shared()->runtime().heap(), path);

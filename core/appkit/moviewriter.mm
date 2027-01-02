@@ -504,6 +504,43 @@ int32_t addWrittenSample(Call &c, GuestAddr media, GuestAddr data, uint32_t size
                          bool sync, int64_t *when) {
     return addSample(c, media, data, size, duration, shown, descriptionHandle, count, sync, when);
 }
+int32_t addMovieImage(GuestHeap &heap, GuestAddr movie, const std::vector<uint8_t> &rgb, int width, int height, int64_t duration, int32_t scale, uint32_t type,
+                      uint32_t quality, int32_t trackScale) {
+    std::lock_guard guard(lock);
+    Movie *m = movieOf(movie);
+    if (!m) return kInvalidMovie;
+    const Settings s = settingsOf(type, quality, 24);
+    std::vector<uint8_t> data;
+    noteType(s.type);
+    if (!encode(rgb, width, height, s, data)) return -8960;  // codecErr
+    Track *t = nullptr;
+    for (auto &each : m->tracks)
+        if (!t && each->type == 'vide') t = each.get();
+    if (!t) {
+        auto made = std::make_unique<Track>();
+        t = made.get();
+        t->movie = m, t->handle = heap.calloc(1, 16), t->width = width << 16, t->height = height << 16, t->type = 'vide';
+        t->scale = trackScale > 0 ? trackScale : 600;
+        tracks[t->handle] = t;
+        m->tracks.push_back(std::move(made));
+    }
+    const uint32_t stored = storedType(s.type);
+    const std::string name = stored == 'raw ' ? "None" : stored == 'png ' ? "PNG" : "Photo - JPEG";
+    Bytes d;  // describe()'s fields, in the file's byte order
+    d.u32(86), d.u32(stored), d.u32(0), d.u16(0), d.u16(1), d.u32(0), d.u32('appl'), d.u32(0), d.u32(s.quality), d.u16(uint32_t(width)), d.u16(uint32_t(height));
+    d.u32(72 << 16), d.u32(72 << 16), d.u32(0), d.u16(1), d.u8(uint32_t(name.size()));
+    d.insert(d.end(), name.begin(), name.end());
+    d.zeros(82 - d.size()), d.u16(24), d.u16(0xFFFF);
+    size_t number = 0;
+    while (number < t->descriptions.size() && t->descriptions[number] != d) number++;
+    if (number == t->descriptions.size()) t->descriptions.push_back(std::move(d));
+    const int64_t lasts = std::max<int64_t>(1, scale > 0 ? llround(double(duration) * t->scale / scale) : duration);
+    Run r{append(*m, data.data(), data.size()), uint32_t(data.size()), 1, uint32_t(lasts), uint32_t(number + 1), 0, true};
+    if (!r.at) return -34;  // dskFulErr
+    t->edits.push_back({durationOf(*t), t->mediaDuration(), lasts, 0x10000});
+    t->runs.push_back(r);
+    return 0;
+}
 void compressionSettings(GuestAddr component, uint32_t &quality, double &frameRate, int32_t &keyInterval) {
     std::lock_guard guard(lock);
     auto it = compressors.find(component);

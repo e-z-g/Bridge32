@@ -367,6 +367,7 @@ void b32::appkit::testFileDrop(NSWindow *window, NSPoint at, NSArray<NSString *>
                [target performDragOperation:info] && [target respondsToSelector:@selector(concludeDragOperation:)]) {
         [target concludeDragOperation:info];
     }
+    if ([target respondsToSelector:@selector(draggingEnded:)]) [target draggingEnded:info];
     [info.board releaseGlobally];
 }
 

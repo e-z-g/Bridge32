@@ -103,8 +103,14 @@ bool hostCallOnMainThread(id recv, const char *name) {
     // make again (ImageShow reloads its list of pictures from the thread that finds them). A button changed by another thread while
     // the main one laid it out crashed there (RealPlayer Converter, as a conversion starts).
     static Class controlClass = objc_getClass("NSControl");
-    if (!wanted && !allegro && !mainThreadAfterRefusal.load())
-        return !pthread_main_np() && controlClass && !object_isClass(recv) && isOfClass(recv, controlClass);
+    // ImageKit's browser always. A change from another thread is drawn there as the thread ends, with the OpenGL context locked and a wait
+    // for the main thread, which waits for that lock (uPhoto to Movier sets the background from its thread).
+    if (!wanted && !allegro && !mainThreadAfterRefusal.load()) {
+        if (pthread_main_np() || object_isClass(recv)) return false;
+        static std::atomic<Class> browserClass{Nil};
+        if (!browserClass.load()) browserClass = objc_getClass("IKImageBrowserView");
+        return (controlClass && isOfClass(recv, controlClass)) || isOfClass(recv, browserClass.load());
+    }
 #endif
     static Class windowClass = objc_getClass("NSWindow"), viewClass = objc_getClass("NSView");
     return !pthread_main_np() && windowClass && !object_isClass(recv) &&

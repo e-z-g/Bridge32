@@ -3174,6 +3174,41 @@ B32_THUNK(__NSGetCarbonMenu) { c.ret(0); }
 B32_DATA(_NSWhite, 4) { rt.mem().write<float>(addr, 1.0f); }
 B32_DATA(_NSLightGray, 4) { rt.mem().write<float>(addr, 2.0f / 3.0f); }
 B32_DATA(_NSDarkGray, 4) { rt.mem().write<float>(addr, 1.0f / 3.0f); }
+B32_DATA(_NSBlack, 4) {}
+// Numbers of macOS's, the same four bytes for the guest. A name with no value here is taken for a function, and the program reads the code of
+// its stub as the number: uPhoto to Movier gave Core Image such a pixel format and saved blank pictures.
+#define B32_HOST_NUMBER(name) \
+    B32_DATA(name, 4) { \
+        if (const void *value = dlsym(RTLD_DEFAULT, &#name[1])) rt.mem().write<uint32_t>(addr, *static_cast<const uint32_t *>(value)); \
+    }
+B32_HOST_NUMBER(_kCIFormatARGB8)
+B32_HOST_NUMBER(_kCIFormatBGRA8)
+B32_HOST_NUMBER(_kCIFormatRGBA8)
+B32_HOST_NUMBER(_kCIFormatABGR8)
+B32_HOST_NUMBER(_kCIFormatRGBA16)
+B32_HOST_NUMBER(_kCIFormatRGBAf)
+B32_HOST_NUMBER(_kCIFormatRGBAh)
+B32_HOST_NUMBER(_kCFStreamErrorDomainFTP)
+B32_HOST_NUMBER(_kCFStreamErrorDomainHTTP)
+B32_HOST_NUMBER(_kCFStreamErrorDomainMach)
+B32_HOST_NUMBER(_kCFStreamErrorDomainNetDB)
+B32_HOST_NUMBER(_kCFStreamErrorDomainSOCKS)
+B32_HOST_NUMBER(_kCFStreamErrorDomainSSL)
+B32_HOST_NUMBER(_kCFStreamErrorDomainSystemConfiguration)
+B32_HOST_NUMBER(_NSCarbonWindowPropertyTag)
+B32_HOST_NUMBER(_NSAppKitPropertyCreator)
+B32_HOST_NUMBER(_NSUnderlineByWordMask)
+B32_HOST_NUMBER(_NSUnderlineStrikethroughMask)
+#undef B32_HOST_NUMBER
+// Foundation's debugging switches, off.
+B32_DATA(_NSDebugEnabled, 4) {}
+B32_DATA(_NSZombieEnabled, 4) {}
+B32_DATA(_NSKeepAllocationStatistics, 4) {}
+// DiscRecording's speeds, in thousands of bytes a second (its DRCoreDevice.h and DRDevice.h).
+B32_DATA(_kDRDeviceBurnSpeedCD1x, 4) { rt.mem().write<float>(addr, 176.4f); }
+B32_DATA(_kDRDeviceBurnSpeedDVD1x, 4) { rt.mem().write<float>(addr, 1385.0f); }
+B32_DATA(_DRDeviceBurnSpeedCD1x, 4) { rt.mem().write<float>(addr, 176.4f); }
+B32_DATA(_DRDeviceBurnSpeedDVD1x, 4) { rt.mem().write<float>(addr, 1385.0f); }
 
 // void *CFPlugInInstanceCreate(CFAllocatorRef, CFUUIDRef factory, CFUUIDRef type): the plug-in's Info.plist has the name of the factory's
 // function, which is guest code and makes the instance (Panorama Maker 5's Extras and Print bundles).
