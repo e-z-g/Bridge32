@@ -27,6 +27,7 @@
 //        'h') through a pointer: the guest's 4-byte slot is read before the call and written after
 #pragma once
 
+#include <functional>
 #include "Thunks.h"
 
 #include <cstddef>
@@ -57,6 +58,9 @@ void setBufferBoundQuery(BufferBoundQuery query);
 // it made one current).
 using BeforeGLCall = void (*)();
 void setBeforeGLCall(BeforeGLCall hook);
+// Called in place of each of the table's glDraw* functions, with its count and the draw itself (B32_TRACE_GL_DRAWS).
+using AroundGLDraw = void (*)(const char *name, int count, const std::function<void()> &draw);
+void setAroundGLDraw(AroundGLDraw hook);
 
 // The guest handles behind 'h': opaque host pointers as small integers.
 uint32_t hostHandle(void *pointer);

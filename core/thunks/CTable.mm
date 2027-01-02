@@ -122,6 +122,7 @@ void *pointerOrOffset(Call &c, uint32_t word, char code) {
 }
 
 BeforeGLCall beforeGL = nullptr;
+AroundGLDraw aroundDraw = nullptr;
 
 thread_local uint32_t glCalls = 0;
 void cThunk(Call &c) {
@@ -131,7 +132,7 @@ void cThunk(Call &c) {
     }
     Prepared &p = prepare(c);
 #if defined(__arm64__)
-    static const bool debugging = getenv("B32_TRACE_ARGS") || getenv("B32_GL_ERRORS");
+    static const bool debugging = getenv("B32_TRACE_ARGS") || getenv("B32_GL_ERRORS") || getenv("B32_TRACE_GL_DRAWS");
     if (p.registers && !debugging) {
         uint64_t x[kInts] = {};
         float s[kFloats] = {};
@@ -280,7 +281,12 @@ void cThunk(Call &c) {
     }
 
     alignas(16) uint8_t result[16] = {};
-    ffi_call(&p.cif, FFI_FN(p.fn), result, slots);
+    if (aroundDraw && !std::strncmp(c.name, "_glDraw", 7)) {
+        const size_t at = std::strstr(c.name, "Range") ? 3 : std::strstr(c.name, "Arrays") ? 2 : 1;
+        aroundDraw(c.name, at < p.args.size() ? values[at].i : 0, [&] { ffi_call(&p.cif, FFI_FN(p.fn), result, slots); });
+    } else {
+        ffi_call(&p.cif, FFI_FN(p.fn), result, slots);
+    }
 
     if (isGL && getError)
         if (uint32_t error = getError()) log("GL error 0x%04x from %s", error, c.name + 1);
@@ -341,6 +347,7 @@ void registerCFunctions(const CFunction *functions, size_t count, LibraryLoader 
 
 ThunkFn cTableThunk() { return cThunk; }
 uint32_t glCallsHere() { return glCalls; }
+void setAroundGLDraw(AroundGLDraw hook) { aroundDraw = hook; }
 void setBufferBoundQuery(BufferBoundQuery query) { bufferBound = query; }
 void setBeforeGLCall(BeforeGLCall hook) { beforeGL = hook; }
 

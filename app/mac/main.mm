@@ -9,6 +9,7 @@
 #include "app/Sandbox.h"
 #include "core/Log.h"
 #include "core/Runtime.h"
+#include "core/mem/Layout.h"
 #include "core/thunks/Thunks.h"
 #include "core/arch/Arch.h"
 #include "core/objc/Bridge.h"
@@ -46,8 +47,8 @@ std::unique_ptr<b32::Cpu> makeCpu(b32::GuestMemory &mem, b32::Cpu::SvcHandler ha
 // The high layout (libraries from 0x78000000, the heap from 0x81000000), unless B32_HIGH_MEMORY says otherwise, for
 // a program that wants the low address space: one with an SBCL core saved into it (its last four bytes are the core's
 // magic, "LCBS": xiotank, Thopter, sanctuary), whose 1.5 GB dynamic space is fixed at 0x10000000, and one whose i386
-// slice has a segment at 0x70000000 or above or a zero-filled one from 0 other than __PAGEZERO (TransGaming's Cider:
-// GTA Vice City).
+// slice has a segment that ends past 0x10000000, where the libraries go in the low layout, or a zero-filled one from 0
+// other than __PAGEZERO (TransGaming's Cider: GTA Vice City).
 static bool wantsLowMemory(FILE *f) {
     char tail[4] = {};
     if (std::fseek(f, -4, SEEK_END) == 0 && std::fread(tail, 1, 4, f) == 4 && std::memcmp(tail, "LCBS", 4) == 0)
@@ -76,7 +77,9 @@ static bool wantsLowMemory(FILE *f) {
             if (std::fread(name, 1, 16, f) != 16) return false;
             if (std::strcmp(name, "__PAGEZERO") == 0) pageZero = true;
             uint32_t vmaddr = word(cmd + 24, false), vmsize = word(cmd + 28, false), filesize = word(cmd + 36, false);
-            if (vmsize && vmaddr >= 0x70000000 && vmaddr < 0xC0000000) return true;
+            // Data of hundreds of megabytes (Cryptic Sea EP's 866, from 0x1c8000) reaches into the libraries' and the heap's
+            // places of the low layout.
+            if (std::strcmp(name, "__PAGEZERO") != 0 && uint64_t(vmaddr) + vmsize > b32::layout::kLibraryBase) return true;
             if (vmaddr == 0 && filesize == 0 && vmsize > 0x10000000 && std::strcmp(name, "__PAGEZERO") != 0) return true;
         }
         if (size < 8) return false;

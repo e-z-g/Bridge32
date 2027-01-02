@@ -27,6 +27,8 @@
 #include <sys/time.h>
 #include <unistd.h>
 #include <cstring>
+#include <functional>
+#include <sys/stat.h>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -472,6 +474,85 @@ B32_THUNK(_glDrawRangeElements) {
     GLenum type = c.args.u32();
     drawElements(c, mode, count, type, c.args.ptr());
 }
+#else
+// B32_TRACE_GL_DRAWS=FILE: each time the file's date changes, the next 400 draws with the samples that passed, the program,
+// the color and each texture unit in use.
+namespace {
+void tracedDraw(const char *call, int count, const std::function<void()> &draw) {
+    static const char *set = getenv("B32_TRACE_GL_DRAWS");
+    static int left = 0;
+    static time_t seen = 0;
+    static unsigned calls = 0;
+    struct stat info {};
+    if (left <= 0 && ++calls % 64 == 0 && stat(set, &info) == 0 && info.st_mtime != seen) seen = info.st_mtime, left = 400;
+    if (left <= 0) return draw();
+    left--;
+    GLuint query = 0, samples = 0;
+    glGenQueries(1, &query);
+    glBeginQuery(GL_SAMPLES_PASSED, query);
+    draw();
+    glEndQuery(GL_SAMPLES_PASSED);
+    glGetQueryObjectuiv(query, GL_QUERY_RESULT, &samples);
+    glDeleteQueries(1, &query);
+    auto integer = [](GLenum name) { GLint value = 0; glGetIntegerv(name, &value); return value; };
+    GLfloat color[4] = {};
+    glGetFloatv(GL_CURRENT_COLOR, color);
+    char text[256];
+    std::string line;
+    const GLint program = integer(GL_CURRENT_PROGRAM), active = integer(GL_ACTIVE_TEXTURE), client = integer(GL_CLIENT_ACTIVE_TEXTURE);
+    for (int unit = 0; unit < 8; unit++) {
+        glActiveTexture(GLenum(GL_TEXTURE0 + unit));
+        const bool on = glIsEnabled(GL_TEXTURE_2D);
+        const GLint texture = integer(GL_TEXTURE_BINDING_2D);
+        if (!on && !(program && texture)) continue;
+        glClientActiveTexture(GLenum(GL_TEXTURE0 + unit));
+        GLint width = 0, height = 0, format = 0, smallest = 0, environment = 0, rgb = 0, source[3] = {}, operand[3] = {};
+        GLfloat scale = 0, constant[4] = {};
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+        glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &smallest);
+        glGetTexEnviv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, &environment);
+        glGetTexEnviv(GL_TEXTURE_ENV, GL_COMBINE_RGB, &rgb);
+        for (int i = 0; i < 3; i++) {
+            glGetTexEnviv(GL_TEXTURE_ENV, GLenum(GL_SOURCE0_RGB + i), &source[i]);
+            glGetTexEnviv(GL_TEXTURE_ENV, GLenum(GL_OPERAND0_RGB + i), &operand[i]);
+        }
+        glGetTexEnvfv(GL_TEXTURE_ENV, GL_RGB_SCALE, &scale);
+        glGetTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, constant);
+        snprintf(text, sizeof text, "; unit %d%s: texture %d %dx%d 0x%x min 0x%x env 0x%x rgb 0x%x (%x/%x %x/%x %x/%x) x%.0f const %.2f %.2f %.2f %.2f, coordinates %s",
+                 unit, on ? "" : " (program)", texture, width, height, format, smallest, environment, rgb, source[0], operand[0], source[1], operand[1],
+                 source[2], operand[2], scale, constant[0], constant[1], constant[2], constant[3], glIsEnabled(GL_TEXTURE_COORD_ARRAY) ? "array" : "current");
+        line += text;
+        // The texture's mean color and its brightest red, green and blue.
+        if (width > 0 && height > 0 && width <= 2048 && height <= 2048) {
+            static std::map<GLint, std::string> means;
+            std::string &mean = means[texture];
+            if (mean.empty()) {
+                GLint pack = 0;
+                glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
+                if (pack) glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+                std::vector<uint8_t> pixels(size_t(width) * size_t(height) * 4 + 64);
+                glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+                if (pack) glBindBuffer(GL_PIXEL_PACK_BUFFER, GLuint(pack));
+                const size_t n = size_t(width) * size_t(height);
+                uint64_t sum[4] = {};
+                int most[4] = {};
+                for (size_t i = 0; i < n * 4; i++) sum[i & 3] += pixels[i], most[i & 3] = std::max(most[i & 3], int(pixels[i]));
+                snprintf(text, sizeof text, ", mean %d %d %d %d, most %d %d %d", int(sum[0] / n), int(sum[1] / n), int(sum[2] / n), int(sum[3] / n), most[0], most[1], most[2]);
+                mean = text;
+            }
+            line += mean;
+        }
+    }
+    glActiveTexture(GLenum(active)), glClientActiveTexture(GLenum(client));
+    log("%s count %d: %u samples; program %d, arb vertex %d fragment %d, framebuffer %d; color %.2f %.2f %.2f %.2f%s; light %d, blend %d 0x%x 0x%x, depth %d 0x%x, alpha test %d, fog %d%s",
+        call + 1, count, samples, program, glIsEnabled(GL_VERTEX_PROGRAM_ARB), glIsEnabled(GL_FRAGMENT_PROGRAM_ARB), integer(GL_FRAMEBUFFER_BINDING_EXT), color[0], color[1], color[2], color[3],
+        glIsEnabled(GL_COLOR_ARRAY) ? " (array)" : "", glIsEnabled(GL_LIGHTING), glIsEnabled(GL_BLEND), integer(GL_BLEND_SRC), integer(GL_BLEND_DST),
+        glIsEnabled(GL_DEPTH_TEST), integer(GL_DEPTH_FUNC), glIsEnabled(GL_ALPHA_TEST), glIsEnabled(GL_FOG), line.c_str());
+}
+const int installDrawTrace = (getenv("B32_TRACE_GL_DRAWS") ? setAroundGLDraw(tracedDraw) : void(), 0);
+}  // namespace
 #endif
 
 // glGetIntegerv, glGetFloatv and glGetDoublev, for every guest: the viewport and scissor box come back in the
