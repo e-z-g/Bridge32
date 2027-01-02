@@ -504,7 +504,8 @@ HostCall &hostCall(const std::string &types, const char *selName, const std::str
 #endif
     };
     const bool onlyUnsigned = wideUnsigned.count(selName) != 0;
-    bool wide = std::strstr(selName, "LongLong") != nullptr || std::strstr(selName, "Int64") != nullptr ||
+    // "ongLong" finds -longLongValue as well as -numberWithLongLong: (SimplyBurns' file sizes).
+    bool wide = std::strstr(selName, "ongLong") != nullptr || std::strstr(selName, "Int64") != nullptr ||
                 wideSelectors.count(selName) || onlyUnsigned;
     // Methods that answer a CF object as a plain pointer (NSFont's -ctFontRef: a CTFontRef as const void *).
     bool cfPointer = false;
@@ -1298,13 +1299,15 @@ GuestAddr bounceIn(Bridge &bridge, GuestAddr sel, const Signature &sig, void **a
     GuestAddr buffer = heap.calloc(1, pointee->guestSize());
     // Objects are out-parameters (NSError **): their incoming value may be garbage. The value a key-value validator
     // (-validate<Key>:error:) is handed is the exception, in and out: Key-Value Coding passes it set, and the validator
-    // reads it and may replace it (Boxer's -validateFrameskip:error:, which read nil and handed nil back).
+    // reads it and may replace it (Boxer's -validateFrameskip:error:, which read nil and handed nil back). So is the text a
+    // formatter is given as it is typed (NLA Timecode Calculator's fields, where a digit never came up).
     static const auto isValidator = [](const char *name) {
         size_t n = std::strlen(name);
         return n > 14 && std::strncmp(name, "validate", 8) == 0 && std::strcmp(name + n - 7, ":error:") == 0 &&
                std::strchr(name, ':') == name + n - 7;
     };
-    if (!pointee->isObject() || type.inout || (i == 2 && isValidator(bridge.selName(sel))))
+    static const auto isTypedText = [](const char *name) { return std::strncmp(name, "isPartialStringValid:proposedSelectedRange:", 43) == 0; };
+    if (!pointee->isObject() || type.inout || (i == 2 && (isValidator(bridge.selName(sel)) || isTypedText(bridge.selName(sel)))))
         bridge.toGuestValue(*pointee, bytes, mem.ptr<uint8_t>(buffer));
     bounces.push_back({p, buffer, pointee->guestSize(), pointee});
     return buffer;

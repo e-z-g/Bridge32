@@ -1659,11 +1659,17 @@ void showWindowPixels(Runtime &rt, CWindow *w) {
         uint32_t *words = (uint32_t *)out;
         for (size_t i = 0, n = width * height; i < n; i++) words[i] = __builtin_bswap32(words[i]);
 #endif
+        // In the program's NSWindow, the background is clear in the picture, and the window's Cocoa drawing shows there.
+        if (w->cocoa) {
+            uint32_t *pixel = (uint32_t *)out;
+            for (size_t i = 0, n = width * height; i < n; i++)
+                pixel[i] = (pixel[i] & 0xFFFFFF) == w->contentColor ? 0 : pixel[i] | 0xFF000000u;
+        }
         CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)pixels);
         // In the window's own colour space, so nothing is converted on the way to the screen.
         CGColorSpaceRef space = w->window.colorSpace.CGColorSpace ? CGColorSpaceRetain(w->window.colorSpace.CGColorSpace)
                                                                   : CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        CGBitmapInfo info = kCGBitmapByteOrder32Little | CGBitmapInfo(kCGImageAlphaNoneSkipFirst);
+        CGBitmapInfo info = kCGBitmapByteOrder32Little | CGBitmapInfo(w->cocoa ? kCGImageAlphaPremultipliedFirst : kCGImageAlphaNoneSkipFirst);
         CGImageRef image = CGImageCreate(width, height, 8, 32, width * 4, space, info, provider, nullptr, false,
                                          kCGRenderingIntentDefault);
         auto showIn = [](NSView *v, CGImageRef picture) {
@@ -2368,8 +2374,9 @@ GuestAddr windowRefForCocoaWindow(Runtime &rt, NSWindow *ns) {
         b32::appkit::syncWindowPort(runtime(), window->handle);
         eraseWindowPixels(window);
     };
+    // A window already shown has the same start (DayCalc's buttons, drawn by a REALbasic plug-in).
+    erase();
     if (!ns.visible) {
-        erase();
         for (NSNotificationName name in @[NSWindowDidMoveNotification, NSWindowDidResizeNotification])
             [NSNotificationCenter.defaultCenter addObserverForName:name object:ns queue:nil usingBlock:^(NSNotification *) {
                 if (!ns.visible) erase();

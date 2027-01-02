@@ -194,6 +194,13 @@ int main(int argc, char **argv) {
     check(strcmp(class_getName(dynamic), "MadeAtRunTime") == 0, "made-class-name");
     [instance release];
 
+    // 64-bit integers, both halves of them, beside NSInteger's 32.
+    check([[NSNumber numberWithLongLong:0x123456789ALL] longLongValue] == 0x123456789ALL, "number-long-long");
+    check([[NSNumber numberWithInt:-3] longLongValue] == -3LL, "number-negative-long-long");
+    check([[NSNumber numberWithUnsignedLongLong:0xFEDCBA9876543210ULL] unsignedLongLongValue] == 0xFEDCBA9876543210ULL, "number-unsigned-long-long");
+    check([@"430000000000" longLongValue] == 430000000000LL, "string-long-long");
+    check([@"-12" integerValue] == -12, "string-integer");
+
     [d release];
     [pool release];
     printf(failures ? "objclegacy FAILED\n" : "objclegacy passed\n");

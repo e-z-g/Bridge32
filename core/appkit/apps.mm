@@ -661,8 +661,15 @@ NSAttributedString *themeText(Call &c, id text, GuestAddr info) {
     bool bold = font == 2 || font == 4;
     NSString *string = [text isKindOfClass:NSString.class] ? (NSString *)text : @"";
     NSMutableParagraphStyle *style = [[[NSMutableParagraphStyle alloc] init] autorelease];
-    uint8_t flush = info ? c.mem.read<uint8_t>(info + 10) : 0;
+    // HIThemeTextInfo { UInt32 version, state; UInt16 font; UInt32 horizontal, vertical, options, ... }, packed to two bytes
+    uint32_t flush = info ? c.mem.read<uint32_t>(info + 10) : 0;
     style.alignment = flush == 1 ? NSTextAlignmentCenter : flush == 2 ? NSTextAlignmentRight : NSTextAlignmentLeft;
+    // An attributed string keeps its font and colour (the buttons of REALbasic's appearance plug-in: DayCalc).
+    if ([text isKindOfClass:NSAttributedString.class]) {
+        NSMutableAttributedString *given = [[(NSAttributedString *)text mutableCopy] autorelease];
+        [given addAttribute:NSParagraphStyleAttributeName value:style range:NSMakeRange(0, given.length)];
+        return given;
+    }
     return [[[NSAttributedString alloc] initWithString:string attributes:@{
         NSFontAttributeName : bold ? [NSFont boldSystemFontOfSize:size] : [NSFont systemFontOfSize:size],
         NSForegroundColorAttributeName : NSColor.blackColor, NSParagraphStyleAttributeName : style
@@ -696,7 +703,7 @@ B32_THUNK(_HIThemeDrawTextBox) {
     std::vector<float> r = c.mem.readArray<float>(rect, 4);
     NSRect box = NSMakeRect(r[0], r[1], r[2], r[3]);
     double height = [string boundingRectWithSize:NSMakeSize(r[2], 1e6) options:NSStringDrawingUsesLineFragmentOrigin].size.height;
-    uint8_t vertical = info ? c.mem.read<uint8_t>(info + 11) : 0;  // top 0, center 1, bottom 2
+    uint32_t vertical = info ? c.mem.read<uint32_t>(info + 14) : 0;  // top 0, center 1, bottom 2
     double spare = std::max(0.0, box.size.height - height), above = vertical == 1 ? spare / 2 : vertical == 2 ? spare : 0;
     if (flipped) box.origin.y += above;
     else box.size.height -= above;

@@ -2063,7 +2063,7 @@ B32_OVERRIDE_WHEN(isMainScreenOfGame, "frame", "visibleFrame") {
 
 // B32_DUMP_WINDOW=1: every 5 seconds the app's frontmost visible window is drawn into b32-window.png in the
 // temporary folder, so a Mac app can be checked without a screen (or a window the system won't capture), as UIKit
-// apps can. B32_DUMP_WINDOW=/path/to/file.png writes there instead.
+// apps can. B32_DUMP_WINDOW=/path/to/file.png writes there instead. The view tree goes beside it as a .txt file.
 namespace {
 // Kept as a C++ string: an NSString made once here would be autoreleased and gone by the next dump.
 NSString *windowDumpPath() {
@@ -2101,6 +2101,14 @@ void dumpWindow(NSWindow *window) {
         log("window dump: drawing threw %s", e.reason.UTF8String);
     }
     [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:windowDumpPath() atomically:YES];
+    if ([frame respondsToSelector:@selector(_subtreeDescription)]) {
+        NSString *tree = [NSString stringWithFormat:@"%@ opaque %d, background %@\n%@\n", window, window.opaque, window.backgroundColor,
+                          [frame performSelector:@selector(_subtreeDescription)]];
+        for (NSView *v in @[frame, window.contentView])
+            tree = [tree stringByAppendingFormat:@"%@: isOpaque %d, layer opaque %d, format %@, contents %@, color %@\n", v.className, v.opaque, v.layer.opaque,
+                                                 v.layer.contentsFormat, v.layer.contents, (id)v.layer.backgroundColor];
+        [tree writeToFile:[windowDumpPath().stringByDeletingPathExtension stringByAppendingPathExtension:@"txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
     // The other visible windows (a drawer is one: XShelf's) go to the same name with -2, -3 and so on.
     int number = 1;
     for (NSWindow *other in NSApp.windows) {

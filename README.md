@@ -108,7 +108,7 @@ when an app misbehaves:
 | `B32_TRACE_LOCKS=1` | Log guest mutex traffic |
 | `B32_TRACE_RAW_POINTERS=1` | Log guest stack pointers handed to the host as they are |
 | `B32_GL_ERRORS=1` | Name the GL call that raised each error |
-| `B32_DUMP_WINDOW=1` | Draw the key window to `$TMPDIR/b32-window.png` every 5 seconds |
+| `B32_DUMP_WINDOW=1` | Draw the key window to `$TMPDIR/b32-window.png` every 5 seconds, or to the path given instead of `1`, with a list of its views and layers in a `.txt` file beside it |
 | `B32_DUMP_FRAMES=1` | Dump presented OpenGL ES frames |
 | `B32_SHOW_FPS=1` | Frame rate counter and slow-frame log |
 | `B32_RENDER_SCALE=n` | Pin the GL render scale (1 turns scaling off) |
