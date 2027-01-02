@@ -358,6 +358,8 @@ B32_THUNK(_CTFramesetterSuggestFrameSizeWithConstraints) {
     c.mem.write<float>(out + 4, float(size.height));
 }
 B32_THUNK(_CTFrameGetLines) { c.ret(guest(c, CTFrameGetLines(ref<CTFrameRef>(c)))); }
+// CGPathRef CTFrameGetPath(CTFrameRef): the path the frame was made in (MathViz).
+B32_THUNK(_CTFrameGetPath) { c.ret(guest(c, CTFrameGetPath(ref<CTFrameRef>(c)))); }
 // void CTFrameGetLineOrigins(CTFrameRef, CFRange, CGPoint origins[])
 B32_THUNK(_CTFrameGetLineOrigins) {
     auto frame = ref<CTFrameRef>(c);

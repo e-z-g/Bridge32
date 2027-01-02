@@ -1138,6 +1138,17 @@ B32_THUNK(_CVDisplayLinkCreateWithCGDisplay) {
     c.mem.write<uint32_t>(out, link ? hostHandle(link) : 0);
     c.ret(uint32_t(result));
 }
+// CVReturn CVDisplayLinkCreateWithOpenGLDisplayMask(CGOpenGLDisplayMask, CVDisplayLinkRef *): one bit a display, and a
+// link for the active displays when the host has none for the mask (Mubi).
+B32_THUNK(_CVDisplayLinkCreateWithOpenGLDisplayMask) {
+    CGOpenGLDisplayMask mask = c.args.u32();
+    GuestAddr out = c.args.ptr();
+    CVDisplayLinkRef link = nullptr;
+    CVReturn result = CVDisplayLinkCreateWithOpenGLDisplayMask(mask, &link);
+    if (!link) result = CVDisplayLinkCreateWithActiveCGDisplays(&link);
+    c.mem.write<uint32_t>(out, link ? hostHandle(link) : 0);
+    c.ret(uint32_t(result));
+}
 // CVReturn CVDisplayLinkSetCurrentCGDisplay(CVDisplayLinkRef, CGDirectDisplayID)
 B32_THUNK(_CVDisplayLinkSetCurrentCGDisplay) {
     CVDisplayLinkRef link = linkArg(c);
@@ -2833,6 +2844,7 @@ B32_THUNK(_IOBluetoothLocalDeviceAvailable) { c.ret(0); }
 + (id)defaultInputDeviceWithMediaType:(NSString *)type { return nil; }
 + (NSArray *)inputDevicesWithMediaType:(NSString *)type { return @[]; }
 + (NSArray *)inputDevices { return @[]; }
++ (id)deviceWithUniqueID:(NSString *)identifier { return nil; }
 @end
 @interface B32Compat_QTCaptureDeviceInput : NSObject
 @end

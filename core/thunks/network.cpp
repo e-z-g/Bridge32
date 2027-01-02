@@ -349,6 +349,12 @@ void keepHErrno(Call &c) {
 }
 }  // namespace
 B32_DATA(_h_errno, 4) { hErrnoVariable = addr; }
+// void herror(const char *s) (netdb.h): "s: " and the resolver error in h_errno, on stderr (Galcon Legends, offline).
+B32_THUNK(_herror) {
+    GuestAddr s = c.args.ptr();
+    const int error = hErrnoVariable ? c.mem.read<int32_t>(hErrnoVariable) : h_errno;
+    std::fprintf(stderr, "%s%s%s\n", s ? c.mem.cstr(s) : "", s ? ": " : "", ::hstrerror(error));
+}
 B32_THUNK(_gethostbyname) {
     struct hostent *h = ::gethostbyname(c.mem.cstr(c.args.ptr()));
     if (!h) keepHErrno(c);
