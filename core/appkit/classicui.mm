@@ -345,9 +345,14 @@ void drawStandard(Call &c, GuestAddr ctl, const Control &info) {
         b32::appkit::editPortState(b32::appkit::currentQuickDrawPort(), [&](PortState &s) { s.penH = int16_t(h), s.penV = int16_t(baseline); });
         b32::appkit::qdDrawText(c, title);
     };
+    // A title wider than its button is cut off at the end (ECM's 16-point button named Untitled).
+    auto fit = [&] {
+        while (!title.empty() && b32::appkit::qdTextWidth(c, title) > r.right - r.left) title.pop_back();
+    };
     int baseline = (r.top + r.bottom + ascent - descent) / 2;
     if (kind == 0 && variant == 0) {
         b32::appkit::qdFrameRoundRect(c, r.top, r.left, r.bottom, r.right, 16, 16);
+        fit();
         text((r.left + r.right - b32::appkit::qdTextWidth(c, title)) / 2, baseline);
         if (hilite && hilite != 255) b32::appkit::qdInvertRect(c, r.top + 1, r.left + 2, r.bottom - 1, r.right - 2);
     } else if (kind == 0) {
@@ -419,6 +424,7 @@ void drawStandard(Call &c, GuestAddr ctl, const Control &info) {
             if (a == 4 || a == 6 || a == 8) y = areaBottom - ph;
             if (pw > 0 && ph > 0) b32::appkit::qdDrawPicture(c, info.picture, y, x, y + ph, x + pw);
         }
+        fit();
         if (!title.empty()) {
             int h = (r.left + r.right - b32::appkit::qdTextWidth(c, title)) / 2;
             if (info.picture && info.textPlacement == 3) text(h, inBottom - descent - 1);

@@ -399,13 +399,28 @@ MoviePicture *newPicture(AVAsset *asset, AVAssetTrack *video) {
     delete picture;
     return nullptr;
 }
+// A movie file as an asset. AVFoundation goes by the name's extension, and QuickTime's movies often have none (AddMovie writes
+// Untitled, opens it, and only then adds .mov), so one that starts with a QuickTime atom is opened as a movie.
+AVURLAsset *movieAsset(NSURL *url) {
+    NSDictionary *options = nil;
+    if (@available(macOS 14.0, *)) {
+        char head[8] = {};
+        if (FILE *file = url.pathExtension.length ? nullptr : std::fopen(url.fileSystemRepresentation, "rb")) {
+            const bool read = std::fread(head, 1, 8, file) == 8;
+            std::fclose(file);
+            for (const char *atom : {"ftyp", "moov", "mdat", "wide", "free", "skip"})
+                if (read && !std::memcmp(head + 4, atom, 4)) options = @{AVURLAssetOverrideMIMETypeKey : @"video/quicktime"};
+        }
+    }
+    return [AVURLAsset URLAssetWithURL:url options:options];
+}
 // Opens a movie file for a new guest Movie: its sound, and its picture if `pictures` allows one.
 int32_t openMovie(GuestHeap &heap, const std::string &path, bool allowPicture, GuestAddr *out, const char *caller) {
     *out = 0;
     NSURL *url = path.empty() ? nil : [NSURL fileURLWithPath:@(path.c_str())];
     // A movie of notes alone, which AVFoundation doesn't play.
     std::vector<uint8_t> midi = url ? b32::appkit::quickTimeMusicAsMIDI(path) : std::vector<uint8_t>();
-    AVURLAsset *asset = url && midi.empty() ? [AVURLAsset URLAssetWithURL:url options:nil] : nil;
+    AVURLAsset *asset = url && midi.empty() ? movieAsset(url) : nil;
     AVAssetTrack *video = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
     bool hasSound = [asset tracksWithMediaType:AVMediaTypeAudio].count > 0;
     if (video && !allowPicture) {
@@ -2349,7 +2364,7 @@ B32_THUNK(_GetMediaLanguage) {
 @public
     BOOL ended_;  // played to its end (AVPlayer's time can stop short of the duration there)
     BOOL written_;                    // made to be written to (initToWritableFile:error:), with the Movie Toolbox's calls on its quickTimeMovie
-    AVMutableComposition *pieces_;    // or by putting parts of other movies together
+    AVMutableComposition *pieces_;    // or by putting parts of other movies together, in it or in an empty movie (+movie)
 }
 @end
 @implementation B32Compat_QTMovie
@@ -2432,7 +2447,7 @@ B32_THUNK(_GetMediaLanguage) {
     const BOOL exports = [attributes[@"QTMovieExport"] boolValue];
     const uint32_t type = exports ? [attributes[@"QTMovieExportType"] unsignedIntValue] : 'MooV';
     const std::string to = path.length ? path.fileSystemRepresentation : "";
-    if (written_ && pieces_.tracks.count && b32::appkit::exportMovie(pieces_, to, type)) return YES;
+    if (pieces_.tracks.count && b32::appkit::exportMovie(pieces_, to, type)) return YES;
     if (written_ && !pieces_.tracks.count) {
         if (type == 'MooV' || !type) {
             if (b32::appkit::flattenMovie(quickTimeMovie_, to)) return YES;
@@ -2481,7 +2496,7 @@ B32_THUNK(_GetMediaLanguage) {
 }
 - (id)initWithURL:(NSURL *)url error:(NSError **)error {
     if (!(self = [super init])) return nil;
-    AVURLAsset *asset = url ? [AVURLAsset URLAssetWithURL:url options:nil] : nil;
+    AVURLAsset *asset = url ? movieAsset(url) : nil;
     if (asset && [asset tracksWithMediaType:AVMediaTypeVideo].count > 0) {
         video_ = [[AVPlayer alloc] initWithPlayerItem:[AVPlayerItem playerItemWithAsset:asset]];
         video_.actionAtItemEnd = AVPlayerActionAtItemEndPause;
@@ -2598,7 +2613,7 @@ B32_THUNK(_GetMediaLanguage) {
 }
 // -duration, -currentTime and -setCurrentTime: in QTKit's QTTime, which the guest lays out as B32QTTime.
 - (B32QTTime)duration {
-    if (written_ && pieces_.tracks.count) return b32QTTime(pieces_.duration);
+    if (pieces_.tracks.count) return b32QTTime(pieces_.duration);
     if (written_) return b32QTTime(b32::appkit::writtenDuration(quickTimeMovie_), b32::appkit::writtenScale(quickTimeMovie_));
     if (video_) return b32QTTime(video_.currentItem.asset.duration);
     return b32QTTime(llround(player_.duration * 600), 600);
@@ -2707,8 +2722,8 @@ B32_THUNK(_GetMediaLanguage) {
     if (![attributes[@"QTMovieFrameImageType"] isEqual:@"QTMovieFrameImageTypeCGImageRef"]) return image;
     return (id)[image CGImageForProposedRect:nullptr context:nil hints:nil];
 }
-// The selection, a range of the movie the program sets and reads. A movie made to be written to is edited by adding parts of
-// others to it. The other editing methods do nothing.
+// The selection, a range of the movie the program sets and reads. A movie made to be written to, or an empty one, is edited by
+// adding parts of others to it. The other editing methods do nothing.
 - (void)setSelection:(B32QTTimeRange)range { [self setAttribute:[NSValue valueWithQTTimeRange:range] forKey:@"QTMovieSelectionAttribute"]; }
 - (B32QTTime)selectionStart { return [[self attributeForKey:@"QTMovieSelectionAttribute"] QTTimeRangeValue].time; }
 - (B32QTTime)selectionDuration { return [[self attributeForKey:@"QTMovieSelectionAttribute"] QTTimeRangeValue].duration; }
@@ -2729,7 +2744,9 @@ B32_THUNK(_GetMediaLanguage) {
 - (void)b32Insert:(B32Compat_QTMovie *)movie range:(B32QTTimeRange)range at:(CMTime)at {
     AVAsset *from = [movie isKindOfClass:B32Compat_QTMovie.class] ? [movie b32Asset] : nil;
     auto time = [](B32QTTime t) { return t.timeScale ? CMTimeMake((long long)(uint64_t(t.valueHigh) << 32 | t.valueLow), int32_t(t.timeScale)) : kCMTimeZero; };
-    if (!written_ || !from) return;
+    // AddMovie puts its clips in an empty movie and then writes that.
+    const bool empty = !video_ && !player_ && !quickTimeMovie_;
+    if (!(written_ || empty) || !from) return;
     if (!pieces_) pieces_ = [[AVMutableComposition alloc] init];
     NSError *error = nil;
 #pragma clang diagnostic push
