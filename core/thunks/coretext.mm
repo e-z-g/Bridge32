@@ -175,6 +175,20 @@ B32_THUNK(_CTFontGetAdvancesForGlyphs) {
     }
     c.retF64(total);
 }
+// void CTFontGetVerticalTranslationsForGlyphs(CTFontRef, const CGGlyph *, CGSize *translations, CFIndex count)
+B32_THUNK(_CTFontGetVerticalTranslationsForGlyphs) {
+    auto font = ref<CTFontRef>(c);
+    GuestAddr glyphsIn = c.args.ptr(), out = c.args.ptr();
+    const int32_t count = c.args.i32();
+    if (!font || count <= 0 || !glyphsIn || !out) return;
+    std::vector<CGGlyph> glyphs = c.mem.readArray<CGGlyph>(glyphsIn, size_t(count));
+    std::vector<CGSize> moves(glyphs.size());
+    CTFontGetVerticalTranslationsForGlyphs(font, glyphs.data(), moves.data(), count);
+    for (size_t i = 0; i < moves.size(); i++) {
+        const float f[2] = {float(moves[i].width), float(moves[i].height)};
+        c.mem.writeArray<float>(out + uint32_t(i) * 8, f, 2);
+    }
+}
 // CGPathRef CTFontCreatePathForGlyph(CTFontRef, CGGlyph, const CGAffineTransform *)
 B32_THUNK(_CTFontCreatePathForGlyph) {
     auto font = ref<CTFontRef>(c);
@@ -191,6 +205,9 @@ B32_THUNK(_CTFontCreateForString) {
     c.ret(guest(c, font && string ? CTFontCreateForString(font, string, r) : nullptr));
 }
 B32_THUNK(_CTFontGetAscent) { c.retF32(float(CTFontGetAscent(ref<CTFontRef>(c)))); }
+B32_THUNK(_CTFontGetCapHeight) { c.retF32(float(CTFontGetCapHeight(ref<CTFontRef>(c)))); }
+B32_THUNK(_CTFontGetUnderlinePosition) { c.retF32(float(CTFontGetUnderlinePosition(ref<CTFontRef>(c)))); }
+B32_THUNK(_CTFontGetUnderlineThickness) { c.retF32(float(CTFontGetUnderlineThickness(ref<CTFontRef>(c)))); }
 B32_THUNK(_CTFontGetLeading) { c.retF32(float(CTFontGetLeading(ref<CTFontRef>(c)))); }
 B32_THUNK(_CTFontGetDescent) { c.retF32(float(CTFontGetDescent(ref<CTFontRef>(c)))); }
 

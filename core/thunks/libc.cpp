@@ -657,6 +657,15 @@ B32_THUNK(_dlopen) {
         c.ret(kDlHandle);
         return;
     }
+    // The program's executable is the running program. It was loaded a second time, over the first, and LiveCode 8 found its library
+    // tables empty (Menagerie b3).
+    if (c.rt.imageCount()) {
+        char asked[PATH_MAX], program[PATH_MAX];
+        if (::realpath(name.c_str(), asked) && ::realpath(c.rt.imageAt(0).path.c_str(), program) && !std::strcmp(asked, program)) {
+            log("dlopen(%s): the program itself", name.c_str());
+            return c.ret(kRtldDefault);
+        }
+    }
     uint32_t handle = c.rt.openLibrary(name, c.cpu);
     // A system library named without its folder (Mono's DllImport("libc.dylib"): The Missing Ink) is the host's, as
     // one named by its path is, if the host has it.

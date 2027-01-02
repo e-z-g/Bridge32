@@ -10,6 +10,7 @@
 #include "core/objc/Bridge.h"
 #include "core/objc/Dispatch.h"
 
+#import <CoreText/CoreText.h>
 #import <Foundation/Foundation.h>
 #include <map>
 #include <CFNetwork/CFNetwork.h>
@@ -538,6 +539,15 @@ B32_THUNK(_CFArrayCreate) {
     CFArrayRef array = CFArrayCreate(nullptr, items.data(), count, raw ? nullptr : &kCFTypeArrayCallBacks);
     markRaw((id)array, raw ? kRawValues : 0);
     c.ret(bridge(c).toGuest((id)array));
+}
+
+// CFArrayRef CTFontCopyAvailableTables(CTFontRef, CTFontTableOptions): an array of plain numbers, the tables' tags.
+B32_THUNK(_CTFontCopyAvailableTables) {
+    auto font = (__bridge CTFontRef)bridge(c).toHost(c.args.ptr());
+    const uint32_t options = c.args.u32();
+    CFArrayRef tags = font ? CTFontCopyAvailableTables(font, options) : nullptr;
+    if (tags) markRaw((id)tags, kRawValues);
+    c.ret(bridge(c).toGuest((id)tags));
 }
 
 // CFSetRef CFSetCreate(CFAllocatorRef, const void **values, CFIndex count, const CFSetCallBacks *): with

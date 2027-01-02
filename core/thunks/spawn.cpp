@@ -789,7 +789,34 @@ std::string b32::hostShellScript(const std::string &script) {
     return out;
 }
 
-void b32::beginForkChild(Call &c, std::function<void(Call &, uint32_t pid)> resumeParent) {
+// The program's variables (its __DATA sections) as they are now, and a function that puts back the ones changed since. Nothing is copied
+// while another guest thread runs, whose writes would be lost.
+static std::function<void(Call &)> programVariables(Call &c) {
+    constexpr uint32_t kMost = 32 << 20;
+    if (!c.rt.imageCount() || otherGuestThreads()) return nullptr;
+    std::vector<std::pair<GuestAddr, std::vector<uint8_t>>> kept;
+    uint32_t total = 0;
+    for (const Section &section : c.rt.imageAt(0).sections) {
+        if (section.segment != "__DATA" || !section.size || !c.mem.isMapped(section.addr) || !c.mem.isMapped(section.addr + section.size - 1)) continue;
+        if (section.size > kMost - total) return nullptr;
+        total += section.size;
+        const uint8_t *from = c.mem.base() + section.addr;
+        kept.emplace_back(section.addr, std::vector<uint8_t>(from, from + section.size));
+    }
+    return [kept = std::move(kept)](Call &c) {
+        for (const auto &[addr, bytes] : kept)
+            if (std::memcmp(c.mem.base() + addr, bytes.data(), bytes.size())) std::memcpy(c.mem.base() + addr, bytes.data(), bytes.size());
+    };
+}
+
+void b32::beginForkChild(Call &c, bool copiesMemory, std::function<void(Call &, uint32_t pid)> resumeParent) {
+    // fork's child has a copy of the program's variables, and what it changes there is not seen by the parent. LiveCode counts its child
+    // processes on both sides of fork, and the parent counted one twice (Menagerie b3).
+    if (auto restore = copiesMemory ? programVariables(c) : nullptr)
+        resumeParent = [restore, resume = std::move(resumeParent)](Call &c, uint32_t pid) {
+            restore(c);
+            resume(c, pid);
+        };
     auto *child = new ForkChild;
     posix_spawn_file_actions_init(&child->actions);
     child->resumeParent = std::move(resumeParent);
@@ -803,7 +830,6 @@ void b32::beginForkChild(Call &c, std::function<void(Call &, uint32_t pid)> resu
         endForkChild(c, pid);
     };
     forkChild = child;
-    (void)c;
 }
 
 // int execv(const char *path, char *const argv[]), execvp(const char *file, ...) and

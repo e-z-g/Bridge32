@@ -303,6 +303,12 @@ void createThread(Call &c, bool suspended) {
 }  // namespace
 
 // int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *), void *arg)
+bool b32::otherGuestThreads() {
+    std::lock_guard guard(threadsLock);
+    for (const auto &[handle, thread] : threads)
+        if (!thread->finished) return true;
+    return false;
+}
 B32_THUNK(_pthread_create) { createThread(c, false); }
 B32_THUNK(_pthread_create_suspended_np) { createThread(c, true); }
 

@@ -539,10 +539,10 @@ B32_THUNK(_objc_msgSendv) {
 // pointer to its top is kept at the fork and put back for the parent, as a fork's child has a copy of its own: a child
 // that runs on before its exec returns through, and calls over, the frames the parent comes back to. Python's
 // subprocess child (Katawa Shoujo's Ren'Py) runs interpreter code between fork and execv, and its parent came back
-// with the interpreter's frame overwritten and its lock pointer garbage (0x03000000). The heap the child changes stays
-// changed.
+// with the interpreter's frame overwritten and its lock pointer garbage (0x03000000). The parent of a
+// fork also finds the program's variables as they were (beginForkChild). The heap the child changes stays changed.
 namespace {
-void forkHere(Call &c) {
+void forkHere(Call &c, bool copiesMemory) {
     if (forkChild) {  // a child's child
         setGuestErrno(c, EAGAIN);
         c.ret(uint32_t(-1));
@@ -558,7 +558,7 @@ void forkHere(Call &c) {
     else to = from + 0x40000;  // a stack of the program's own: its next 256 KB, as far as mapped
     while (to > from && !c.mem.isMapped(to - 1)) to -= 0x1000;
     auto stack = std::make_shared<std::vector<uint8_t>>(c.mem.base() + from, c.mem.base() + to);
-    beginForkChild(c, [saved, from, stack](Call &c, uint32_t pid) {
+    beginForkChild(c, copiesMemory, [saved, from, stack](Call &c, uint32_t pid) {
         std::memcpy(c.mem.base() + from, stack->data(), stack->size());
         X86Cpu &cpu = x86(c);
         cpu.setReg(X86Cpu::EBX, saved[0]);
@@ -572,8 +572,8 @@ void forkHere(Call &c) {
     c.ret(0);
 }
 }  // namespace
-B32_THUNK(_fork) { forkHere(c); }
-B32_THUNK(_vfork) { forkHere(c); }
+B32_THUNK(_fork) { forkHere(c, true); }
+B32_THUNK(_vfork) { forkHere(c, false); }
 
 B32_THUNK(_setjmp) {
     saveContext(c, c.args.ptr());

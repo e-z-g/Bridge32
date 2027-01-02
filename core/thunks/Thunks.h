@@ -328,7 +328,9 @@ bool guestProgramLaunch(const std::string &path, std::string &launcher, std::vec
 // An Apple silicon ffmpeg or ffprobe to start for the x86_64 one at `path`, or an empty string (spawn.cpp).
 // `args`, its name first, are changed where the newer program needs that.
 std::string appleSiliconProgram(const std::string &path, std::vector<std::string> &args);
-// Makes the calling thread a fork child; `resumeParent` returns from fork in the parent (spawn.cpp).
-void beginForkChild(Call &c, std::function<void(Call &, uint32_t pid)> resumeParent);
+// Makes the calling thread a fork child; `resumeParent` returns from fork in the parent (spawn.cpp). With `copiesMemory` (fork, not
+// vfork) the parent finds the program's variables as they were.
+void beginForkChild(Call &c, bool copiesMemory, std::function<void(Call &, uint32_t pid)> resumeParent);
+bool otherGuestThreads();  // whether a thread of the guest's other than the main one runs (pthread.cpp)
 
 }  // namespace b32

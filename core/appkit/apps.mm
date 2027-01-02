@@ -98,6 +98,15 @@ void *carbon() {
 
 const CFunction kText[] = {
     {"CTFontGetUnitsPerEm", "u:o"},
+    // What Skia reads of a font (LiveCode 8).
+    {"CTFontGetGlyphCount", "z:o"},
+    {"CTFontCopyCharacterSet", "o:o"},
+    {"CTFontCopyVariationAxes", "o:o"},
+    {"CTFontCopyVariation", "o:o"},
+    {"CTFontCopyLocalizedName", "o:ooO"},
+    {"CGFontCopyVariationAxes", "o:o"},
+    {"CGFontCopyVariations", "o:o"},
+    {"CGFontCreateCopyWithVariations", "o:oo"},
     {"CTFontCopyAttribute", "o:oo"},
     {"CTFontCopyName", "o:oo"},
     {"CTFontCopyGraphicsFont", "o:oO"},

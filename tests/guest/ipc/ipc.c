@@ -1,17 +1,57 @@
 // shm_open, shared file mappings, socketpair and descriptor passing over sendmsg and recvmsg (what Cider's Wine and
 // its wineserver use): a write through one mapping of a shared memory object shows in another, and the object's
-// descriptor, sent across a socket pair, maps the same memory again.
+// descriptor, sent across a socket pair, maps the same memory again. Then a shell started as LiveCode starts one, its pipes put at 0,
+// 1 and 2 with close and dup: its output arrives, the pipe ends, and a variable the child changed is as it was in the parent.
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int fail(const char *what) {
     printf("ipc failed: %s\n", what);
     return 1;
+}
+
+static int processes = 0;
+
+static int shell(void) {
+    int to[2], from[2];
+    if (pipe(to) != 0 || pipe(from) != 0) return fail("pipe");
+    pid_t pid = fork();
+    processes++;
+    if (pid < 0) return fail("fork");
+    if (pid == 0) {
+        close(to[1]);
+        close(0);
+        if (dup(to[0]) != 0) _exit(2);
+        close(to[0]);
+        close(from[0]);
+        close(1);
+        if (dup(from[1]) != 1) _exit(3);
+        close(2);
+        if (dup(from[1]) != 2) _exit(4);
+        close(from[1]);
+        execl("/bin/sh", "/bin/sh", "-s", NULL);
+        _exit(5);
+    }
+    if (processes != 1) return fail("the parent sees the child's change of a variable");
+    close(to[0]);
+    close(from[1]);
+    const char command[] = "echo one; echo two >&2\n";
+    if (write(to[1], command, sizeof command - 1) != (ssize_t)sizeof command - 1) return fail("write to the shell");
+    close(to[1]);
+    char text[64] = "";
+    size_t length = 0;
+    for (ssize_t n; length < sizeof text - 1 && (n = read(from[0], text + length, sizeof text - 1 - length)) > 0;) length += (size_t)n;
+    close(from[0]);
+    int status = -1;
+    if (waitpid(pid, &status, 0) != pid || status != 0) return fail("waitpid");
+    if (strcmp(text, "one\ntwo\n") != 0) return fail("the shell's output");
+    return 0;
 }
 
 int main(void) {
@@ -67,6 +107,7 @@ int main(void) {
     munmap(a, 0x10000);
     munmap(b, 0x10000);
     munmap(c, 0x10000);
+    if (shell()) return 1;
     printf("ipc passed\n");
     return 0;
 }

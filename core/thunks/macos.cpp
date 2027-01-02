@@ -285,7 +285,22 @@ B32_THUNK(_fegetround) { c.ret(0); }
 
 // --- processes --------------------------------------------------------------------------
 
-B32_THUNK(_dup) { retErrno(c, ::dup(c.args.i32())); }
+// int dup(int): in a fork child the copy is made in the program it starts, at the lowest number free there, as dup2's is. LiveCode's shell
+// closes 0, 1 and 2 and puts its pipes there with dup, and the copies were the parent's: the shell had no output, and the pipe never ended.
+B32_THUNK(_dup) {
+    const int fd = c.args.i32();
+    ForkChild *child = forkChild;
+    if (!child) return retErrno(c, ::dup(fd));
+    if (!child->hasDescriptor(fd)) {
+        setGuestErrno(c, EBADF);
+        return c.ret(uint32_t(-1));
+    }
+    int lowest = 0;
+    while (child->hasDescriptor(lowest)) lowest++;
+    child->opened.insert(lowest);
+    child->closed.erase(lowest);
+    c.ret(posix_spawn_file_actions_adddup2(&child->actions, fd, lowest) ? uint32_t(-1) : uint32_t(lowest));
+}
 B32_THUNK(_dup2) {
     int a = c.args.i32(), b = c.args.i32();
     if (ForkChild *child = forkChild) {
